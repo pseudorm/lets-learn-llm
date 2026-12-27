@@ -41,7 +41,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SRC, SOL, EXE = ROOT / "src", ROOT / "solutions", ROOT / "notebooks"
 
 GPU_BANNER = "# 🖥️ Needs GPU / Trainium — not tested on CPU\n"
-START = re.compile(r"^(\s*)# >>> EXERCISE (\S+?):?\s*(.*)$")
+START = re.compile(r"^(\s*)# >>> EXERCISE ([^\s:]+):?\s*(.*)$")
 SEP = re.compile(r"^\s*# ---\s*$")
 END = re.compile(r"^\s*# <<<\s*$")
 

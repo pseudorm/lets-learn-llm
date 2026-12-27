@@ -1,0 +1,1390 @@
+%% md
+# 01 — Transformer from scratch
+
+In this notebook you build a Transformer one part at a time. Then you train it on two small tasks: reverse a sequence of digits, and write text one character at a time. Each part comes with the reason for its design and a small experiment that tests the reason.
+
+| # | Exercise | Difficulty | Used again in |
+|---|---|---|---|
+| 1 | Sinusoidal positional encoding | ⭐ | 06 (RoPE) |
+| 1b | Prove that a position shift is a rotation | ⭐⭐ | 06 (RoPE), 08 (YaRN) |
+| 2 | Scaled dot-product attention | ⭐⭐ | 08, 12 (FlashAttention), 16 |
+| 3 | Multi-head attention | ⭐⭐⭐ | 06 (GQA), 08 (MLA) |
+| 4 | The pre-norm Transformer block | ⭐⭐ | 03, 06, 24 |
+| 5 | The full model and the causal mask | ⭐⭐ | 03, 16 |
+| 6 | The training loop | ⭐ | all training code |
+| 7 | Text generation by sampling | ⭐⭐ | 16, 17, 19 |
+
+### How the notebooks work
+* ✍️ **Exercise cells** contain `# TODO` comments and `raise NotImplementedError`. Replace the `raise` line with your code.
+* ✅ The **check cell** after each exercise tests your code. Most checks compare your code with a PyTorch built-in.
+* 💡 The **Hint** dropdowns help when you are stuck. The **Solution** dropdown is the last resort.
+* Each major idea has four parts: 📐 **Notation**, 🧭 **Why this design?**, 🧮 **Deep dive** (collapsed), and 🔬 **Test the claim**.
+* The exercises build on each other. Do them in order, and run the cells from top to bottom.
+
+The main source is Vaswani et al., 2017, "Attention Is All You Need". In this notebook, "§3.2.1" means Section 3.2.1 of that paper. The symbols are the same as in notebook 00 and in `NOTATION.md`. The full notebook runs on a CPU in about two minutes.
+
+%% md
+## 0. Setup
+
+%% code
+import math
+import time
+
+import matplotlib.pyplot as plt
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from llmlab.data import tiny_shakespeare
+from llmlab.env import passed, setup
+
+device = setup(seed=0)
+
+%% md
+---
+## 1. The big picture
+
+A Transformer reads a sequence of **tokens** (words, characters, digits) and gives a new vector for each token. Each new vector contains information from the other tokens.
+
+```
+tokens ─► embedding ─► + positional encoding ─► [Transformer block] × L ─► LayerNorm ─► linear ─► logits
+                                                  ├─ multi-head self-attention   (mixes information between positions)
+                                                  └─ feed-forward network        (processes each position alone)
+```
+
+The main part is **self-attention**. Each token compares itself with all other tokens and decides how much information to take from each one.
+
+### Tokens and embeddings
+
+A model needs numbers. Each token gets an integer ID. An **embedding table** (`nn.Embedding`) stores one learned vector of size $d$ for each ID. Notebook 02 shows how real tokenizers split text into tokens.
+
+%% code
+vocab_size, d_model = 10, 8          # for example, the digits 0-9
+embedding = nn.Embedding(vocab_size, d_model)
+tokens = torch.tensor([[3, 1, 4, 1, 5]])   # (B=1, T=5)
+vectors = embedding(tokens)
+
+print("token ids shape :", tuple(tokens.shape), "-> (B, T)")
+print("embedded shape  :", tuple(vectors.shape), "-> (B, T, d)")
+print("Token 1 is at positions 1 and 3. Same vector?", torch.equal(vectors[0, 1], vectors[0, 3]))
+
+%% md
+Token `1` gets the **same** vector at both positions. Thus the embedding does not contain the position of a token. Attention also does not see the order (Section 3 shows this). But "dog bites man" and "man bites dog" are different sentences. The model must get the order from somewhere else.
+
+---
+## 2. Positional encoding
+
+Vaswani et al. (§3.5) add a fixed vector to each embedding. The vector depends only on the position.
+
+### 📐 Notation
+
+| Symbol | Meaning | Range or shape |
+|---|---|---|
+| $pos$ | the position of a token in the sequence | $0 \dots T-1$ |
+| $d$ | the width of the model (`d_model`). It must be even. | scalar |
+| $i$ | the index of a **dimension pair**. Pair $i$ is the columns $2i$ and $2i+1$. | $0 \dots d/2-1$ |
+| $\omega_i = 10000^{-2i/d}$ | the angular frequency of pair $i$ (`div_term[i]` in the code) | from $1$ down to almost $10^{-4}$ |
+| $\lambda_i = 2\pi/\omega_i$ | the wavelength of pair $i$, in positions | from $2\pi$ to almost $10000 \cdot 2\pi$ |
+| $PE$ | the table of encodings | `(max_len, d)` |
+
+$$PE_{(pos,\,2i)} = \sin(pos\cdot\omega_i), \qquad PE_{(pos,\,2i+1)} = \cos(pos\cdot\omega_i).$$
+
+Each pair $i$ is a point on a unit circle. The point turns by the angle $\omega_i$ for each step in position. Think of the hands of a clock:
+* Pair 0 turns by 1 radian for each position. It is the fast hand, and it gives fine position.
+* The last pair turns very slowly. It is the slow hand, and it gives coarse position.
+
+The wavelengths make a **geometric series**. Each wavelength is $10000^{2/d}$ times the one before it. It starts at $\lambda_0 = 2\pi$ and ends at $\lambda_{d/2-1} = 2\pi\cdot 10000^{(d-2)/d}$, which is a little less than $10000\cdot 2\pi$. The paper (§3.5) gives the range as "from 2π to 10000 · 2π".
+
+### ✍️ Exercise 1 ⭐ — fill in the positional-encoding table
+
+The code gives you `position` with shape `(max_len, 1)` and `div_term` with shape `(d/2,)`, with `div_term[i]` $= \omega_i$.
+* Fill the **even** columns (`0, 2, 4, …`) with `sin(position * div_term)`.
+* Fill the **odd** columns (`1, 3, 5, …`) with `cos(position * div_term)`.
+
+%% code
+class PositionalEncoding(nn.Module):
+    """Adds PE[pos, 2i] = sin(pos * w_i), PE[pos, 2i+1] = cos(pos * w_i), w_i = 10000^(-2i/d)."""
+
+    def __init__(self, d_model, max_len=512):
+        super().__init__()
+        pe = torch.zeros(max_len, d_model)
+        position = torch.arange(max_len).unsqueeze(1)                                       # (max_len, 1)
+        div_term = torch.exp(torch.arange(0, d_model, 2) * (-math.log(10000.0) / d_model))  # (d/2,)
+        # >>> EXERCISE 1: fill in the positional encoding
+        # TODO: fill the even columns of pe with sin and the odd columns with cos
+        # ---
+        pe[:, 0::2] = torch.sin(position * div_term)
+        pe[:, 1::2] = torch.cos(position * div_term)
+        # <<<
+        self.register_buffer("pe", pe.unsqueeze(0))     # (1, max_len, d). A buffer moves with .to(device) but is not trained.
+
+    def forward(self, x):                               # x: (B, T, d)
+        return x + self.pe[:, : x.size(1)]
+
+%% hint
+`pe[:, 0::2]` selects each second column, from column 0. `pe[:, 1::2]` starts at column 1.
+
+%% hint
+`position * div_term` broadcasts `(max_len, 1) * (d/2,)` into `(max_len, d/2)`. This is the shape of `pe[:, 0::2]`.
+
+%% code
+# ✅ Check Exercise 1
+_pe = PositionalEncoding(d_model=16, max_len=50).pe[0]
+assert _pe.shape == (50, 16), f"wrong shape {_pe.shape}"
+assert torch.allclose(_pe[0, 0::2], torch.zeros(8)), "position 0, even columns must be sin(0) = 0"
+assert torch.allclose(_pe[0, 1::2], torch.ones(8)), "position 0, odd columns must be cos(0) = 1"
+_pos, _i = torch.arange(50.0)[:, None], torch.arange(8.0)[None, :]
+_angle = _pos * 10000 ** (-2 * _i / 16)
+assert torch.allclose(_pe[:, 0::2], torch.sin(_angle), atol=1e-5), "even columns are wrong"
+assert torch.allclose(_pe[:, 1::2], torch.cos(_angle), atol=1e-5), "odd columns are wrong: they use cos"
+_x = torch.randn(2, 7, 16)
+assert torch.allclose(PositionalEncoding(16, 50)(_x), _x + _pe[:7]), "forward must add PE to the first T rows"
+passed(1)
+
+plt.figure(figsize=(10, 3.2))
+plt.imshow(PositionalEncoding(64, 100).pe[0].T, aspect="auto", cmap="RdBu")
+plt.xlabel("position pos"); plt.ylabel("column (2i and 2i+1)")
+plt.title("Positional encoding: the top rows change fast, the bottom rows change slowly"); plt.colorbar(); plt.show()
+
+%% md
+### A shift in position is a rotation
+
+Let $\mathbf{p}_i(pos) = \big(PE_{(pos,2i)},\ PE_{(pos,2i+1)}\big) = \big(\sin(pos\,\omega_i),\ \cos(pos\,\omega_i)\big)$ be pair $i$ as a row vector. The addition formulas of sine and cosine give
+$$\mathbf{p}_i(pos + k) = \mathbf{p}_i(pos)\, R_{k,i}, \qquad R_{k,i} = \begin{pmatrix} \cos(k\omega_i) & -\sin(k\omega_i) \\ \sin(k\omega_i) & \cos(k\omega_i) \end{pmatrix}.$$
+
+The matrix $R_{k,i}$ depends on the offset $k$ and on the pair $i$. It **does not depend on $pos$**. Thus "move $k$ positions forward" is the same linear map at each position. Put the $d/2$ blocks $R_{k,i}$ on the diagonal of a $d\times d$ matrix $R_k$. Then $PE(pos+k) = PE(pos)\,R_k$ for the full vector.
+
+§3.5 gives this as the reason for the design. The authors "hypothesized it would allow the model to easily learn to attend by relative positions, since for any fixed offset $k$, $PE_{pos+k}$ can be represented as a linear function of $PE_{pos}$."
+
+<details><summary>🧮 Deep dive: the derivation, and two consequences</summary>
+
+Write $a = pos\,\omega_i$ and $b = k\,\omega_i$. The addition formulas are
+$$\sin(a+b) = \sin a\cos b + \cos a \sin b, \qquad \cos(a+b) = \cos a\cos b - \sin a\sin b.$$
+In matrix form, with the row vector $(\sin a, \cos a)$:
+$$(\sin a,\ \cos a)\begin{pmatrix}\cos b & -\sin b\\ \sin b & \cos b\end{pmatrix} = (\sin a\cos b + \cos a\sin b,\ -\sin a\sin b + \cos a\cos b) = (\sin(a+b),\ \cos(a+b)).$$
+
+**Consequence 1: a group of rotations.** $R_{0,i} = I$, and $R_{k_1,i}R_{k_2,i} = R_{k_1+k_2,i}$. Each $R_{k,i}$ is orthogonal with determinant 1, so it keeps lengths. Each $\lVert\mathbf{p}_i\rVert = 1$, thus $\lVert PE(pos)\rVert = \sqrt{d/2}$ for each position.
+
+**Consequence 2: dot products depend only on the distance.** Because $R_k$ is orthogonal,
+$$PE(pos)\cdot PE(pos+k) = \sum_{i}\cos(k\,\omega_i).$$
+The value is the same for each $pos$. The 🔬 cell after Exercise 1b measures this.
+
+**The link to RoPE (notebook 06).** Here the position vector is **added** to the token vector, and then $W_Q$ and $W_K$ act on the sum. Thus the score $\mathbf{q}\cdot\mathbf{k}$ contains a mix of token-token, token-position, and position-position terms. RoPE (Su et al., 2021) applies the rotation $R_{pos}$ **directly to the query and the key** of each head. Because $R_s^{\top} = R_{-s}$, the score becomes $(\mathbf{q}R_t)\cdot(\mathbf{k}R_s) = \mathbf{q}\,R_t R_s^{\top}\,\mathbf{k}^{\top} = \mathbf{q}\,R_{t-s}\,\mathbf{k}^{\top}$. It depends on the positions only through the distance $t - s$. Notebook 06 derives RoPE from the property that you prove here.
+
+</details>
+
+### ✍️ Exercise 1b ⭐⭐ — prove the rotation property with code
+
+Write `rotation_matrix(k, i, d)`. It returns the 2×2 matrix $R_{k,i}$ as a float tensor. The function has no `pos` argument. If the check passes for all positions, you have shown that the map does not depend on $pos$.
+
+%% code
+def rotation_matrix(k, i, d):
+    """The 2x2 matrix R with PE[pos + k, 2i:2i+2] = PE[pos, 2i:2i+2] @ R, for each pos."""
+    # >>> EXERCISE 1b: the rotation for a shift of k positions
+    # TODO: compute the frequency w_i = 10000 ** (-2 * i / d) and the angle b = k * w_i
+    # TODO: return torch.tensor([[cos b, -sin b], [sin b, cos b]])
+    # ---
+    b = k * 10000 ** (-2 * i / d)
+    return torch.tensor([[math.cos(b), -math.sin(b)], [math.sin(b), math.cos(b)]])
+    # <<<
+
+%% hint
+The pair is a **row** vector $(\sin a, \cos a)$, and it multiplies the matrix from the left. Write out $(\sin a, \cos a)\,R$ with the addition formulas, and compare each entry.
+
+%% hint
+Use `math.cos` and `math.sin` on the Python float `b`, then build the tensor with `torch.tensor([[...], [...]])`.
+
+%% code
+# ✅ Check Exercise 1b: one matrix per (k, i) moves EVERY position forward by k
+_d, _T = 16, 60
+_pe = PositionalEncoding(_d, _T + 40).pe[0].double()
+for _k in [1, 3, 17, 40]:
+    for _i in range(_d // 2):
+        _R = rotation_matrix(_k, _i, _d).double()
+        assert _R.shape == (2, 2), "R must be a 2x2 matrix"
+        _pairs = _pe[:_T, 2 * _i : 2 * _i + 2]            # pair i at positions 0 ... T-1
+        _shifted = _pe[_k : _k + _T, 2 * _i : 2 * _i + 2]  # pair i at positions k ... k+T-1
+        assert torch.allclose(_pairs @ _R, _shifted, atol=1e-5), f"PE(pos+{_k}) != PE(pos) @ R for pair {_i}"
+        assert torch.allclose(_R @ _R.T, torch.eye(2, dtype=_R.dtype), atol=1e-6), "R must be orthogonal"
+        assert abs(torch.linalg.det(_R).item() - 1) < 1e-6, "R must be a rotation (det = 1)"
+assert torch.allclose(rotation_matrix(0, 3, _d), torch.eye(2), atol=1e-6), "a shift of 0 must be the identity"
+assert torch.allclose(rotation_matrix(5, 2, _d) @ rotation_matrix(7, 2, _d), rotation_matrix(12, 2, _d), atol=1e-6), "R_5 R_7 must be R_12"
+passed("1b")
+
+%% md
+### 🔬 Test the claim: the similarity of two positions depends only on their distance
+
+The deep dive predicts $PE(pos)\cdot PE(pos+k) = \sum_i \cos(k\,\omega_i)$ for each $pos$. The cell measures the dot product for many start positions and shows its spread. A spread at the level of float32 rounding (about $10^{-5}$ here) means that the value does not depend on $pos$.
+
+%% code
+_d = 64
+P = PositionalEncoding(_d, 600).pe[0]
+w = 10000 ** (-torch.arange(0, _d, 2) / _d)
+for k in [1, 4, 16, 64]:
+    dots = (P[: 600 - k] * P[k:]).sum(-1)        # one value for each start position
+    print(f"k = {k:3d}   mean = {dots.mean():7.3f}   spread (max - min) = {dots.max() - dots.min():.1e}"
+          f"   formula sum cos(k w_i) = {torch.cos(k * w).sum():7.3f}")
+
+ks = torch.arange(0, 200)
+plt.figure(figsize=(6, 2.6))
+plt.plot(ks, (P[100] * P[100 + ks]).sum(-1), label="pos = 100")
+plt.plot(ks, (P[300] * P[300 + ks]).sum(-1), "--", label="pos = 300")
+plt.xlabel("distance k"); plt.ylabel("PE(pos) · PE(pos+k)"); plt.legend(); plt.tight_layout(); plt.show()
+
+%% md
+The two curves are on top of each other. The dot product is largest at $k = 0$ and becomes smaller as the distance grows. Thus near positions look similar, and far positions look different.
+
+### 🧭 Why this design? Sinusoidal, learned, or something else
+
+**The problem.** Attention treats its input as a set (Section 3 shows this). The model needs the order of the tokens from another source.
+
+**The alternatives in the paper.**
+* **Learned position embeddings** (Gehring et al., 2017): a second `nn.Embedding(max_len, d)`, trained with the model. Vaswani et al. tried this and "found that the two versions produced nearly identical results" (§3.5, Table 3 row (E)). In Table 3, the development BLEU is 25.7 for learned and 25.8 for sinusoidal.
+* **Sinusoidal:** the authors picked this version. They gave two reasons (§3.5). First, the rotation property that you proved. Second, it "may allow the model to extrapolate to sequence lengths longer than the ones encountered during training." A learned table has no row for a position that it never saw.
+
+**What happened later.** GPT-2 and BERT use learned position embeddings. Most open models since 2023 (Llama, Qwen, DeepSeek) use RoPE (notebook 06). RoPE keeps the rotation idea, but applies it to queries and keys instead of adding it to the input. In practice, sinusoidal encodings extrapolate badly: the perplexity increases quickly after the training length (Press et al., 2022, ALiBi, §2 and Figure 1). Notebook 08 shows the methods (PI, NTK, YaRN) that extend the context of RoPE models.
+
+The 🔬 cell after Experiment 1 trains the same model with sinusoidal positions, with learned positions, and with no positions.
+
+### 🧭 Why add the position, and not concatenate it?
+
+Concatenation `[token vector, position vector]` keeps the two parts separate. But it costs width: each layer must be wider, or the token part must be smaller. The paper does not explain the choice. Two arguments support addition:
+
+1. **High dimensions have space.** Notebook 00 showed that random vectors in $d$ dimensions are almost orthogonal. Thus the token embeddings and the position vectors can use almost separate directions. A linear map ($W_Q$, $W_K$, $W_V$) can then read each part.
+2. **The model can learn the split.** The embedding is trained. If the model needs a clean split, it can learn token vectors that avoid the position directions.
+
+**The honest part.** Addition is not free. In a small $d$, the sum mixes the two parts, and some information is lost. The next experiment measures this loss.
+
+### 🔬 Test the claim: can a linear map read both the token and the position from the sum?
+
+The cell makes inputs $\mathbf{x} = E[\text{token}] + PE[pos]$ with random embeddings $E$ (65 tokens) and 64 positions. Then it trains two linear classifiers ("probes") on $\mathbf{x}$: one predicts the token, the other predicts the position. The accuracy on new inputs shows how much each part survives the addition.
+
+%% code
+def probe_accuracy(X, labels, n_classes, steps=300):
+    """Train a linear classifier on 80% of X. Return its accuracy on the other 20%."""
+    n = int(0.8 * len(X))
+    torch.manual_seed(0)
+    lin = nn.Linear(X.size(1), n_classes)
+    opt = torch.optim.Adam(lin.parameters(), lr=1e-2)
+    for _ in range(steps):
+        loss = F.cross_entropy(lin(X[:n]), labels[:n])
+        opt.zero_grad(); loss.backward(); opt.step()
+    with torch.no_grad():
+        return (lin(X[n:]).argmax(-1) == labels[n:]).float().mean().item()
+
+n_tok, n_pos = 65, 64
+for d in [16, 64, 256]:
+    torch.manual_seed(0)
+    E = torch.randn(n_tok, d)                       # random token embeddings, entries with variance 1
+    P = PositionalEncoding(d, n_pos).pe[0]
+    tok, pos = torch.randint(0, n_tok, (20000,)), torch.randint(0, n_pos, (20000,))
+    X = E[tok] + P[pos]
+    print(f"d = {d:3d}   token accuracy = {probe_accuracy(X, tok, n_tok):6.1%}   "
+          f"position accuracy = {probe_accuracy(X, pos, n_pos):6.1%}   (chance: {1/n_tok:.1%}, {1/n_pos:.1%})")
+
+%% md
+**Result.** A linear map reads the token from the sum at each width. The position is harder to read in a narrow model, and almost exact at $d = 256$. Thus addition costs little when $d$ is large, and real models have $d \ge 768$. A linear probe is also a weak reader. Attention uses dot products of two linear maps, and the next layers add more nonlinear steps. RoPE (notebook 06) removes the mix: it never adds the position to the residual stream.
+
+---
+## 3. Scaled dot-product attention
+
+Each token makes three vectors:
+
+| Vector | Question that it answers |
+|---|---|
+| **Query** $\mathbf{q}$ | "What information do I look for?" |
+| **Key** $\mathbf{k}$ | "What information do I contain?" |
+| **Value** $\mathbf{v}$ | "What information do I give if a query selects me?" |
+
+### 📐 Notation
+
+| Symbol | Meaning | Shape |
+|---|---|---|
+| $Q$ | the queries, one row for each query position $t$ | `(..., T, d_k)` |
+| $K$, $V$ | the keys and the values, one row for each key position $s$ | `(..., S, d_k)`, `(..., S, d_v)` |
+| $d_k$ | the dimension of one query or key | scalar |
+| $A = QK^{\top}/\sqrt{d_k}$ | the scores. $A_{ts}$ is the match of query $t$ with key $s$. | `(..., T, S)` |
+| $M$ | the mask. $M_{ts} = 1$ allows query $t$ to use key $s$. $M_{ts} = 0$ blocks it. | broadcastable to `(..., T, S)` |
+| $W = \operatorname{softmax}(A)$ | the attention weights. Each row sums to 1. | `(..., T, S)` |
+
+$$\operatorname{Attention}(Q, K, V) = \operatorname{softmax}\!\left(\frac{QK^{\top}}{\sqrt{d_k}}\right)V.$$
+
+Output row $t$ is a weighted mean of the value rows. The weights come from the match of query $t$ with each key. This is a soft dictionary lookup: the query selects the keys that match, and the output is a mix of their values.
+
+**The mask.** To block a connection (for example, a look at a future token), set its score to $-\infty$ **before** the softmax. Then $e^{-\infty} = 0$, and the blocked key gets the weight 0 (notebook 00, Exercise 3).
+
+### ✍️ Exercise 2 ⭐⭐ — write attention
+
+Do the four steps in the comments. Return **both** the output and the weights. Later cells plot the weights.
+
+%% code
+def scaled_dot_product_attention(Q, K, V, mask=None):
+    """Q: (..., T, d_k), K: (..., S, d_k), V: (..., S, d_v). mask: 1 = allowed, 0 = blocked.
+
+    Returns (output, weights) with shapes (..., T, d_v) and (..., T, S).
+    """
+    # >>> EXERCISE 2: scaled dot-product attention
+    # TODO step 1: scores = Q @ K-transposed, divided by sqrt(d_k)        -> (..., T, S)
+    # TODO step 2: if a mask is given, set the scores where mask == 0 to -inf
+    # TODO step 3: weights = softmax of the scores over the LAST dimension
+    # TODO step 4: output = weights @ V
+    # ---
+    scores = Q @ K.transpose(-2, -1) / math.sqrt(Q.size(-1))
+    if mask is not None:
+        scores = scores.masked_fill(mask == 0, float("-inf"))
+    weights = F.softmax(scores, dim=-1)
+    return weights @ V, weights
+    # <<<
+
+%% hint
+Matrix multiplication is `@`. Use `K.transpose(-2, -1)` to transpose the last two dimensions. Then the function also works with extra batch and head dimensions.
+
+%% hint
+`scores.masked_fill(mask == 0, float("-inf"))` replaces the blocked entries. `F.softmax(scores, dim=-1)` makes each row sum to 1.
+
+%% code
+# ✅ Check Exercise 2: compare with PyTorch's built-in attention
+torch.manual_seed(0)
+_q, _k, _v = torch.randn(3, 2, 6, 8).unbind(0)
+_out, _w = scaled_dot_product_attention(_q, _k, _v)
+assert _out.shape == (2, 6, 8) and _w.shape == (2, 6, 6), "wrong output shapes"
+assert torch.allclose(_w.sum(-1), torch.ones(2, 6), atol=1e-5), "each row of the weights must sum to 1"
+assert torch.allclose(_out, F.scaled_dot_product_attention(_q, _k, _v), atol=1e-5), "output does not match PyTorch (do you divide by sqrt(d_k)?)"
+_mask = torch.tril(torch.ones(6, 6))
+_out, _w = scaled_dot_product_attention(_q, _k, _v, _mask)
+assert torch.allclose(_out, F.scaled_dot_product_attention(_q, _k, _v, is_causal=True), atol=1e-5), "masked output is wrong"
+assert (_w.triu(1) == 0).all(), "masked positions must get the weight 0"
+_kk, _vv = torch.randn(2, 9, 8), torch.randn(2, 9, 5)          # S = 9 keys, d_v = 5
+_out, _w = scaled_dot_product_attention(_q, _kk, _vv)
+assert _out.shape == (2, 6, 5) and _w.shape == (2, 6, 9), "S can differ from T, and d_v can differ from d_k"
+assert torch.allclose(_out, F.scaled_dot_product_attention(_q, _kk, _vv), atol=1e-5), "output with S != T is wrong"
+passed(2)
+
+%% md
+### A small example that you can do by hand
+
+%% code
+Q = torch.tensor([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]])
+K = torch.tensor([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]])
+V = torch.tensor([[10.0, 0.0], [0.0, 10.0], [5.0, 5.0]])
+out, w = scaled_dot_product_attention(Q, K, V)
+print("Attention weights (row = query, column = key):\n", w.round(decimals=2))
+print("\nOutput (weighted mix of the values):\n", out.round(decimals=2))
+
+causal_mask = torch.tril(torch.ones(5, 5))
+_, w = scaled_dot_product_attention(*[torch.randn(5, 4)] * 3, mask=causal_mask)
+print("\nCausal mask:\n", causal_mask)
+print("Weights with the causal mask (the upper triangle is 0):\n", w.round(decimals=2))
+
+%% md
+🤔 **Think about it.** Query 0 is `[1, 0]`. Its dot product is 1 with key 0, 0 with key 1, and 1 with key 2. Thus its output mixes values 0 and 2 more than value 1.
+
+### Attention does not see the order
+
+If you reorder the keys and the values together, the output does not change. If you reorder the queries, the output rows move in the same way. This property is **permutation equivariance**. It is the reason that Section 2 adds positions.
+
+%% code
+torch.manual_seed(0)
+x = torch.randn(6, 8)
+perm = torch.randperm(6)
+out, _ = scaled_dot_product_attention(x, x, x)
+out_p, _ = scaled_dot_product_attention(x[perm], x[perm], x[perm])
+print("reordered input gives reordered output:", torch.allclose(out[perm], out_p, atol=1e-6))
+
+%% md
+### Why divide by $\sqrt{d_k}$?
+
+Vaswani et al. (§3.2.1) give the reason: for large $d_k$, "the dot products grow large in magnitude, pushing the softmax function into regions where it has extremely small gradients."
+
+<details><summary>🧮 Deep dive: the variance of a dot product, and the gradient of softmax</summary>
+
+**The variance.** Let the entries $q_j$ and $k_j$ be independent with mean 0 and variance 1 (the assumption of the footnote in §3.2.1). Then each product $q_j k_j$ has mean 0 and variance $\mathbb{E}[q_j^2]\,\mathbb{E}[k_j^2] = 1$. The dot product $\mathbf{q}\cdot\mathbf{k} = \sum_{j=1}^{d_k} q_j k_j$ is a sum of $d_k$ independent terms. Thus
+$$\operatorname{Var}(\mathbf{q}\cdot\mathbf{k}) = d_k, \qquad \operatorname{std}(\mathbf{q}\cdot\mathbf{k}) = \sqrt{d_k}.$$
+Division by $\sqrt{d_k}$ gives the scores a variance of 1 for each $d_k$. This is the same $\sqrt d$ result as the cosine experiment in notebook 00.
+
+**The gradient of softmax.** Let $\mathbf{p} = \operatorname{softmax}(\mathbf{a})$. The Jacobian is
+$$\frac{\partial p_s}{\partial a_r} = p_s(\delta_{sr} - p_r), \qquad J = \operatorname{diag}(\mathbf{p}) - \mathbf{p}^{\top}\mathbf{p}.$$
+If one weight is close to 1 and the others are close to 0, then each entry $p_s(\delta_{sr} - p_r)$ is close to 0. Thus a saturated softmax passes almost no gradient back to the scores, and so back to $W_Q$ and $W_K$.
+
+**Large scores saturate the softmax.** With a standard deviation of $\sqrt{d_k}$, the largest of $S$ scores is often several units more than the second largest. For $d_k = 1024$ the standard deviation is 32, and $e^{32}$ is about $10^{14}$. The softmax becomes almost one-hot.
+
+</details>
+
+### 🔬 Test the claim: without the scale, the softmax saturates and the gradient becomes small
+
+The cell makes random $Q$ and $K$ with entries of variance 1 and $S = 32$ keys. For each $d_k$, it measures:
+* The standard deviation of the scores.
+* The mean of the largest weight in each row. A uniform row has $1/32 \approx 0.031$, and a one-hot row has 1.
+* The size of the gradient that gets back to the scores. The cell sends a random gradient from the weights backward through the softmax.
+
+%% code
+torch.manual_seed(0)
+S = 32
+rows = []
+for d_k in [4, 16, 64, 256, 1024]:
+    q, k = torch.randn(512, S, d_k), torch.randn(512, S, d_k)
+    for scaled in (False, True):
+        scores = (q @ k.transpose(-2, -1) / (math.sqrt(d_k) if scaled else 1.0)).requires_grad_(True)
+        weights = scores.softmax(-1)
+        (weights * torch.randn_like(weights)).sum().backward()      # a random upstream gradient
+        rows.append((d_k, scaled, scores.std().item(), weights.max(-1).values.mean().item(),
+                     scores.grad.norm(dim=-1).mean().item()))
+print(f"{'d_k':>5} {'scaled':>7} {'std(scores)':>12} {'mean max weight':>16} {'grad norm':>10}")
+for d_k, scaled, s, m, g in rows:
+    print(f"{d_k:5d} {str(scaled):>7} {s:12.2f} {m:16.3f} {g:10.4f}")
+
+fig, ax = plt.subplots(1, 2, figsize=(10, 3))
+for scaled, style in ((False, "o-"), (True, "s--")):
+    r = [x for x in rows if x[1] == scaled]
+    lab = "QKᵀ/√d_k" if scaled else "QKᵀ (no scale)"
+    ax[0].semilogx([x[0] for x in r], [x[3] for x in r], style, label=lab)
+    ax[1].semilogx([x[0] for x in r], [x[4] for x in r], style, label=lab)
+ax[0].set_xlabel("d_k"); ax[0].set_ylabel("mean max weight"); ax[0].legend()
+ax[1].set_xlabel("d_k"); ax[1].set_ylabel("gradient norm on the scores"); ax[1].legend()
+plt.tight_layout(); plt.show()
+
+%% md
+**Result.** Without the scale, the standard deviation of the scores grows as $\sqrt{d_k}$. At $d_k = 1024$, the mean largest weight is about 0.95: the softmax is almost one-hot. The gradient on the scores is then about 5 times smaller than with the scale. With the scale, all three values stay the same for each $d_k$.
+
+### 🧭 Why this design? Dot-product attention compared with additive attention
+
+**The alternative.** Bahdanau et al. (2015) introduced attention for translation. Their score is a small neural network, called **additive attention**:
+$$a_{ts} = \mathbf{v}^{\top}\tanh(\mathbf{q}_t W_1 + \mathbf{k}_s W_2).$$
+
+**The choice in the paper (§3.2.1).** Vaswani et al. write that the two have a similar theoretical cost. But "dot-product attention is much faster and more space-efficient in practice, since it can be implemented using highly optimized matrix multiplication code." They also report that additive attention is better than dot-product attention **without** the scale for large $d_k$. The scale $1/\sqrt{d_k}$ removes that difference.
+
+**The reason.** Dot-product scores for all pairs are one matrix multiplication, $QK^{\top}$. Additive scores need the $\tanh$ of a sum for each pair $(t, s)$. That is a tensor of shape `(T, S, d)` in memory, and element-wise work that a matrix unit cannot do.
+
+### 🔬 Test the claim: the speed and the memory of the two scores
+
+%% code
+def additive_scores(q, k, W1, W2, v):
+    # (B, T, 1, d) + (B, 1, S, d) -> (B, T, S, d): one d-vector for each pair (t, s)
+    return torch.tanh((q @ W1)[:, :, None, :] + (k @ W2)[:, None, :, :]) @ v
+
+def best_time(fn, reps=5):
+    fn()                                  # warm-up
+    times = []
+    for _ in range(reps):
+        t0 = time.perf_counter(); fn(); times.append(time.perf_counter() - t0)
+    return min(times)
+
+torch.manual_seed(0)
+d = 64
+W1, W2, v = torch.randn(d, d) / 8, torch.randn(d, d) / 8, torch.randn(d)
+for T in [64, 128, 256]:
+    q, k = torch.randn(8, T, d), torch.randn(8, T, d)
+    t_dot = best_time(lambda: q @ k.transpose(-2, -1))
+    t_add = best_time(lambda: additive_scores(q, k, W1, W2, v))
+    mem = 8 * T * T * d * 4 / 2**20
+    print(f"T = {T:3d}   dot product {t_dot * 1e3:7.2f} ms   additive {t_add * 1e3:8.2f} ms   "
+          f"ratio {t_add / t_dot:5.0f}x   extra tensor for additive: {mem:6.0f} MiB")
+
+%% md
+The ratio depends on your CPU, but additive attention is always much slower. Its intermediate tensor also grows as $T \cdot S \cdot d$. Notebook 11 explains why a matrix multiplication is the fastest operation on an accelerator. Notebook 12 (FlashAttention) goes further: it computes attention without the `(T, S)` score matrix in memory.
+
+---
+## 4. Multi-head attention
+
+One attention head gives one set of weights for each query. Thus it takes **one** weighted mean of the values. **Multi-head attention** runs $h$ heads in parallel. Each head has its own projections. The outputs of the heads are concatenated, and a last linear layer $W_O$ mixes them.
+
+### 📐 Notation
+
+| Symbol | Meaning | Shape |
+|---|---|---|
+| $h$ | the number of heads | scalar |
+| $d_k = d/h$ | the width of one head | scalar |
+| $W_Q, W_K, W_V$ | the projections for all heads together | `(d, d)` |
+| $Q_j, K_j, V_j$ | the slice of head $j$: columns $j\,d_k \dots (j+1)\,d_k - 1$ | `(B, T, d_k)` |
+| $W_O$ | the output projection | `(d, d)` |
+
+$$\operatorname{MHA}(X) = \operatorname{Concat}(\text{head}_0, \dots, \text{head}_{h-1})\,W_O, \qquad \text{head}_j = \operatorname{Attention}(Q_j, K_j, V_j).$$
+
+**The usual implementation.** One linear layer of size `d → d` makes the queries of all heads at once. A **reshape** then splits the last dimension into heads:
+
+```
+(B, T, d) --view--> (B, T, h, d_k) --transpose(1, 2)--> (B, h, T, d_k)
+```
+
+Your attention function treats `(B, h)` as batch dimensions, so it does all heads in one call. After attention, the inverse reshape merges the heads again. With $d_k = d/h$, the cost is almost the same as one head of width $d$ (§3.2.2).
+
+### ✍️ Exercise 3 ⭐⭐⭐ — write `split_heads` and `forward`
+
+%% code
+class MultiHeadAttention(nn.Module):
+    def __init__(self, d_model, num_heads):
+        super().__init__()
+        assert d_model % num_heads == 0, "d_model must be divisible by num_heads"
+        self.num_heads, self.d_k = num_heads, d_model // num_heads
+        self.W_q = nn.Linear(d_model, d_model)
+        self.W_k = nn.Linear(d_model, d_model)
+        self.W_v = nn.Linear(d_model, d_model)
+        self.W_o = nn.Linear(d_model, d_model)
+        self.last_attn = None      # the weights of the last forward pass, for the plots
+
+    def split_heads(self, x):
+        """(B, T, d) -> (B, h, T, d_k)"""
+        B, T, _ = x.shape
+        # >>> EXERCISE 3a: split the heads
+        # TODO: use .view(B, T, num_heads, d_k), then .transpose(1, 2)
+        # ---
+        return x.view(B, T, self.num_heads, self.d_k).transpose(1, 2)
+        # <<<
+
+    def forward(self, x, mask=None):
+        B, T, D = x.shape
+        # >>> EXERCISE 3b: the forward pass
+        # TODO 1: project x with W_q, W_k, W_v, and split each result into heads
+        # TODO 2: out, attn = scaled_dot_product_attention(Q, K, V, mask)
+        # TODO 3: store the weights in self.last_attn
+        # TODO 4: merge the heads: (B, h, T, d_k) -> (B, T, d) with .transpose(1, 2).contiguous().view(B, T, D)
+        # TODO 5: apply W_o and return the result
+        # ---
+        Q, K, V = (self.split_heads(f(x)) for f in (self.W_q, self.W_k, self.W_v))
+        out, self.last_attn = scaled_dot_product_attention(Q, K, V, mask)
+        return self.W_o(out.transpose(1, 2).contiguous().view(B, T, D))
+        # <<<
+
+%% hint
+`split_heads`: `x.view(B, T, self.num_heads, self.d_k).transpose(1, 2)`.
+
+%% hint
+Why `.contiguous()`? After `transpose`, the memory layout of the tensor is different from its shape, and `.view` needs contiguous memory. `.reshape(B, T, D)` also works.
+
+%% code
+# ✅ Check Exercise 3: copy your weights into nn.MultiheadAttention and compare the outputs
+torch.manual_seed(0)
+_mha = MultiHeadAttention(d_model=16, num_heads=4)
+_x = torch.randn(2, 5, 16)
+assert _mha.split_heads(_x).shape == (2, 4, 5, 4), "split_heads must return (B, h, T, d_k)"
+assert torch.equal(_mha.split_heads(_x)[:, 1], _x[:, :, 4:8]), "head 1 must be columns 4 ... 7"
+_y = _mha(_x)
+assert _y.shape == (2, 5, 16), f"output must be (B, T, d), got {tuple(_y.shape)}"
+assert _mha.last_attn is not None and _mha.last_attn.shape == (2, 4, 5, 5), "store the weights in self.last_attn"
+
+_ref = nn.MultiheadAttention(16, 4, batch_first=True)
+with torch.no_grad():
+    _ref.in_proj_weight.copy_(torch.cat([_mha.W_q.weight, _mha.W_k.weight, _mha.W_v.weight]))
+    _ref.in_proj_bias.copy_(torch.cat([_mha.W_q.bias, _mha.W_k.bias, _mha.W_v.bias]))
+    _ref.out_proj.weight.copy_(_mha.W_o.weight); _ref.out_proj.bias.copy_(_mha.W_o.bias)
+_y_ref, _w_ref = _ref(_x, _x, _x, average_attn_weights=False)
+assert torch.allclose(_y, _y_ref, atol=1e-5), "output is different from nn.MultiheadAttention. Examine your reshapes"
+assert torch.allclose(_mha.last_attn, _w_ref, atol=1e-5), "the stored weights are different from nn.MultiheadAttention"
+_m = torch.tril(torch.ones(5, 5))
+_y_ref, _ = _ref(_x, _x, _x, attn_mask=(_m == 0))      # PyTorch: True = blocked
+assert torch.allclose(_mha(_x, _m), _y_ref, atol=1e-5), "the mask is not passed to attention"
+passed(3)
+
+%% md
+### 🧭 Why this design? Multiple heads
+
+**The problem (§3.2.2).** "Multi-head attention allows the model to jointly attend to information from different representation subspaces at different positions. With a single attention head, averaging inhibits this." A single head gives one weighted mean. If a token needs information from two places, one head must split its weight between them, and the two values get mixed.
+
+**The evidence (§6.2, Table 3 rows (A)).** The authors kept the compute constant and changed $h$ and $d_k$ together. "Single-head attention is 0.9 BLEU worse than the best setting, quality also drops off with too many heads."
+
+**What happened later.** More heads with the same width make each head narrower. Notebook 06 (GQA) and notebook 08 (MLA) share keys and values between heads to make the KV cache smaller. Notebook 24 finds heads with specific jobs, for example induction heads.
+
+### 🔬 Test the claim: one head must average, two heads do not
+
+The task: the target at position $t$ is $(x_{t-1} + x_{t+1}) \bmod 10$, with wrap-around at the ends. Each output needs two different input positions. The cell trains a model with **one** Transformer block, $d = 32$, and 1 or 2 heads, with 5 random seeds each. The two models have the same number of parameters.
+
+%% code
+class OneBlockModel(nn.Module):
+    """Embedding + positions + ONE block of your attention + a linear head."""
+    def __init__(self, num_heads, d=32, vocab=10):
+        super().__init__()
+        self.embed, self.pos = nn.Embedding(vocab, d), PositionalEncoding(d, 16)
+        self.ln1, self.attn = nn.LayerNorm(d), MultiHeadAttention(d, num_heads)
+        self.ln2 = nn.LayerNorm(d)
+        self.ffn = nn.Sequential(nn.Linear(d, 4 * d), nn.GELU(), nn.Linear(4 * d, d))
+        self.ln_f, self.head = nn.LayerNorm(d), nn.Linear(d, vocab)
+
+    def forward(self, idx):
+        x = self.pos(self.embed(idx))
+        x = x + self.attn(self.ln1(x))
+        x = x + self.ffn(self.ln2(x))
+        return self.head(self.ln_f(x))
+
+def neighbour_sum_batch(B, T=8):
+    x = torch.randint(0, 10, (B, T), device=device)
+    return x, (x.roll(1, dims=1) + x.roll(-1, dims=1)) % 10
+
+t0 = time.time()
+head_results = {}
+for h in [1, 2]:
+    accs = []
+    for seed in range(5):
+        torch.manual_seed(seed)
+        m = OneBlockModel(h).to(device)
+        opt = torch.optim.AdamW(m.parameters(), lr=3e-3)
+        for step in range(600):
+            x, y = neighbour_sum_batch(128)
+            loss = F.cross_entropy(m(x).reshape(-1, 10), y.reshape(-1))
+            opt.zero_grad(); loss.backward(); opt.step()
+        with torch.no_grad():
+            x, y = neighbour_sum_batch(2000)
+            accs.append((m(x).argmax(-1) == y).float().mean().item())
+    head_results[h] = accs
+    print(f"heads = {h}   parameters = {sum(p.numel() for p in m.parameters()):,}   "
+          f"test accuracy per seed = {[f'{a:.1%}' for a in accs]}")
+print(f"({time.time() - t0:.0f} s)")
+
+%% md
+**Result.** With 2 heads, all 5 seeds solve the task. With 1 head, four of the five seeds stop near 90%, and only one seed finds a full solution. One head can solve this task in principle, but it is much harder to learn. Two heads can each take one neighbour.
+
+---
+## 5. The Transformer block
+
+A block puts attention together with three other parts:
+
+* **Feed-forward network (FFN):** a two-layer MLP that acts on each position alone. Attention moves information between positions. The FFN processes the information at each position.
+* **Residual connection:** `x = x + sublayer(x)`. Each sublayer adds an edit to a running vector, the **residual stream**.
+* **LayerNorm:** normalizes each vector to mean 0 and variance 1, then applies a learned scale and shift.
+
+We use the **pre-norm** order. It normalizes the input of each sublayer, and it keeps the residual stream unnormalized:
+
+```
+x ──► LayerNorm ──► Multi-Head Attention ──► (+) ──► LayerNorm ──► FeedForward ──► (+) ──► out
+ └───────────────── residual ───────────────┘ └──────────── residual ───────────┘
+```
+
+### 📐 Notation
+
+| Symbol | Meaning | Shape |
+|---|---|---|
+| $\mathbf{x}^{(\ell)}_t$ | the residual stream at position $t$ after block $\ell$ | `(d,)` |
+| $d_{ff}$ | the hidden width of the FFN, usually $4d$ | scalar |
+| $W_1, \mathbf{b}_1$ | the first FFN layer | `(d, d_ff)`, `(d_ff,)` |
+| $W_2, \mathbf{b}_2$ | the second FFN layer | `(d_ff, d)`, `(d,)` |
+| $\operatorname{LN}$ | LayerNorm over the last dimension | `(d,)` → `(d,)` |
+
+**Pre-norm block:**
+$$\mathbf{x} \leftarrow \mathbf{x} + \operatorname{MHA}(\operatorname{LN}_1(\mathbf{x})), \qquad \mathbf{x} \leftarrow \mathbf{x} + \operatorname{FFN}(\operatorname{LN}_2(\mathbf{x})), \qquad \operatorname{FFN}(\mathbf{x}) = \operatorname{GELU}(\mathbf{x}W_1 + \mathbf{b}_1)\,W_2 + \mathbf{b}_2.$$
+
+The original paper uses ReLU. GPT-2 uses GELU, and we use GELU too. Notebook 06 replaces the FFN with SwiGLU.
+
+The FFN is given. You write the block.
+
+%% code
+class FeedForward(nn.Module):
+    def __init__(self, d_model, d_ff, dropout=0.1):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(d_model, d_ff), nn.GELU(), nn.Linear(d_ff, d_model), nn.Dropout(dropout)
+        )
+
+    def forward(self, x):
+        return self.net(x)
+
+%% md
+### 🧭 Why this design? The FFN as a key-value memory
+
+Geva et al. (2021), "Transformer Feed-Forward Layers Are Key-Value Memories", read the FFN in a new way. Without the biases:
+$$\operatorname{FFN}(\mathbf{x}) = f(\mathbf{x}\,W_1)\,W_2 = \sum_{j=0}^{d_{ff}-1} f(\mathbf{x}\cdot\mathbf{k}_j)\;\mathbf{v}_j.$$
+* Column $j$ of $W_1$ is a **key** $\mathbf{k}_j$. The activation $f(\mathbf{x}\cdot\mathbf{k}_j)$ measures how well the input matches the key.
+* Row $j$ of $W_2$ is a **value** $\mathbf{v}_j$. The FFN adds the values, each one weighted by its match.
+
+This is attention with fixed, learned keys and values instead of keys and values from the context. Geva et al. found that:
+* The keys match patterns in the training text that people can read, for example text that ends with a specific word.
+* The values, multiplied by the output embedding, give a distribution over the next token. This distribution often agrees with the token that comes after the pattern of the key. The agreement is higher in the upper layers.
+
+The 🔬 cell after Experiment 2 tests this on your character model. Notebook 24 uses this view to edit and read models.
+
+### 🧭 Why this design? Residual connections
+
+He et al. (2016) introduced residual connections for deep image networks. Vaswani et al. use one around each sublayer (§3.1). A residual connection gives two benefits:
+
+1. **The gradient has a direct path.** The derivative of $\mathbf{x} + g(\mathbf{x})$ is $I + \partial g/\partial\mathbf{x}$. The identity part takes the gradient from the loss to each layer with no change. Without it, the gradient goes through the product of all Jacobians. That product can become very small or very large with depth.
+2. **Each block makes an edit.** At initialization, a block adds a small change to a vector that it does not replace. Notebook 24 reads the residual stream as a shared memory that each block writes to.
+
+### 🧭 Why this design? Pre-norm compared with post-norm
+
+The original Transformer is **post-norm**: $\mathbf{x} \leftarrow \operatorname{LN}(\mathbf{x} + \operatorname{sublayer}(\mathbf{x}))$ (§3.1). It needs a learning-rate **warmup** (§5.3). GPT-2 and most later models are **pre-norm**: $\mathbf{x} \leftarrow \mathbf{x} + \operatorname{sublayer}(\operatorname{LN}(\mathbf{x}))$.
+
+Xiong et al. (2020), "On Layer Normalization in the Transformer Architecture", explain the difference:
+* In post-norm, the LayerNorm is on the residual path itself. At initialization, the expected gradients of the parameters near the output layer are large. A large learning rate at the start of training then makes the training unstable. The warmup keeps the first steps small.
+* In pre-norm, the residual path is a clean identity from the input to the final LayerNorm. The gradients are well-behaved at initialization, and the authors trained pre-norm models without a warmup.
+
+Pre-norm is not perfect. The residual stream grows with depth, and the last blocks have a smaller relative effect. Notebook 06 shows hyper-connections, a later residual design for this problem.
+
+### ✍️ Exercise 4 ⭐⭐ — write the `forward` of the block (2 lines)
+
+%% code
+class TransformerBlock(nn.Module):
+    """Pre-norm block: x + attn(ln1(x)), then x + ffn(ln2(x))."""
+
+    def __init__(self, d_model, num_heads, d_ff, dropout=0.1):
+        super().__init__()
+        self.ln1 = nn.LayerNorm(d_model)
+        self.attn = MultiHeadAttention(d_model, num_heads)
+        self.ln2 = nn.LayerNorm(d_model)
+        self.ffn = FeedForward(d_model, d_ff, dropout)
+        self.drop = nn.Dropout(dropout)
+
+    def forward(self, x, mask=None):
+        # >>> EXERCISE 4: the pre-norm block
+        # TODO 1: attention sublayer with a residual:   x = x + drop(attn(ln1(x), mask))
+        # TODO 2: feed-forward sublayer with a residual: x = x + ffn(ln2(x))
+        # ---
+        x = x + self.drop(self.attn(self.ln1(x), mask))
+        return x + self.ffn(self.ln2(x))
+        # <<<
+
+%% hint
+Pass `mask` to `self.attn`.
+
+%% hint
+A residual connection **adds** the output of the sublayer to `x`. It does not replace `x`.
+
+%% code
+# ✅ Check Exercise 4: compare with nn.TransformerEncoderLayer(norm_first=True)
+torch.manual_seed(0)
+_blk = TransformerBlock(16, 4, 32, dropout=0.0).eval()
+_x = torch.randn(2, 6, 16)
+_m = torch.tril(torch.ones(6, 6))
+assert _blk(_x).shape == _x.shape, "the block must keep the shape (B, T, d)"
+
+_ref = nn.TransformerEncoderLayer(16, 4, 32, dropout=0.0, activation="gelu", batch_first=True, norm_first=True).eval()
+with torch.no_grad():
+    _ref.self_attn.in_proj_weight.copy_(torch.cat([_blk.attn.W_q.weight, _blk.attn.W_k.weight, _blk.attn.W_v.weight]))
+    _ref.self_attn.in_proj_bias.copy_(torch.cat([_blk.attn.W_q.bias, _blk.attn.W_k.bias, _blk.attn.W_v.bias]))
+    _ref.self_attn.out_proj.load_state_dict(_blk.attn.W_o.state_dict())
+    _ref.linear1.load_state_dict(_blk.ffn.net[0].state_dict()); _ref.linear2.load_state_dict(_blk.ffn.net[2].state_dict())
+    _ref.norm1.load_state_dict(_blk.ln1.state_dict()); _ref.norm2.load_state_dict(_blk.ln2.state_dict())
+    assert torch.allclose(_blk(_x), _ref(_x), atol=1e-5), "output is different from a pre-norm nn.TransformerEncoderLayer"
+    assert torch.allclose(_blk(_x, _m), _ref(_x, src_mask=(_m == 0)), atol=1e-5), "the mask is not passed to attention"
+
+    # Residual test: if both sublayers output zero, the block must return its input
+    for _lin in (_blk.attn.W_o, _blk.ffn.net[2]):
+        _lin.weight.zero_(); _lin.bias.zero_()
+    assert torch.allclose(_blk(_x), _x), "with zero sublayers the output must be the input: use x + ..."
+passed(4)
+
+%% md
+### 🔬 Test the claim: the residual path keeps the gradient alive in a deep stack
+
+The cell builds stacks of 8 and 32 of your blocks. One version has the residual connections. The other version removes them: $\mathbf{x} \leftarrow \operatorname{MHA}(\operatorname{LN}_1(\mathbf{x}))$, then $\mathbf{x} \leftarrow \operatorname{FFN}(\operatorname{LN}_2(\mathbf{x}))$. It does one backward pass at initialization. Then it measures the gradient norm of the first block, of the last block, and of the token embedding.
+
+%% code
+class NoResidualBlock(TransformerBlock):
+    def forward(self, x, mask=None):
+        x = self.attn(self.ln1(x), mask)
+        return self.ffn(self.ln2(x))
+
+def grad_norms_at_init(block_cls, L, d=64, vocab=50, seed=0):
+    """One backward pass through emb -> L blocks -> LN -> head. Returns the gradient norm of each block and of the embedding."""
+    torch.manual_seed(seed)
+    emb, blocks = nn.Embedding(vocab, d), nn.ModuleList([block_cls(d, 4, 4 * d, 0.0) for _ in range(L)])
+    ln_f, head = nn.LayerNorm(d), nn.Linear(d, vocab)
+    idx, y = torch.randint(0, vocab, (16, 32)), torch.randint(0, vocab, (16, 32))
+    x = emb(idx)
+    for b in blocks:
+        x = b(x)
+    F.cross_entropy(head(ln_f(x)).reshape(-1, vocab), y.reshape(-1)).backward()
+    per_block = [torch.cat([p.grad.flatten() for p in b.parameters()]).norm().item() for b in blocks]
+    return per_block, emb.weight.grad.norm().item()
+
+for L in [8, 32]:
+    for cls in (TransformerBlock, NoResidualBlock):
+        g, g_emb = grad_norms_at_init(cls, L)
+        print(f"L = {L:2d}  {cls.__name__:17s} first block {g[0]:.2e}   last block {g[-1]:.2e}   "
+              f"ratio last/first {g[-1] / g[0]:5.1f}   embedding {g_emb:.2e}")
+
+%% md
+**Result.** With residual connections, the first and the last blocks get gradients of about the same size, at 8 and at 32 layers. Without them, the gradient becomes smaller on its way back. At 32 layers, the first block gets about 6 times less gradient than the last block. The embedding gets about 7 times less than with residuals.
+
+### 🔬 Test the claim: post-norm grows its gradient toward the output, pre-norm does not
+
+Xiong et al. (2020) predict that post-norm has large gradients in the layers near the output at initialization. The cell builds post-norm blocks from your parts. It averages the gradient norm of each block over 5 random initializations, for a stack of 24 blocks.
+
+%% code
+class PostNormBlock(TransformerBlock):
+    """The original order (§3.1): x = LN(x + sublayer(x))."""
+    def forward(self, x, mask=None):
+        x = self.ln1(x + self.drop(self.attn(x, mask)))
+        return self.ln2(x + self.ffn(x))
+
+L = 24
+curves = {}
+for cls in (TransformerBlock, PostNormBlock):
+    runs = torch.tensor([grad_norms_at_init(cls, L, seed=s)[0] for s in range(5)])
+    curves[cls.__name__] = runs.mean(0)
+    c = curves[cls.__name__]
+    print(f"{cls.__name__:15s} block 0: {c[0]:.3f}   block {L // 2}: {c[L // 2]:.3f}   block {L - 1}: {c[-1]:.3f}")
+
+plt.figure(figsize=(6, 3))
+for name, c in curves.items():
+    plt.plot(range(L), c, "o-", ms=3, label=name.replace("TransformerBlock", "pre-norm (your block)"))
+plt.xlabel("block index ℓ"); plt.ylabel("gradient norm at init"); plt.legend(); plt.tight_layout(); plt.show()
+
+%% md
+**Result.** In post-norm, the gradient norm grows toward the output blocks. In pre-norm, it does not grow: it becomes slightly smaller toward the output. The difference is moderate at this small size. But it is in the direction that Xiong et al. predict, and the next experiment shows its effect on training.
+
+### 🔬 Test the claim: post-norm needs a warmup, pre-norm does not
+
+The cell trains 6-block character models on Shakespeare (the data of Experiment 2) with Adam at a large learning rate, $\eta = 10^{-2}$, for 200 steps. It trains three versions:
+* Pre-norm with a constant learning rate.
+* Post-norm with a constant learning rate.
+* Post-norm with a linear warmup over the first 100 steps.
+
+The dashed line is the entropy of the character frequencies. A model at this loss only knows how often each character occurs. It does not use the context.
+
+%% code
+shakespeare = tiny_shakespeare()
+chars = sorted(set(shakespeare))
+stoi = {c: i for i, c in enumerate(chars)}
+data = torch.tensor([stoi[c] for c in shakespeare], dtype=torch.long)
+n_split = int(0.9 * len(data))
+train_data, val_data = data[:n_split], data[n_split:]
+
+def get_text_batch(batch_size, block=64, split="train"):
+    d = train_data if split == "train" else val_data
+    ix = torch.randint(0, len(d) - block - 1, (batch_size,))
+    x = torch.stack([d[i : i + block] for i in ix])
+    y = torch.stack([d[i + 1 : i + block + 1] for i in ix])    # the same text, shifted by one
+    return x.to(device), y.to(device)
+
+class CharLM(nn.Module):
+    def __init__(self, block_cls, L=6, d=64, vocab=len(chars), block=64):
+        super().__init__()
+        self.embed, self.pos = nn.Embedding(vocab, d), PositionalEncoding(d, block)
+        self.blocks = nn.ModuleList([block_cls(d, 4, 4 * d, 0.0) for _ in range(L)])
+        self.ln_f = nn.LayerNorm(d) if block_cls is not PostNormBlock else nn.Identity()  # post-norm already ends with LN
+        self.head = nn.Linear(d, vocab)
+
+    def forward(self, idx):
+        T = idx.size(1)
+        mask = torch.tril(torch.ones(T, T, device=idx.device))
+        x = self.pos(self.embed(idx))
+        for b in self.blocks:
+            x = b(x, mask)
+        return self.head(self.ln_f(x))
+
+def train_char_lm(block_cls, warmup_steps=0, steps=200, lr=1e-2):
+    torch.manual_seed(0)
+    model = CharLM(block_cls).to(device)
+    opt = torch.optim.Adam(model.parameters(), lr=lr)
+    sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: min(1.0, (s + 1) / warmup_steps) if warmup_steps else 1.0)
+    torch.manual_seed(1)                     # the same batches for each version
+    losses = []
+    for _ in range(steps):
+        x, y = get_text_batch(32)
+        loss = F.cross_entropy(model(x).reshape(-1, len(chars)), y.reshape(-1))
+        opt.zero_grad(); loss.backward(); opt.step(); sched.step()
+        losses.append(loss.item())
+    return losses
+
+freq = torch.bincount(train_data, minlength=len(chars)).float() / len(train_data)
+unigram_entropy = -(freq * freq.clamp_min(1e-12).log()).sum().item()
+
+t0 = time.time()
+runs = {"pre-norm, no warmup": train_char_lm(TransformerBlock),
+        "post-norm, no warmup": train_char_lm(PostNormBlock),
+        "post-norm, 100-step warmup": train_char_lm(PostNormBlock, warmup_steps=100)}
+plt.figure(figsize=(7, 3))
+for name, ls in runs.items():
+    plt.plot(torch.tensor(ls).unfold(0, 10, 1).mean(1), label=name)
+    print(f"{name:27s} mean loss of the last 20 steps: {sum(ls[-20:]) / 20:.3f}")
+plt.axhline(unigram_entropy, ls="--", c="gray", label=f"character-frequency entropy {unigram_entropy:.2f}")
+plt.xlabel("step"); plt.ylabel("loss (nats)"); plt.legend(); plt.tight_layout(); plt.show()
+print(f"({time.time() - t0:.0f} s)")
+
+%% md
+**Result.** Without a warmup, the post-norm model stops at the character-frequency entropy. It learns how often each character occurs, and nothing more. With the same learning rate, the pre-norm model learns from the context. A warmup fixes post-norm: it then trains as well as pre-norm. This result agrees with Xiong et al. (2020). Modern pre-norm models still use a short warmup. Notebook 03 explains why.
+
+---
+## 6. The full model, the causal mask, and teacher forcing
+
+The full model is: embedding → positional encoding → a stack of blocks → a final LayerNorm → a linear layer. The linear layer gives one score (**logit**) for each token in the vocabulary.
+
+### 📐 Notation
+
+| Symbol | Meaning | Shape |
+|---|---|---|
+| `idx` | the input token IDs | `(B, T)` |
+| logits $\mathbf{z}_t$ | the scores for the token after position $t$ | `(B, T, V)` |
+| $M_{ts} = [s \le t]$ | the causal mask: query $t$ can see keys $0 \dots t$ | `(T, T)` |
+
+With `causal=True`, the model can look only **backward**. This is the mask of a GPT-style model. The mask is the lower triangle of a matrix of ones: `torch.tril(torch.ones(T, T))`.
+
+### ✍️ Exercise 5 ⭐⭐ — write the `forward` of the model
+
+%% code
+class TinyTransformer(nn.Module):
+    def __init__(self, vocab_size, d_model=64, num_heads=4, num_layers=2,
+                 d_ff=128, max_len=256, dropout=0.1, causal=False):
+        super().__init__()
+        self.causal = causal
+        self.embed = nn.Embedding(vocab_size, d_model)
+        self.pos = PositionalEncoding(d_model, max_len)
+        self.blocks = nn.ModuleList(
+            [TransformerBlock(d_model, num_heads, d_ff, dropout) for _ in range(num_layers)]
+        )
+        self.ln_f = nn.LayerNorm(d_model)
+        self.head = nn.Linear(d_model, vocab_size)
+
+    def forward(self, idx):                     # idx: (B, T) integer tokens
+        T = idx.size(1)
+        # >>> EXERCISE 5: the forward pass of the model
+        # TODO 1: x = the embedding of idx, then add the positional encoding (self.pos)
+        # TODO 2: mask = a (T, T) lower-triangular matrix of ones if self.causal, else None
+        #         (make it on the same device as idx: device=idx.device)
+        # TODO 3: pass x through each block in self.blocks, with the mask
+        # TODO 4: return self.head(self.ln_f(x))      -> (B, T, vocab_size)
+        # ---
+        x = self.pos(self.embed(idx))
+        mask = torch.tril(torch.ones(T, T, device=idx.device)) if self.causal else None
+        for block in self.blocks:
+            x = block(x, mask)
+        return self.head(self.ln_f(x))
+        # <<<
+
+%% hint
+`x = self.pos(self.embed(idx))`
+
+%% hint
+`for block in self.blocks: x = block(x, mask)`
+
+%% code
+# ✅ Check Exercise 5
+torch.manual_seed(0)
+_m = TinyTransformer(vocab_size=10, dropout=0.0).eval()
+_idx = torch.randint(0, 10, (2, 7))
+assert _m(_idx).shape == (2, 7, 10), "the output must be (B, T, vocab_size)"
+_idx2 = _idx.clone(); _idx2[:, 0] = (_idx[:, 0] + 1) % 10
+assert not torch.allclose(_m(_idx)[:, -1], _m(_idx2)[:, -1]), "non-causal model: the last position must see the first token"
+_c = TinyTransformer(vocab_size=10, dropout=0.0, causal=True).eval()
+_idx3 = _idx.clone(); _idx3[:, -1] = (_idx[:, -1] + 1) % 10
+assert torch.allclose(_c(_idx)[:, :-1], _c(_idx3)[:, :-1], atol=1e-5), "the causal model sees the future. Examine your mask"
+with torch.no_grad():
+    _x = _c.pos(_c.embed(_idx))
+    for _b in _c.blocks:
+        _x = _b(_x, torch.tril(torch.ones(7, 7)))
+    assert torch.allclose(_c(_idx), _c.head(_c.ln_f(_x)), atol=1e-5), "use embed, pos, all blocks with the mask, ln_f, and head"
+passed(5)
+print(f"Parameters in a default TinyTransformer: {sum(p.numel() for p in _m.parameters()):,}")
+
+%% md
+### Teacher forcing: T training examples in one forward pass
+
+A language model learns $q_\theta(x_{t+1} \mid x_0, \dots, x_t)$ for each $t$ (notebook 00, Section 3). During training, the input is the **true** text, and the target is the same text shifted by one position. The model does not get its own predictions as input. This method is **teacher forcing**.
+
+Because of the causal mask, the logits at position $t$ depend only on $x_0 \dots x_t$. Thus one forward pass on $T$ tokens gives $T$ predictions, and each prediction is the same as a separate forward pass on its prefix. Without the mask, this is false: position $t$ can see the answer $x_{t+1}$ (the "cheating model" in the next cell).
+
+At generation time, the model gets its own samples as input. The model never saw its own errors during training. Bengio et al. (2015) study this mismatch. It is often called **exposure bias**. Most LLMs still use teacher forcing because it is parallel and simple.
+
+### 🔬 Test the claim: one causal pass equals T prefix passes
+
+%% code
+torch.manual_seed(0)
+_c = TinyTransformer(vocab_size=10, dropout=0.0, causal=True).eval()
+idx = torch.randint(0, 10, (1, 32))
+with torch.no_grad():
+    t0 = time.perf_counter()
+    full = _c(idx)                                                        # one pass, T predictions
+    t_full = time.perf_counter() - t0
+    t0 = time.perf_counter()
+    prefix = torch.stack([_c(idx[:, : t + 1])[0, -1] for t in range(32)])   # T passes, one prediction each
+    t_prefix = time.perf_counter() - t0
+print("max difference:", (full[0] - prefix).abs().max().item())
+print(f"one pass: {t_full * 1e3:.1f} ms   32 prefix passes: {t_prefix * 1e3:.1f} ms")
+
+%% md
+### 🔬 Test the claim: without the mask, training is easy and generation fails
+
+The cell trains the same character model with `causal=False` for 300 steps. Position $t$ can then see $x_{t+1}$, which is its target.
+
+%% code
+t0 = time.time()
+torch.manual_seed(0)
+cheat = TinyTransformer(len(chars), 64, 4, 3, 256, max_len=64, dropout=0.0, causal=False).to(device)
+opt = torch.optim.AdamW(cheat.parameters(), lr=3e-3)
+for step in range(300):
+    x, y = get_text_batch(32)
+    loss = F.cross_entropy(cheat(x).reshape(-1, len(chars)), y.reshape(-1))
+    opt.zero_grad(); loss.backward(); opt.step()
+print(f"training loss of the cheating model after 300 steps: {loss.item():.3f} nats ({time.time() - t0:.0f} s)")
+
+cheat.eval()
+idx = torch.tensor([[stoi[c] for c in "ROMEO:"]], device=device)
+with torch.no_grad():
+    for _ in range(80):
+        next_id = torch.multinomial(F.softmax(cheat(idx[:, -64:])[:, -1], -1), 1)
+        idx = torch.cat([idx, next_id], dim=1)
+print("its generation:", repr("".join(chars[i] for i in idx[0].tolist())))
+
+%% md
+The training loss goes close to zero, because the model copies the next character from its input. At generation time, the next character does not exist yet. The last position sees no answer, and the generated text is useless. The causal mask makes training match generation.
+
+---
+# 🧪 Experiment 1: teach your Transformer to reverse a sequence
+
+**Task:** the input `[3, 7, 1, 9, 4, 2, 8, 5]` gives the output `[5, 8, 2, 4, 9, 1, 7, 3]`.
+
+To make output position $t$, the model must get the input token at position $T - 1 - t$. Thus it must move information **between positions**, and attention does that. We also know the attention pattern that solves the task: an **anti-diagonal**. The model is not causal here: each output can see the full input.
+
+%% code
+SEQ_LEN, VOCAB = 8, 10
+
+def make_reverse_batch(batch_size, seq_len=SEQ_LEN):
+    x = torch.randint(0, VOCAB, (batch_size, seq_len))
+    return x.to(device), torch.flip(x, dims=[1]).to(device)
+
+x, y = make_reverse_batch(3)
+for i in range(3):
+    print("input :", x[i].tolist(), "  target:", y[i].tolist())
+
+%% md
+### ✍️ Exercise 6 ⭐ — the training loop
+
+Almost every PyTorch training loop has the same 5 steps:
+1. **Forward:** `logits = model(x)`, with the shape `(B, T, VOCAB)`.
+2. **Loss:** `F.cross_entropy` expects 2-D logits `(N, classes)` and 1-D targets `(N,)`. Flatten them with `.reshape(-1, VOCAB)` and `.reshape(-1)`.
+3. `optimizer.zero_grad()` clears the old gradients (notebook 00 explains why gradients accumulate).
+4. `loss.backward()` computes the new gradients.
+5. `optimizer.step()` updates the weights.
+
+The model has 2 layers, and AdamW uses the learning rate $10^{-3}$. Training takes about 10 seconds on a CPU.
+
+%% code
+torch.manual_seed(0)
+rev_model = TinyTransformer(vocab_size=VOCAB, d_model=64, num_heads=4, num_layers=2,
+                            d_ff=128, dropout=0.0).to(device)
+optimizer = torch.optim.AdamW(rev_model.parameters(), lr=1e-3)
+
+t0 = time.time()
+losses, accs = [], []
+for step in range(1, 1501):
+    x, y = make_reverse_batch(128)
+    # >>> EXERCISE 6: the training loop
+    # TODO: the 5 training steps (forward, loss, zero_grad, backward, step)
+    # TODO: name the results `logits` and `loss`, because the code after this region uses them
+    # ---
+    logits = rev_model(x)                                               # 1. forward
+    loss = F.cross_entropy(logits.reshape(-1, VOCAB), y.reshape(-1))    # 2. loss
+    optimizer.zero_grad()                                               # 3.
+    loss.backward()                                                     # 4.
+    optimizer.step()                                                    # 5.
+    # <<<
+    acc = (logits.argmax(-1) == y).float().mean().item()
+    losses.append(loss.item()); accs.append(acc)
+    if step % 250 == 0:
+        print(f"step {step:4d} | loss {loss.item():.4f} | token accuracy {acc:.1%}")
+print(f"({time.time() - t0:.0f} s)")
+
+%% hint
+`loss = F.cross_entropy(logits.reshape(-1, VOCAB), y.reshape(-1))`
+
+%% hint
+The order matters: call `optimizer.zero_grad()` before `loss.backward()`, and `optimizer.step()` after it.
+
+%% code
+# ✅ Check Exercise 6: test on 1000 new sequences
+fig, ax = plt.subplots(1, 2, figsize=(11, 3.2))
+ax[0].plot(losses); ax[0].set_title("training loss"); ax[0].set_xlabel("step"); ax[0].set_yscale("log")
+ax[1].plot(accs); ax[1].set_title("token accuracy"); ax[1].set_xlabel("step"); ax[1].set_ylim(0, 1.05)
+plt.tight_layout(); plt.show()
+
+rev_model.eval()
+with torch.no_grad():
+    x, y = make_reverse_batch(1000)
+    pred = rev_model(x).argmax(-1)
+token_acc = (pred == y).float().mean().item()
+print(f"token accuracy: {token_acc:.2%}   perfect sequences: {(pred == y).all(1).float().mean().item():.2%}\n")
+for i in range(5):
+    print("✅" if torch.equal(pred[i], y[i]) else "❌", "input", x[i].tolist(), "-> predicted", pred[i].tolist())
+assert token_acc > 0.95, "the accuracy is low. Examine Exercises 2-6"
+passed(6)
+
+%% md
+### 🔍 Look inside: which input positions does each output use?
+
+Each square shows how much an **output position** (row) attends to an **input position** (column). Look for a bright **anti-diagonal** (from the top right to the bottom left). Output 0 attends to input 7, output 1 to input 6, and so on.
+
+%% code
+with torch.no_grad():
+    rev_model(make_reverse_batch(1)[0])
+
+for layer_idx, block in enumerate(rev_model.blocks):
+    attn = block.attn.last_attn[0].cpu()        # (h, T, T)
+    fig, axes = plt.subplots(1, attn.size(0), figsize=(3 * attn.size(0), 3))
+    for h in range(attn.size(0)):
+        axes[h].imshow(attn[h], cmap="viridis", vmin=0, vmax=1)
+        axes[h].set_title(f"layer {layer_idx} · head {h}")
+        axes[h].set_xlabel("input position"); axes[h].set_ylabel("output position")
+    plt.tight_layout(); plt.show()
+
+anti = torch.stack([b.attn.last_attn[0].cpu().flip(-1).diagonal(dim1=-2, dim2=-1).mean(-1) for b in rev_model.blocks])
+print("mean weight on the anti-diagonal, per layer and head (1.0 = a perfect anti-diagonal):")
+print(anti.round(decimals=2))
+
+%% md
+🔍 **What to look for.** In this 2-layer model, the clear anti-diagonal appears in **layer 1** (the last layer). The printed table measures it. The last layer does the fetch. The pattern of layer 0 is less clear. It prepares features (for example, "which position am I at?") for the next layer. The exact pattern depends on the random seed.
+
+### 🔬 Test the claim: sinusoidal and learned positions give the same result, no positions fail
+
+The cell trains the reverse model again for 600 steps with three position schemes:
+* Sinusoidal (your `PositionalEncoding`).
+* Learned: `nn.Embedding(max_len, d)`, as in GPT-2.
+* None: no position information.
+
+%% code
+class LearnedPositions(nn.Module):
+    def __init__(self, d_model, max_len=256):
+        super().__init__()
+        self.table = nn.Embedding(max_len, d_model)
+
+    def forward(self, x):
+        return x + self.table(torch.arange(x.size(1), device=x.device))
+
+class NoPositions(nn.Module):
+    def forward(self, x):
+        return x
+
+t0 = time.time()
+for name, make_pos in [("sinusoidal", None), ("learned", lambda: LearnedPositions(64)), ("none", NoPositions)]:
+    torch.manual_seed(0)
+    m = TinyTransformer(VOCAB, 64, 4, 2, 128, dropout=0.0)
+    if make_pos is not None:
+        m.pos = make_pos()
+    m = m.to(device)
+    opt = torch.optim.AdamW(m.parameters(), lr=1e-3)
+    for step in range(600):
+        x, y = make_reverse_batch(128)
+        loss = F.cross_entropy(m(x).reshape(-1, VOCAB), y.reshape(-1))
+        opt.zero_grad(); loss.backward(); opt.step()
+    m.eval()
+    with torch.no_grad():
+        x, y = make_reverse_batch(2000)
+        print(f"{name:10s}  test token accuracy = {(m(x).argmax(-1) == y).float().mean().item():.1%}")
+print(f"({time.time() - t0:.0f} s)")
+
+%% md
+**Result.** Sinusoidal and learned positions both solve the task. This agrees with Table 3 row (E) of the paper, on a much smaller problem. Without positions, the accuracy is much lower. Each output position sees the same set of tokens, so it cannot know which token to fetch. The accuracy is above the chance level of 10%. A likely reason is a shortcut: the model knows which digits are in the input, and a guess from those digits is correct more often than 10%.
+
+### 🧑‍🔬 Mini-experiments (change a setting in Exercise 6, run it again, and compare)
+1. Set `num_layers=1`. Does the model still learn? Where is the anti-diagonal?
+2. Set `num_heads=1`.
+3. Set `lr=1e-4`, the value of an earlier version of this notebook. How many steps does the model need now?
+
+---
+# 🧪 Experiment 2: a tiny GPT that writes text
+
+Now use **the same model** with `causal=True` for **next-character prediction**: after `"hello worl"`, predict `"d"`. GPT models learn language with this same objective, at a much larger scale.
+
+The data is Tiny Shakespeare: about 1.1 million characters of Shakespeare plays. The cell before the post-norm experiment loaded it and made a 90% / 10% split for training and validation.
+
+%% code
+encode = lambda s: [stoi[c] for c in s]
+decode = lambda ids: "".join(chars[i] for i in ids)
+BLOCK = 64   # the context length: the number of characters that the model sees at once
+
+print(f"{len(shakespeare):,} characters, a vocabulary of {len(chars)} characters")
+print("encode('To be') =", encode("To be"), "-> decode:", repr(decode(encode("To be"))))
+x, y = get_text_batch(1, BLOCK)
+print("\ninput :", repr(decode(x[0, :24].tolist())))
+print("target:", repr(decode(y[0, :24].tolist())), " <- the same text, shifted one character left")
+
+%% md
+### ✍️ Exercise 7 ⭐⭐ — generate text one character at a time
+
+`generate` takes token IDs `idx` of shape `(B, T)` and adds `max_new_tokens` new tokens. In a loop:
+1. Give the model the last `block_size` tokens: `idx[:, -block_size:]`. The model has no positions after `max_len`, so it must not see more.
+2. Keep only the logits of the **last** position: `[:, -1, :]`, with the shape `(B, V)`.
+3. Divide the logits by `temperature`, then apply softmax to get probabilities (notebook 00, Section 2).
+4. **Sample** one token with `torch.multinomial(probs, num_samples=1)`, with the shape `(B, 1)`.
+5. Add it to `idx` with `torch.cat(..., dim=1)`.
+
+The function puts the model in `eval` mode (no dropout) and then gives back the mode that it had before.
+
+%% code
+@torch.no_grad()
+def generate(model, idx, max_new_tokens, block_size, temperature=1.0):
+    """Sample max_new_tokens tokens after idx (shape (B, T)). Returns (B, T + max_new_tokens)."""
+    was_training = model.training
+    model.eval()
+    for _ in range(max_new_tokens):
+        # >>> EXERCISE 7: sample one token and append it
+        # TODO: steps 1-5 from the list
+        # ---
+        logits = model(idx[:, -block_size:])[:, -1, :]                       # 1 + 2
+        next_id = torch.multinomial(F.softmax(logits / temperature, dim=-1), num_samples=1)  # 3 + 4
+        idx = torch.cat([idx, next_id], dim=1)                                # 5
+        # <<<
+    model.train(was_training)
+    return idx
+
+def sample_text(model, prompt, max_new_tokens=200, temperature=0.8):
+    idx = torch.tensor([encode(prompt)], device=device)
+    return decode(generate(model, idx, max_new_tokens, BLOCK, temperature)[0].tolist())
+
+%% hint
+Sampling adds variety. If you always take the `argmax`, the text often repeats the same few words.
+
+%% hint
+`idx = torch.cat([idx, next_id], dim=1)`. Both tensors have the shape `(B, something)`.
+
+%% code
+# ✅ Check Exercise 7 (and see the output of an UNtrained model)
+torch.manual_seed(0)
+gpt = TinyTransformer(vocab_size=len(chars), d_model=64, num_heads=4, num_layers=3,
+                      d_ff=256, max_len=BLOCK, dropout=0.1, causal=True).to(device)
+_s = sample_text(gpt, "To be", max_new_tokens=100)
+assert isinstance(_s, str) and len(_s) == 105 and _s.startswith("To be"), "the output must be the prompt + 100 new characters"
+_long = torch.randint(0, len(chars), (2, BLOCK + 10), device=device)
+_out = generate(gpt, _long, 5, BLOCK)
+assert _out.shape == (2, BLOCK + 15), "the batch dimension must stay, and each call adds max_new_tokens"
+assert torch.equal(_out[:, : BLOCK + 10], _long), "generate must keep the prompt"
+# At a very low temperature, sampling becomes greedy: compare with an argmax loop
+_g, _p = _long[:, :10], _long[:, :10]
+with torch.no_grad():
+    for _ in range(8):
+        _g = torch.cat([_g, gpt.eval()(_g[:, -BLOCK:])[:, -1].argmax(-1, keepdim=True)], dim=1)
+assert torch.equal(generate(gpt, _p, 8, BLOCK, temperature=1e-4), _g), "temperature is not applied as logits / temperature"
+gpt.train()
+passed(7)
+print(f"\nParameters: {sum(p.numel() for p in gpt.parameters()):,}")
+print("Before training (random characters):\n" + _s)
+
+%% md
+### Train the tiny GPT
+
+This cell is the training loop of Exercise 6 with text batches. Every 300 steps, it also measures the loss on the **validation** text, which the model never trains on. The training takes about 20 to 30 seconds on a CPU.
+
+%% code
+t0 = time.time()
+optimizer = torch.optim.AdamW(gpt.parameters(), lr=3e-3)
+gpt_losses = []
+for step in range(1, 1501):
+    x, y = get_text_batch(32, BLOCK)
+    loss = F.cross_entropy(gpt(x).reshape(-1, len(chars)), y.reshape(-1))
+    optimizer.zero_grad(); loss.backward(); optimizer.step()
+    gpt_losses.append(loss.item())
+    if step % 300 == 0:
+        gpt.eval()
+        with torch.no_grad():
+            xv, yv = get_text_batch(256, BLOCK, split="val")
+            val_loss = F.cross_entropy(gpt(xv).reshape(-1, len(chars)), yv.reshape(-1)).item()
+        gpt.train()
+        print(f"step {step:4d} | train loss {loss.item():.3f} | val loss {val_loss:.3f}")
+print(f"({time.time() - t0:.0f} s)   uniform model: log V = {math.log(len(chars)):.3f}   "
+      f"character frequencies only: {unigram_entropy:.3f}")
+
+plt.figure(figsize=(6, 3)); plt.plot(gpt_losses); plt.title("character-level LM loss"); plt.xlabel("step"); plt.show()
+torch.manual_seed(0)
+print("After training:\n")
+print(sample_text(gpt, "ROMEO:", max_new_tokens=300))
+
+%% md
+The model starts near $\log V$ (a uniform model, notebook 00). It ends far below the character-frequency entropy, so it uses the context. The validation loss is close to the training loss, so the model does not memorize. The text has the form of a play: names in capitals, a colon, short lines. Many words are not real words yet. Notebook 03 trains a larger model on tokens, not characters.
+
+### Temperature
+
+%% code
+torch.manual_seed(0)
+for temp in [0.3, 1.0, 1.5]:
+    print(f"--- temperature {temp} ---")
+    print(sample_text(gpt, "ROMEO:", max_new_tokens=150, temperature=temp), "\n")
+
+%% md
+A low temperature gives safe, repetitive text. A high temperature gives more variety and more errors. Notebook 17 covers top-k, top-p, and min-p sampling.
+
+### The causal attention pattern
+
+All weights above the diagonal must be zero: no query attends to a future key.
+
+%% code
+sample = "To be, or not to be"
+with torch.no_grad():
+    gpt.eval()
+    gpt(torch.tensor([encode(sample)], device=device))
+    attn = gpt.blocks[0].attn.last_attn[0, 0].cpu()   # layer 0, head 0
+gpt.train()
+print("largest weight above the diagonal:", attn.triu(1).max().item())
+
+plt.figure(figsize=(6, 5))
+plt.imshow(attn, cmap="viridis")
+plt.xticks(range(len(sample)), list(sample)); plt.yticks(range(len(sample)), list(sample))
+plt.xlabel("attends to (key)"); plt.ylabel("current character (query)")
+plt.title("layer 0, head 0: causal attention"); plt.colorbar(); plt.show()
+
+%% md
+### 🔬 Test the claim: the FFN works as a key-value memory
+
+The 🧭 section on the FFN gives the claim of Geva et al. (2021): a hidden unit $j$ (a "memory") has a key that matches a pattern, and a value that predicts the token after the pattern. The cell tests this on your trained GPT, in each layer:
+
+1. Run 400 validation sequences through the model, and record the FFN activations $f(\mathbf{x}\cdot\mathbf{k}_j)$ (the output of the GELU).
+2. For each unit $j$, find the 50 positions with the largest activation. These are the inputs that match the key best.
+3. Change the value $\mathbf{v}_j$ into a prediction: apply the final LayerNorm and the output layer. Take the top 5 characters.
+4. Measure how often the **true next character** after the 50 positions is in these top 5.
+5. For a baseline, compare each key with the value of a **different, random** unit.
+
+%% code
+gpt.eval()
+torch.manual_seed(0)
+xv, yv = get_text_batch(400, BLOCK, split="val")
+print(f"{'layer':>5} {'key matches own value':>22} {'key with a random value':>24}")
+for layer, block in enumerate(gpt.blocks):
+    store = {}
+    hook = block.ffn.net[1].register_forward_hook(lambda mod, inp, out: store.__setitem__("act", out))
+    with torch.no_grad():
+        gpt(xv)
+    hook.remove()
+    act = store["act"].reshape(-1, store["act"].size(-1))              # (N, d_ff): one row per position
+    with torch.no_grad():
+        value_logits = gpt.head(gpt.ln_f(block.ffn.net[2].weight.T))     # (d_ff, V): one prediction per value
+    top5 = value_logits.topk(5, dim=-1).indices                          # (d_ff, 5)
+    next_chars = yv.reshape(-1)[act.topk(50, dim=0).indices].T           # (d_ff, 50): the next char after each top match
+    hit = (next_chars[:, :, None] == top5[:, None, :]).any(-1).float().mean().item()
+    shuffled = top5[torch.randperm(top5.size(0), generator=torch.Generator().manual_seed(0))]
+    hit_random = (next_chars[:, :, None] == shuffled[:, None, :]).any(-1).float().mean().item()
+    print(f"{layer:5d} {hit:22.1%} {hit_random:24.1%}")
+
+print("\nExamples from the last layer: the contexts that match a key best, and the top characters of its value")
+units = act.max(0).values.argsort(descending=True)[:6]
+for j in units.tolist():
+    best = act[:, j].topk(4).indices
+    ctxs = [repr(decode(xv.reshape(-1)[max(0, n - 7) : n + 1].tolist())) if n % BLOCK >= 7
+            else repr(decode(xv[n // BLOCK, : n % BLOCK + 1].tolist())) for n in best.tolist()]
+    print(f"unit {j:3d}: {', '.join(ctxs):60s} -> {[chars[c] for c in top5[j].tolist()]}")
+gpt.train();
+
+%% md
+**Result.** In each layer, the value of a unit predicts the next character of its best-matching contexts. It does so about twice as often as the value of a random unit. The effect is smaller in layer 0 than in the layers after it. Geva et al. found a similar trend in word-level models.
+
+The examples show keys that match readable patterns, for example `str` inside a word, or the start of a speaker name in capitals. Some values agree with their pattern (after `str` comes a vowel). Other values do not agree, so the memory view explains only part of each unit.
+
+### 🧑‍🔬 Bonus challenges
+1. **Your own text:** replace `shakespeare` with a few thousand characters of anything (song lyrics, code, a poem).
+2. **Built-in fast attention:** replace the body of your attention function with `F.scaled_dot_product_attention`. Measure the speed of the training. You lose the stored weights for the plots.
+3. **Longer context:** train with `BLOCK = 128`. What happens to the loss, and to the training time? Notebook 08 explains why attention cost grows as $T^2$.
+4. **Deeper post-norm:** in the warmup experiment, use 12 blocks. How long a warmup does post-norm need now?
+
+---
+## 🎓 Summary
+
+| Idea | One-line result |
+|---|---|
+| Embedding | A learned vector for each token ID. It has no position. |
+| Positional encoding | Pair $i$ turns at the frequency $\omega_i = 10000^{-2i/d}$. A shift by $k$ is a rotation $R_{k,i}$ that does not depend on $pos$. |
+| Add, not concatenate | Cheap in a wide model. A linear probe reads the token and, for large $d$, the position from the sum. |
+| Attention | A soft dictionary lookup: $\operatorname{softmax}(QK^{\top}/\sqrt{d_k})V$. It does not see order. |
+| $\sqrt{d_k}$ | A dot product has variance $d_k$. Without the scale, softmax saturates and its gradient becomes small. |
+| Dot product compared with additive | Same quality with the scale. A matrix multiplication is much faster. |
+| Multiple heads | One head takes one weighted mean. More heads can take information from more places. |
+| FFN | A key-value memory with learned keys and values. |
+| Residual + pre-norm | A clean identity path for the gradient. Pre-norm trains without warmup, post-norm does not. |
+| Causal mask + teacher forcing | T training examples in one pass, with no look at the future. |
+
+**Next:** notebook 02 builds the tokenizer that turns text into the token IDs of a real model. Notebook 03 trains a larger GPT. Notebook 06 replaces the sinusoidal encoding with RoPE, which you derive from Exercise 1b.
+
+### Sources
+* Vaswani et al., 2017, "Attention Is All You Need". §3.1 (residual and LayerNorm), §3.2.1 (scaled dot-product), §3.2.2 (multi-head), §3.5 (positional encoding), §5.3 (warmup), §6.2 and Table 3 rows (A) and (E).
+* Bahdanau, Cho, and Bengio, 2015, "Neural Machine Translation by Jointly Learning to Align and Translate" (additive attention).
+* Gehring et al., 2017, "Convolutional Sequence to Sequence Learning" (learned positions).
+* He et al., 2016, "Deep Residual Learning for Image Recognition".
+* Bengio et al., 2015, "Scheduled Sampling for Sequence Prediction with Recurrent Neural Networks" (exposure bias).
+* Press, Smith, and Lewis, 2022, "Train Short, Test Long: Attention with Linear Biases Enables Input Length Extrapolation" (ALiBi).
+* Xiong et al., 2020, "On Layer Normalization in the Transformer Architecture".
+* Geva et al., 2021, "Transformer Feed-Forward Layers Are Key-Value Memories".
+* Su et al., 2021, "RoFormer: Enhanced Transformer with Rotary Position Embedding" (RoPE, notebook 06).
