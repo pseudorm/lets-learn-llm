@@ -41,8 +41,12 @@ def run(path: Path, save: bool) -> bool:
     work = copy.deepcopy(nb)
     skipped = []
     for i, c in enumerate(work.cells):
-        if c.cell_type == "code" and "gpu" in c.metadata.get("tags", []) and not run_gpu:
+        tags = c.metadata.get("tags", []) if c.cell_type == "code" else []
+        if "gpu" in tags and not run_gpu:
             c.source = "print('skipped: needs GPU / Trainium')"
+            skipped.append(i)
+        elif "linux" in tags and not sys.platform.startswith("linux"):
+            c.source = "print('skipped: needs Linux (run scripts/docker_test.sh)')"
             skipped.append(i)
     # IPC transport: the kernel uses local socket files, not a TCP port.
     # LLMLAB_KERNEL_DIR moves the socket files off a bind mount (Docker on macOS).
@@ -64,7 +68,7 @@ def run(path: Path, save: bool) -> bool:
         f.unlink(missing_ok=True)
     if ok:
         print(f"✅ {path.name} passed in {time.time() - t0:.0f}s"
-              + (f" ({len(skipped)} GPU cells skipped)" if skipped else ""))
+              + (f" ({len(skipped)} GPU/Linux cells skipped)" if skipped else ""))
     if save:
         for i in skipped:                     # keep the real source of skipped cells
             work.cells[i].source = nb.cells[i].source

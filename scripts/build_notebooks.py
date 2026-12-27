@@ -7,6 +7,8 @@ A file is a list of cells. A line that starts with ``%%`` starts a new cell:
     %% md          a markdown cell
     %% code        a code cell
     %% code gpu    a code cell that needs a GPU or Trainium (skipped on CPU)
+    %% code linux  a code cell that needs Linux on CPU (Triton interpreter, NKI
+                   simulator). Skipped on macOS. Runs in scripts/docker_test.sh.
     %% hint        a hint for the exercise cell before it (one hint per cell)
 
 Inside a code cell, an exercise region looks like this:
@@ -41,6 +43,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SRC, SOL, EXE = ROOT / "src", ROOT / "solutions", ROOT / "notebooks"
 
 GPU_BANNER = "# 🖥️ Needs GPU / Trainium — not tested on CPU\n"
+LINUX_BANNER = "# 🐧 Needs Linux — on macOS, run scripts/docker_test.sh\n"
 START = re.compile(r"^(\s*)# >>> EXERCISE ([^\s:]+):?\s*(.*)$")
 SEP = re.compile(r"^\s*# ---\s*$")
 END = re.compile(r"^\s*# <<<\s*$")
@@ -145,6 +148,8 @@ def build(path: Path) -> None:
         sol_code, exe_code, ids = split_exercise(c.text)
         if "gpu" in c.tags:
             sol_code, exe_code = GPU_BANNER + sol_code, GPU_BANNER + exe_code
+        elif "linux" in c.tags:
+            sol_code, exe_code = LINUX_BANNER + sol_code, LINUX_BANNER + exe_code
         md = {"tags": list(c.tags)} if c.tags else {}
         if ids:
             md.setdefault("tags", []).append("exercise")
