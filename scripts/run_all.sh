@@ -19,7 +19,7 @@ export IPYTHONDIR="$ROOT/.cache/ipython"
 export JUPYTER_DATA_DIR="$ROOT/.cache/jupyter"
 export JUPYTER_CONFIG_DIR="$ROOT/.cache/jupyter-config"
 export JUPYTER_PLATFORM_DIRS=1
-export MPLBACKEND=Agg
+export MPLBACKEND=module://matplotlib_inline.backend_inline
 
 PY="${PYTHON:-$ROOT/.venv/bin/python}"
 "$PY" scripts/build_notebooks.py "$@"

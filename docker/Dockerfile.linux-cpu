@@ -12,4 +12,4 @@ COPY requirements.txt /tmp/requirements.txt
 RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch \
     && pip install --no-cache-dir -r /tmp/requirements.txt triton
 
-ENV LLMLAB_DEVICE=cpu MPLBACKEND=Agg
+ENV LLMLAB_DEVICE=cpu

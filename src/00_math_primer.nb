@@ -660,25 +660,30 @@ A loss has $m = 1$ output and $n$ = millions of weights. Thus reverse mode gets 
 ### 🔬 Test the claim: forward mode costs n passes, reverse mode costs one
 
 %% code
+import warnings
 from torch.func import grad, jvp
 
+warnings.filterwarnings("ignore", message=".*torch.jit.script.*")   # a warning from inside torch.func
 torch.manual_seed(0)
 n = 300
 W = torch.randn(n, n) / math.sqrt(n)
 loss_fn = lambda w: torch.tanh(W @ torch.tanh(W @ w)).pow(2).sum()
 w0 = torch.randn(n)
 
-t0 = time.perf_counter()
-g_rev = grad(loss_fn)(w0)
-t_rev = time.perf_counter() - t0
+def best_time(fn, repeats=5):
+    """The fastest of several runs. The first run includes one-time setup costs."""
+    times = []
+    for _ in range(repeats):
+        t0 = time.perf_counter(); out = fn(); times.append(time.perf_counter() - t0)
+    return min(times), out
 
-t0 = time.perf_counter()
 eye = torch.eye(n)
-g_fwd = torch.stack([jvp(loss_fn, (w0,), (eye[i],))[1] for i in range(n)])
-t_fwd = time.perf_counter() - t0
+t_rev, g_rev = best_time(lambda: grad(loss_fn)(w0))
+t_fwd, g_fwd = best_time(lambda: torch.stack([jvp(loss_fn, (w0,), (eye[i],))[1] for i in range(n)]), repeats=2)
 
-assert torch.allclose(g_rev, g_fwd, atol=1e-4)
-print(f"reverse mode: 1 pass, {t_rev * 1e3:.1f} ms | forward mode: {n} passes, {t_fwd * 1e3:.1f} ms | ratio ≈ {t_fwd / t_rev:.0f}x")
+assert torch.allclose(g_rev, g_fwd, atol=1e-4), "the two modes must give the same gradient"
+print(f"reverse mode: 1 pass, {t_rev * 1e3:.2f} ms | forward mode: {n} passes, {t_fwd * 1e3:.1f} ms")
+print(f"forward mode is about {10 ** round(math.log10(t_fwd / t_rev))}x slower (order of magnitude; the exact ratio changes from run to run)")
 
 %% md
 ### Train something with your engine
