@@ -45,8 +45,11 @@ def run(path: Path, save: bool) -> bool:
             c.source = "print('skipped: needs GPU / Trainium')"
             skipped.append(i)
     # IPC transport: the kernel uses local socket files, not a TCP port.
+    # LLMLAB_KERNEL_DIR moves the socket files off a bind mount (Docker on macOS).
+    kdir = Path(os.environ.get("LLMLAB_KERNEL_DIR", ROOT / ".cache"))
+    kdir.mkdir(parents=True, exist_ok=True)
     km = KernelManager(kernel_name=KERNEL, transport="ipc",
-                       connection_file=str(ROOT / ".cache" / f"kernel-{path.stem}.json"))
+                       connection_file=str(kdir / f"kernel-{path.stem}.json"))
     client = NotebookClient(work, timeout=1800, kernel_name=KERNEL, km=km,
                             resources={"metadata": {"path": str(path.parent)}})
     t0 = time.time()
@@ -56,6 +59,9 @@ def run(path: Path, save: bool) -> bool:
     except Exception as e:  # nbclient raises CellExecutionError with the traceback
         ok = False
         print(f"❌ {path.name} failed after {time.time() - t0:.0f}s\n{str(e)[-3000:]}")
+    finally_files = list(kdir.glob(f"kernel-{path.stem}*"))
+    for f in finally_files:              # remove the socket and connection files
+        f.unlink(missing_ok=True)
     if ok:
         print(f"✅ {path.name} passed in {time.time() - t0:.0f}s"
               + (f" ({len(skipped)} GPU cells skipped)" if skipped else ""))

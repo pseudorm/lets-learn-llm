@@ -34,7 +34,7 @@ Cells that need hardware that the CPU tests cannot use have this label: `🖥️
 
 | Platform | Details | Effect on the series |
 |---|---|---|
-| NVIDIA L40 | 48 GB GDDR6, Ada Lovelace (sm_89), PCIe, no NVLink. 1–2 nodes. | FP8 Tensor Cores exist. MXFP4 and NVFP4 are Blackwell formats, so the series emulates them. Without NVLink, tensor parallelism is expensive. Notebook 20 measures this. |
+| NVIDIA L40 | 48 GB GDDR6, Ada Lovelace (sm_89), PCIe, no NVLink. 1 GPU per node, 1–2 nodes. | FP8 Tensor Cores exist. MXFP4 and NVFP4 are Blackwell formats, so the series emulates them. With 1 GPU per node, all multi-GPU traffic goes over the network between nodes. Notebook 20 measures this. |
 | AWS `trn2.48xlarge` | 16 Trainium2 chips | Notebook 13 runs the performance cells here. I will check the core count, HBM size, and NeuronLink details in the Neuron docs before I write it. |
 
 Each notebook also has a small CPU configuration.
@@ -47,7 +47,7 @@ Each notebook also has a small CPU configuration.
 - A new `uv` virtual environment with the CPU build of PyTorch.
 - JAX Pallas interpret mode runs on CPU directly.
 - Multi-process code (collectives, tensor parallel) runs on the `gloo` backend on CPU.
-- Triton interpreter mode and the NKI simulator need Linux. A podman container can run them, but podman stores its images outside this folder. I will ask you before I use it. If you say no, I will test those cells on your L40 and Trn2 machines with `scripts/run_all.sh`.
+- Triton interpreter mode and the NKI simulator need Linux. A Docker container runs them (approved). Docker stores its images in the Docker Desktop VM, outside this folder. The container mounts only this folder. The Neuron packages are x86_64 only, so the NKI container uses `--platform linux/amd64` (emulated on Apple silicon). The Triton container runs natively on `linux/arm64`.
 - `scripts/run_all.sh` runs all solution notebooks. You can run it on your GPU and Trainium machines to test the hardware cells.
 
 **Repository layout:**
@@ -418,10 +418,11 @@ The notebooks are in this order for a reason:
 - **Speed benchmarks:**
   - TTFT, ITL, goodput under SLOs.
   - Sweeps of the request rate with `vllm bench serve`.
-- 🖥️ **Lab on L40 (PCIe, no NVLink), 1–2 nodes:**
-  - Compare TP=2 with 2 × TP=1 on one node. Over PCIe, the all-reduce cost is high, so replicas often win. The cost model predicts the crossover point.
-  - Compare TP with PP across 2 nodes.
-  - Serve a model that does not fit on one L40 (48 GB), for example a 70B model in FP8.
+- 🖥️ **Lab on 2 nodes with 1 L40 each:**
+  - Measure the bandwidth and latency of the link between the nodes with an all-reduce benchmark. These numbers are α and β of the cost model.
+  - Compare 2 × TP=1 replicas with TP=2 and with PP=2 across the nodes. Each TP layer does an all-reduce over the network, so the cost model predicts that replicas and PP win. The lab measures it.
+  - Serve a model that does not fit on one L40 (48 GB) with PP=2, for example a 32B model in BF16 (about 64 GB of weights).
+  - I will ask for the network type between the nodes (Ethernet speed, or EFA) before I write this lab.
 
 ### Part F — Post-training
 
@@ -512,13 +513,13 @@ I deliver one batch at a time. I stop for your review after each batch. Before e
 ## 7. Decisions
 
 1. **SCA** means **CSA** (Compressed Sparse Attention, DeepSeek-V4). Notebook 08 covers it together with HCA.
-2. **GPUs:** NVIDIA L40, 1–2 nodes.
+2. **GPUs:** NVIDIA L40, 1 GPU per node, 1–2 nodes.
 3. **Trainium:** `trn2.48xlarge`.
+4. **Containers:** use Docker for the Linux-only CPU tests (Triton interpreter, NKI simulator).
 
 ## 8. Open questions
 
-1. **Podman:** can I use a podman container for the Linux-only CPU tests (Triton interpreter, NKI simulator)? Its images are stored outside this folder.
-2. **GPUs per node:** how many L40 GPUs are in each node? This sets the TP sizes in notebook 20.
+1. **Network between the L40 nodes:** Ethernet speed, or EFA? Notebook 20 needs it. This is not needed before Batch 5.
 
 ## 9. Sources found during planning
 

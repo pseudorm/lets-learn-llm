@@ -42,7 +42,11 @@ VIRTUAL_ENV=$PWD/.venv uv pip install -r requirements.txt -e .
 scripts/run_all.sh          # build all notebooks and run all solutions on CPU
 scripts/run_all.sh 00 01    # build and run some notebooks
 LLMLAB_RUN_GPU=1 scripts/run_all.sh   # on a GPU or Trainium host: also run the 🖥️ cells
+scripts/docker_test.sh 12  # Linux-only CPU cells (Triton interpreter) in Docker
+PLATFORM=linux/amd64 scripts/docker_test.sh 13   # NKI simulator (x86_64 only)
 ```
+
+The Docker container mounts only this folder. Docker stores its images in the Docker Desktop VM.
 
 Do not edit the `.ipynb` files in `notebooks/` or `solutions/` directly. Edit `src/NN_name.nb`, then build again. The format is in the docstring of `scripts/build_notebooks.py`.
 

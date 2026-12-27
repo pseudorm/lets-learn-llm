@@ -1,0 +1,15 @@
+# Linux CPU image for the cells that need Linux: the Triton interpreter
+# (TRITON_INTERPRET=1) and, in the amd64 variant, the NKI simulator.
+# Build and run it with scripts/docker_test.sh. The container mounts only
+# this repository, and all caches stay in .cache/docker/ of the repository.
+FROM python:3.12-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential git \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /repo
+COPY requirements.txt /tmp/requirements.txt
+RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch \
+    && pip install --no-cache-dir -r /tmp/requirements.txt triton
+
+ENV LLMLAB_DEVICE=cpu MPLBACKEND=Agg
