@@ -165,6 +165,10 @@ def build(path: Path) -> None:
                 sol_nb.cells.append(nbformat.v4.new_markdown_cell(hint_cell(hints, None)))
             exe_nb.cells.append(nbformat.v4.new_markdown_cell(hint_cell(hints, sol_code)))
 
+    # Stable cell ids, so that a rebuild does not change every cell in git.
+    for nb in (sol_nb, exe_nb):
+        for n, cell in enumerate(nb.cells):
+            cell.id = f"{path.stem[:2]}-{n:03d}"
     SOL.mkdir(exist_ok=True)
     EXE.mkdir(exist_ok=True)
     name = path.stem + ".ipynb"

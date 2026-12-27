@@ -50,7 +50,7 @@ def run(path: Path, save: bool) -> bool:
     kdir.mkdir(parents=True, exist_ok=True)
     km = KernelManager(kernel_name=KERNEL, transport="ipc",
                        connection_file=str(kdir / f"kernel-{path.stem}.json"))
-    client = NotebookClient(work, timeout=1800, kernel_name=KERNEL, km=km,
+    client = NotebookClient(work, timeout=1800, kernel_name=KERNEL, km=km, record_timing=False,
                             resources={"metadata": {"path": str(path.parent)}})
     t0 = time.time()
     ok = True
