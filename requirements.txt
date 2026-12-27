@@ -1,0 +1,10 @@
+# Base requirements (CPU path). Extras: requirements-gpu.txt, requirements-neuron.txt
+torch>=2.5
+numpy
+matplotlib
+regex
+tiktoken
+tokenizers
+nbformat
+nbclient
+ipykernel

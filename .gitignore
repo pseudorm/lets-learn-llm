@@ -1,0 +1,10 @@
+.venv/
+.uv-cache/
+.uv-python/
+data/
+__pycache__/
+*.egg-info/
+.ipynb_checkpoints/
+build/
+.cache/
+build.log

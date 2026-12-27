@@ -1,0 +1,190 @@
+"""Build the solution and exercise notebooks from the sources in src/.
+
+Source format (src/NN_name.nb)
+------------------------------
+A file is a list of cells. A line that starts with ``%%`` starts a new cell:
+
+    %% md          a markdown cell
+    %% code        a code cell
+    %% code gpu    a code cell that needs a GPU or Trainium (skipped on CPU)
+    %% hint        a hint for the exercise cell before it (one hint per cell)
+
+Inside a code cell, an exercise region looks like this:
+
+    # >>> EXERCISE 3: short title
+    # TODO: an instruction for the learner
+    # ---
+    the solution code
+    # <<<
+
+The solution notebook keeps the solution code and drops the TODO lines.
+The exercise notebook keeps the TODO lines and replaces the solution code
+with ``raise NotImplementedError(...)``. Both versions get one markdown cell
+after the exercise cell, with the hints. The exercise version also gets a
+"Show solution" dropdown with the full solution cell.
+
+Usage:
+    python scripts/build_notebooks.py            # build all
+    python scripts/build_notebooks.py 00 02      # build some
+"""
+from __future__ import annotations
+
+import ast
+import re
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import nbformat
+
+ROOT = Path(__file__).resolve().parent.parent
+SRC, SOL, EXE = ROOT / "src", ROOT / "solutions", ROOT / "notebooks"
+
+GPU_BANNER = "# 🖥️ Needs GPU / Trainium — not tested on CPU\n"
+START = re.compile(r"^(\s*)# >>> EXERCISE (\S+?):?\s*(.*)$")
+SEP = re.compile(r"^\s*# ---\s*$")
+END = re.compile(r"^\s*# <<<\s*$")
+
+
+@dataclass
+class Cell:
+    kind: str                     # md, code, hint
+    tags: list[str] = field(default_factory=list)
+    lines: list[str] = field(default_factory=list)
+
+    @property
+    def text(self) -> str:
+        return "\n".join(self.lines).strip("\n")
+
+
+def parse(path: Path) -> list[Cell]:
+    cells: list[Cell] = []
+    for line in path.read_text().splitlines():
+        if line.startswith("%%"):
+            kind, *tags = line[2:].split()
+            if kind not in ("md", "code", "hint"):
+                raise ValueError(f"{path.name}: unknown cell kind {kind!r}")
+            cells.append(Cell(kind, tags))
+        elif cells:
+            cells[-1].lines.append(line)
+        elif line.strip():
+            raise ValueError(f"{path.name}: text before the first %% marker")
+    return cells
+
+
+def split_exercise(code: str) -> tuple[str, str, list[str]]:
+    """Return (solution_code, exercise_code, exercise_ids)."""
+    sol, exe, ids = [], [], []
+    state = None          # None, "todo", "solution"
+    indent = title = ex_id = ""
+    for n, line in enumerate(code.splitlines(), 1):
+        m = START.match(line)
+        if m:
+            if state is not None:
+                raise ValueError(f"line {n}: nested exercise region")
+            indent, ex_id, title = m.groups()
+            ids.append(ex_id)
+            state = "todo"
+            continue
+        if state == "todo" and SEP.match(line):
+            state = "solution"
+            continue
+        if state is not None and END.match(line):
+            if state == "todo":
+                raise ValueError(f"line {n}: exercise {ex_id} has no '# ---' line")
+            msg = f"Exercise {ex_id}" + (f": {title}" if title else "")
+            exe.append(f"{indent}raise NotImplementedError({msg!r})")
+            state = None
+            continue
+        if state == "todo":
+            exe.append(line)
+        elif state == "solution":
+            sol.append(line)
+        else:
+            sol.append(line)
+            exe.append(line)
+    if state is not None:
+        raise ValueError(f"exercise {ex_id} is not closed with '# <<<'")
+    return "\n".join(sol), "\n".join(exe), ids
+
+
+def hint_cell(hints: list[str], solution: str | None) -> str:
+    parts = [
+        f"<details><summary>💡 Hint {i}</summary>\n\n{h}\n\n</details>"
+        for i, h in enumerate(hints, 1)
+    ]
+    if solution is not None:
+        parts.append(
+            "<details><summary>🔑 Show solution (try first!)</summary>\n\n"
+            f"```python\n{solution}\n```\n\n</details>"
+        )
+    return "\n\n".join(parts)
+
+
+def build(path: Path) -> None:
+    cells = parse(path)
+    sol_nb, exe_nb = nbformat.v4.new_notebook(), nbformat.v4.new_notebook()
+    meta = {
+        "kernelspec": {"display_name": "Python 3 (ipykernel)", "language": "python", "name": "python3"},
+        "language_info": {"name": "python"},
+    }
+    sol_nb.metadata = dict(meta)
+    exe_nb.metadata = dict(meta)
+
+    i = 0
+    while i < len(cells):
+        c = cells[i]
+        if c.kind == "hint":
+            raise ValueError(f"{path.name}: a hint cell must follow a code cell with an exercise")
+        if c.kind == "md":
+            for nb in (sol_nb, exe_nb):
+                nb.cells.append(nbformat.v4.new_markdown_cell(c.text))
+            i += 1
+            continue
+
+        sol_code, exe_code, ids = split_exercise(c.text)
+        if "gpu" in c.tags:
+            sol_code, exe_code = GPU_BANNER + sol_code, GPU_BANNER + exe_code
+        md = {"tags": list(c.tags)} if c.tags else {}
+        if ids:
+            md.setdefault("tags", []).append("exercise")
+            ast.parse(exe_code)           # the stub version must still be valid Python
+        ast.parse(sol_code) if "gpu" not in c.tags else None
+        sol_nb.cells.append(nbformat.v4.new_code_cell(sol_code, metadata=dict(md)))
+        exe_nb.cells.append(nbformat.v4.new_code_cell(exe_code, metadata=dict(md)))
+        i += 1
+
+        hints = []
+        while i < len(cells) and cells[i].kind == "hint":
+            hints.append(cells[i].text)
+            i += 1
+        if hints and not ids:
+            raise ValueError(f"{path.name}: hints after a code cell with no exercise")
+        if ids:
+            if hints:
+                sol_nb.cells.append(nbformat.v4.new_markdown_cell(hint_cell(hints, None)))
+            exe_nb.cells.append(nbformat.v4.new_markdown_cell(hint_cell(hints, sol_code)))
+
+    SOL.mkdir(exist_ok=True)
+    EXE.mkdir(exist_ok=True)
+    name = path.stem + ".ipynb"
+    nbformat.validate(sol_nb)
+    nbformat.validate(exe_nb)
+    nbformat.write(sol_nb, SOL / name)
+    nbformat.write(exe_nb, EXE / name)
+    n_ex = sum("exercise" in c.metadata.get("tags", []) for c in exe_nb.cells)
+    print(f"built {name}: {len(exe_nb.cells)} cells, {n_ex} exercise cells")
+
+
+def main(args: list[str]) -> None:
+    sources = sorted(SRC.glob("*.nb"))
+    if args:
+        sources = [s for s in sources if any(s.name.startswith(a) for a in args)]
+    if not sources:
+        sys.exit("no sources matched")
+    for s in sources:
+        build(s)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
