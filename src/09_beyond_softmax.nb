@@ -37,6 +37,7 @@ The main sources are Katharopoulos et al. (2020), Dao and Gu (2024, the Mamba-2 
 ## 0. Setup
 
 %% code
+import llmlab  # first: it silences a tqdm warning that transformers triggers at import
 import math
 import time
 

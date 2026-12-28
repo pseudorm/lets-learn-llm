@@ -39,6 +39,7 @@ The vLLM source paths in this notebook are from the tag **v0.36.0** (December 20
 ## 0. Setup
 
 %% code
+import llmlab  # first: it silences a tqdm warning that transformers triggers at import
 import math
 import random
 import time

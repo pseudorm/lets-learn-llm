@@ -36,6 +36,8 @@ def ensure_kernel() -> None:
     )
 
 
+USDT = re.compile(r"USDT:\S+ \S+ \d+:\d+ SyncActivityProfilerHandler\.cpp:\d+\] profiler_(start|stop)")
+
 # Words in the first lines of a gpu cell that mean "this cell needs more than one L40S".
 NOT_ONE_GPU = re.compile(r"trn2|Trainium|Neuron SDK|NeuronCore|Cloud TPU|2 nodes|both nodes|g6e\.12xlarge|result of the previous cell|server of the cell before", re.I)
 
@@ -90,6 +92,16 @@ def run(path: Path, save: bool) -> bool:
     if ok:
         print(f"✅ {path.name} passed in {time.time() - t0:.0f}s"
               + (f" ({len(skipped)} GPU/Linux cells skipped)" if skipped else ""))
+    for c in work.cells:                      # the PyTorch profiler (Kineto) prints these lines on Linux
+        if c.cell_type == "code":
+            outs = []
+            for o in c.get("outputs", []):
+                if o.get("name") == "stderr":
+                    o["text"] = "".join(l for l in o["text"].splitlines(True) if not USDT.match(l))
+                    if not o["text"].strip():
+                        continue
+                outs.append(o)
+            c.outputs = outs
     if save:
         for i in skipped:                     # keep the real source of skipped cells
             work.cells[i].source = nb.cells[i].source
