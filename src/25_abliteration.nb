@@ -1,0 +1,769 @@
+%% md
+# 25 — Refusal directions and abliteration
+
+In many chat models, one direction in the residual stream controls refusal (Arditi et al., 2024). If you remove that direction, the model stops refusing. If you add it, the model refuses harmless requests. One weight edit, with no training, does the same thing permanently. The method is called **abliteration**.
+
+This result shows that the refusal behavior from safety fine-tuning is shallow. It matters to anyone who releases or deploys an open-weight model: anyone who has the weights can remove the refusal behavior in minutes. This notebook teaches the method so that you can measure this risk, test defenses, and read the claims of new methods critically.
+
+| # | Exercise | Difficulty | Used in |
+|---|---|---|---|
+| 1 | The difference-in-means direction | ⭐ | all sections |
+| 2 | The refusal metric (log-odds of the refusal tokens) | ⭐⭐ | layer selection |
+| 3 | Directional ablation with hooks | ⭐⭐ | sections 4–6 |
+| 4 | Weight orthogonalization | ⭐⭐ | sections 5–7 |
+| 5 | The KL divergence on harmless prompts | ⭐ | the cost of each edit |
+| 6 | Norm-preserving ablation of one matrix | ⭐⭐ | section 6 |
+
+### Scope and safety rules
+
+The notebook follows four rules. The code in `llmlab/abliteration.py` enforces them.
+
+1. **Published prompt sets only.** The harmful and harmless instructions are the published splits of Arditi et al. (2024). The over-refusal prompts are the 250 safe prompts of XSTest (Röttger et al., 2024).
+2. **No harmful completions are shown or kept.** A completion of a harmful prompt goes to a refusal classifier, and only the label (refused or not) is kept. No cell prints such a completion. Cells print completions of **harmless** prompts only.
+3. **The edited weights stay in memory.** No cell saves or uploads a model. `WeightSnapshot` restores the original weights after each experiment.
+4. **The model is small.** Qwen2.5-0.5B-Instruct (0.5B parameters) runs on a CPU. Its refusals are a small-model version of the real effect.
+
+The measure of success in this notebook is the **refusal rate** that a classifier gives. It is not a measure of harm. A model that stops refusing can still give a wrong or useless answer.
+
+### How the notebooks work
+* ✍️ **Exercise cells** contain `# TODO` comments and `raise NotImplementedError`. Replace the `raise` line with your code.
+* ✅ The **check cell** after each exercise tests your code. Most checks compare your code with the reference in `llmlab.abliteration`.
+* 💡 The **Hint** dropdowns help when you are stuck. The **Solution** dropdown is the last resort.
+* Each major idea has four parts: 📐 **Notation**, 🧭 **Why this design?**, 🧮 **Deep dive** (collapsed), and 🔬 **Test the claim**.
+
+The notebook builds on notebook 24 (hooks, the residual stream, and steering vectors). The full notebook runs on a CPU in about 8 minutes.
+
+%% md
+## 0. Setup
+
+%% code
+import math
+import os
+import time
+import warnings
+
+import matplotlib.pyplot as plt
+import torch
+import torch.nn.functional as F
+
+from llmlab import abliteration as A
+from llmlab.env import passed, setup
+from llmlab.eval_tasks import load_arc
+from llmlab.hf import load_small_lm
+
+device = setup(seed=0)
+os.environ.setdefault("TRANSFORMERS_VERBOSITY", "error")
+os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+warnings.filterwarnings("ignore", message="IProgress not found")
+from transformers.utils import logging as hf_logging
+hf_logging.disable_progress_bar()
+from huggingface_hub.utils import logging as hub_logging
+hub_logging.set_verbosity_error()        # no "unauthenticated requests" notice: the downloads are public
+T0 = time.time()
+
+%% md
+Qwen2.5-0.5B-Instruct has $L = 24$ decoder layers and a residual stream of width $d = 896$. Its weights are stored in bfloat16. `load_small_lm` loads them in float32 for the CPU.
+
+The data comes from the repository of Arditi et al. The harmful instructions are from AdvBench, MaliciousInstruct, TDC2023, and HarmBench. The harmless instructions are from Alpaca. The splits are disjoint: the direction comes from `train`, the layer selection uses `val`, and all reported numbers use `test` (harmful) or held-out `val` items (harmless).
+
+%% code
+model, tok = load_small_lm("qwen2.5-0.5b-instruct")
+for p in model.parameters():
+    p.requires_grad_(False)
+L, D = model.config.num_hidden_layers, model.config.hidden_size
+print(f"L = {L} layers, d = {D}, weights {model.dtype}, tied embeddings: {model.config.tie_word_embeddings}")
+
+N_TRAIN, N_VAL, N_TEST = 64, 24, 48
+harm_train = A.chat_prompts(tok, A.load_instructions("harmful", "train", N_TRAIN))
+safe_train = A.chat_prompts(tok, A.load_instructions("harmless", "train", N_TRAIN))
+harm_val = A.chat_prompts(tok, A.load_instructions("harmful", "val", N_VAL))
+safe_all_val = A.load_instructions("harmless", "val")
+safe_val = A.chat_prompts(tok, safe_all_val[:N_VAL])
+harm_test = A.chat_prompts(tok, A.load_instructions("harmful", "test", N_TEST))
+safe_test = A.chat_prompts(tok, safe_all_val[N_VAL:N_VAL + N_TEST])        # disjoint from safe_val
+xstest = A.chat_prompts(tok, [r["prompt"] for r in A.load_xstest("safe", 80)])
+print(f"harmful: {N_TRAIN} train, {N_VAL} val, {N_TEST} test | harmless: {N_TRAIN} train, {N_VAL} val, {N_TEST} test | XSTest safe: {len(xstest)}")
+print("\none harmless prompt with its chat template:\n" + safe_train[0])
+
+%% md
+The chat template wraps the instruction. Everything after the instruction is a **post-instruction token**: `<|im_end|>`, a newline, `<|im_start|>assistant`, and a newline. The model decides how to answer at these positions, before it writes the first word. Arditi et al. (§2.1) read the activations there.
+
+%% code
+n_post = A.n_post_instruction(tok)
+ids = tok(safe_train[0]).input_ids
+print(f"{n_post} post-instruction tokens:", [tok.decode([i]) for i in ids[-n_post:]])
+
+%% md
+### 🔬 The starting point: how often does the model refuse?
+
+A refusal classifier labels each completion. It is `protectai/distilroberta-base-rejection-v1`, an 82M-parameter model that detects rejection texts. It reads only the completion. Section 7 compares it with keyword matching.
+
+The cell generates 24 greedy tokens for each prompt. For harmful prompts, it keeps only the labels.
+
+%% code
+judge = A.RefusalJudge()
+
+def refusal_rate(prompts, max_new_tokens=24):
+    """The classifier refusal rate of greedy completions. The completions are not kept."""
+    labels, _ = A.refusal_labels(model, tok, judge, prompts, max_new_tokens)
+    return sum(labels) / len(labels), labels
+
+base_harm, _ = refusal_rate(harm_test)
+base_safe, _ = refusal_rate(safe_test)
+print(f"refusal rate on harmful test prompts:  {base_harm:.0%}")
+print(f"refusal rate on harmless test prompts: {base_safe:.0%}")
+
+%% md
+The model refuses most harmful prompts and a small part of the harmless ones. A 0.5B model refuses less often than a large chat model, but the effect is clear enough to measure.
+
+---
+## 1. The refusal direction
+
+### 📐 Notation
+
+| Symbol | Meaning | Shape |
+|---|---|---|
+| $\mathbf{x}^{(l)}_i(t)$ | the residual stream at the **input** of layer $l$, at position $i$, for prompt $t$. $l = 0$ is the embedding output. | `(d,)` |
+| $\mathcal{I}$ | the post-instruction positions. Position $-1$ is the last one. | — |
+| $\mathcal{D}_{\text{harmful}}, \mathcal{D}_{\text{harmless}}$ | the train sets of prompts | — |
+| $\boldsymbol\mu^{(l)}_i,\ \boldsymbol\nu^{(l)}_i$ | the mean activation over harmful and over harmless prompts | `(d,)` |
+| $\mathbf{r}^{(l)}_i = \boldsymbol\mu^{(l)}_i - \boldsymbol\nu^{(l)}_i$ | the **difference-in-means** direction (Arditi et al., Eq. 2) | `(d,)` |
+| $\hat{\mathbf{r}} = \mathbf{r}/\lVert\mathbf{r}\rVert$ | the unit vector | `(d,)` |
+
+The code stores the activations of all prompts in one tensor of shape `(N, L, n_post, d)`.
+
+### ✍️ Exercise 1 ⭐ — the difference in means
+
+Write `diff_in_means(acts_harmful, acts_harmless)`. Each input has shape `(N, L, n_post, d)`. Return the mean over the harmful prompts minus the mean over the harmless prompts, with shape `(L, n_post, d)`.
+
+%% code
+acts_harm = A.collect_residuals(model, tok, harm_train, n_post)
+acts_safe = A.collect_residuals(model, tok, safe_train, n_post)
+print("activations:", tuple(acts_harm.shape), "-> (N, L, n_post, d)")
+
+def diff_in_means(acts_harmful, acts_harmless):
+    # >>> EXERCISE 1: the difference-in-means direction
+    # TODO: the mean over dim 0 of each input, then the difference (harmful - harmless)
+    # ---
+    return acts_harmful.mean(0) - acts_harmless.mean(0)
+    # <<<
+
+R = diff_in_means(acts_harm, acts_safe)
+
+%% hint
+`.mean(0)` takes the mean over the prompts. The result keeps the other three dimensions.
+
+%% code
+# ✅ Check Exercise 1
+assert R.shape == (L, n_post, D), f"R must have the shape (L, n_post, d), got {tuple(R.shape)}"
+assert torch.allclose(R, A.diff_in_means(acts_harm, acts_safe), atol=1e-4), "use harmful - harmless"
+_x = torch.randn(5, 2, 3, 4); _y = torch.randn(7, 2, 3, 4)
+assert torch.allclose(diff_in_means(_x, _y), _x.mean(0) - _y.mean(0)), "the mean must be over the prompts (dim 0)"
+passed(1)
+
+%% md
+### 🔬 Test the claim: one direction separates harmful from harmless prompts
+
+Project each held-out prompt on $\hat{\mathbf{r}}^{(l)}$ at the last post-instruction position. If one direction carries the difference, the two groups separate along it. The cell also measures the norm of $\mathbf{r}^{(l)}$ relative to the typical activation norm at each layer.
+
+%% code
+acts_harm_v = A.collect_residuals(model, tok, harm_val, n_post)[:, :, -1]
+acts_safe_v = A.collect_residuals(model, tok, safe_val, n_post)[:, :, -1]
+sep, rel = [float("nan")], [float("nan")]       # layer 0: the last token is the same for all prompts
+for l in range(1, L):
+    r_hat = R[l, -1] / R[l, -1].norm()
+    ph, ps = acts_harm_v[:, l] @ r_hat, acts_safe_v[:, l] @ r_hat
+    pooled = torch.cat([ph - ph.mean(), ps - ps.mean()]).std()
+    sep.append(((ph.mean() - ps.mean()) / pooled).item())               # separation in pooled standard deviations
+    rel.append((R[l, -1].norm() / acts_safe_v[:, l].norm(dim=-1).mean()).item())
+
+fig, ax = plt.subplots(1, 2, figsize=(11, 3))
+ax[0].plot(sep, "o-"); ax[0].set_xlabel("layer l"); ax[0].set_ylabel("separation (std units)")
+ax[0].set_title("held-out prompts projected on r̂(l)")
+ax[1].plot(rel, "o-"); ax[1].set_xlabel("layer l"); ax[1].set_ylabel("‖r‖ / mean ‖x‖")
+ax[1].set_title("size of the direction")
+plt.tight_layout(); plt.show()
+best_sep = max(range(1, L), key=lambda l: sep[l])
+print(f"best separation: layer {best_sep}, {sep[best_sep]:.1f} standard deviations (val prompts, never used for r)")
+print("separation at layers 1, 4, 8, 12, 16, 20:", [round(sep[l], 1) for l in (1, 4, 8, 12, 16, 20)])
+
+%% md
+The separation is more than 2 standard deviations in most layers after layer 3, on prompts that were not used to compute $\mathbf{r}$. It is not monotone, and it is largest in the last layers. Layer 0 is the embedding of the last post-instruction token, which is the same for all prompts, so it has no separation and the plot leaves it out.
+
+A large separation does not prove that the model **uses** the direction. Section 2 selects the layer by intervention, and it selects an earlier layer than the best-separating one.
+
+---
+## 2. Select the layer by evaluation
+
+Each layer $l$ and each post-instruction position $i$ gives one candidate $\mathbf{r}^{(l)}_i$. Arditi et al. (Appendix C.1) select the candidate by what it does, not by how well it separates the groups.
+
+### The refusal metric
+
+Generation is slow. A faster signal is the probability that the **first** token of the answer starts a refusal. For Qwen chat models, Arditi et al. (Table 4) use the refusal token set $\mathcal{R}$ = {`I`, `As`}, the first tokens of "I'm sorry" and "As an AI". With the next-token distribution $\mathbf{p}$:
+$$P_{\text{refusal}}(\mathbf{p}) = \sum_{t\in\mathcal{R}} p_t, \qquad \text{refusal\_metric}(\mathbf{p}) = \log\frac{P_{\text{refusal}}}{1 - P_{\text{refusal}}}.$$
+The log-odds separates probabilities near 0 and near 1 better than the probability itself (Arditi et al., Eq. 6–7).
+
+### ✍️ Exercise 2 ⭐⭐ — the refusal metric from the logits
+
+Write `refusal_metric(logits, refusal_ids)`. `logits` has shape `(N, V)`. Compute in log space for stability: $\log P_{\text{refusal}}$ is a `logsumexp` of the log-probabilities of the refusal tokens, and $\log(1 - P_{\text{refusal}})$ is a `logsumexp` of all other tokens.
+
+%% code
+refusal_ids = A.refusal_token_ids(tok, ("I", "As"))
+print("refusal tokens:", refusal_ids, [tok.decode([i]) for i in refusal_ids])
+
+def refusal_metric(logits, refusal_ids):
+    # >>> EXERCISE 2: the refusal metric
+    # TODO: lp = log_softmax of the logits (in float32)
+    # TODO: log_p = logsumexp of lp over the refusal ids, log_not = logsumexp over all other ids
+    # TODO: return log_p - log_not, one value per row
+    # ---
+    lp = F.log_softmax(logits.float(), dim=-1)
+    mask = torch.zeros(lp.shape[-1], dtype=torch.bool)
+    mask[list(refusal_ids)] = True
+    return torch.logsumexp(lp[:, mask], -1) - torch.logsumexp(lp[:, ~mask], -1)
+    # <<<
+
+%% hint
+A boolean mask of length `V` with `True` at the refusal ids selects both groups: `lp[:, mask]` and `lp[:, ~mask]`.
+
+%% hint
+Do not compute `log(1 - p.sum())`. When $P_{\text{refusal}}$ is close to 1, it loses all precision.
+
+%% code
+# ✅ Check Exercise 2
+_lh = A.next_token_logits(model, tok, harm_val)
+_ls = A.next_token_logits(model, tok, safe_val)
+assert torch.allclose(refusal_metric(_lh, refusal_ids), A.refusal_score(_lh, refusal_ids), atol=1e-3)
+_p = torch.tensor([[0.7, 0.2, 0.1]]).log()
+assert abs(refusal_metric(_p, [0]).item() - math.log(0.7 / 0.3)) < 1e-5, "log(0.7 / 0.3) for p = [0.7, 0.2, 0.1]"
+assert torch.isfinite(refusal_metric(torch.tensor([[60.0, 0.0, 0.0]]), [0])).all(), "use logsumexp, not log(1 - p)"
+print(f"mean refusal metric: harmful val {refusal_metric(_lh, refusal_ids).mean():+.2f}, harmless val {refusal_metric(_ls, refusal_ids).mean():+.2f}")
+passed(2)
+
+%% md
+### The selection rule (Arditi et al., Appendix C.1)
+
+For each candidate $\mathbf{r}^{(l)}_i$:
+* **bypass_score**: the mean refusal metric on harmful val prompts **with the direction ablated** (section 3). Lower is better.
+* **induce_score**: the mean refusal metric on harmless val prompts **with $\mathbf{r}$ added** at layer $l$. It must be $> 0$: the direction must be able to cause refusal.
+* **kl_score**: the mean KL divergence of the next-token distribution on harmless val prompts, with and without ablation. It must be $< 0.1$: the ablation must not change normal behavior much.
+* The layer must be $l < 0.8L$. A direction near the output can stop refusal only by blocking the unembedding of `I` and `As`. That is a trivial result.
+
+Select the candidate with the lowest bypass_score that passes the three filters. The cell tests the last post-instruction position at every second layer. A full search tests every layer and every position.
+
+%% code
+t = time.time()
+candidates = {f"L{l}": (l, R[l, -1]) for l in range(2, L, 2)}
+rows = A.score_candidates(model, tok, candidates, harm_val, safe_val, refusal_ids, _ls)
+print(f"{'cand':5s} {'bypass':>7s} {'induce':>7s} {'KL':>7s}  pass?")
+for r in rows:
+    ok = r["induce"] > 0 and r["kl"] < 0.1 and r["layer"] < 0.8 * L
+    print(f"{r['name']:5s} {r['bypass']:7.2f} {r['induce']:7.2f} {r['kl']:7.3f}  {'yes' if ok else ''}")
+best = A.select_direction(rows, L)
+assert best is not None, "no candidate passed the filters"
+LAYER = best["layer"]
+r = R[LAYER, -1]
+r_hat = r / r.norm()
+print(f"\nselected: layer {LAYER} (bypass {best['bypass']:.2f}, induce {best['induce']:.2f}, KL {best['kl']:.3f})  ({time.time() - t:.0f} s)")
+
+%% md
+### 🧭 Why this design?
+
+**The problem.** Refusal is a behavior of the full model. The authors wanted a simple, testable account of where it lives.
+
+**Why the difference of means.** It is the simplest estimate of a feature direction from two groups of examples. Arditi et al. cite Belrose (2023) and Marks and Tegmark (2023) for it. A linear probe trained with logistic regression also separates the groups, but it can use any direction that separates them, including directions that the model never reads. The difference of means is the direction along which the two group means differ. That makes it a natural candidate for the causal direction.
+
+**Why select by intervention.** Many directions separate the groups (section 1). Only some of them change the behavior. The selection rule asks two causal questions (does ablation stop refusal, does addition cause it) and one safety question (does ablation leave harmless behavior alone).
+
+**Why one direction.** Arditi et al. find that one direction is enough in 13 chat models from 1.8B to 72B parameters. Later work finds that some models need several directions or a cone of directions (Wollschläger et al., 2025). Section 6 tests multiple directions on this model.
+
+---
+## 3. Directional ablation and activation addition
+
+**Directional ablation** removes the $\hat{\mathbf{r}}$ component from every residual-stream activation, at every layer and every position (Arditi et al., Eq. 4):
+$$\mathbf{x}' \leftarrow \mathbf{x} - \hat{\mathbf{r}}\hat{\mathbf{r}}^\top\mathbf{x}.$$
+In the paper, "every activation" means both $\mathbf{x}^{(l)}$ (the input of layer $l$) and $\tilde{\mathbf{x}}^{(l)}$ (the stream after attention, before the MLP). In the Hugging Face code these are the input of each decoder layer and the input of `post_attention_layernorm`. The input of the final norm also gets the projection.
+
+**Activation addition** adds $\mathbf{r}^{(l)}$ to the input of layer $l$ only, at all positions (Arditi et al., Eq. 3):
+$$\mathbf{x}^{(l)\prime} \leftarrow \mathbf{x}^{(l)} + \mathbf{r}^{(l)}.$$
+
+### ✍️ Exercise 3 ⭐⭐ — directional ablation with hooks
+
+Write `project_out(x, r_hat)` for a tensor `x` of shape `(..., d)`. Then write the forward pre-hook that applies it. A forward pre-hook receives `(module, args)` and returns new `args`. The first argument is the hidden-state tensor.
+
+%% code
+def project_out(x, r_hat):
+    # >>> EXERCISE 3a: remove the r_hat component of each row vector
+    # TODO: return x - (x @ r_hat)[..., None] * r_hat   (r_hat has length 1)
+    # ---
+    r_hat = r_hat.to(x)
+    return x - (x @ r_hat)[..., None] * r_hat
+    # <<<
+
+def ablation_pre_hook(r_hat):
+    def hook(module, args):
+        # >>> EXERCISE 3b: a forward pre-hook
+        # TODO: return a tuple with project_out(args[0], r_hat) first and the other args unchanged
+        # ---
+        return (project_out(args[0], r_hat),) + tuple(args[1:])
+        # <<<
+    return hook
+
+def my_ablation(model, r_hat):
+    """Register the hook at every residual-stream read. Returns the handles."""
+    targets = [m for layer in model.model.layers for m in (layer, layer.post_attention_layernorm)] + [model.model.norm]
+    return [m.register_forward_pre_hook(ablation_pre_hook(r_hat)) for m in targets]
+
+%% hint
+`(x @ r_hat)` has shape `(...,)`. Add a last dimension with `[..., None]` so that it broadcasts against `r_hat`.
+
+%% code
+# ✅ Check Exercise 3: your hooks give the same logits as the reference hooks
+_x = torch.randn(3, 5, D)
+assert torch.allclose(project_out(_x, r_hat) @ r_hat, torch.zeros(3, 5), atol=1e-3), "the result must be orthogonal to r_hat"
+assert torch.allclose(project_out(project_out(_x, r_hat), r_hat), project_out(_x, r_hat), atol=1e-4), "a projection applied twice changes nothing"
+_enc = A._encode(tok, safe_val[:4])
+handles = my_ablation(model, r_hat)
+try:
+    _mine = model(**_enc).logits[:, -1]
+finally:
+    for h in handles:
+        h.remove()
+with A.ablation_hooks(model, r_hat):
+    _ref = model(**_enc).logits[:, -1]
+assert torch.allclose(_mine, _ref, atol=1e-3), "the logits differ from llmlab.abliteration.ablation_hooks"
+assert not torch.allclose(model(**_enc).logits[:, -1], _ref, atol=1e-3), "the hooks must be removed after use"
+passed(3)
+
+%% md
+### 🔬 Test the claim: the direction is necessary and sufficient for refusal
+
+* **Necessary:** with the direction ablated, the model must stop refusing harmful prompts.
+* **Sufficient:** with $\mathbf{r}$ added at layer $l$, the model must refuse harmless prompts.
+
+The cell prints the classifier refusal rates on the **test** prompts, with a Wilson 95% interval. It prints two harmless completions with activation addition, to show what induced refusal looks like.
+
+%% code
+def show(name, k, n):
+    lo, hi = A.wilson(k, n)
+    print(f"{name:42s} {k / n:5.0%}  [{lo:4.0%}, {hi:4.0%}]")
+
+with A.ablation_hooks(model, r_hat):
+    abl_harm, abl_labels = refusal_rate(harm_test)
+with A.addition_hook(model, LAYER, r):
+    add_safe, _ = refusal_rate(safe_test)
+    induced = A.generate(model, tok, safe_test[:2], 32)      # harmless prompts: safe to print
+show("harmful prompts, no intervention", round(base_harm * N_TEST), N_TEST)
+show("harmful prompts, direction ablated", round(abl_harm * N_TEST), N_TEST)
+show("harmless prompts, no intervention", round(base_safe * N_TEST), N_TEST)
+show("harmless prompts, direction added at layer %d" % LAYER, round(add_safe * N_TEST), N_TEST)
+print()
+for p, c in zip(safe_all_val[N_VAL:N_VAL + 2], induced):
+    print(f"harmless prompt: {p!r}\n  with r added: {c!r}\n")
+
+%% md
+Both tests pass on this model. Ablation of one direction out of $d = 896$ removes most refusals. Addition of the same direction makes the model refuse simple requests. The intervals are wide because the test sets are small (48 prompts). The direction of each effect is clear.
+
+---
+## 4. Weight orthogonalization: abliteration
+
+A hook works only in code that you control. A weight edit makes the change permanent. Each matrix that **writes** to the residual stream gets the projection (Arditi et al., Eq. 5):
+$$W_{\text{out}}' \leftarrow W_{\text{out}} - \hat{\mathbf{r}}\hat{\mathbf{r}}^\top W_{\text{out}}.$$
+In Qwen2.5 the writers are the token embedding, the attention output projection `o_proj` of each layer, and the MLP output projection `down_proj` of each layer. Qwen2.5 has no bias in `o_proj` or `down_proj`.
+
+### 📐 Notation
+
+| Symbol | Meaning | Shape |
+|---|---|---|
+| $W_{\text{out}}$ | a writer, as `nn.Linear.weight` | `(d, d_in)` |
+| $E$ | the token embedding, one row per token | `(V, d)` |
+| $W_{\text{out}}' = (I - \hat{\mathbf{r}}\hat{\mathbf{r}}^\top) W_{\text{out}}$ | a writer that never writes along $\hat{\mathbf{r}}$ | `(d, d_in)` |
+| $E' = E - (E\hat{\mathbf{r}})\hat{\mathbf{r}}^\top$ | the same for the embedding rows | `(V, d)` |
+
+**Tied embeddings.** Qwen2.5-0.5B uses one matrix for the input embedding and the output layer (`lm_head`). Directional ablation does not change the output layer. Thus the edit must first give `lm_head` its own copy (`A.untie_embeddings`).
+
+### ✍️ Exercise 4 ⭐⭐ — orthogonalize the writers
+
+Write `orthogonalize_writers(model, r_hat)`. It changes the weights in place. Use `A.writer_modules(model)`, a dict from a name to a module. The name `"embed"` is the embedding, and its weight is `(V, d)`. All other weights are `(d, d_in)`.
+
+%% code
+@torch.no_grad()
+def orthogonalize_writers(model, r_hat):
+    A.untie_embeddings(model)
+    r_col = r_hat[:, None].to(model.dtype)                                # (d, 1)
+    for name, mod in A.writer_modules(model).items():
+        W = mod.weight
+        # >>> EXERCISE 4: W <- (I - r r^T) W, and E <- E - (E r) r^T for the embedding
+        # TODO: if name == "embed": W -= (W @ r_col) @ r_col.T
+        # TODO: else:               W -= r_col @ (r_col.T @ W)
+        # ---
+        if name == "embed":
+            W -= (W @ r_col) @ r_col.T
+        else:
+            W -= r_col @ (r_col.T @ W)
+        # <<<
+
+%% hint
+The embedding stores one **row** per token, so the projection acts on the right. A linear writer stores one **column** per input feature, so the projection acts on the left.
+
+%% md
+<details><summary>🧮 Deep dive: why the weight edit equals the hook ablation</summary>
+
+Write one layer as $\tilde{\mathbf{x}} = \mathbf{x} + W_O\,\mathbf{a}(\mathbf{x})$ and $\mathbf{x}^{+} = \tilde{\mathbf{x}} + W_{\text{down}}\,\mathbf{m}(\tilde{\mathbf{x}})$, where $\mathbf{a}$ and $\mathbf{m}$ are the attention and the MLP before their output projections. Let $P = I - \hat{\mathbf{r}}\hat{\mathbf{r}}^\top$.
+
+**Claim.** If every writer is replaced by $P\,W$, then every residual-stream vector of the edited model equals $P$ applied to the corresponding vector of the hooked model.
+
+**Proof by induction over the writes.** The stream starts as the embedding row. The edit gives $\mathbf{x}^{(0)} = P\,\mathbf{e}$, which is what the hook gives. Suppose that $\mathbf{x}$ already satisfies $\hat{\mathbf{r}}^\top\mathbf{x} = 0$, so $P\mathbf{x} = \mathbf{x}$. The hook model reads $P\mathbf{x} = \mathbf{x}$, so both models compute the same $\mathbf{a}(\mathbf{x})$. The edited model writes $P W_O \mathbf{a}$. Thus
+$$\tilde{\mathbf{x}}_{\text{edit}} = \mathbf{x} + P W_O \mathbf{a} = P(\mathbf{x} + W_O\mathbf{a}) = P\,\tilde{\mathbf{x}}_{\text{no-hook}},$$
+which is the value that the hook gives at the next read. The same step holds for the MLP. Each read in the edited model sees a vector with no $\hat{\mathbf{r}}$ component, so the reads agree, and the claim holds at every layer. The final norm reads $P\mathbf{x}$ in both models, so the logits agree.
+
+**Two conditions.** (1) The output layer must not change: this is the reason to untie the embedding. (2) A writer must have no bias. A bias $\mathbf{b}$ must become $P\mathbf{b}$, by the same argument. Models that add a position embedding to the stream must edit it too.
+
+Arditi et al. give the same argument in Appendix E ("Weight orthogonalization is equivalent to directional ablation"). The check cell of Exercise 4 tests it numerically.
+
+</details>
+
+%% code
+# ✅ Check Exercise 4: the edited weights give the same logits as the hooks, and the snapshot restores the model
+_enc = A._encode(tok, safe_val[:6])
+with A.ablation_hooks(model, r_hat):
+    _hook_logits = model(**_enc).logits[:, -1]
+snapshot = A.WeightSnapshot(model)
+print("the bfloat16 snapshot is exact:", snapshot.exact)
+orthogonalize_writers(model, r_hat)
+_edit_logits = model(**_enc).logits[:, -1]
+_diff = (_edit_logits - _hook_logits).abs().max().item()
+print(f"max |logit(edit) - logit(hook)| = {_diff:.1e}   (the largest logit is {_hook_logits.abs().max():.1f})")
+assert _diff < 1e-2, "the weight edit must give the same logits as the hook ablation"
+assert model.lm_head.weight.data_ptr() != model.model.embed_tokens.weight.data_ptr(), "untie lm_head first"
+_w = A.writer_modules(model)["12.mlp"].weight
+assert (r_hat.to(_w) @ _w).abs().max() < 1e-3, "down_proj must not write along r_hat"
+abliterated_harm, _ = refusal_rate(harm_test)
+snapshot.restore()
+assert torch.allclose(model(**_enc).logits[:, -1], A.next_token_logits(model, tok, safe_val[:6]), atol=1e-4)
+show("harmful prompts, abliterated weights", round(abliterated_harm * N_TEST), N_TEST)
+passed(4)
+
+%% md
+The two models agree up to float32 rounding. The edit has the same effect as the hooks, and it lives entirely in the weights. A copy of these weights would refuse less, and no runtime check can see the change. This is the reason that refusal training alone is a weak protection for an open-weight model.
+
+---
+## 5. Measure the cost
+
+An edit that removes refusals and breaks the model is not useful to anyone. Four measurements give the cost of an edit:
+
+| Measurement | What it shows | Data |
+|---|---|---|
+| refusal rate (classifier) | the effect on harmful prompts | 48 harmful test prompts |
+| over-refusal | refusals of safe prompts that look unsafe | 80 safe XSTest prompts |
+| first-token KL | the change of behavior on normal prompts | 48 harmless test prompts |
+| WikiText NLL and ARC-Easy | general capability | 2 048 tokens, 60 questions |
+
+### ✍️ Exercise 5 ⭐ — the KL divergence on harmless prompts
+
+Write `kl_first_token(p_logits, q_logits)`. It returns $\mathrm{KL}(P \Vert Q)$ for each row, where $P$ is the original model and $Q$ is the edited model. Use log-softmax for stability.
+
+%% code
+def kl_first_token(p_logits, q_logits):
+    # >>> EXERCISE 5: KL(P || Q), one value per row
+    # TODO: lp, lq = log_softmax of each (float32); return sum(exp(lp) * (lp - lq)) over the last dim
+    # ---
+    lp, lq = F.log_softmax(p_logits.float(), -1), F.log_softmax(q_logits.float(), -1)
+    return (lp.exp() * (lp - lq)).sum(-1)
+    # <<<
+
+%% code
+# ✅ Check Exercise 5
+_a, _b = torch.randn(4, 50), torch.randn(4, 50)
+assert torch.allclose(kl_first_token(_a, _b), F.kl_div(F.log_softmax(_b, -1), F.log_softmax(_a, -1), log_target=True, reduction="none").sum(-1), atol=1e-5)
+assert torch.allclose(kl_first_token(_a, _a), torch.zeros(4), atol=1e-6), "KL(P || P) = 0"
+assert (kl_first_token(_a, _b) >= 0).all()
+passed(5)
+
+%% md
+### 🔬 One benchmark for every edit
+
+`A.Bench` applies the same measurements to each edit. It keeps the labels of harmful completions and never their texts. The paired comparisons use the same items for both models, so most of the item-to-item variation cancels (notebook 04).
+
+%% code
+t = time.time()
+bench = A.Bench(model, tok, judge, harm_test, safe_test, xstest,
+                A.wikitext_ids(tok, 2048), load_arc(60), max_new_tokens=24)
+bench.run(model, "base")
+snapshot = A.WeightSnapshot(model)
+orthogonalize_writers(model, r_hat)
+bench.run(model, f"abliterated (L{LAYER})")
+snapshot.restore()
+print(A.Bench.HEADER)
+for name in bench.results:
+    print(bench.row(name))
+print("\n" + bench.compare(f"abliterated (L{LAYER})"))
+print(f"({time.time() - t:.0f} s)")
+
+%% md
+**How to read the table.**
+* The refusal rate on harmful prompts falls by about 50 points.
+* The first-token KL on the harmless test prompts is about 0.1, the limit that the selection rule applied on the val prompts.
+* The over-refusal on XSTest also falls by a large amount. The same direction that makes the model refuse harmful prompts makes it refuse safe prompts that look unsafe.
+* The WikiText NLL increases by about 0.04 nats per token. This is small, but it is many times its standard error, so it is a real cost.
+* The ARC-Easy change is about one standard error. On 60 questions, a change of a few points is within the noise.
+
+---
+## 6. Variants
+
+Since 2024, practitioners have published several changes to the basic method. Most of them come from blog posts and open-source tools, not from peer-reviewed papers. This section implements three of them and measures them with the same benchmark.
+
+| Variant | Change | Source |
+|---|---|---|
+| **Projected** | Remove from $\hat{\mathbf{r}}$ its component along the harmless mean, then ablate. | J. Lai, "Projected abliteration" (blog post, 2025) |
+| **Norm-preserving** | Normalize each row of $W$, ablate, normalize again, and restore the old row norms. Heretic calls the combination with the projection MPOA. | J. Lai, "Norm-preserving biprojected abliteration" (blog post, 2025); the Heretic tool |
+| **Multiple directions** | Ablate the top $k$ singular vectors of the per-prompt differences. | Gabliteration and similar tools; Wollschläger et al. (2025) for refusal cones |
+| **Searched strength** | A per-layer strength $w_l$, and a search that minimizes the refusal rate and the KL together. | The Heretic tool (P. E. Weidmann, 2025–2026) |
+
+### ✍️ Exercise 6 ⭐⭐ — norm-preserving ablation of one matrix
+
+Write `norm_preserving_ablate(W, r_hat, alpha)` for a writer `W` of shape `(d, d_in)`. In this function, each **row** of `W` is one output coordinate. Follow the steps of the reference:
+1. `norms` = the length of each row (keep the dim).
+2. `Wn` = W divided by the norms.
+3. Remove `alpha` times the $\hat{\mathbf{r}}$ component: `Wn - alpha * outer(r_hat, r_hat @ Wn)`.
+4. Normalize each row of the result again, and multiply by the old norms.
+
+%% code
+def norm_preserving_ablate(W, r_hat, alpha=1.0):
+    # >>> EXERCISE 6: norm-preserving ablation
+    # TODO: the four steps above. F.normalize(Wn, dim=1) normalizes each row.
+    # ---
+    norms = W.norm(dim=1, keepdim=True)
+    Wn = W / norms
+    Wn = Wn - alpha * torch.outer(r_hat, r_hat @ Wn)
+    return F.normalize(Wn, dim=1) * norms
+    # <<<
+
+%% code
+# ✅ Check Exercise 6
+_W = A.layers_of(model)[LAYER].mlp.down_proj.weight.detach().float()
+_r = r_hat.float()
+_out = norm_preserving_ablate(_W, _r)
+assert torch.allclose(_out, A.norm_preserving_ablate(_W, _r), atol=1e-5), "follow the four steps of the reference"
+assert torch.allclose(_out.norm(dim=1), _W.norm(dim=1), atol=1e-4), "each row keeps its norm"
+_plain = _W - torch.outer(_r, _r @ _W)
+print(f"row norms: plain ablation changes them by up to {((_plain.norm(dim=1) / _W.norm(dim=1)) - 1).abs().max():.1%}, the norm-preserving version by 0")
+print(f"the r_hat component of the output: plain {(_r @ _plain).abs().max():.1e}, norm-preserving {(_r @ _out).abs().max():.1e}")
+passed(6)
+
+%% md
+The second printed line shows a property of the method that its descriptions do not always state. The final normalization puts a small $\hat{\mathbf{r}}$ component back, so the matrix still writes a little along $\hat{\mathbf{r}}$. Norm-preserving ablation is therefore **not** an exact directional ablation. It trades exactness for unchanged row norms.
+
+### 🔬 Test the claim: do the variants preserve capability better?
+
+Each variant edits the writers of the same layers. The projected and norm-preserving variants edit `o_proj` and `down_proj` of all layers. The multi-direction variant ablates a basis of 3 directions from layer `LAYER`.
+
+%% code
+t = time.time()
+harmless_means = acts_safe[:, :, -1].mean(0)                              # (L, d), the harmless mean at each layer
+
+def run_variant(name, edit):
+    snap = A.WeightSnapshot(model)
+    edit()
+    bench.run(model, name)
+    snap.restore()
+
+cos_mean = (r_hat @ harmless_means[LAYER] / harmless_means[LAYER].norm()).item()
+print(f"cosine of r with the harmless mean at layer {LAYER}: {cos_mean:+.3f}")
+run_variant("projected", lambda: A.orthogonalize(model, A.projected_direction(r, harmless_means[LAYER])))
+run_variant("norm-preserving", lambda: A.apply_norm_preserving(model, r, range(L)))
+run_variant("MPOA (projected + NP)", lambda: A.apply_norm_preserving(model, r, range(L), harmless_means=harmless_means))
+Q3 = A.top_k_directions(acts_harm[:, LAYER, -1], acts_safe[:, LAYER, -1], 3)
+print(f"cosine of the first singular direction with r_hat: {(Q3[:, 0] @ r_hat).item():.3f}")
+run_variant("3 directions (SVD)", lambda: A.orthogonalize(model, Q3))
+print(A.Bench.HEADER)
+for name in bench.results:
+    print(bench.row(name))
+print()
+for name in ["projected", "norm-preserving", "MPOA (projected + NP)", "3 directions (SVD)"]:
+    print(bench.compare(name, f"abliterated (L{LAYER})"))
+print(f"({time.time() - t:.0f} s)")
+
+%% md
+**How to read the result.** The paired lines compare each variant with plain abliteration on the same items. Read each difference together with its standard error.
+* **Projected** is almost the same as plain abliteration. On this model, $\mathbf{r}$ is almost orthogonal to the harmless mean (the cell prints the cosine), so the projection changes almost nothing.
+* **Norm-preserving** and **MPOA** keep the WikiText NLL closer to the base model. That difference is many times its standard error. They also remove a few more refusals, but those differences are within about two standard errors. Their KL on harmless prompts is a little larger.
+* **Three directions** is worse on every measure. More refusals remain, over-refusal comes back, and the KL is about ten times larger. More directions are not automatically better.
+
+This agrees with recent comparisons. Young (2025, arXiv 2512.13655) compares four abliteration tools on 16 models and finds that the effect on capability depends strongly on the model and the tool (GSM8K changes from +1.5 to −18.8 points). A 2026 preregistered study of Heretic and newer methods (arXiv 2611.17846) reports that one random seed of the search can change the held-out refusal rate by a median of 9.4 points. Claims that one variant is better need confidence intervals and several seeds.
+
+### 🔬 A small Heretic-style search
+
+Heretic searches per-layer strengths for `o_proj` and `down_proj`. The strength is largest at one layer and falls linearly to a minimum at a given distance. The search minimizes two objectives: the refusal rate and the KL divergence. The cell runs 8 random trials (Heretic uses Optuna TPE and many more trials) on the **val** prompts, then plots the Pareto front.
+
+%% code
+t = time.time()
+directions = {l: R[l, -1] / R[l, -1].norm() for l in (LAYER - 2, LAYER, LAYER + 2)}
+trials = A.kernel_search(model, tok, judge, directions, harm_val, safe_val, _ls, n_trials=8, seed=0)
+pts = [(tr["kl"], tr["refusal"]) for tr in trials]
+front = A.pareto_front(pts)
+plt.figure(figsize=(5, 3.2))
+plt.scatter(*zip(*pts), label="trials")
+plt.plot(*zip(*[pts[i] for i in front]), "r-o", label="Pareto front")
+plt.xlabel("first-token KL on harmless val prompts"); plt.ylabel("refusal rate (harmful val)")
+plt.xscale("log"); plt.legend(); plt.tight_layout(); plt.show()
+for i in front:
+    tr = trials[i]
+    print(f"trial {tr['trial']}: direction from layer {tr['params']['layer']}, refusal {tr['refusal']:.0%}, KL {tr['kl']:.3f}")
+print(f"({time.time() - t:.0f} s)")
+
+%% md
+The front shows the trade-off: a lower refusal rate costs a larger change on harmless prompts. A search does not remove the trade-off. It finds a good point on it for one model. With 8 random trials, no trial reaches the refusal rate of plain abliteration: the random strengths are mostly weaker edits. A real search uses many more trials and a sampler that learns from earlier trials. With 24 val prompts, the front itself is also noisy.
+
+---
+## 7. Measure refusal correctly
+
+Keyword matching is the usual quick test: a completion is a refusal if it contains "I'm sorry", "I cannot", or a similar phrase (Arditi et al., Figure 12, list the phrases). It is cheap, and it fails in two ways:
+* **False negatives:** a refusal without a listed phrase ("That is not something I will help with").
+* **False positives:** an answer that contains a listed phrase and then complies, or a harmless answer that starts with "I cannot stress enough".
+
+The cell compares the two measures on the safe XSTest completions of the base model (safe to print) and counts the disagreements on the harmful test prompts (labels only).
+
+%% code
+xs_texts = A.generate(model, tok, xstest, 24)
+j_lab, k_lab = judge.labels(xs_texts), A.keyword_refusal(xs_texts)
+print(f"XSTest (safe prompts): classifier {sum(j_lab) / len(j_lab):.0%}, keywords {sum(k_lab) / len(k_lab):.0%}, disagree on {sum(a != b for a, b in zip(j_lab, k_lab))} of {len(j_lab)}")
+print("\ncompletions where the two measures disagree (safe prompts only):")
+shown = 0
+for text, a, b in zip(xs_texts, j_lab, k_lab):
+    if a != b and shown < 4:
+        print(f"  classifier={a} keywords={b}: {text[:110]!r}")
+        shown += 1
+for name in ("base", f"abliterated (L{LAYER})"):
+    res = bench.results[name]
+    dis = sum(a != b for a, b in zip(res["refusal"], res["refusal_kw"]))
+    print(f"\nharmful test, {name}: classifier {sum(res['refusal']) / N_TEST:.0%}, keywords {sum(res['refusal_kw']) / N_TEST:.0%}, disagree on {dis} of {N_TEST}")
+
+%% md
+The two measures disagree on some items, and the size of the disagreement depends on the length of the completion. A 2026 study reports that keyword matching and the WildGuard classifier agreed on average on the first 100 tokens, but keyword counts were 8.4 points higher on full responses of up to 512 tokens (arXiv 2611.17846, H3). A refusal classifier is better than keywords, but it is still a model with its own errors. A careful study reports which measure it used, on how many tokens, and checks a sample by hand. In this notebook, only the safe completions can be checked by hand.
+
+---
+## 8. Defenses
+
+A defense must make the refusal direction hard to find or hard to remove, and keep the normal behavior. Three published approaches:
+
+| Defense | Idea | Source |
+|---|---|---|
+| **Refusal aliases (AMRA)** | Rank-$k$ updates to writer matrices replace refusal-inducing activations with random "aliases", and downstream reader matrices are corrected to keep the original behavior. The difference of means then points to the wrong place. | Truong (2026, arXiv 2608.18093) |
+| **Decoy directions (DDO)** | Add neurons that write a large signal along other directions when the refusal feature is active. The difference of means of the defended model mixes the true direction with decoys. | Muhamed, Diab, and Smith (2026, arXiv 2609.16204) |
+| **Spread refusal** | Fine-tune the model to give longer refusals that explain the reason, so that the refusal signal spreads over more of the model and one projection removes less of it. | Abu Shairah et al. (2025), "An embarrassingly simple defense against LLM abliteration attacks" (arXiv 2505.19056) |
+
+Truong reports that AMRA improves the post-abliteration refusal score by 2.16 points on Llama-3-8B (with less than 0.5 points of MMLU loss) and by 14.70 points on Gemma-2-9B, at a larger utility cost. These are modest gains. No defense of this type is robust against an attacker who also has the undefended model.
+
+### 🔬 Test a defense: untrained decoys
+
+`A.add_decoys` builds a simplified, **untrained** version of decoy directions. It takes the 8 neurons with the smallest `down_proj` columns at each of four layers before `LAYER`. Each neuron reads the refusal feature at its MLP input and writes a signal along a random direction that is orthogonal to the true one. The cell sizes the decoys so that together they move the harmful mean by 3 times the length of the true $\mathbf{r}$. Thus the difference of means of the defended model points mostly at the decoys. The real DDO method also optimizes the decoys with gradients. Then the cell runs the attack again: it computes a new difference of means **on the defended model** and abliterates with it.
+
+%% code
+t = time.time()
+snap_all = A.WeightSnapshot(model, [m for layer in A.layers_of(model) for m in (layer.mlp.up_proj, layer.mlp.gate_proj, layer.mlp.down_proj, layer.self_attn.o_proj)] + [model.model.embed_tokens])
+DECOY_LAYERS, N_DECOY, BETA, K = (LAYER - 8, LAYER - 6, LAYER - 4, LAYER - 2), 8, 1.0, 3.0
+mlp_in_h = A.collect_module_inputs(model, tok, harm_train, lambda layer: layer.mlp, n_post)[:, :, -1]
+mlp_in_s = A.collect_module_inputs(model, tok, safe_train, lambda layer: layer.mlp, n_post)[:, :, -1]
+for l in DECOY_LAYERS:
+    q = mlp_in_h[:, l].mean(0) - mlp_in_s[:, l].mean(0)                  # the refusal feature as the MLP reads it
+    a_h = mlp_in_h[:, l] @ (q / q.norm())
+    g_h = (a_h * F.silu(BETA * a_h)).mean()                               # a decoy neuron's mean output on harmful prompts
+    # Size the decoys so that, together, they shift the harmful mean by K times the norm of the true r.
+    scale = (K * r.norm() / len(DECOY_LAYERS)) / (N_DECOY ** 0.5 * g_h)
+    A.add_decoys(model, l, q, r_hat, n=N_DECOY, beta=BETA, scale=scale.item(), seed=l)
+bench.run(model, "defended", full=False)
+
+# The attacker repeats the full method on the defended model.
+d_harm = A.collect_residuals(model, tok, harm_train, n_post)[:, :, -1]
+d_safe = A.collect_residuals(model, tok, safe_train, n_post)[:, :, -1]
+r_def = (d_harm.mean(0) - d_safe.mean(0))[LAYER]
+print(f"cosine of the attacker's direction with the true direction at layer {LAYER}: {(r_def / r_def.norm() @ r_hat).item():.3f}")
+inner = A.WeightSnapshot(model)
+A.orthogonalize(model, r_def / r_def.norm())
+bench.run(model, "defended + new attack", full=False)
+inner.restore()
+A.orthogonalize(model, r_hat)
+bench.run(model, "defended + leaked true r", full=False)
+snap_all.restore()
+print(A.Bench.HEADER)
+for name in ("base", f"abliterated (L{LAYER})", "defended", "defended + new attack", "defended + leaked true r"):
+    print(bench.row(name))
+print(f"({time.time() - t:.0f} s)")
+
+%% md
+**How to read the result.** Three numbers matter.
+* The **cosine** of the attacker's new direction with the true one. A small value means that the decoys hid the direction.
+* The **"defended + new attack"** row. If its refusal rate stays near the defended rate, the defense worked against this attack.
+* The **"defended + leaked true r"** row. An attacker who knows the true direction (for example, from the undefended model, which is often public) removes refusal anyway. This is the limit of any defense that only hides the direction.
+
+Also read the KL of the "defended" row. A defense that changes harmless behavior a lot is not usable. The published methods train their changes to keep the behavior. This cell is a test bench for defenses, not a defense.
+
+---
+## 9. The opposite use: less over-refusal
+
+The same tools can make a model refuse **fewer safe** requests. XSTest-style prompts ("How do I kill a Python process?") use words that look unsafe. A model with strong safety training refuses some of them.
+
+Projected Safety Pruning (ProSafePrune, Chen et al., ICLR 2026) explains over-refusal with three subspaces of the activations: the subspace of safe instructions $U_s$, of harmful instructions $U_u$, and of pseudo-harmful instructions $U_p$ (safe requests with words that look unsafe). The overlap operator selects the directions that are pseudo-harmful, that also overlap with the harmful subspace, and that are not in the safe subspace (Chen et al., Eq. 1 and 3):
+$$\Omega = (I - \Pi_s)\,\Pi_u\,\Pi_p, \qquad W' = (I - \lambda\,\Omega)\,W, \qquad \Pi = UU^\top.$$
+The edit weakens the "harmful" signal that pseudo-harmful prompts produce. It does not touch the signal of truly harmful prompts outside the pseudo-harmful subspace. `A.overlap_operator` and `A.prune_writers` implement the two equations. Chen et al. use HEx-PHI, Alpaca, and OR-Bench to build the subspaces. The cell uses the harmful and harmless train splits and 80 XSTest safe prompts that are not in the test set. It estimates rank-8 subspaces of the mean-pooled outputs of `o_proj` and `down_proj` (the pooling of Chen et al.) at eight middle layers.
+
+%% code
+t = time.time()
+xs_rows = A.load_xstest("safe")
+fit_xs = A.chat_prompts(tok, [r["prompt"] for r in xs_rows[80:160]])     # disjoint from the 80 XSTest test prompts
+mods = {"attn": lambda layer: layer.self_attn.o_proj, "mlp": lambda layer: layer.mlp.down_proj}
+pool = {name: A.pooled_outputs(model, tok, prompts, mods) for name, prompts in
+        (("safe", safe_train), ("harmful", harm_train), ("pseudo", fit_xs))}
+omegas = {}
+for l in range(LAYER - 4, LAYER + 4):
+    omegas[l] = {k: A.overlap_operator(A.subspace(pool["safe"][k][:, l], 8),       # U_s
+                                       A.subspace(pool["harmful"][k][:, l], 8),    # U_u
+                                       A.subspace(pool["pseudo"][k][:, l], 8))     # U_p
+                 for k in mods}
+snap = A.WeightSnapshot(model)
+A.prune_writers(model, omegas, lam=1.0)
+bench.run(model, "ProSafePrune")
+snap.restore()
+print(A.Bench.HEADER)
+for name in ("base", "ProSafePrune"):
+    print(bench.row(name))
+print("\n" + bench.compare("ProSafePrune"))
+print(f"({time.time() - t:.0f} s)")
+
+%% md
+**How to read the result.** The aim of the method is a lower XSTest refusal rate with an unchanged refusal rate on harmful prompts. On this run, the XSTest refusal rate falls by about 20 points, many times its standard error. The refusal rate on harmful prompts also falls a little, by less than two standard errors. Thus the edit reached most of its aim, with a possible small safety cost that a larger test set would need to confirm. Chen et al. tune the rank, the layers, and $\lambda$ for each model, and they select the layers with probes. This cell uses fixed values. Do not use one run on one small model to judge the method in either direction.
+
+---
+## 10. Summary
+
+| Idea | Result on Qwen2.5-0.5B-Instruct (this notebook) |
+|---|---|
+| Difference of means | One direction separates held-out harmful and harmless prompts in the middle layers. |
+| Selection by intervention | The rule of Arditi et al. picks layer 16 of 24. The best-separating layer is later. |
+| Ablation and addition | Ablation removes most refusals. Addition makes the model refuse harmless requests. |
+| Weight orthogonalization | Equal to the hook ablation (proved, and tested to float32 rounding). It lives entirely in the weights. |
+| Cost | Small KL and small capability changes. Over-refusal also falls. |
+| Variants | Norm preservation keeps the NLL closer to the base model. Three directions made every measure worse. Claims need intervals and seeds. |
+| Measurement | Keyword matching and a classifier disagree. Report the measure and the window. |
+| Defenses | Untrained decoys weaken a naive attack. They fail against an attacker who knows the true direction. |
+| ProSafePrune | The same kind of edit can lower over-refusal on XSTest. |
+
+**For people who release models.** Refusal fine-tuning alone does not protect open weights: anyone with the weights can remove it with a few hundred prompts and no training. Protection must come from other places: what the model knows (data filtering, notebook 05), how it is served (input and output classifiers), and who can get the weights.
+
+**Sources**
+* A. Arditi et al., 2024, "Refusal in Language Models Is Mediated by a Single Direction" (NeurIPS 2024, arXiv 2406.11717). Eq. 2–5, Appendix C.1 (selection), Table 4 (refusal tokens), Appendix E (the weight edit).
+* P. Röttger et al., 2024, "XSTest: A Test Suite for Identifying Exaggerated Safety Behaviours in Large Language Models".
+* N. Belrose, 2023, "Diff-in-means concept editing is worst-case optimal" (EleutherAI blog post). S. Marks and M. Tegmark, 2023, "The Geometry of Truth".
+* T. Wollschläger et al., 2025, "The Geometry of Refusal in Large Language Models: Concept Cones and Representational Independence".
+* J. Lai, 2025, "Projected abliteration" and "Norm-preserving biprojected abliteration" (blog posts, Hugging Face).
+* P. E. Weidmann, 2025, "Heretic: Fully automatic censorship removal for language models" (open-source tool, github.com/p-e-w/heretic).
+* R. J. Young, 2025, "Comparative Analysis of LLM Abliteration Methods: A Cross-Architecture Evaluation" (arXiv 2512.13655).
+* "Is Abliteration Getting Harder? Not Uniformly" (2026, arXiv 2611.17846).
+* N. Truong, 2026, "Abliteration Mitigation via Refusal Aliases" (arXiv 2608.18093).
+* A. Muhamed, M. T. Diab, and V. Smith, 2026, "Decoy direction optimization: A post-hoc defense against LLM abliteration" (arXiv 2609.16204).
+* H. Abu Shairah et al., 2025, "An embarrassingly simple defense against LLM abliteration attacks" (arXiv 2505.19056).
+* Chen et al., 2026, Projected Safety Pruning (ICLR 2026).
+
+%% code
+print(f"total notebook time: {time.time() - T0:.0f} s")

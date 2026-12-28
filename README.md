@@ -40,7 +40,7 @@ This repository is a series of 27 hands-on Jupyter notebooks. The series starts 
 | 23 | [Reasoning with RL: GRPO](notebooks/23_grpo.ipynb) | 7 | 1 | – | ✅ |
 | **G** | **Inside the model** | | | | |
 | 24 | Interpretability: logit lens, induction heads, probes, SAEs, steering | | | | 🚧 |
-| 25 | Refusal directions and abliteration | | | | 🚧 |
+| 25 | [Refusal directions and abliteration](notebooks/25_abliteration.ipynb) | 6 | – | – | ✅ |
 | **H** | **Capstone** | | | | |
 | 26 | [Capstone: pretrain → evaluate → SFT → GRPO → quantize → serve → evaluate again](notebooks/26_capstone.ipynb) | 6 | 1 | – | ✅ |
 
