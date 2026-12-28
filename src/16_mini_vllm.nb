@@ -1,0 +1,1038 @@
+%% md
+# 16 — How vLLM works: build a mini-vLLM
+
+A model that generates text for one user is easy (notebook 01, Exercise 7). A server that generates text for a thousand users at the same time is a different problem. The GPU must stay busy, the KV cache must fit in memory, and a long prompt from one user must not freeze the stream of tokens for the others.
+
+vLLM is the open-source server that most teams use for this. In this notebook you build the core of its V1 engine in plain PyTorch, one part at a time. Then you test two claims: the output is **the same** as plain generation, and the throughput is **higher** than with static batching.
+
+```
+  requests ─► Scheduler ──────────────► ModelRunner ─────────────────► Sampler ─► tokens
+              │ token budget per step    │ flatten the batch            │ greedy, top-k, top-p
+              │ prefill + decode mixed   │ slot_mapping, block tables   │ one seed per request
+              │ chunked prefill          │ paged attention (gather)     │
+              └─ KVCacheManager ◄────────┘
+                 16-token blocks, ref counts, prefix cache by hashes
+  EngineCore.step() = schedule → execute → update.  EngineCoreProc.run_busy_loop() calls it forever.
+```
+
+| # | Exercise | Difficulty | vLLM file | Used again in |
+|---|---|---|---|---|
+| 1 | The slot of each token in the paged cache | ⭐ | `vllm/v1/worker/gpu/block_table.py` | 18, 20 |
+| 2 | Paged attention with a block table | ⭐⭐⭐ | `vllm/v1/attention/backends/flash_attn.py` | 18, 19 |
+| 3 | Chained block hashes | ⭐ | `vllm/v1/core/kv_cache_utils.py` | 18, 20 |
+| 4 | The longest cached prefix | ⭐⭐ | `vllm/v1/core/kv_cache_manager.py` | 18 |
+| 5 | The scheduler with a token budget | ⭐⭐⭐ | `vllm/v1/core/sched/scheduler.py` | 18, 19, 20 |
+| 6 | Flatten the batch | ⭐⭐ | `vllm/v1/worker/gpu/model_runner.py` | 19 |
+| 7 | One step of the engine core | ⭐ | `vllm/v1/engine/core.py` | 18, 20 |
+
+### How the notebooks work
+* ✍️ **Exercise cells** contain `# TODO` comments and `raise NotImplementedError`. Replace the `raise` line with your code.
+* ✅ The **check cell** after each exercise tests your code. Most checks compare your code with the reference in `llmlab.minivllm`, and with Hugging Face `transformers`.
+* 💡 The **Hint** dropdowns help when you are stuck. The **Solution** dropdown is the last resort.
+* Each major idea has four parts: 📐 **Notation**, 🧭 **Why this design?**, 🧮 **Deep dive** (collapsed), and 🔬 **Test the claim**.
+
+The package `llmlab.minivllm` has the reference version of each part. Its files have the same split as vLLM, and the same class and method names where it is possible. Each exercise replaces one part of the package with your version, so the full engine runs with your code. Notebook 18 adds a CPU tier to `KVCacheManager`. The model is `HuggingFaceTB/SmolLM2-135M` (30 layers, GQA with 9 query heads and 3 key/value heads). The full notebook runs on a laptop CPU in about one minute.
+
+The vLLM source paths in this notebook are from the tag **v0.36.0** (December 2026). The main sources are Kwon et al., 2023, "Efficient Memory Management for Large Language Model Serving with PagedAttention" (in this notebook, "PagedAttention §4.1" means Section 4.1 of that paper), and Agrawal et al., 2024, "Taming Throughput-Latency Tradeoff in LLM Inference with Sarathi-Serve" ("Sarathi-Serve §4.2").
+
+%% md
+## 0. Setup
+
+%% code
+import math
+import random
+import time
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import torch
+import torch.nn.functional as F
+from transformers.utils import logging as hf_logging
+
+import llmlab.minivllm as mv
+from llmlab.env import passed, repo_root, setup
+from llmlab.hf import load_small_lm
+
+device = setup(seed=0)
+hf_logging.disable_progress_bar()
+hf_logging.set_verbosity_error()
+
+hf, tok = load_small_lm("smollm2-135m")
+model = mv.MiniLlama.from_hf(hf)          # the same weights, in a model that reads a flat batch and a paged cache
+EOS = tok.eos_token_id
+print(f"SmolLM2-135M: {sum(p.numel() for p in model.parameters()) / 1e6:.1f} M parameters, "
+      f"{model.cfg.num_hidden_layers} layers, h = {model.cfg.num_attention_heads}, "
+      f"h_kv = {model.cfg.num_key_value_heads}, head_dim = {model.cfg.head_dim}")
+
+%% md
+---
+## 1. Why a server is different
+
+### Two facts from earlier notebooks
+
+1. **A decode step is memory-bound.** To make one token, the model reads all its weights once. Notebook 11 measured that 16 tokens in one step cost much less than 16 steps of 1 token. Thus a server must put **many requests in each step**.
+2. **The KV cache is large and grows.** Each token of each request keeps a key and a value in each layer (notebook 06, Exercise 4b). The cache size depends on how long each request becomes, and the server cannot know this in advance.
+
+The 🔬 cell measures fact 1 on this model. Each "decode" request has 1 token in the step.
+
+%% code
+def step_ms(n_requests, reps=3):
+    """The best time of one engine step with n_requests decodes in it."""
+    eng = mv.EngineCore(model, mv.EngineConfig(num_blocks=64, max_num_batched_tokens=64, max_num_seqs=64))
+    for i in range(n_requests):
+        eng.add_request([100 + i], mv.SamplingParams(max_tokens=20, ignore_eos=True))
+    eng.step()                                         # the 1-token "prefills"
+    times = []
+    for _ in range(reps):
+        t0 = time.perf_counter()
+        eng.step()
+        times.append(time.perf_counter() - t0)
+    return min(times)
+
+for n in [1, 4, 16, 64]:
+    t = step_ms(n)
+    print(f"{n:3d} requests in one step: {t * 1e3:6.1f} ms per step, {n / t:7.0f} tokens/s")
+
+%% md
+**Result.** 64 requests in one step cost a few times the time of 1 request, not 64 times. Thus batching is the main source of throughput. The rest of this notebook is about how to batch well: which requests go into each step, and where their keys and values go.
+
+### Static batching and continuous batching
+
+* **Static batching** takes a group of requests and runs them until the **longest** one finishes. A request that finishes early leaves an empty place in the batch. A new request must wait for the full group.
+* **Continuous batching** (iteration-level scheduling, Orca, Yu et al., 2022) decides again at **each step**. A finished request leaves at once, and a waiting request joins in the next step. PagedAttention §2.3 explains it: "After each iteration, completed requests are removed from the batch, and new ones are added."
+
+Continuous batching needs a KV cache that can grow and shrink for each request at any time. This is the job of the paged cache.
+
+---
+## 2. The paged KV cache
+
+### 📐 Notation
+
+| Symbol | Meaning | Range or shape |
+|---|---|---|
+| $b$ | the block size: tokens in one block (`block_size`) | 16 here |
+| $M$ | the number of physical blocks in the cache (`num_blocks`) | fixed when the server starts |
+| `k_cache`, `v_cache` | the cache of one layer | `(M, b, h_kv, d_k)` |
+| $p$ | the position of a token inside its own request | $0 \dots$ `num_tokens` $-1$ |
+| block table of a request | the list of physical block ids that the request owns, in order | length $\lceil n/b \rceil$ for $n$ tokens |
+| slot of position $p$ | `block_table[p // b] * b + p % b`: the row in the cache seen as `(M*b, h_kv, d_k)` | $0 \dots Mb-1$ |
+| `slot_mapping` | the slots of all new tokens of a step | `(N,)` |
+
+Logical block $j$ of a request holds its positions $jb \dots jb+b-1$. The block table maps it to a physical block, which can be anywhere in the cache. This is the page table of an operating system, with tokens in place of bytes (PagedAttention §4.1).
+
+### ✍️ Exercise 1 ⭐ — the slot of each token
+
+Write `slot_mapping_for(block_ids, positions, block_size)`. It returns one slot (an `int`) for each position.
+
+%% code
+def slot_mapping_for(block_ids, positions, block_size):
+    """block_ids: the block table of one request. positions: a list of positions in that request."""
+    # >>> EXERCISE 1: the slot of each position
+    # TODO: for each position p: find the logical block p // block_size and the offset p % block_size
+    # TODO: the slot is (physical block id of that logical block) * block_size + offset
+    # ---
+    return [block_ids[p // block_size] * block_size + p % block_size for p in positions]
+    # <<<
+
+%% hint
+The physical block id of logical block `j` is `block_ids[j]`.
+
+%% hint
+A list comprehension is enough: `[block_ids[p // block_size] * block_size + p % block_size for p in positions]`.
+
+%% code
+# ✅ Check Exercise 1
+assert slot_mapping_for([7, 2], [0, 1, 15, 16, 17], 16) == [112, 113, 127, 32, 33], "the slot of the first token of block 7 is 7 * 16 = 112"
+_rng = random.Random(0)
+for _ in range(50):
+    _bs = _rng.choice([1, 4, 16])
+    _ids = _rng.sample(range(100), 10)
+    _pos = [_rng.randrange(10 * _bs) for _ in range(20)]
+    assert slot_mapping_for(_ids, _pos, _bs) == mv.slot_mapping_for(_ids, _pos, _bs)
+# Each slot is unique for each (request, position): two requests with different blocks never collide.
+_slots = slot_mapping_for([3, 9], range(32), 16) + slot_mapping_for([0, 5], range(32), 16)
+assert len(set(_slots)) == 64, "two requests with different blocks must use different slots"
+passed(1)
+
+%% md
+### 🔬 Test the claim: paging wastes less than one block for each request
+
+Older servers (FasterTransformer, the first Orca) reserved one contiguous region for each request, with room for the maximum length. PagedAttention §3 calls the unused part **internal fragmentation**, and §1 (with Fig. 2) reports that "only 20.4% - 38.2% of the KV cache memory is used to store the actual token states in the existing systems". With blocks, a request wastes at most $b-1$ slots: the empty end of its last block.
+
+The cell takes 500 random requests (prompts of 20 to 400 tokens, outputs of 10 to 500 tokens, maximum length 2048). It compares the slots that each method reserves at the end of each request with the slots that hold a token.
+
+%% code
+_rng = random.Random(0)
+lengths = [_rng.randint(20, 400) + _rng.randint(10, 500) for _ in range(500)]
+used = sum(lengths)
+rows = [("contiguous, reserve 2048", 2048 * len(lengths))]
+for b in [1, 16, 64, 256]:
+    rows.append((f"paged, block size {b:3d}", sum(-(-n // b) * b for n in lengths)))
+for name, reserved in rows:
+    print(f"{name:26s}  slots that hold a token: {used / reserved:6.1%}   "
+          f"requests that fit in 64k slots: {65536 * len(lengths) // reserved:4d}")
+
+%% md
+**Result.** The contiguous reservation uses about a quarter of its memory, in the range that PagedAttention reports. With 16-token blocks, about 98% of the reserved slots hold a token, so more than 4 times as many requests fit in the same memory. With block size 1 the waste is zero, but the next sections show why a block size of 1 is slow.
+
+### 🧭 Why this design? Blocks of 16 tokens, and now 64
+
+**The problem.** A small block wastes less memory and lets more requests share prefixes. A large block lets the attention kernel read more keys at one time, and needs a shorter block table.
+
+**What the paper chose.** PagedAttention §7.2 tried block sizes from 1 to 256: "we find that the block size 16 is large enough to efficiently utilize the GPU and small enough to avoid significant internal fragmentation in most workloads. Accordingly, vLLM sets its default block size as 16."
+
+**What happened later.** In November 2026, vLLM changed the default (`--block-size`) to 64 tokens (pull request #63231, "Change default --block-size from 16 to 64"). In v0.36.0, `CacheConfig.DEFAULT_BLOCK_SIZE` is 64, and an attention backend can select a different size. This notebook keeps 16, the size of the paper. The 🔬 cell above shows the cost of 64: the waste goes from about 2% to about 7% in this trace.
+
+---
+## 3. Paged attention
+
+Each step, the model gets a **flat batch**: the new tokens of all scheduled requests, end to end, with no padding. A request in a prefill has many new tokens. A request in a decode has one. Each attention layer does two things:
+
+1. **Write.** It stores the keys and values of the new tokens at their slots (`slot_mapping`). vLLM does this with the kernel `reshape_and_cache_flash`. Here it is `mv.write_to_kv_cache`, one `index_copy_`.
+2. **Read.** Each query token reads the keys and values of **its own** request, at positions $\le$ its own position. The keys are in the blocks of the block table, in order.
+
+### 📐 Notation
+
+| Symbol | Meaning | Shape |
+|---|---|---|
+| $N$ | the number of new tokens in the step (all requests) | scalar |
+| $R$ | the number of requests in the step | scalar |
+| `q` | the queries of the new tokens, after RoPE | `(N, h, d_k)` |
+| `block_tables` | row $r$ is the block table of request $r$, padded with 0 | `(R, max_blocks)` |
+| `seq_lens` | the tokens in the cache of request $r$ after this step | `(R,)` |
+| `query_start_loc` | request $r$ owns the flat tokens `query_start_loc[r] ... query_start_loc[r+1] - 1` | `(R+1,)` |
+| `positions` | the position $p$ of each new token in its own request | `(N,)` |
+
+### ✍️ Exercise 2 ⭐⭐⭐ — paged attention in plain PyTorch
+
+A real kernel follows the block table inside the GPU program and never copies the blocks. In PyTorch you can **gather** the blocks of each request into a contiguous tensor, then call `F.scaled_dot_product_attention` with a mask. Do these steps:
+
+1. Gather: `k_cache[block_tables]` has shape `(R, max_blocks, b, h_kv, d_k)`. Flatten the two block dimensions into one key axis of length $S = $ `max_blocks * b`. Key $j$ of request $r$ is then position $j$ of that request.
+2. Put the flat queries into a padded tensor `(R, max_query_len, h, d_k)`. Remember the position of each query.
+3. Mask: query (position $p$) of request $r$ can read key $j$ if $j \le p$ and $j <$ `seq_lens[r]`.
+4. Call `F.scaled_dot_product_attention` with `enable_gqa=True` (the 9 query heads share 3 key/value heads). Unpad the result back to `(N, h, d_k)`.
+
+%% code
+def my_paged_attention(q, k_cache, v_cache, md, positions, scale):
+    """q: (N, h, d). k_cache, v_cache: (num_blocks, b, h_kv, d). md: mv.AttentionMetadata. Returns (N, h, d)."""
+    R = md.block_tables.size(0)
+    N, h, d = q.shape
+    q_lens = md.query_start_loc[1:] - md.query_start_loc[:-1]                    # (R,)
+    req = torch.repeat_interleave(torch.arange(R), q_lens)                        # (N,) the request of each token
+    local = torch.arange(N) - md.query_start_loc[req]                             # (N,) its index inside the request
+    # >>> EXERCISE 2: paged attention
+    # TODO step 1: k = k_cache[md.block_tables].flatten(1, 2), the same for v       -> (R, S, h_kv, d)
+    # TODO step 2: qp = zeros (R, md.max_query_len, h, d), qp[req, local] = q. pos = zeros (R, max_query_len), pos[req, local] = positions
+    # TODO step 3: mask (R, max_query_len, S): key j <= pos, and key j < md.seq_lens[r]
+    # TODO step 4: out = F.scaled_dot_product_attention on (R, heads, len, d) tensors, attn_mask=mask[:, None],
+    #              scale=scale, enable_gqa=True. Return out (R, max_query_len, h, d) at [req, local]
+    # ---
+    k = k_cache[md.block_tables].flatten(1, 2)
+    v = v_cache[md.block_tables].flatten(1, 2)
+    S = k.size(1)
+    qp = q.new_zeros(R, md.max_query_len, h, d)
+    qp[req, local] = q
+    pos = torch.zeros(R, md.max_query_len, dtype=torch.long)
+    pos[req, local] = positions
+    j = torch.arange(S)
+    mask = (j[None, None, :] <= pos[:, :, None]) & (j[None, None, :] < md.seq_lens[:, None, None])
+    out = F.scaled_dot_product_attention(qp.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2),
+                                         attn_mask=mask[:, None], scale=scale, enable_gqa=True)
+    return out.transpose(1, 2)[req, local]
+    # <<<
+
+%% hint
+`F.scaled_dot_product_attention` wants `(R, heads, length, d)`. Your tensors are `(R, length, heads, d)`, so call `.transpose(1, 2)` on the inputs and on the output.
+
+%% hint
+A padded query row (a request with fewer new tokens than `max_query_len`) gets position 0, so it can read key 0 and its softmax has no empty row. You drop these rows at the end with `[req, local]`.
+
+%% hint
+The mask is a boolean tensor: `True` means "can read". With `j = torch.arange(S)`: `(j[None, None, :] <= pos[:, :, None]) & (j[None, None, :] < md.seq_lens[:, None, None])`.
+
+%% code
+# ✅ Check Exercise 2
+# Part 1: random requests, random block tables. Compare with causal attention on each request alone.
+torch.manual_seed(0)
+_bs, _M, _hkv, _h, _d = 4, 40, 2, 6, 8
+_kc, _vc = torch.randn(_M, _bs, _hkv, _d), torch.randn(_M, _bs, _hkv, _d)
+_ctx, _new = [3, 0, 9], [1, 5, 4]                          # tokens in the cache before the step, new tokens
+_nb = [-(-(c + n) // _bs) for c, n in zip(_ctx, _new)]                  # blocks of each request
+_free = random.Random(1).sample(range(_M), sum(_nb))                       # distinct physical blocks, in random order
+_tables = [_free[sum(_nb[:r]):sum(_nb[:r + 1])] for r in range(3)]
+_maxb = max(map(len, _tables))
+_md = mv.AttentionMetadata(
+    slot_mapping=torch.zeros(sum(_new), dtype=torch.long),
+    block_tables=torch.tensor([t + [0] * (_maxb - len(t)) for t in _tables]),
+    seq_lens=torch.tensor([c + n for c, n in zip(_ctx, _new)]),
+    query_start_loc=torch.tensor([0, 1, 6, 10]), max_query_len=5)
+_pos = torch.tensor([p for c, n in zip(_ctx, _new) for p in range(c, c + n)])
+_q = torch.randn(sum(_new), _h, _d)
+_out = my_paged_attention(_q, _kc, _vc, _md, _pos, 0.3)
+assert _out.shape == (10, _h, _d), f"wrong shape {tuple(_out.shape)}"
+for r, (c, n) in enumerate(zip(_ctx, _new)):
+    slots = torch.tensor(mv.slot_mapping_for(_tables[r], list(range(c + n)), _bs))
+    K, V = _kc.view(-1, _hkv, _d)[slots], _vc.view(-1, _hkv, _d)[slots]          # (c+n, h_kv, d) in order
+    K, V = K.repeat_interleave(_h // _hkv, 1), V.repeat_interleave(_h // _hkv, 1)
+    qr = _q[_md.query_start_loc[r]:_md.query_start_loc[r + 1]]
+    mask = torch.arange(c + n)[None, :] <= torch.arange(c, c + n)[:, None]
+    ref = F.scaled_dot_product_attention(qr.transpose(0, 1), K.transpose(0, 1), V.transpose(0, 1),
+                                         attn_mask=mask, scale=0.3).transpose(0, 1)
+    assert torch.allclose(_out[_md.query_start_loc[r]:_md.query_start_loc[r + 1]], ref, atol=1e-5), f"request {r} is wrong"
+
+# Part 2: your function inside the real model gives the logits of transformers.
+model.attn_fn = my_paged_attention
+_ids = tok("The capital of France is Paris, and the capital of Italy is").input_ids
+with torch.no_grad():
+    _ref = hf(torch.tensor([_ids])).logits[0]
+_diff = (mv.logits_contiguous(model, _ids) - _ref).abs().max().item()
+print(f"max |logit difference| to transformers: {_diff:.1e}")
+assert _diff < 1e-3, "the model with your attention must give the logits of transformers"
+model.attn_fn = mv.paged_attention
+passed(2)
+
+%% md
+<details><summary>🧮 Deep dive: attention one block at a time, and the cost of the gather</summary>
+
+PagedAttention §4.1 writes the attention of query $\mathbf{q}_i$ as a sum over blocks. Let $K_j$ and $V_j$ be block $j$ (rows $(j-1)b+1 \dots jb$ in the 1-based notation of the paper). Then
+
+$$A_{ij} = \frac{\exp(\mathbf{q}_i^\top K_j / \sqrt{d})}{\sum_{t=1}^{\lceil i/b \rceil} \exp(\mathbf{q}_i^\top K_t \mathbf{1} / \sqrt{d})}, \qquad \mathbf{o}_i = \sum_{j=1}^{\lceil i/b \rceil} V_j A_{ij}^\top.$$
+
+$A_{ij}$ is a row of $b$ weights for the keys of block $j$. The denominator sums over all keys of all blocks. Thus a kernel can load one block, compute its scores, and add its share to the output. It needs only the running maximum and the running sum of the softmax (the online softmax of FlashAttention, notebook 12). The blocks do not have to be next to each other in memory: the kernel reads the block table to find each one.
+
+**Our gather.** `k_cache[block_tables]` copies all blocks of all requests into a new tensor in each layer: $R \cdot$ `max_blocks` $\cdot\, b \cdot h_{kv} \cdot d_k$ numbers. That is the full context of each request, padded to the longest one. A real kernel reads each key once and writes nothing extra. On a GPU, our version is correct but slow for long contexts. vLLM V1 uses FlashAttention's variable-length kernel with a block table (`vllm/v1/attention/backends/flash_attn.py`), or FlashInfer, or a Triton kernel.
+
+**Why the block size matters for speed.** A kernel reads a block as one unit. With $b = 1$, each key is a separate read through the block table, and the GPU gets short memory transfers. PagedAttention §7.2 measured this effect.
+
+</details>
+
+---
+## 4. The KV cache manager and prefix caching
+
+The model runner owns the cache tensors. The **KV cache manager** owns only the bookkeeping: which block is free, which request owns which blocks, and which blocks hold a known prefix. It never touches a tensor.
+
+### 📐 Notation
+
+| Name | Meaning |
+|---|---|
+| `KVCacheBlock` | one physical block: `block_id`, `ref_cnt` (the running requests that use it), `block_hash` (set when the block is full) |
+| `free_block_queue` | the blocks with `ref_cnt == 0`, in eviction order: the front is evicted first |
+| `cached_block_hash_to_block` | the map from a block hash to the block that holds those tokens |
+| $H_j$ | the hash of full block $j$ of a request: $H_j = \text{sha256}(H_{j-1}, \text{tokens}_j, \text{extra})$, with $H_{-1}$ a fixed constant |
+
+The vLLM design document for prefix caching says: "we hash each kv-cache block by the tokens in the block and the tokens in the prefix before the block". The parent hash $H_{j-1}$ carries the prefix. The extra keys hold the LoRA id, the hashes of images, and a `cache_salt`. vLLM puts the salt into the hash of the first block only, so that two users with different salts never share a block. vLLM also says: "We only cache full blocks."
+
+### ✍️ Exercise 3 ⭐ — chained block hashes
+
+Write `block_hashes(token_ids, block_size)`. It returns the hash of each **full** block, in order. Use `mv.hash_block_tokens(parent_hash, block_token_ids)`. Give `None` as the parent of block 0.
+
+%% code
+def block_hashes(token_ids, block_size=16):
+    """The chained hashes of the full blocks of token_ids. A partial last block has no hash."""
+    # >>> EXERCISE 3: chained block hashes
+    # TODO: loop over the full blocks only. Each hash uses the hash of the block before it as its parent.
+    # ---
+    hashes, parent = [], None
+    for start in range(0, len(token_ids) - block_size + 1, block_size):
+        parent = mv.hash_block_tokens(parent, token_ids[start:start + block_size])
+        hashes.append(parent)
+    return hashes
+    # <<<
+
+%% hint
+The full blocks start at `0, block_size, 2 * block_size, ...`, and the last start is `len(token_ids) - block_size`. Thus `range(0, len(token_ids) - block_size + 1, block_size)`.
+
+%% code
+# ✅ Check Exercise 3
+_a = list(range(100, 150))                                   # 50 tokens: 3 full blocks and 2 extra tokens
+_h = block_hashes(_a)
+assert len(_h) == 3, "only full blocks get a hash"
+assert _h == mv.hash_request_blocks(_a), "the hashes must be the same as the reference"
+_b = [7] + _a[1:]                                             # change only the FIRST token
+assert all(x != y for x, y in zip(block_hashes(_b), _h)), "a change in block 0 must change the hash of each later block"
+_c = _a[:40] + [9] * 10                                       # change only the end
+assert block_hashes(_c)[:2] == _h[:2] and block_hashes(_c)[2] != _h[2], "the same prefix must give the same hashes"
+_d = _a[16:32] + _a[16:32]                                    # the same 16 tokens twice
+assert block_hashes(_d)[0] != block_hashes(_d)[1], "equal tokens at different places must get different hashes"
+passed(3)
+
+%% md
+The last assertion is the reason for the chain. Keys and values depend on the position and on all earlier tokens. Two blocks with the same 16 tokens after different prefixes hold different keys, so they must get different hashes.
+
+### ✍️ Exercise 4 ⭐⭐ — the longest cached prefix
+
+When the scheduler admits a new request, it asks the manager: "which blocks of this prompt are in the cache already?" Write `get_computed_blocks(request)` in a subclass of `mv.KVCacheManager`:
+
+1. If `self.enable_caching` is False, return `([], 0)`.
+2. At least one token of the request must run through the model, because the logits of the last token give the first output token. Thus a hit covers at most `request.num_tokens - 1` tokens, in full blocks: `max_blocks = (request.num_tokens - 1) // self.block_size`.
+3. Walk through `request.block_hashes[:max_blocks]`. Look up each hash with `self.block_pool.get_cached_block(h)`. Stop at the first miss.
+4. Return `(blocks, number of cached tokens)`.
+
+%% code
+class MyKVCacheManager(mv.KVCacheManager):
+    def get_computed_blocks(self, request):
+        """Return (the cached blocks of the longest cached prefix, the number of tokens in them)."""
+        # >>> EXERCISE 4: the longest cached prefix
+        # TODO: no caching -> ([], 0). Compute max_blocks. Collect the cached blocks until the first miss.
+        # ---
+        if not self.enable_caching:
+            return [], 0
+        max_blocks = (request.num_tokens - 1) // self.block_size
+        blocks = []
+        for h in request.block_hashes[:max_blocks]:
+            b = self.block_pool.get_cached_block(h)
+            if b is None:
+                break
+            blocks.append(b)
+        return blocks, len(blocks) * self.block_size
+        # <<<
+
+%% hint
+Why stop at the first miss? Because the hashes are chained, a hit after a miss is impossible: $H_j$ depends on all tokens before block $j$.
+
+%% hint
+A prompt of exactly 32 tokens has 2 full blocks, but `max_blocks = 31 // 16 = 1`. The second block is computed again, so that its last token can give the logits.
+
+%% code
+# ✅ Check Exercise 4
+_kv = MyKVCacheManager(num_blocks=8, block_size=16)
+_shared = list(range(1000, 1040))                               # 40 tokens: 2 full blocks
+_r1 = mv.Request("a", _shared + [1, 2, 3])
+assert _kv.get_computed_blocks(_r1) == ([], 0), "an empty cache has no hit"
+_kv.allocate_slots(_r1, _r1.num_tokens)                         # the prefill of request a: it caches 2 full blocks
+_r2 = mv.Request("b", _shared + [4, 5])
+_blocks, _n = _kv.get_computed_blocks(_r2)
+assert _n == 32 and [b.block_id for b in _blocks] == _kv.get_block_ids("a")[:2], "request b must reuse the 2 blocks of a"
+assert _kv.get_computed_blocks(mv.Request("c", _shared[:32]))[1] == 16, "a hit must leave at least 1 token to compute"
+assert _kv.get_computed_blocks(mv.Request("d", [5] + _shared[1:]))[1] == 0, "a different first token: no hit"
+assert _kv.get_computed_blocks(mv.Request("e", _shared, cache_salt="alice"))[1] == 0, "another salt: no hit"
+assert MyKVCacheManager(8, 16, enable_prefix_caching=False).get_computed_blocks(_r2) == ([], 0)
+# The full engine with your manager: 4 prompts with a shared 50-token prefix give the right tokens.
+_pre = tok("You are a careful assistant. Answer in one short sentence, and do not repeat the question.").input_ids
+_ps = [_pre + tok(f" Question {i}: what is {i} plus {i}?").input_ids for i in range(4)]
+_ref = [mv.naive_generate(model, p, 6, EOS) for p in _ps]
+_llm = mv.LLM(model, mv.EngineConfig(num_blocks=64), EOS, kv_cache_manager_cls=MyKVCacheManager)
+_out = _llm.generate(_ps[:1], mv.SamplingParams(max_tokens=6)) + _llm.generate(_ps[1:], mv.SamplingParams(max_tokens=6))
+assert [r.output_token_ids for r in _out] == _ref, "the tokens must not change with the prefix cache"
+print("cached prompt tokens of each request:", [r.num_cached_tokens for r in _out], "of", [r.num_prompt_tokens for r in _out])
+passed(4)
+
+%% md
+### How the manager reuses and evicts blocks
+
+Read `llmlab/minivllm/kv_cache_manager.py`. It is about 200 lines. The life of a block:
+
+1. **Allocate.** `allocate_slots` pops a block from the **front** of the free queue. If the block still has a hash from an earlier request, the manager removes the hash now (lazy eviction).
+2. **Cache.** When a block is full, `cache_full_blocks` gives it its hash $H_j$ and puts it into the map.
+3. **Share.** A new request with the same prefix "touches" the block: `ref_cnt` goes up by 1. If `ref_cnt` was 0, the block leaves the free queue.
+4. **Free.** When a request finishes, each of its blocks loses one reference. A block with `ref_cnt == 0` goes to the **back** of the free queue, **with its hash**. It is free, and its prefix is still cached until a new allocation takes it.
+
+The vLLM design document gives two rules for the order. Freed blocks "are added to the tail of the free queue in the *reverse* order", because the last block of a request has the longest prefix, and a long prefix is less likely to match again. The eviction is LRU: "When the head block (least recently used block) of the free queue is cached, we have to evict the block". `KVCacheManager.free` gives the blocks tail first for this reason.
+
+### 🔬 Test the claim: a shared system prompt is computed once
+
+Chat servers send the same long system prompt with each question. The cell sends one request first. Then it sends 7 more requests with the same system prompt and a different question. It counts the prompt tokens that the model must compute, with and without prefix caching.
+
+%% code
+system_prompt = tok("You are a helpful assistant. Answer each question with care and give one short reason. " * 8).input_ids
+questions = [tok(f" Question {i}: why is the sky blue on day {i}?").input_ids for i in range(8)]
+for caching in [False, True]:
+    eng = mv.EngineCore(model, mv.EngineConfig(num_blocks=256, max_num_batched_tokens=1024, enable_prefix_caching=caching), EOS)
+    eng.add_request(system_prompt + questions[0], mv.SamplingParams(max_tokens=4))
+    while eng.has_unfinished_requests():
+        eng.step()
+    t0 = time.perf_counter()
+    reqs = [eng.add_request(system_prompt + q, mv.SamplingParams(max_tokens=4)) for q in questions[1:]]
+    while eng.has_unfinished_requests():
+        eng.step()
+    dt = time.perf_counter() - t0
+    computed = sum(r.num_prompt_tokens - r.num_cached_tokens for r in reqs)
+    total = sum(r.num_prompt_tokens for r in reqs)
+    print(f"prefix caching {str(caching):5s}: computed {computed:4d} of {total} prompt tokens, "
+          f"{dt * 1e3:6.0f} ms for 7 requests, hit rate {eng.kv_cache_manager.prefix_cache_hits / max(1, eng.kv_cache_manager.prefix_cache_queries):.0%}")
+
+%% md
+**Result.** With prefix caching, the model computes only the question and the end of the last partial block of the system prompt. The time goes down too, but less than the token count: each request also has its decode steps, and each step has a fixed cost. The hit rate counts the first request too, which has no hit. vLLM reports the same two counters as the Prometheus metrics `vllm:prefix_cache_queries` and `vllm:prefix_cache_hits`. The GPU lab at the end reads them from a real server.
+
+---
+## 5. The scheduler
+
+### 📐 Notation
+
+| Name | Meaning |
+|---|---|
+| `num_tokens` | the prompt tokens plus the output tokens of a request so far |
+| `num_computed_tokens` | the tokens whose keys and values are in the cache |
+| `max_num_batched_tokens` | the **token budget**: the most tokens in one step (vLLM default for `vllm serve` on an L40S: 2048) |
+| `max_num_seqs` | the most requests in the running queue (vLLM default for `vllm serve` on an L40S: 256) |
+| `long_prefill_token_threshold` | the most new tokens for one request in one step. 0 means no limit. |
+| `waiting`, `running` | the two queues. A new request starts in `waiting`. |
+
+The vLLM V1 scheduler has no prefill phase and no decode phase. A comment in `schedule()` (`vllm/v1/core/sched/scheduler.py`) says: "There's no "decoding phase" nor "prefill phase" in the scheduler. Each request just has the num_computed_tokens and num_tokens_with_spec." In each step, the scheduler gives each request some new tokens, so that `num_computed_tokens` catches up with `num_tokens`. A decode is 1 new token. A prefill is many. A chunk of a long prompt is some. This one rule covers continuous batching, chunked prefill, and prefix caching.
+
+### 🧭 Why this design? Chunked prefill and stall-free batching
+
+**The problem.** Orca runs a full prefill in one step, together with the decodes. The first vLLM gave priority to prefills and ran them before the decodes. In both designs, a prompt of 8,000 tokens makes one step long. Each request in the decode phase waits for that step, so its stream of tokens stops. Sarathi-Serve §1 calls this a "generation stall": "Figure 1a shows that a generation stall in vLLM can last over several seconds."
+
+**The solution.** In the words of the Sarathi-Serve abstract, it "introduces chunked-prefills which splits a prefill request into near equal sized chunks and creates stall-free schedules that adds new requests in a batch without pausing ongoing decodes". §4.1 and §4.2 give the details. The scheduler first gives one token to each running decode. Then it fills the rest of the **token budget** with prefill chunks. Each step has about the same cost, so no decode waits long. vLLM V1 has chunked prefill on by default (`enable_chunked_prefill=True`). §4.3 explains how to select the budget: a larger budget gives more throughput and longer steps.
+
+### ✍️ Exercise 5 ⭐⭐⭐ — `schedule()` with a token budget
+
+Write `schedule()` in a subclass of `mv.Scheduler`. The helpers do the small parts:
+
+* `self.num_new_tokens(req, num_computed, token_budget)`: what is left of the request, capped by `long_prefill_token_threshold` and by the budget.
+* `self.allocate_or_preempt(req, n, out)`: allocate blocks for `n` new tokens of a running request. If the pool is full, it preempts the newest running request and tries again. It returns False if `req` itself was preempted.
+* `self.kv_cache_manager.get_computed_blocks(req)` and `self.kv_cache_manager.allocate_slots(req, n, cached_blocks)`: the prefix hit and the allocation of a new request. `allocate_slots` returns `None` if the pool is too full.
+* `self.admit(req, num_cached, n, out)`: move the first waiting request to `running`.
+* For each scheduled request: `out.num_scheduled_tokens[req.request_id] = n` and `out.scheduled_requests.append(req)`.
+
+The order is the order of vLLM:
+
+1. **The running requests first**, in queue order, while the budget is not 0. Skip a request whose status is not `RUNNING` (an earlier request of this loop preempted it). If `allocate_or_preempt` returns False, stop the loop.
+2. **Then the waiting requests**, first come first served, while `self.waiting` is not empty, the budget is not 0, nothing was preempted in this step, and `len(self.running) < self.max_num_seqs`. If `allocate_slots` returns `None`, stop.
+Between the two loops, `if self.static_batch_is_closed(): return out`. This line makes the static-batching baseline of Section 7. For continuous batching it is always False.
+
+%% code
+class MyScheduler(mv.Scheduler):
+    def schedule(self):
+        out = mv.SchedulerOutput()
+        token_budget = self.max_num_batched_tokens
+        # >>> EXERCISE 5: the scheduler
+        # TODO 1) for req in list(self.running): stop if token_budget == 0. Skip if req.status != mv.RequestStatus.RUNNING.
+        #         n = self.num_new_tokens(req, req.num_computed_tokens, token_budget).
+        #         If not self.allocate_or_preempt(req, n, out): break. Record req and n in out. Subtract n from the budget.
+        # TODO 2) the static-batching baseline: if self.static_batch_is_closed(): return out
+        # TODO 3) while waiting requests can be admitted (see the conditions above):
+        #         req = self.waiting[0], cached_blocks, num_cached = get_computed_blocks(req), n = num_new_tokens(req, num_cached, budget).
+        #         If allocate_slots(req, n, cached_blocks) is None: break. self.admit(...). Record req and n. Subtract n.
+        # ---
+        for req in list(self.running):
+            if token_budget == 0:
+                break
+            if req.status != mv.RequestStatus.RUNNING:
+                continue
+            n = self.num_new_tokens(req, req.num_computed_tokens, token_budget)
+            if not self.allocate_or_preempt(req, n, out):
+                break
+            out.num_scheduled_tokens[req.request_id] = n
+            out.scheduled_requests.append(req)
+            token_budget -= n
+        if self.static_batch_is_closed():
+            return out
+        while self.waiting and token_budget > 0 and not out.preempted and len(self.running) < self.max_num_seqs:
+            req = self.waiting[0]
+            cached_blocks, num_cached = self.kv_cache_manager.get_computed_blocks(req)
+            n = self.num_new_tokens(req, num_cached, token_budget)
+            if self.kv_cache_manager.allocate_slots(req, n, cached_blocks) is None:
+                break
+            self.admit(req, num_cached, n, out)
+            out.num_scheduled_tokens[req.request_id] = n
+            out.scheduled_requests.append(req)
+            token_budget -= n
+        # <<<
+        return out
+
+%% hint
+The first loop iterates over `list(self.running)`, a copy, because `allocate_or_preempt` can remove requests from `self.running` while the loop runs.
+
+%% hint
+`num_new_tokens` already caps `n` by the budget. Thus `token_budget` never goes below 0, and the loop stops when it reaches 0.
+
+%% hint
+In the second loop, `admit` takes the request from the front of `self.waiting`. Call it only after `allocate_slots` succeeds, so that a request that does not fit stays in the queue.
+
+%% code
+# ✅ Check Exercise 5
+_rng = random.Random(0)
+_m = mv.make_tiny_model()                                   # a random 2-layer model: fast, and its tokens are not trivial
+_prompts = [[_rng.randrange(1, 128) for _ in range(_rng.randint(3, 60))] for _ in range(12)]
+_lens = [_rng.randint(1, 30) for _ in _prompts]
+_ref = [mv.naive_generate(_m, p, n) for p, n in zip(_prompts, _lens)]
+_params = [mv.SamplingParams(max_tokens=n, ignore_eos=True) for n in _lens]
+for _cfg in [dict(), dict(max_num_batched_tokens=16), dict(long_prefill_token_threshold=8),
+             dict(num_blocks=12, max_num_batched_tokens=64), dict(static_batching=True, max_num_seqs=4)]:
+    _llm = mv.LLM(_m, mv.EngineConfig(**{"num_blocks": 64, **_cfg}), scheduler_cls=MyScheduler)
+    _out = _llm.generate(_prompts, _params)
+    assert [r.output_token_ids for r in _out] == _ref, f"wrong tokens with {_cfg}"
+    _st = _llm.engine.stats
+    assert max(s.num_tokens for s in _st) <= _llm.engine.config.max_num_batched_tokens, "a step is over the token budget"
+    assert _llm.engine.kv_cache_manager.num_free_blocks == _llm.engine.config.num_blocks, "all blocks must be free at the end"
+    print(f"{str(_cfg):50s} steps {len(_st):3d}, preemptions {_llm.engine.scheduler.num_preemptions:2d}, "
+          f"steps with prefill and decode together {sum(s.num_prefill_tokens > 0 and s.num_decode_tokens > 0 for s in _st):3d}")
+_one = mv.LLM(_m, mv.EngineConfig(num_blocks=64, max_num_batched_tokens=16), scheduler_cls=MyScheduler)
+_one.generate([_prompts[0] * 2], mv.SamplingParams(max_tokens=2, ignore_eos=True))
+assert [s.num_tokens for s in _one.engine.stats[:2]] == [16, 16], "a long prompt must be split into chunks of the budget"
+passed(5)
+
+%% md
+The printed lines show the four mechanisms with your scheduler. A small budget (16) needs more steps. The small pool (12 blocks) forces preemptions, and the tokens are still correct. Static batching never mixes a new prefill with old decodes.
+
+### Preemption: when the cache is full
+
+A request can grow until the pool has no free block. Then the scheduler must take blocks from somebody. With the default first-come-first-served policy, vLLM V1 preempts the **newest** running request (`self.running.pop()` in `schedule()`). It frees all its blocks, sets `num_computed_tokens = 0`, and puts it back at the front of `waiting`. When it runs again, its prompt and its output so far are one long prompt. The prefix cache often still has its blocks, so the recompute is short.
+
+PagedAttention §4.5 compares two methods to recover a preempted request: **swapping** (copy the blocks to CPU memory) and **recomputation**. It notes that "recomputation latency can be significantly lower than the original latency", because all tokens of the request run in one prefill. Notebook 18 builds the swap method with a CPU tier.
+
+### 🔬 Test the claim: chunked prefill stops the generation stall
+
+Four requests are in the decode phase. Then a request with a 700-token prompt arrives. The cell measures the time between two tokens (ITL, inter-token latency) of the four old requests, and the time to the first token (TTFT) of the new request. It does this twice: with a budget that takes the full prompt in one step, and with a budget of 128 tokens.
+
+%% code
+short = [tok(f"Item {i}: the weather today is").input_ids for i in range(4)]
+long_prompt = tok(" ".join(["The history of the city is long and complex."] * 70)).input_ids
+print("tokens in the long prompt:", len(long_prompt))
+for name, budget in [("no chunks, budget 1024", 1024), ("chunks, budget 128", 128)]:
+    eng = mv.EngineCore(model, mv.EngineConfig(num_blocks=128, max_num_batched_tokens=budget), EOS)
+    old = [eng.add_request(p, mv.SamplingParams(max_tokens=30, ignore_eos=True)) for p in short]
+    for _ in range(5):
+        eng.step()
+    new = eng.add_request(long_prompt, mv.SamplingParams(max_tokens=4, ignore_eos=True))
+    t_arrive = time.perf_counter()
+    while eng.has_unfinished_requests():
+        eng.step()
+    gaps = sorted(b - a for r in old for a, b in zip(r.token_times, r.token_times[1:]))
+    print(f"{name:24s} ITL of the old requests: max {gaps[-1] * 1e3:5.0f} ms, median {gaps[len(gaps) // 2] * 1e3:4.0f} ms."
+          f"  TTFT of the long request: {(new.first_token_time - t_arrive) * 1e3:5.0f} ms")
+
+%% md
+**Result.** Without chunks, the 700-token prefill runs in one step, and each old request waits for that full step: its largest gap between two tokens is the full prefill time. With a budget of 128, the prefill runs in chunks of 124 tokens (the budget minus the 4 decodes). Each chunk shares a step with the 4 decodes, so the largest gap is several times smaller. The median gap does not change, because most steps have no chunk. The TTFT of the long request changes little on this CPU: the chunks do the same prefill work in 6 steps. On a GPU, a small chunk uses the GPU less well than one large prefill, so the TTFT grows when the budget is too small. Sarathi-Serve §4.3 selects the budget for this trade-off.
+
+---
+## 6. The model runner: flatten the batch
+
+The scheduler returns a plan: `{request_id: number of new tokens}`. The model runner turns the plan into tensors for one forward pass with **no padding**. vLLM calls this "prepare inputs" (`GPUModelRunner.prepare_inputs` in `vllm/v1/worker/gpu/model_runner.py`).
+
+### ✍️ Exercise 6 ⭐⭐ — `prepare_inputs`
+
+For each scheduled request, in plan order, with `n` new tokens and `start = req.num_computed_tokens`:
+
+* `ids`: the new tokens `req.all_token_ids[start:start + n]`. `pos`: the positions `start ... start + n - 1`.
+* `slots`: the slots of those positions (your Exercise 1). `tables`: the block table `block_ids_of(req.request_id)`.
+* `seq_lens`: `start + n`. `starts`: the running total of new tokens, which begins with `[0]`.
+* If `start + n == req.num_tokens`, the step reaches the last token of the request, so the request samples: put the flat index of its last token into `logits_idx`, and `req` into `samplers`. A request in the middle of a chunked prefill does not sample.
+
+`mv.pack_model_input(...)` turns the lists into tensors.
+
+%% code
+def my_prepare_inputs(out, block_ids_of, block_size, device="cpu"):
+    ids, pos, slots, tables, seq_lens, starts, logits_idx, samplers = [], [], [], [], [], [0], [], []
+    # >>> EXERCISE 6: flatten the batch
+    # TODO: fill the 8 lists for each request of out.scheduled_requests (see the list above)
+    # ---
+    for req in out.scheduled_requests:
+        n = out.num_scheduled_tokens[req.request_id]
+        start = req.num_computed_tokens
+        bids = block_ids_of(req.request_id)
+        p = list(range(start, start + n))
+        ids += req.all_token_ids[start:start + n]
+        pos += p
+        slots += slot_mapping_for(bids, p, block_size)
+        tables.append(bids)
+        seq_lens.append(start + n)
+        starts.append(starts[-1] + n)
+        if start + n == req.num_tokens:
+            logits_idx.append(starts[-1] - 1)
+            samplers.append(req)
+    # <<<
+    return mv.pack_model_input(ids, pos, slots, tables, seq_lens, starts, logits_idx, samplers, device)
+
+%% hint
+After you append the new total to `starts`, the flat index of the last token of this request is `starts[-1] - 1`.
+
+%% code
+# ✅ Check Exercise 6
+_eng = mv.EngineCore(_m, mv.EngineConfig(num_blocks=64, max_num_batched_tokens=24))
+for _p in _prompts[:5]:
+    _eng.add_request(_p, mv.SamplingParams(max_tokens=5, ignore_eos=True))
+_checked = 0
+while _eng.has_unfinished_requests():
+    _plan = _eng.scheduler.schedule()
+    _mine = my_prepare_inputs(_plan, _eng.kv_cache_manager.get_block_ids, 16)
+    _ref = mv.prepare_inputs(_plan, _eng.kv_cache_manager.get_block_ids, 16)
+    for _f in ["input_ids", "positions", "logits_indices"]:
+        assert torch.equal(getattr(_mine, _f), getattr(_ref, _f)), f"{_f} is wrong"
+    for _f in ["slot_mapping", "block_tables", "seq_lens", "query_start_loc"]:
+        assert torch.equal(getattr(_mine.attn_metadata, _f), getattr(_ref.attn_metadata, _f)), f"{_f} is wrong"
+    assert [r.request_id for r in _mine.sample_requests] == [r.request_id for r in _ref.sample_requests]
+    _sampled = _eng.model_runner.execute_model(_plan, _eng.kv_cache_manager.get_block_ids)
+    _eng.scheduler.update_from_output(_plan, _sampled)
+    _checked += 1
+print(f"checked {_checked} steps. The first step of a plan looks like this:")
+_eng = mv.EngineCore(_m, mv.EngineConfig(num_blocks=64, max_num_batched_tokens=12))
+_eng.add_request([5, 6, 7], mv.SamplingParams(max_tokens=3)); _eng.step()
+_eng.add_request(list(range(20, 40)), mv.SamplingParams(max_tokens=3))
+_plan = _eng.scheduler.schedule()
+_mi = my_prepare_inputs(_plan, _eng.kv_cache_manager.get_block_ids, 16)
+print("  new tokens per request:", _plan.num_scheduled_tokens)
+print("  positions      :", _mi.positions.tolist())
+print("  slot_mapping   :", _mi.attn_metadata.slot_mapping.tolist())
+print("  block_tables   :", _mi.attn_metadata.block_tables.tolist(), "  query_start_loc:", _mi.attn_metadata.query_start_loc.tolist())
+print("  logits_indices :", _mi.logits_indices.tolist(), "(only the decode samples: the prefill is a chunk)")
+passed(6)
+
+%% md
+The printed step has one decode (request 0, position 3) and the first 11 tokens of a 20-token prompt (request 1). They are one flat row of 12 tokens. Only the decode samples, because the prompt has 9 more tokens to compute.
+
+### The sampler
+
+The sampler (`llmlab/minivllm/sampler.py`, vLLM: `vllm/v1/worker/gpu/sample/sampler.py`) gets one row of logits for each request that samples. Each row has its own temperature, top-k, and top-p (notebook 17 explains these methods). A request with a `seed` gets its own random generator. Thus its tokens do not depend on the other requests in the batch. The 🔬 cell in Section 7 tests this.
+
+---
+## 7. The engine core
+
+### ✍️ Exercise 7 ⭐ — one step
+
+`EngineCore.step()` in vLLM (`vllm/v1/engine/core.py`) has three parts: `self.scheduler.schedule()`, then `self.model_executor.execute_model(...)`, then `self.scheduler.update_from_output(...)`. Write the same in three lines. The other lines record the statistics.
+
+%% code
+class MyEngineCore(mv.EngineCore):
+    def step(self):
+        t0 = time.perf_counter()
+        # >>> EXERCISE 7: schedule -> execute -> update
+        # TODO: out = the plan of the scheduler. n_decode = self.count_decode_tokens(out) (before the update).
+        # TODO: sampled = self.model_runner.execute_model(out, self.kv_cache_manager.get_block_ids)
+        # TODO: finished = self.scheduler.update_from_output(out, sampled)
+        # ---
+        out = self.scheduler.schedule()
+        n_decode = self.count_decode_tokens(out)
+        sampled = self.model_runner.execute_model(out, self.kv_cache_manager.get_block_ids)
+        finished = self.scheduler.update_from_output(out, sampled)
+        # <<<
+        return self.finish_step(out, sampled, finished, n_decode, t0)
+
+%% code
+# ✅ Check Exercise 7: your step, with your scheduler and your manager, against the reference engine
+_mine = mv.LLM(_m, mv.EngineConfig(num_blocks=24, max_num_batched_tokens=32), engine_cls=MyEngineCore,
+               scheduler_cls=MyScheduler, kv_cache_manager_cls=MyKVCacheManager)
+_out = _mine.generate(_prompts, _params)
+_ref_tokens = [mv.naive_generate(_m, p, n) for p, n in zip(_prompts, _lens)]
+assert [r.output_token_ids for r in _out] == _ref_tokens, "your engine gives other tokens than naive generation"
+assert all(s.num_tokens <= 32 for s in _mine.engine.stats)
+print(f"{len(_mine.engine.stats)} steps, {_mine.engine.scheduler.num_preemptions} preemptions, all tokens correct")
+passed(7)
+
+%% md
+### The busy loop
+
+`EngineCore.step()` runs once. The engine core process runs it forever in `EngineCoreProc.run_busy_loop()`:
+
+```python
+def run_busy_loop(self):
+    """Core busy loop of the EngineCore."""
+    while self._handle_shutdown():
+        # 1) Poll the input queue until there is work to do.
+        self._process_input_queue()
+        ...
+        # 2) Step the engine core and return the outputs.
+        self._process_engine_step()
+```
+
+This is a shortened copy of the code in v0.36.0. `mv.EngineCoreProc` has the same loop. When there is no work, it blocks on the input queue. When there is work, it takes all new messages without a wait, steps once, and puts the outputs into the output queue. New requests thus join at the next step, which is continuous batching.
+
+### 🔬 Test the claim: the output is the same as plain generation
+
+The cell runs 6 prompts with `transformers` greedy generation (`hf.generate`, `do_sample=False`), one prompt at a time. Then it runs the same prompts through the mini-vLLM in four configurations. Each configuration changes how the work is split: small chunks, a small pool that forces preemptions, and a shared prefix in the cache.
+
+%% code
+prompts_text = ["The capital of France is", "def fibonacci(n):", "Once upon a time, there was a",
+                "The three primary colors are", "In 1969, the first person to walk on the moon was", "Water boils at"]
+prompt_ids = [tok(p).input_ids for p in prompts_text]
+N_OUT = 24
+with torch.no_grad():
+    hf_out = [hf.generate(torch.tensor([p]), max_new_tokens=N_OUT, do_sample=False, pad_token_id=EOS)[0, len(p):].tolist()
+              for p in prompt_ids]
+configs = {
+    "default (budget 512)":           mv.EngineConfig(num_blocks=64),
+    "chunked prefill, budget 8":      mv.EngineConfig(num_blocks=64, max_num_batched_tokens=8),
+    "small pool: 6 blocks":           mv.EngineConfig(num_blocks=6, max_num_batched_tokens=64),
+    "prefix cache warm":              mv.EngineConfig(num_blocks=64),
+}
+for name, cfg in configs.items():
+    llm = mv.LLM(model, cfg, EOS)
+    if name == "prefix cache warm":
+        llm.generate(prompt_ids, mv.SamplingParams(max_tokens=N_OUT))              # fill the cache first
+    steps_before = len(llm.engine.stats)
+    reqs = llm.generate(prompt_ids, mv.SamplingParams(max_tokens=N_OUT))
+    same = sum(r.output_token_ids == h for r, h in zip(reqs, hf_out))
+    print(f"{name:28s} identical to transformers: {same} of {len(reqs)}   steps {len(llm.engine.stats) - steps_before:3d}   "
+          f"preemptions {llm.engine.scheduler.num_preemptions}   cached prompt tokens {sum(r.num_cached_tokens for r in reqs)}")
+print("\nexample:", repr(prompts_text[1] + tok.decode(reqs[1].output_token_ids)))
+
+%% md
+**Result.** Each configuration gives the same tokens as `transformers`, for each prompt. The paged cache, the chunks, and the preemptions change only **where** and **when** the keys and values are computed, not their values. These prompts are shorter than one block, so the "warm" run finds no full block to reuse. The next cell tests the prefix cache with long prompts.
+
+%% code
+long_ids = [system_prompt + q for q in questions[:4]]
+with torch.no_grad():
+    hf_long = [hf.generate(torch.tensor([p]), max_new_tokens=12, do_sample=False, pad_token_id=EOS)[0, len(p):].tolist()
+               for p in long_ids]
+llm = mv.LLM(model, mv.EngineConfig(num_blocks=128, max_num_batched_tokens=64), EOS)
+cold = llm.generate(long_ids, mv.SamplingParams(max_tokens=12))
+warm = llm.generate(long_ids, mv.SamplingParams(max_tokens=12))
+for tag, reqs in [("cold", cold), ("warm", warm)]:
+    print(f"{tag}: identical to transformers {sum(r.output_token_ids == h for r, h in zip(reqs, hf_long))} of 4, "
+          f"cached prompt tokens {[r.num_cached_tokens for r in reqs]} of {[r.num_prompt_tokens for r in reqs]}")
+
+%% md
+In the cold run, the first request computes the system prompt, and the requests that are admitted in later steps can reuse its full blocks. In the warm run, each request reuses all full blocks of its own earlier copy. The tokens are the same in both runs.
+
+This equality has limits. In float32 on a CPU the logits agree to about $10^{-4}$ (Exercise 2), and greedy decoding keeps the same tokens. In bfloat16 on a GPU, a different batch can change the order of the additions in a matrix multiplication, and thus the last bits of a logit. If two tokens have almost the same logit, the greedy choice can then change. The GPU lab shows this effect.
+
+### 🔬 Test the claim: a seed gives the same sample in any batch
+
+%% code
+story = tok("Once upon a time").input_ids
+sp = mv.SamplingParams(max_tokens=30, temperature=0.8, top_p=0.9, seed=1234)
+alone = mv.LLM(model, mv.EngineConfig(num_blocks=64), EOS).generate([story], sp)[0].output_token_ids
+others = [tok(f"Story number {i}: in a land far away").input_ids for i in range(6)]
+crowd = mv.LLM(model, mv.EngineConfig(num_blocks=64, max_num_batched_tokens=24), EOS).generate(
+    [story] + others, [sp] + [mv.SamplingParams(max_tokens=30, temperature=1.0, seed=i) for i in range(6)])[0].output_token_ids
+print("alone and in a batch of 7 with chunks: the same tokens?", alone == crowd)
+print(repr("Once upon a time" + tok.decode(alone)))
+
+%% md
+### 🔬 Test the claim: continuous batching gives more throughput than static batching
+
+The cell sends 24 requests with prompts of 8 to 40 words and outputs of 4, 8, 16, or 64 tokens. Both runs use the same engine, the same budget, and at most 8 running requests. The only difference: static batching admits a new group of requests only when the full group is finished.
+
+The most useful number is **output tokens for each step**. It does not depend on the speed of the machine. The wall-clock throughput depends on it, and on the cost of each step.
+
+%% code
+_rng = random.Random(0)
+words = "the a model token cache block memory request batch prefill decode server user".split()
+load = [tok(" ".join(_rng.choice(words) for _ in range(_rng.randint(8, 40)))).input_ids for _ in range(24)]
+out_lens = [_rng.choice([4, 8, 16, 64]) for _ in load]
+results = {}
+for name, static in [("static batching", True), ("continuous batching", False)]:
+    llm = mv.LLM(model, mv.EngineConfig(num_blocks=128, max_num_batched_tokens=256, max_num_seqs=8, static_batching=static), EOS)
+    t0 = time.perf_counter()
+    reqs = llm.generate(load, [mv.SamplingParams(max_tokens=n, ignore_eos=True) for n in out_lens])
+    dt = time.perf_counter() - t0
+    st = llm.engine.stats
+    n_out = sum(len(r.output_token_ids) for r in reqs)
+    results[name] = [s.num_running for s in st]
+    print(f"{name:20s} {len(st):4d} steps, {n_out / len(st):5.2f} output tokens per step, "
+          f"{n_out / dt:6.1f} output tokens/s, mean running requests {sum(results[name]) / len(st):4.2f}")
+plt.figure(figsize=(7, 2.6))
+for name, run in results.items():
+    plt.plot(run, label=name)
+plt.xlabel("step"); plt.ylabel("running requests"); plt.ylim(0, 9); plt.legend(); plt.tight_layout(); plt.show()
+
+%% md
+**Result.** Continuous batching needs fewer than half the steps for the same work, because it keeps the batch close to its limit of 8 requests. Static batching starts with 8 requests, and then the batch empties while the longest request (64 tokens) runs alone: the plot shows the steps with 1 or 2 requests. The wall-clock throughput follows the number of steps, because a step with 8 decodes costs not much more than a step with 1 (Section 1).
+
+PagedAttention reports that vLLM "improves the throughput of popular LLMs by 2-4× with the same level of latency compared to the state-of-the-art systems, such as FasterTransformer and Orca" (abstract). That gain is from paging (more requests fit) and from continuous batching together, on GPUs, with long outputs. This CPU test shows only the batching part, at a small scale.
+
+---
+## 8. The path of one request
+
+`vllm serve` starts several processes. The vLLM architecture document (`docs/design/arch_overview`) describes them:
+
+* The **API server process** "handles HTTP requests (e.g., the OpenAI-compatible API), performs input processing" and streams the results back. "It communicates with the engine core process(es) via ZMQ sockets."
+* The **engine core process** "runs the scheduler, manages KV cache, and coordinates model execution across GPU workers". "There is **1 engine core process per data parallel rank**."
+* The **GPU worker processes**: "There is **1 worker process per GPU**." With one GPU and no parallelism, vLLM selects the `uni` executor (`vllm/config/parallel.py`), and the worker runs inside the engine core process.
+
+```
+ client ──HTTP──► API server process                                        engine core process
+                  ┌──────────────────────────────────────┐   ZMQ           ┌────────────────────────────────────┐
+ POST /v1/        │ OpenAIServingCompletion               │  (msgpack)     │ input thread: socket → input_queue │
+ completions ───► │   .create_completion                  │  ADD request   │ main thread: run_busy_loop()       │
+                  │ InputProcessor: tokenize              │ ─────────────► │   schedule → execute → update      │
+                  │ AsyncLLM.generate                     │                │ output thread: output_queue→socket │
+                  │   → AsyncMPClient.add_request_async   │ ◄───────────── │        │ execute_model              │
+ ◄── stream ───── │ OutputProcessor: detokenize, stop     │ EngineCoreOutputs      ▼                           │
+                  └──────────────────────────────────────┘                │ Worker → GPUModelRunner → GPU      │
+                                                                           └────────────────────────────────────┘
+```
+
+Step by step, for one request in v0.36.0:
+
+1. FastAPI calls `OpenAIServingCompletion.create_completion` (`vllm/entrypoints/openai/completion/serving.py`).
+2. The `InputProcessor` (`vllm/v1/engine/input_processor.py`) tokenizes the prompt and makes an `EngineCoreRequest`.
+3. `AsyncLLM.generate` (`vllm/v1/engine/async_llm.py`) sends it through `AsyncMPClient.add_request_async` (`vllm/v1/engine/core_client.py`). The client encodes it with msgpack (`MsgpackEncoder`, `vllm/v1/serial_utils.py`) and sends it on a ZMQ `ROUTER` socket.
+4. In the engine core process, an input thread reads the socket (`EngineCoreProc.process_input_sockets`, a `DEALER` socket) and puts the request into `input_queue`.
+5. The busy loop adds the request to the scheduler. In each step, `execute_model` sends the plan to the worker. With tensor parallelism, `MultiprocExecutor` sends it to all workers through a shared-memory `MessageQueue` (`vllm/distributed/device_communicators/shm_broadcast.py`).
+6. The worker's `GPUModelRunner` prepares the inputs, runs the model and the sampler, and returns the new token ids.
+7. `update_from_output` makes `EngineCoreOutputs`. The output thread (`process_output_sockets`) sends them on a ZMQ `PUSH` socket to the client's `PULL` socket.
+8. In the API server, `process_outputs_socket` reads them, the `OutputProcessor` (`vllm/v1/engine/output_processor.py`) detokenizes the new tokens and checks the stop strings, and the HTTP handler streams the text.
+
+**Why separate processes?** Python runs one thread at a time for Python code. Tokenization, HTTP, and detokenization are Python work. In one process, they would delay the busy loop, and the GPU would wait. With separate processes, the API server prepares the next requests while the engine core runs the GPU.
+
+### 🔬 Test the claim: the engine core in its own process, behind ZMQ
+
+`mv.zmq_server.EngineCoreClient` starts `run_engine_core` in a new process. The process has an input thread, the busy loop in its main thread, and an output thread, the same as vLLM. The sockets use the `ipc://` transport: a socket file in `.cache/`, not a network port. The model is the small random model, so the process starts fast.
+
+%% code
+from llmlab.minivllm.zmq_server import EngineCoreClient
+
+zmq_prompts = {f"user-{i}": p for i, p in enumerate(_prompts[:6])}
+zmq_ref = {rid: mv.naive_generate(_m, p, 12) for rid, p in zmq_prompts.items()}
+t0 = time.perf_counter()
+client = EngineCoreClient(mv.make_tiny_model, mv.EngineConfig(num_blocks=64, max_num_batched_tokens=32),
+                          repo_root() / ".cache" / "minivllm-zmq")
+t_ready = time.perf_counter() - t0
+try:
+    got = client.generate(zmq_prompts, mv.SamplingParams(max_tokens=12, ignore_eos=True))
+finally:
+    client.shutdown()
+print(f"engine core process ready after {t_ready:.1f} s (process start + model build)")
+print("tokens from the other process are identical to naive generation:", got == zmq_ref)
+print("socket addresses:", client.input_addr, client.output_addr)
+
+%% md
+---
+## 9. Map to the real code
+
+Each part of `llmlab.minivllm` and the vLLM v0.36.0 file that does the same work. The vLLM files are much larger, because they also support spec decoding, hybrid models, multimodal inputs, LoRA, KV connectors, pipeline parallelism, and CUDA graphs.
+
+| mini-vLLM | What it does | vLLM V1 file | Main vLLM names |
+|---|---|---|---|
+| `request.py` | a request, its counters, its block hashes | `vllm/v1/request.py` | `Request`, `RequestStatus` |
+| `request.py` | the hash of one block | `vllm/v1/core/kv_cache_utils.py` | `hash_block_tokens`, `NONE_HASH` |
+| `kv_cache_manager.py` | blocks, the free queue, the hash map | `vllm/v1/core/block_pool.py`, `vllm/v1/core/kv_cache_utils.py` | `BlockPool`, `KVCacheBlock`, `FreeKVCacheBlockQueue` |
+| `kv_cache_manager.py` | block tables of requests, prefix hits | `vllm/v1/core/kv_cache_manager.py`, `vllm/v1/core/single_type_kv_cache_manager.py` | `KVCacheManager.get_computed_blocks`, `allocate_slots`, `free` |
+| `scheduler.py` | token budget, chunks, preemption | `vllm/v1/core/sched/scheduler.py` | `Scheduler.schedule`, `update_from_output` |
+| `scheduler.py` | the plan of one step | `vllm/v1/core/sched/output.py` | `SchedulerOutput` |
+| `model_runner.py` | flatten the batch | `vllm/v1/worker/gpu/model_runner.py`, `vllm/v1/worker/gpu/input_batch.py` | `GPUModelRunner.prepare_inputs`, `execute_model` |
+| `model_runner.py` | block tables and slot mappings on the GPU | `vllm/v1/worker/gpu/block_table.py` | `BlockTables`, `make_slot_mappings` |
+| `model.py` | the model | `vllm/model_executor/models/llama.py` | `LlamaForCausalLM` |
+| `model.py` | write the cache, paged attention | `vllm/v1/attention/backends/flash_attn.py` | `reshape_and_cache_flash`, `FlashAttentionMetadata` |
+| `sampler.py` | greedy, top-k, top-p, seeds | `vllm/v1/worker/gpu/sample/sampler.py` | `Sampler` |
+| `engine.py` | one step, the busy loop | `vllm/v1/engine/core.py` | `EngineCore.step`, `EngineCoreProc.run_busy_loop` |
+| `engine.py` | the offline API | `vllm/entrypoints/llm.py`, `vllm/v1/engine/llm_engine.py` | `LLM.generate`, `LLMEngine` |
+| `zmq_server.py` | the client of the engine core process | `vllm/v1/engine/core_client.py` | `AsyncMPClient`, `SyncMPClient` |
+| (not built) | HTTP, tokenize, detokenize | `vllm/entrypoints/openai/api_server.py`, `vllm/v1/engine/async_llm.py`, `vllm/v1/engine/output_processor.py` | `AsyncLLM`, `OutputProcessor` |
+| (not built) | one process per GPU | `vllm/v1/executor/multiproc_executor.py`, `vllm/v1/worker/gpu_worker.py` | `MultiprocExecutor`, `Worker` |
+
+**What the mini-vLLM leaves out.** CUDA graphs (vLLM captures the decode steps and replays them, unless `--enforce-eager` is set). Asynchronous scheduling (`vllm/v1/core/sched/async_scheduler.py`): the next step is scheduled while the GPU runs the current one. A real paged-attention kernel. Speculative decoding (notebook 19). Swap preemption and CPU offload (notebook 18). Tensor, pipeline, and data parallelism (notebook 20). Also, vLLM does not apply `long_prefill_token_threshold` when a request is the only one in the batch. The mini-vLLM always applies it.
+
+---
+## 10. 🖥️ Lab: the mini-vLLM and real `vllm serve` on a GPU
+
+These cells need one NVIDIA GPU (an L40S with 48 GB is more than enough) and a network connection to PyPI and the Hugging Face Hub. They install vLLM 0.36.0 into a separate virtual environment in `data/16_vllm_venv`, because vLLM 0.36.0 pins `torch==2.14.0` and the notebook kernel has a different torch. The server listens on `127.0.0.1` only.
+
+The first cell runs the throughput test of Section 7 on the GPU with more requests, in bfloat16.
+
+%% code gpu
+# Needs: 1 CUDA GPU. About 1 minute. The mini-vLLM in bfloat16 on the GPU.
+gpu = torch.device("cuda")
+gmodel = mv.MiniLlama.from_hf(hf).to(gpu, torch.bfloat16)
+_rng = random.Random(1)
+gload = [[_rng.randrange(100, 40000) for _ in range(_rng.randint(64, 512))] for _ in range(128)]
+glens = [_rng.choice([16, 64, 128, 256]) for _ in gload]
+for name, static in [("static batching", True), ("continuous batching", False)]:
+    llm = mv.LLM(gmodel, mv.EngineConfig(num_blocks=8192, max_num_batched_tokens=2048, max_num_seqs=64, static_batching=static), EOS)
+    torch.cuda.synchronize(); t0 = time.perf_counter()
+    reqs = llm.generate(gload, [mv.SamplingParams(max_tokens=n, ignore_eos=True) for n in glens])
+    torch.cuda.synchronize(); dt = time.perf_counter() - t0
+    n_out = sum(len(r.output_token_ids) for r in reqs)
+    print(f"mini-vLLM {name:20s}: {len(llm.engine.stats):5d} steps, {n_out / dt:8.0f} output tokens/s")
+minivllm_gpu_tok_s = n_out / dt
+del llm, gmodel                                    # free the 3 GB KV cache before vllm serve starts
+torch.cuda.empty_cache()
+
+%% md
+The second cell installs vLLM, starts `vllm serve` with the same model, and checks the output against `transformers`. Both use bfloat16 on the GPU. The comparison counts the prompts whose greedy text is identical. A difference after a few tokens is possible (see the limits in Section 7).
+
+%% code gpu
+# Needs: 1 CUDA GPU, internet access to PyPI (vLLM and its CUDA wheels, several GB) and the Hugging Face Hub.
+# The install takes several minutes the first time. The server binds to 127.0.0.1 only and stops at the end of the lab.
+import json
+import os
+import subprocess
+import sys
+import urllib.request
+
+venv = repo_root() / "data" / "16_vllm_venv"
+if not (venv / "bin" / "vllm").exists():
+    subprocess.run([sys.executable, "-m", "venv", str(venv)], check=True)
+    subprocess.run([str(venv / "bin" / "pip"), "install", "-q", "vllm[bench]==0.36.0"], check=True)
+PORT = 8016
+serve_log = open(repo_root() / "data" / "16_vllm_serve.log", "w")
+server = subprocess.Popen(
+    [str(venv / "bin" / "vllm"), "serve", "HuggingFaceTB/SmolLM2-135M", "--host", "127.0.0.1", "--port", str(PORT),
+     "--max-model-len", "2048", "--gpu-memory-utilization", "0.5", "--block-size", "16"],
+    stdout=serve_log, stderr=subprocess.STDOUT, env={**os.environ, "HF_HOME": os.environ["HF_HOME"]})
+
+def http(path, body=None):
+    req = urllib.request.Request(f"http://127.0.0.1:{PORT}{path}", data=None if body is None else json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return r.read().decode()
+
+for _ in range(600):                                  # wait up to 10 minutes for the model load and the CUDA graphs
+    try:
+        http("/health"); break
+    except Exception:
+        assert server.poll() is None, "vllm serve stopped: read data/16_vllm_serve.log"
+        time.sleep(1)
+print("vllm serve is ready")
+hf_gpu = hf.to(gpu, torch.bfloat16)
+same = 0
+for text, ids in zip(prompts_text, prompt_ids):
+    v = json.loads(http("/v1/completions", {"model": "HuggingFaceTB/SmolLM2-135M", "prompt": text,
+                                            "max_tokens": N_OUT, "temperature": 0}))["choices"][0]["text"]
+    with torch.no_grad():
+        h = tok.decode(hf_gpu.generate(torch.tensor([ids], device=gpu), max_new_tokens=N_OUT, do_sample=False,
+                                       pad_token_id=EOS)[0, len(ids):])
+    same += v == h
+    print(f"{text!r:55s} vLLM: {v[:40]!r}")
+print(f"identical greedy text to transformers (both bfloat16): {same} of {len(prompts_text)}")
+
+%% md
+The third cell runs the benchmark client of vLLM (`vllm bench serve`) with random prompts. Then it runs a second benchmark with a shared 512-token prefix in each prompt, and reads the prefix cache counters from `/metrics`.
+
+%% code gpu
+# Needs: the server of the cell before. About 2 minutes.
+def bench(tag, extra):
+    out_dir = repo_root() / "data" / "16_bench"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    subprocess.run([str(venv / "bin" / "vllm"), "bench", "serve", "--host", "127.0.0.1", "--port", str(PORT),
+                    "--model", "HuggingFaceTB/SmolLM2-135M", "--dataset-name", "random", "--num-prompts", "128",
+                    "--random-input-len", "256", "--random-output-len", "128", "--ignore-eos", "--request-rate", "inf",
+                    "--max-concurrency", "64", "--save-result", "--result-dir", str(out_dir),
+                    "--result-filename", f"{tag}.json", *extra],
+                   check=True, stdout=open(out_dir.parent / f"16_bench_{tag}.log", "w"), stderr=subprocess.STDOUT)
+    r = json.loads((out_dir / f"{tag}.json").read_text())
+    print(f"{tag:16s} completed {r['completed']}, output {r['output_throughput']:8.0f} tokens/s, "
+          f"mean TTFT {r['mean_ttft_ms']:6.1f} ms, mean ITL {r['mean_itl_ms']:5.2f} ms")
+
+def prefix_counters():
+    lines = [l for l in http("/metrics").splitlines() if l.startswith("vllm:prefix_cache_") and "_total" in l.split("{")[0]]
+    return {l.split("{")[0]: float(l.split()[-1]) for l in lines}
+
+bench("random", [])
+before = prefix_counters()
+bench("shared-prefix", ["--random-prefix-len", "512"])
+after = prefix_counters()
+q = sum(v for k, v in after.items() if "queries" in k) - sum(v for k, v in before.items() if "queries" in k)
+h = sum(v for k, v in after.items() if "hits" in k) - sum(v for k, v in before.items() if "hits" in k)
+print(f"prefix cache in the shared-prefix run: {h:.0f} hit tokens of {q:.0f} queried ({h / max(q, 1):.0%})")
+print(f"for comparison, the mini-vLLM above: {minivllm_gpu_tok_s:.0f} output tokens/s (a different load and no HTTP: a rough comparison only)")
+server.terminate(); server.wait(timeout=60); serve_log.close()
+del hf_gpu
+
+%% md
+**What to expect.** vLLM must be much faster than the mini-vLLM on the same GPU. The main reasons are in the "What the mini-vLLM leaves out" list: CUDA graphs remove the cost of launching hundreds of small kernels in each decode step, the FlashAttention kernel reads the blocks in place, and asynchronous scheduling hides the Python time of the scheduler. The shared-prefix run must show a high prefix hit rate: 512 of the 768 prompt tokens are the same in each request.
+
+---
+## 🎓 Summary
+
+| Part | What it does | What you measured |
+|---|---|---|
+| Paged KV cache | Blocks of $b$ tokens anywhere in memory, a block table for each request. | About 98% of the reserved slots hold a token with $b = 16$, against about a quarter for a 2048-token reservation. |
+| Paged attention | Write the new keys at their slots, then read the blocks of the block table. | The same logits as `transformers`, to about $10^{-4}$. |
+| Prefix caching | Chained hashes of full blocks, reference counts, lazy LRU eviction. | A shared system prompt is computed once. |
+| Scheduler | One token budget for each step. Decodes first, then prefill chunks. Preempt the newest request when the pool is full. | Chunks cut the largest gap between two tokens several times, for a small increase in TTFT. |
+| Model runner | One flat batch with no padding: `input_ids`, `positions`, `slot_mapping`, `block_tables`, `query_start_loc`. | Only the last token of a finished prefill or a decode samples. |
+| Engine core | `schedule → execute → update` in a busy loop, in its own process behind ZMQ. | The same tokens as naive generation in each configuration. More output tokens for each step than static batching. |
+
+**Next:** notebook 17 explains the sampling methods of the sampler, and quantizes the weights and the KV cache. Notebook 18 adds a CPU tier to `KVCacheManager`, so that evicted prefix blocks can come back without a recompute. Notebook 19 adds speculative decoding to the engine. Notebook 20 runs `vllm serve` on two nodes, and splits prefill and decode.
+
+### Sources
+* Kwon et al., 2023, "Efficient Memory Management for Large Language Model Serving with PagedAttention" (SOSP 2023, arXiv 2309.06180). Abstract, §1, §2.3, §3, Fig. 2, §4.1, §4.5, §7.2.
+* Yu et al., 2022, "Orca: A Distributed Serving System for Transformer-Based Generative Models" (OSDI 2022). Iteration-level scheduling.
+* Agrawal et al., 2024, "Taming Throughput-Latency Tradeoff in LLM Inference with Sarathi-Serve" (OSDI 2024, arXiv 2403.02310). Abstract, §1 and Fig. 1a, §4.1, §4.2, §4.3.
+* vLLM documentation: "Architecture Overview" (`docs.vllm.ai/en/latest/design/arch_overview/`) and "Automatic Prefix Caching" (`docs.vllm.ai/en/latest/design/prefix_caching/`).
+* vLLM source code, tag v0.36.0: the files in the table of Section 9, `vllm/config/cache.py`, `vllm/config/scheduler.py`, `vllm/config/parallel.py`, `vllm/engine/arg_utils.py`, `vllm/benchmarks/serve.py`.
+* Aleksa Gordić, 2025, "Inside vLLM: Anatomy of a High-Throughput LLM Inference System" (vLLM blog).

@@ -1,0 +1,960 @@
+%% md
+# 09 — Beyond softmax attention: linear attention, SSMs, hybrids
+
+Softmax attention keeps every past key and value in the KV cache. Each new token reads the full cache, so the cost of a token grows with the context length $T$. Notebook 08 made the cache smaller. This notebook replaces the cache with a **state of fixed size**, as in an RNN.
+
+You build four token mixers that have a fixed-size state, and you prove that the recurrent form and the parallel form of each one give the same numbers:
+
+```
+softmax attention ──(drop the softmax)──► linear attention (2020)
+                                               │ add a decay a_t
+                                               ▼
+                                          SSD / Mamba-2 (2024) ──(chunked algorithm)──► fast training
+                                               │ add the delta rule
+                                               ▼
+                                          Gated DeltaNet (2024) ──(3 of each 4 layers)──► Qwen3-Next, Qwen3.5
+```
+
+| # | Exercise | Difficulty | Used again in |
+|---|---|---|---|
+| 1 | Linear attention as an RNN | ⭐⭐ | 16 (decode loop), 18 (state memory) |
+| 2a | The segment sum of log decays | ⭐ | 12 (kernels) |
+| 2b | The quadratic (attention) form of SSD | ⭐⭐ | 12 |
+| 3 | The chunked SSD algorithm | ⭐⭐⭐ | 12, 15 |
+| 4 | The gated delta rule as an RNN | ⭐⭐ | 16, 18 |
+| 5 | The UT transform for the chunked delta rule | ⭐⭐⭐ | 12 |
+| 6 | The layer layout and the cache size of a hybrid model | ⭐ | 16, 18, 20 |
+
+### How the notebooks work
+* ✍️ **Exercise cells** contain `# TODO` comments and `raise NotImplementedError`. Replace the `raise` line with your code.
+* ✅ The **check cell** after each exercise tests your code. Most checks compare your code with the reference code in Hugging Face `transformers` (Mamba-2, Qwen3-Next, and Qwen3.5), or with a second form of the same computation.
+* 💡 The **Hint** dropdowns help when you are stuck. The **Solution** dropdown is the last resort.
+* Each major idea has four parts: 📐 **Notation**, 🧭 **Why this design?**, 🧮 **Deep dive** (collapsed), and 🔬 **Test the claim**.
+
+The main sources are Katharopoulos et al. (2020), Dao and Gu (2024, the Mamba-2 paper), and Yang, Kautz, and Hatamizadeh (2025, the Gated DeltaNet paper). The **Sources** list at the end gives the full titles. "Mamba-2 §6" means Section 6 of the Mamba-2 paper. The reference code is in `llmlab/linear_attn.py`. The full notebook runs on a CPU in about 4 minutes. Most of this time is the training in Section 7.
+
+%% md
+## 0. Setup
+
+%% code
+import math
+import time
+
+import matplotlib.pyplot as plt
+import torch
+import torch.nn.functional as F
+import transformers
+
+from llmlab import linear_attn as la
+from llmlab.env import passed, setup
+
+device = setup(seed=0)
+transformers.logging.set_verbosity_error()   # hide the "falling back to the PyTorch implementation" notes
+
+%% md
+---
+## 1. The problem: the KV cache grows with the context
+
+In notebook 01, attention for the query at position $t$ is
+
+$$\mathbf{o}_t = \sum_{s \le t} \frac{\exp(\mathbf{q}_t\cdot\mathbf{k}_s/\sqrt{d_k})}{\sum_{s'\le t}\exp(\mathbf{q}_t\cdot\mathbf{k}_{s'}/\sqrt{d_k})}\,\mathbf{v}_s .$$
+
+To generate token $t$, the model needs all keys and values $\mathbf{k}_0 \dots \mathbf{k}_t$, $\mathbf{v}_0 \dots \mathbf{v}_t$. Thus the KV cache grows by one row for each token, and each step reads all rows.
+
+| | Memory for one sequence | Work for one new token | Work to train on $T$ tokens |
+|---|---|---|---|
+| Softmax attention | grows as $T$ | grows as $T$ | grows as $T^2$ |
+| A fixed-size state (this notebook) | constant | constant | grows as $T$ |
+
+A fixed-size state has a cost: it can hold only a limited amount of information. Sections 2 and 5 measure this limit, and Section 7 shows it in a trained model. Section 6 shows how real models (Qwen3-Next, Qwen3.5) get most of the savings and keep the recall of softmax attention.
+
+%% md
+---
+## 2. Linear attention is an RNN
+
+### 📐 Notation
+
+This series uses row vectors. All shapes leave out the batch and head dimensions.
+
+| Symbol | Meaning | Shape |
+|---|---|---|
+| $T$, $t$, $s$ | sequence length, and positions from 0 to $T-1$ | scalars |
+| $\mathbf{q}_t, \mathbf{k}_t$ | query and key of position $t$ | `(d_k,)` |
+| $\mathbf{v}_t$ | value of position $t$ | `(d_v,)` |
+| $\phi$ | a feature map applied to each row. Katharopoulos et al. use $\phi(x) = \operatorname{elu}(x) + 1 > 0$ (their eq. 7). | `(d_k,) -> (d_k,)` |
+| $S_t = \sum_{s\le t}\phi(\mathbf{k}_s)^{\top}\mathbf{v}_s$ | the **state**: a sum of outer products | `(d_k, d_v)` |
+| $\mathbf{z}_t = \sum_{s\le t}\phi(\mathbf{k}_s)$ | the **normalizer** state | `(d_k,)` |
+| $\mathbf{o}_t$ | output of position $t$ | `(d_v,)` |
+
+**The idea.** Replace $\exp(\mathbf{q}\cdot\mathbf{k})$ with a dot product of features $\phi(\mathbf{q})\cdot\phi(\mathbf{k})$. Then the output is
+
+$$\mathbf{o}_t = \frac{\sum_{s\le t}\big(\phi(\mathbf{q}_t)\cdot\phi(\mathbf{k}_s)\big)\mathbf{v}_s}{\sum_{s\le t}\phi(\mathbf{q}_t)\cdot\phi(\mathbf{k}_s)} = \frac{\phi(\mathbf{q}_t)\,S_t}{\phi(\mathbf{q}_t)\cdot\mathbf{z}_t}.$$
+
+The second form comes from the associative law: $(\phi(\mathbf{q})\phi(\mathbf{k})^{\top})\mathbf{v} = \phi(\mathbf{q})(\phi(\mathbf{k})^{\top}\mathbf{v})$. It gives two forms of the same layer:
+
+* **Parallel form** (for training): $O = \dfrac{\big((\phi(Q)\phi(K)^{\top})\odot M\big)V}{\text{row sums}}$, with the causal mask $M$. This is attention without the softmax.
+* **Recurrent form** (for generation): $S_t = S_{t-1} + \phi(\mathbf{k}_t)^{\top}\mathbf{v}_t$ and $\mathbf{z}_t = \mathbf{z}_{t-1} + \phi(\mathbf{k}_t)$. The state has a fixed size $d_k \times d_v$, for all $t$.
+
+The recurrent form is the RNN of Katharopoulos et al. §3.4, eqs. 16 to 20.
+
+### ✍️ Exercise 1 ⭐⭐ — linear attention as an RNN
+
+Write the recurrent form. Use one Python loop over $t$. Keep the batch dimensions `...` with broadcasting. Do not make the $T \times T$ matrix.
+
+%% code
+def linear_attention_rnn(q, k, v, eps=1e-6):
+    # q, k: (..., T, d_k), v: (..., T, d_v)  ->  o: (..., T, d_v)
+    fq, fk = la.phi_elu(q), la.phi_elu(k)
+    *batch, T, d_k = q.shape
+    S = q.new_zeros(*batch, d_k, v.shape[-1])     # the state, (..., d_k, d_v)
+    z = q.new_zeros(*batch, d_k)                  # the normalizer, (..., d_k)
+    outs = []
+    for t in range(T):
+        # >>> EXERCISE 1: one step of the RNN
+        # TODO: S = S + (outer product of fk[..., t, :] and v[..., t, :])
+        # TODO: z = z + fk[..., t, :]
+        # TODO: o = (fq[..., t, :] @ S) / (fq[..., t, :] · z + eps), then append o to outs
+        # ---
+        S = S + fk[..., t, :, None] * v[..., t, None, :]
+        z = z + fk[..., t, :]
+        num = (fq[..., t, :, None] * S).sum(-2)                      # (..., d_v)
+        den = (fq[..., t, :] * z).sum(-1, keepdim=True) + eps        # (..., 1)
+        outs.append(num / den)
+        # <<<
+    return torch.stack(outs, dim=-2)
+
+%% hint
+The outer product of a `(..., d_k)` row and a `(..., d_v)` row is `a[..., :, None] * b[..., None, :]`, with the shape `(..., d_k, d_v)`.
+
+%% hint
+The row vector times the matrix, $\phi(\mathbf{q}_t) S_t$, is `(fq_t[..., :, None] * S).sum(-2)`. With no batch dimensions it is `fq_t @ S`. Keep `keepdim=True` on the denominator, so that it broadcasts over `d_v`.
+
+%% code
+# ✅ Check Exercise 1: the recurrent form must equal the parallel form
+torch.manual_seed(0)
+_q, _k, _v = torch.randn(2, 3, 50, 8), torch.randn(2, 3, 50, 8), torch.randn(2, 3, 50, 5)
+_o = linear_attention_rnn(_q, _k, _v)
+assert _o.shape == (2, 3, 50, 5), f"wrong shape {_o.shape}"
+_fq, _fk = F.elu(_q) + 1, F.elu(_k) + 1
+_scores = (_fq @ _fk.transpose(-2, -1)).tril()                       # (phi(Q) phi(K)^T) * M
+_ref = (_scores @ _v) / (_scores.sum(-1, keepdim=True) + 1e-6)
+print("largest difference between the recurrent and the parallel form:", (_o - _ref).abs().max().item())
+assert torch.allclose(_o, _ref, atol=1e-5), "the RNN does not match the parallel form"
+assert torch.allclose(_o[..., 0, :], _v[..., 0, :], atol=1e-5), "o_0 must equal v_0 (only one value is visible)"
+passed(1)
+
+%% md
+<details><summary>🧮 Deep dive: why the two forms are equal, and what this costs</summary>
+
+Write the numerator of $\mathbf{o}_t$ with indices. For one position $t$:
+$$\sum_{s\le t}\Big(\sum_{i}\phi(\mathbf{q}_t)_i\,\phi(\mathbf{k}_s)_i\Big)v_{s,j} = \sum_i \phi(\mathbf{q}_t)_i \underbrace{\sum_{s\le t}\phi(\mathbf{k}_s)_i\, v_{s,j}}_{(S_t)_{ij}}.$$
+The two sums commute, because each term is a plain product of numbers. The inner sum over $s$ does not depend on $\mathbf{q}_t$. Thus one state $S_t$ serves every query at position $t$, and $S_{t+1} = S_t + \phi(\mathbf{k}_{t+1})^{\top}\mathbf{v}_{t+1}$ reuses it. The denominator is the same with $v_{s,j}$ replaced by 1.
+
+**Cost.** The parallel form needs $O(T^2 d_k)$ for the scores and $O(T^2 d_v)$ for the product with $V$. The recurrent form needs $O(d_k d_v)$ for each token, so $O(T d_k d_v)$ in total (Katharopoulos et al. §3.2.1). This trick does not work for softmax: the feature map of the exponential kernel has an infinite dimension (§3.2.1).
+
+</details>
+
+### 🧭 Why this design? The kernel view of attention
+
+**The problem.** Katharopoulos et al. wanted fast autoregressive generation for long sequences. In the abstract, they report that their linear transformers "are up to 4000x faster on autoregressive prediction of very long sequences".
+
+**The choices.**
+* **The similarity.** Eq. 2 to 4 of the paper write attention with any similarity $\operatorname{sim}(\mathbf{q},\mathbf{k}) \ge 0$. Softmax uses $\exp(\mathbf{q}\cdot\mathbf{k})$. A kernel with a finite feature map $\phi$ makes the associative trick possible.
+* **The feature map.** The paper uses $\phi(x) = \operatorname{elu}(x) + 1$ (eq. 7). It is positive, so the denominator is positive. The authors "prefer elu(·) over relu(·) to avoid setting the gradients to 0 when x is negative" (§3.2.1).
+* **The causal form.** §3.3 introduces $S_i$ and $Z_i$ (eqs. 10 to 12). §3.4 states that "any transformer layer with causal masking can be written as a model that, given an input, modifies an internal state and then predicts an output, namely a Recurrent Neural Network".
+
+**What happened later.** Later models found the denominator unstable. TransNormerLLM and RetNet removed it and added a normalization layer after the mixer (Mamba-2 §7.1 summarizes this). Mamba-2 and Gated DeltaNet do the same. They also add a **decay** to the state, which Sections 3 and 5 explain.
+
+### 🔬 Test the claim: the work for one new token is constant
+
+The cell measures one generation step for one sequence, with 4 heads of size 64:
+* **Softmax** reads a KV cache of $T$ rows.
+* **Linear attention** updates a $64 \times 64$ state for each head and reads it.
+
+%% code
+H, D = 4, 64
+def timeit(fn, n=50):
+    fn()
+    t0 = time.perf_counter()
+    for _ in range(n):
+        fn()
+    return (time.perf_counter() - t0) / n * 1e6         # microseconds
+
+print(f"{'T':>7} {'softmax step (us)':>18} {'KV cache (MB)':>14} {'linear step (us)':>17} {'state (MB)':>11}")
+for T in [1024, 4096, 16384, 32768]:
+    Kc, Vc, q1 = torch.randn(H, T, D), torch.randn(H, T, D), torch.randn(H, 1, D)
+    S, k1, v1 = torch.randn(H, D, D), torch.randn(H, 1, D), torch.randn(H, 1, D)
+    t_soft = timeit(lambda: torch.softmax(q1 @ Kc.transpose(-2, -1) / 8, -1) @ Vc)
+    t_lin = timeit(lambda: q1 @ (S + k1.transpose(-2, -1) @ v1))
+    print(f"{T:7d} {t_soft:18.0f} {2 * Kc.numel() * 4 / 2**20:14.1f} {t_lin:17.0f} {S.numel() * 4 / 2**20:11.3f}")
+del Kc, Vc
+
+%% md
+**Result.** The softmax step becomes slower as $T$ grows, because it reads the full cache. Its cache memory grows in proportion to $T$. The linear step takes about the same time for each $T$, and its state stays at 64 KB. The machine is shared, so the times are noisy, but the trend is clear.
+
+### 🔬 Test the claim: a fixed-size state has a limited capacity
+
+The state $S$ is a $d_k \times d_v$ matrix, so it cannot store an unlimited number of key-value pairs. The cell writes $n$ pairs with random unit keys ($d_k = 32$) into $S = \sum_i \mathbf{k}_i^{\top}\mathbf{v}_i$. Then it reads each value back with $\mathbf{k}_i S$, and it measures the relative error $\lVert \mathbf{k}_i S - \mathbf{v}_i\rVert / \lVert\mathbf{v}_i\rVert$.
+
+To isolate the state, the cell uses no feature map and no normalizer. Softmax attention over the same pairs (with a sharp temperature) is the comparison. It keeps all pairs, so its error stays near zero.
+
+The 🧮 block after the cell predicts the error $\sqrt{(n-1)/d_k}$.
+
+%% code
+torch.manual_seed(0)
+d_k = d_v = 32
+print(f"{'pairs n':>7} {'linear state error':>19} {'predicted sqrt((n-1)/d_k)':>26} {'softmax error':>14}")
+for n in [4, 8, 16, 32, 64, 128]:
+    K = la.l2norm(torch.randn(256, n, d_k))                     # 256 random trials
+    V = torch.randn(256, n, d_v)
+    S = K.transpose(-2, -1) @ V                                 # write all pairs: (256, d_k, d_v)
+    err_lin = ((K @ S - V).norm(dim=-1) / V.norm(dim=-1)).mean().item()
+    soft = torch.softmax(20 * K @ K.transpose(-2, -1), dim=-1) @ V
+    err_soft = ((soft - V).norm(dim=-1) / V.norm(dim=-1)).mean().item()
+    print(f"{n:7d} {err_lin:19.3f} {math.sqrt((n - 1) / d_k):26.3f} {err_soft:14.3f}")
+
+%% md
+**Result.** The error of the linear state follows $\sqrt{(n-1)/d_k}$ closely. At $n = d_k = 32$ pairs the error is about 100%: the noise is as large as the value. Softmax attention reads each value with almost no error, because it keeps every pair. This is the main weakness of a fixed-size state. Section 5 reduces the error with the delta rule, and Section 6 adds back a few softmax layers.
+
+<details><summary>🧮 Deep dive: why the error is √((n−1)/d_k)</summary>
+
+Read pair $i$: $\mathbf{k}_i S = \sum_j (\mathbf{k}_i\cdot\mathbf{k}_j)\mathbf{v}_j = \mathbf{v}_i + \sum_{j\ne i}(\mathbf{k}_i\cdot\mathbf{k}_j)\mathbf{v}_j$, because $\mathbf{k}_i\cdot\mathbf{k}_i = 1$. The second term is **crosstalk** from the other pairs.
+
+Notebook 00 showed that the dot product of two random unit vectors has mean 0 and variance about $1/d_k$. The values $\mathbf{v}_j$ are independent, so the variances add: the crosstalk has $n-1$ terms, each with a squared length of about $\lVert\mathbf{v}\rVert^2/d_k$. Thus the length of the crosstalk is about $\lVert\mathbf{v}\rVert\sqrt{(n-1)/d_k}$.
+
+If the keys are orthogonal, the crosstalk is zero. At most $d_k$ keys can be orthogonal, so $d_k$ is the hard limit for an exact memory of this form.
+
+</details>
+
+%% md
+---
+## 3. State-space models and the SSD form of Mamba-2
+
+A **state-space model** (SSM) is a linear RNN. Mamba (Gu and Dao, 2023) made the parameters depend on the input ("selective"). Mamba-2 (Dao and Gu, 2024) restricts the state matrix to a scalar times the identity. With this restriction, the SSM is exactly linear attention with a **decay mask**. The paper calls this result **structured state-space duality** (SSD).
+
+### 📐 Notation
+
+Dao and Gu use column vectors. This table gives the same model with the row vectors of this series. The names $x, B, C$ are the names of the paper.
+
+| Symbol | Meaning | Shape | Like in attention |
+|---|---|---|---|
+| $N$ | state size (the paper also calls it the state expansion) | scalar | $d_k$ |
+| $P$ | head dimension | scalar | $d_v$ |
+| $\mathbf{x}_t$ | input of position $t$ | `(P,)` | $\mathbf{v}_t$ |
+| $\mathbf{B}_t$ | input projection, made from the token | `(N,)` | $\mathbf{k}_t$ |
+| $\mathbf{C}_t$ | output projection, made from the token | `(N,)` | $\mathbf{q}_t$ |
+| $a_t \in (0, 1)$ | scalar decay, made from the token | scalar | |
+| `a_log`$_t = \log a_t \le 0$ | the decay in log space, which the code uses | scalar | |
+| $h_t$ | the state | `(N, P)` | $S_t$ |
+| $\mathbf{y}_t$ | output | `(P,)` | $\mathbf{o}_t$ |
+
+**Recurrent form** (Mamba-2 eq. 2, with $A_t = a_t I$):
+$$h_t = a_t\, h_{t-1} + \mathbf{B}_t^{\top}\mathbf{x}_t, \qquad \mathbf{y}_t = \mathbf{C}_t\, h_t .$$
+
+**Quadratic form** (Mamba-2 §5.1, eq. 16): unroll the recurrence.
+$$\mathbf{y}_t = \sum_{s\le t}\underbrace{(a_{s+1} a_{s+2}\cdots a_t)}_{L_{ts}}\,(\mathbf{C}_t\cdot\mathbf{B}_s)\,\mathbf{x}_s, \qquad Y = \big(L \odot (C B^{\top})\big)X .$$
+
+$L$ is a lower-triangular **decay mask**. On the diagonal $L_{tt} = 1$ (an empty product). With $a_t = 1$ for all $t$, $L$ is the causal mask, and SSD is linear attention without the normalizer.
+
+To compute $L$, take logs: $\log L_{ts} = \sum_{r=s+1}^{t}\log a_r$. This **segment sum** is a difference of two cumulative sums. Above the diagonal, set it to $-\infty$, so that $\exp$ gives 0.
+
+### ✍️ Exercise 2 — the segment sum and the quadratic form
+
+**2a ⭐.** `segsum(x)` returns `out[..., t, s] = x[..., s+1] + ... + x[..., t]` for $s \le t$, and $-\infty$ for $s > t$. Use `torch.cumsum`. This is the `segsum` of Listing 1 in the Mamba-2 paper.
+
+**2b ⭐⭐.** `ssd_quadratic(x, a_log, B, C)` returns $Y = (L\odot(CB^{\top}))X$ with $L = \exp(\text{segsum}(a\_log))$.
+
+%% code
+def segsum(x):
+    # x: (..., T)  ->  (..., T, T)
+    # >>> EXERCISE 2a: the segment sum
+    # TODO: cs = cumulative sum of x along the last dim
+    # TODO: out[..., t, s] = cs[..., t] - cs[..., s]
+    # TODO: fill the positions above the diagonal (s > t) with -inf
+    # ---
+    T = x.size(-1)
+    cs = torch.cumsum(x, dim=-1)
+    out = cs[..., :, None] - cs[..., None, :]
+    causal = torch.tril(torch.ones(T, T, dtype=torch.bool, device=x.device))
+    return out.masked_fill(~causal, float("-inf"))
+    # <<<
+
+
+def ssd_quadratic(x, a_log, B, C):
+    # x: (..., T, P), a_log: (..., T), B, C: (..., T, N)  ->  y: (..., T, P)
+    # >>> EXERCISE 2b: the quadratic (attention) form of SSD
+    # TODO: L = exp(segsum(a_log))
+    # TODO: return (L * (C @ B^T)) @ x
+    # ---
+    L = segsum(a_log).exp()
+    return (L * (C @ B.transpose(-2, -1))) @ x
+    # <<<
+
+%% hint
+`cs[..., :, None] - cs[..., None, :]` has the shape `(..., T, T)`, and entry `[t, s]` is `cs[t] - cs[s]`. That is the sum from `s+1` to `t`.
+
+%% hint
+`torch.tril(torch.ones(T, T, dtype=torch.bool))` is True on and below the diagonal. Use `out.masked_fill(~mask, float("-inf"))`. In 2b, `exp(-inf)` is 0, so the mask also makes the result causal.
+
+%% code
+# ✅ Check Exercise 2
+from transformers.models.mamba2.modeling_mamba2 import segment_sum as hf_segment_sum
+
+torch.manual_seed(0)
+_a = -torch.rand(2, 3, 12)
+assert torch.allclose(segsum(_a), hf_segment_sum(_a), atol=1e-6), "2a does not match segment_sum of Hugging Face Mamba-2"
+assert torch.isinf(segsum(_a)[..., 0, 1]).all() and (segsum(_a)[..., 4, 4] == 0).all(), "2a: -inf above the diagonal, 0 on it"
+
+_x, _al = torch.randn(2, 3, 40, 6), -torch.rand(2, 3, 40)
+_B, _C = torch.randn(2, 3, 40, 4), torch.randn(2, 3, 40, 4)
+_y_scan, _ = la.ssd_scan(_x, _al, _B, _C)                         # the recurrent form, a loop over t
+_y_quad = ssd_quadratic(_x, _al, _B, _C)
+print("largest difference between the scan and the quadratic form:", (_y_scan - _y_quad).abs().max().item())
+assert torch.allclose(_y_quad, _y_scan, atol=1e-4), "2b does not match the recurrent form"
+_lin = la.linear_attention_parallel(_C, _B, _x, feature=None, normalize=False)
+assert torch.allclose(ssd_quadratic(_x, torch.zeros_like(_al), _B, _C), _lin, atol=1e-4), \
+    "with a_t = 1 (a_log = 0), SSD must be linear attention without the normalizer"
+passed("2a and 2b")
+
+%% md
+<details><summary>🧮 Deep dive: unroll the recurrence</summary>
+
+Start from $h_{-1} = 0$:
+$$h_0 = \mathbf{B}_0^{\top}\mathbf{x}_0,\quad h_1 = a_1\mathbf{B}_0^{\top}\mathbf{x}_0 + \mathbf{B}_1^{\top}\mathbf{x}_1,\quad h_t = \sum_{s\le t}(a_{s+1}\cdots a_t)\,\mathbf{B}_s^{\top}\mathbf{x}_s .$$
+Multiply by $\mathbf{C}_t$ on the left. The scalar $\mathbf{C}_t\mathbf{B}_s^{\top} = \mathbf{C}_t\cdot\mathbf{B}_s$ is entry $(t, s)$ of $CB^{\top}$. The decay product is entry $(t, s)$ of $L$. So $\mathbf{y}_t = \sum_s L_{ts}(CB^{\top})_{ts}\mathbf{x}_s$, which is row $t$ of $(L\odot CB^{\top})X$.
+
+The matrix $M = L\odot CB^{\top}$ is **semiseparable**: each block below the diagonal has a rank of at most $N$ (Mamba-2 §3). Section 4 uses this low rank.
+
+**Why the log space?** A product of many $a_r < 1$ can underflow to 0 in float32. A sum of logs is safe, and only the final $\exp$ can underflow, when the true value is very small. The Hugging Face `segment_sum` uses a masked cumulative sum for a slightly better precision. The result is the same.
+
+</details>
+
+### 🧭 Why this design? A scalar decay, not a diagonal matrix
+
+**The problem.** Mamba (2023) has a diagonal state matrix $A_t$ and a head dimension $P = 1$. It "can only be computed in recurrent instead of convolutional mode" and "does not leverage matrix multiplication units" (Mamba-2 §2.1). Training is slow compared with attention on a GPU.
+
+**The change.** Mamba-2 makes two changes (§2.4): the structure of $A_t$ is "further simplified from diagonal to scalar times identity", and the head dimension becomes larger, "Typically P = {64, 128}". With a scalar decay, the quadratic form is masked attention (§5, Corollary 5.1). Attention is matrix multiplication, so the tensor cores of a GPU can do the work (Theorem 6.1).
+
+**The trade-off.** A scalar decay forgets all channels of the state at the same rate. A diagonal $A_t$ can forget each channel at its own rate. Mamba-2 compensates with "much larger state sizes N" (§2.1). Mamba-2 §9 reports that the new model matches or exceeds Mamba and a strong Transformer recipe at the same size.
+
+**The decay is selective.** $a_t$ comes from the token. A value $a_t$ near 1 keeps the memory. A value near 0 clears it. The next cell shows this.
+
+### 🔍 Look inside: the decay mask $L$
+
+The cell plots $L$ for 24 tokens in three cases: no decay ($a_t = 1$), a constant decay $a_t = 0.8$, and $a_t = 0.9$ with one "reset" token at position 12 ($a_{12} = 0.001$).
+
+%% code
+T = 24
+cases = {"a = 1 (linear attention)": torch.zeros(T),
+         "a = 0.8 (constant decay)": torch.full((T,), math.log(0.8)),
+         "a = 0.9, reset at t = 12": torch.full((T,), math.log(0.9)).index_fill(0, torch.tensor([12]), math.log(1e-3))}
+fig, axes = plt.subplots(1, 3, figsize=(11, 3.4))
+for ax, (name, a_log) in zip(axes, cases.items()):
+    ax.imshow(segsum(a_log).exp(), cmap="viridis", vmin=0, vmax=1)
+    ax.set_title(name, fontsize=9); ax.set_xlabel("source position s"); ax.set_ylabel("output position t")
+plt.tight_layout(); plt.show()
+L_reset = segsum(cases["a = 0.9, reset at t = 12"]).exp()
+print(f"weight of x_11 in y_13: {L_reset[13, 11]:.4f}    weight of x_12 in y_13: {L_reset[13, 12]:.4f}")
+
+%% md
+**Result.** Without decay, each output sees all earlier inputs with the same weight. With a constant decay, the weight of an old input falls as $0.8^{t-s}$. With a reset token, the outputs after position 12 almost do not see the inputs before it: the weight of $\mathbf{x}_{11}$ in $\mathbf{y}_{13}$ is about 0.001. The reset token itself keeps a weight of 0.9. This "selective" forgetting is the reason for the gate in Mamba and in Gated DeltaNet.
+
+%% md
+---
+## 4. The chunked parallel scan
+
+There are three ways to compute the same SSD layer:
+
+| Form | Work | Sequential steps | Uses matrix multiplication |
+|---|---|---|---|
+| Recurrent (scan) | $O(TNP)$ | $T$ | no |
+| Quadratic | $O(T^2 N + T^2 P)$ | 1 | yes |
+| **Chunked** (chunk size $Q$) | $O(TQN + TQP + TNP)$ | $T/Q$ | yes |
+
+The chunked form (Mamba-2 §6) cuts the sequence into chunks of $Q$ tokens. Inside a chunk, it uses the quadratic form. Between chunks, it passes the state, as the RNN does. The steps are those of Listing 1 in the paper:
+
+1. **Diagonal blocks:** the output of each chunk from its own inputs, with the quadratic form and a start state of 0.
+2. **Chunk states:** the state at the end of each chunk, from its own inputs only: $\sum_{r}(\text{decay from } r \text{ to the chunk end})\,\mathbf{B}_r^{\top}\mathbf{x}_r$.
+3. **State passing:** a short scan over the $T/Q$ chunks gives the true state at the start of each chunk: $h_{\text{start},c+1} = (\text{decay of chunk } c)\,h_{\text{start},c} + \text{state}_c$.
+4. **Off-diagonal blocks:** add the effect of the start state: $\mathbf{y}_r \mathrel{+}= (\text{decay from the chunk start to } r)\,\mathbf{C}_r\,h_{\text{start}}$.
+
+### ✍️ Exercise 3 ⭐⭐⭐ — the chunked SSD algorithm
+
+The cell reshapes the inputs into chunks for you. `acs` is the cumulative sum of `a_log` inside each chunk, so `acs[..., c, r]` is the log of the decay from the chunk start to position $r$ (included). Fill in steps 1, 2, and 4. Step 3 is given.
+
+%% code
+def ssd_chunked(x, a_log, B, C, chunk=16):
+    # x: (..., T, P), a_log: (..., T), B, C: (..., T, N). T must be a multiple of chunk.
+    # Returns (y: (..., T, P), the final state h_T: (..., N, P)).
+    *batch, T, P = x.shape
+    N, nc = B.shape[-1], T // chunk
+    assert T % chunk == 0, "T must be a multiple of chunk"
+    x, B, C = (t.reshape(*batch, nc, chunk, t.shape[-1]) for t in (x, B, C))   # (..., nc, Q, .)
+    a = a_log.reshape(*batch, nc, chunk)                                       # (..., nc, Q)
+    acs = a.cumsum(-1)                                                         # (..., nc, Q)
+    # >>> EXERCISE 3: the chunked algorithm
+    # TODO step 1: y_diag = the quadratic form inside each chunk, (exp(segsum(a)) * (C @ B^T)) @ x
+    # TODO step 2: decay_to_end = exp(acs[..., -1:] - acs), shape (..., nc, Q)
+    # TODO         states = (B * decay_to_end[..., None])^T @ x, shape (..., nc, N, P)
+    # TODO step 3 is given below: it makes `starts`, the state at the start of each chunk
+    # TODO step 4: y_off = (C * exp(acs)[..., None]) @ starts, then y = y_diag + y_off
+    # ---
+    y_diag = (segsum(a).exp() * (C @ B.transpose(-2, -1))) @ x                # step 1
+    decay_to_end = (acs[..., -1:] - acs).exp()                                 # step 2
+    states = (B * decay_to_end[..., None]).transpose(-2, -1) @ x
+    h, starts = x.new_zeros(*batch, N, P), []                                  # step 3
+    for c in range(nc):
+        starts.append(h)
+        h = acs[..., c, -1, None, None].exp() * h + states[..., c, :, :]
+    starts = torch.stack(starts, dim=-3)                                       # (..., nc, N, P)
+    y_off = (C * acs.exp()[..., None]) @ starts                                # step 4
+    y = y_diag + y_off
+    # <<<
+    return y.reshape(*batch, T, P), h
+
+%% hint
+Step 3, written out: `h = x.new_zeros(*batch, N, P)`, then for each chunk `c`, append `h` to `starts` and set `h = exp(acs[..., c, -1]) * h + states[..., c]`. Use `[..., None, None]` on the decay so that it broadcasts over `(N, P)`. Then `starts = torch.stack(starts, dim=-3)`.
+
+%% hint
+In step 2, `B * decay_to_end[..., None]` scales row $r$ of $B$ by its decay to the chunk end. Its transpose has the shape `(..., nc, N, Q)`, and the product with `x` of shape `(..., nc, Q, P)` gives `(..., nc, N, P)`. In step 4, the row $r$ of $C$ needs the decay from the chunk start, which is `exp(acs[..., r])`.
+
+%% code
+# ✅ Check Exercise 3: the chunked form must equal the scan for each chunk size
+torch.manual_seed(0)
+_x, _al = torch.randn(2, 3, 64, 6), -torch.rand(2, 3, 64)
+_B, _C = torch.randn(2, 3, 64, 4), torch.randn(2, 3, 64, 4)
+_y_scan, _h_scan = la.ssd_scan(_x, _al, _B, _C)
+for _Q in [1, 4, 16, 64]:
+    _y, _h = ssd_chunked(_x, _al, _B, _C, chunk=_Q)
+    print(f"chunk = {_Q:2d}: largest difference in y = {(_y - _y_scan).abs().max():.2e}, in the final state = {(_h - _h_scan).abs().max():.2e}")
+    assert torch.allclose(_y, _y_scan, atol=1e-4), f"y is wrong for chunk = {_Q}"
+    assert torch.allclose(_h, _h_scan, atol=1e-4), f"the final state is wrong for chunk = {_Q}"
+passed(3)
+
+%% md
+<details><summary>🧮 Deep dive: the block decomposition</summary>
+
+Cut $M = L\odot CB^{\top}$ into $Q\times Q$ blocks. Take the output position $t$ in chunk $j$, and the input position $s$ in an earlier chunk $i < j$. Let $e_i$ be the last position of chunk $i$, and $b_j$ the first position of chunk $j$. The decay product splits into three parts:
+$$L_{ts} = \underbrace{(a_{b_j}\cdots a_t)}_{\text{start of } j \text{ to } t}\;\cdot\;\underbrace{(a_{e_i+1}\cdots a_{b_j-1})}_{\text{the chunks between}}\;\cdot\;\underbrace{(a_{s+1}\cdots a_{e_i})}_{s \text{ to the end of } i}.$$
+Thus the block $(j, i)$ is a product $\big(\text{left factor of } C\big)\cdot(\text{decay between chunks})\cdot\big(\text{right factor of } B\big)^{\top}$. Its rank is at most $N$. Step 2 computes the right factors (one state for each chunk). Step 3 multiplies by the decays between chunks. Step 4 applies the left factors. The diagonal blocks (step 1) are small SSD problems, and the quadratic form solves them.
+
+Mamba-2 §6 shows this for $T = 9$ and $Q = 3$. Its §6.3 counts the cost: the scan in step 3 has length $T/Q$, so it is $Q$ times cheaper than a full scan.
+
+</details>
+
+### 🔬 Test the claim: the chunked form is the fastest for long sequences
+
+The cell times the three forms for 4 heads, $N = P = 32$, chunk size 64. All three give the same numbers (Exercises 2 and 3). The scan is a Python loop over $T$, and that loop is a large part of its cost on a CPU. A GPU kernel removes the Python overhead, but it still has $T$ sequential steps.
+
+%% code
+def ms(fn, n=3):
+    fn()
+    t0 = time.perf_counter()
+    for _ in range(n):
+        fn()
+    return (time.perf_counter() - t0) / n * 1e3
+
+print(f"{'T':>5} {'scan (ms)':>10} {'quadratic (ms)':>15} {'chunked (ms)':>13} {'quadratic / chunked':>20}")
+for T in [256, 1024, 4096]:
+    torch.manual_seed(0)
+    x, a_log = torch.randn(1, 4, T, 32), -0.1 * torch.rand(1, 4, T)
+    B, C = torch.randn(1, 4, T, 32), torch.randn(1, 4, T, 32)
+    t_scan = ms(lambda: la.ssd_scan(x, a_log, B, C), n=1)
+    t_quad = ms(lambda: ssd_quadratic(x, a_log, B, C))
+    t_chunk = ms(lambda: ssd_chunked(x, a_log, B, C, chunk=64))
+    print(f"{T:5d} {t_scan:10.1f} {t_quad:15.1f} {t_chunk:13.1f} {t_quad / t_chunk:20.1f}")
+
+%% md
+**Result.** Each row has 4 times more tokens than the row before it. The time of the quadratic form grows by about 16 for each row, as $T^2$ predicts. The time of the chunked form grows by about 4, in proportion to $T$. At $T = 4096$ the chunked form is more than 20 times faster than the quadratic form. The scan also grows in proportion to $T$, but its $T$ sequential Python steps make it slow on this CPU.
+
+### A parallel scan with $\log_2 T$ steps
+
+The recurrence $h_t = a_t h_{t-1} + b_t$ has another parallel algorithm. A pair $(a, b)$ is one step. Two steps compose into one: first $(a_1, b_1)$, then $(a_2, b_2)$, gives $(a_1 a_2,\; a_2 b_1 + b_2)$. This composition is associative, so a prefix scan can combine the steps in a tree. `la.associative_scan` uses the Hillis-Steele scan: in round $j$, each position combines with the position $2^j$ to its left. Mamba-2 Remark 8 calls this algorithm "work-inefficient but more parallelizable": it does $O(T\log T)$ work in $\lceil\log_2 T\rceil$ rounds. The chunked algorithm is the choice of Mamba-2, because most of its work is matrix multiplication.
+
+%% code
+torch.manual_seed(0)
+for T in [8, 100, 1000]:
+    a, b = torch.rand(2, T), torch.randn(2, T, 5)
+    h_par, rounds = la.associative_scan(a, b)
+    h, ref = torch.zeros(2, 5), []
+    for t in range(T):
+        h = a[:, t, None] * h + b[:, t]
+        ref.append(h)
+    print(f"T = {T:4d}: {rounds} parallel rounds (log2 T = {math.log2(T):.1f}), "
+          f"largest difference from the loop = {(h_par - torch.stack(ref, 1)).abs().max():.1e}")
+
+%% md
+---
+## 5. The delta rule and Gated DeltaNet
+
+Section 2 showed the weakness of the sum $S = \sum \mathbf{k}^{\top}\mathbf{v}$: each new pair adds crosstalk, and the state never removes old content. A decay (Section 3) removes old content, but it removes all of it at the same rate.
+
+The **delta rule** (Widrow et al., 1960. Schlag et al., 2021, use it for linear attention) first reads the value that the state stores for the key $\mathbf{k}_t$. Then it writes only the difference:
+$$\underbrace{\mathbf{k}_t S_{t-1}}_{\text{old value}},\qquad S_t = S_{t-1} + \beta_t\,\mathbf{k}_t^{\top}\big(\mathbf{v}_t - \mathbf{k}_t S_{t-1}\big).$$
+With $\lVert\mathbf{k}_t\rVert = 1$ and $\beta_t = 1$, the new state returns exactly $\mathbf{v}_t$ for the key $\mathbf{k}_t$. The old value is replaced, not added to.
+
+**Gated DeltaNet** (Yang, Kautz, and Hatamizadeh, 2025, eq. 10) adds the decay of Mamba-2 in front:
+$$S_t = \alpha_t\big(I - \beta_t\,\mathbf{k}_t^{\top}\mathbf{k}_t\big)S_{t-1} + \beta_t\,\mathbf{k}_t^{\top}\mathbf{v}_t, \qquad \mathbf{o}_t = \mathbf{q}_t S_t .$$
+
+### 📐 Notation
+
+| Symbol | Meaning | Shape |
+|---|---|---|
+| $\mathbf{q}_t, \mathbf{k}_t$ | query and key, normalized to length 1 (L2 norm, Gated DeltaNet §3.4) | `(d_k,)` |
+| $\mathbf{v}_t$ | value | `(d_v,)` |
+| $\beta_t \in (0, 1)$ | write strength. The code uses `sigmoid` of a projection. | scalar |
+| $\alpha_t \in (0, 1)$ | decay. The code stores $g_t = \log\alpha_t \le 0$. | scalar |
+| $S_t$ | the state | `(d_k, d_v)` |
+| $I - \beta_t\mathbf{k}_t^{\top}\mathbf{k}_t$ | a generalized Householder matrix (Gated DeltaNet §2.2) | `(d_k, d_k)` |
+
+The paper uses column vectors and writes the state as $d_v \times d_k$. The state of this notebook is its transpose. The formulas are the same.
+
+Equivalent form, which is easier to code: first decay, $S \leftarrow \alpha_t S$. Then read $\hat{\mathbf{v}} = \mathbf{k}_t S$, and write $S \leftarrow S + \beta_t\mathbf{k}_t^{\top}(\mathbf{v}_t - \hat{\mathbf{v}})$.
+
+### ✍️ Exercise 4 ⭐⭐ — the gated delta rule as an RNN
+
+%% code
+def gated_delta_rnn(q, k, v, g, beta):
+    # q, k: (..., T, d_k), v: (..., T, d_v), g = log(alpha): (..., T), beta: (..., T)
+    # Returns (o: (..., T, d_v), the final state S_T: (..., d_k, d_v))
+    *batch, T, d_k = q.shape
+    S = q.new_zeros(*batch, d_k, v.shape[-1])
+    outs = []
+    for t in range(T):
+        kt, vt, qt = k[..., t, :], v[..., t, :], q[..., t, :]
+        # >>> EXERCISE 4: one step of the gated delta rule
+        # TODO: decay: S = exp(g_t) * S
+        # TODO: read the old value for kt: v_old = kt @ S, shape (..., d_v)
+        # TODO: write: S = S + outer(kt, beta_t * (vt - v_old))
+        # TODO: read the output: o = qt @ S, then append o to outs
+        # ---
+        S = g[..., t, None, None].exp() * S
+        v_old = (kt[..., :, None] * S).sum(-2)
+        S = S + kt[..., :, None] * (beta[..., t, None] * (vt - v_old))[..., None, :]
+        outs.append((qt[..., :, None] * S).sum(-2))
+        # <<<
+    return torch.stack(outs, dim=-2), S
+
+%% hint
+The scalars `g[..., t]` and `beta[..., t]` have the batch shape. Add dimensions so that they broadcast: `g[..., t, None, None]` for the `(d_k, d_v)` state, and `beta[..., t, None]` for a `(d_v,)` row.
+
+%% hint
+A row times the state is `(row[..., :, None] * S).sum(-2)`, as in Exercise 1. The outer product is `kt[..., :, None] * w[..., None, :]`.
+
+%% code
+# ✅ Check Exercise 4: compare with the reference code of Qwen3-Next in Hugging Face transformers
+from transformers.models.qwen3_next.modeling_qwen3_next import torch_recurrent_gated_delta_rule
+
+torch.manual_seed(0)
+_q, _k = la.l2norm(torch.randn(2, 3, 30, 16)), la.l2norm(torch.randn(2, 3, 30, 16))
+_v, _g, _b = torch.randn(2, 3, 30, 8), -0.3 * torch.rand(2, 3, 30), torch.rand(2, 3, 30)
+_o, _S = gated_delta_rnn(_q, _k, _v, _g, _b)
+_tr = lambda t: t.transpose(1, 2)            # Hugging Face uses (batch, T, heads, dim)
+_o_hf, _S_hf = torch_recurrent_gated_delta_rule(_tr(_q), _tr(_k), _tr(_v), _tr(_g), _tr(_b), output_final_state=True)
+# Hugging Face multiplies q by 1/sqrt(d_k). The state does not change.
+print("largest difference from Hugging Face:", (_tr(_o_hf) - _o / 4).abs().max().item())
+assert torch.allclose(_tr(_o_hf), _o / 16 ** 0.5, atol=1e-5), "the output does not match Hugging Face"
+assert torch.allclose(_S_hf, _S, atol=1e-5), "the final state does not match Hugging Face"
+# With beta = 1, a unit key, and no decay, the state must return the last value for that key
+_o1, _S1 = gated_delta_rnn(_q[..., :2, :], _k[..., [0, 0], :], _v[..., :2, :], torch.zeros(2, 3, 2), torch.ones(2, 3, 2))
+assert torch.allclose(_k[..., 0, None, :] @ _S1, _v[..., 1, None, :], atol=1e-5), "the delta rule must overwrite the old value"
+passed(4)
+
+%% md
+### 🧭 Why this design? The state as a model that learns at test time
+
+**The problem.** Linear attention and Mamba-2 only add to the state. Gated DeltaNet Table 1 writes each update as the solution of a small online learning problem:
+
+| Method | Online update (paper form) |
+|---|---|
+| Linear attention | $S_t = S_{t-1} + \mathbf{v}_t\mathbf{k}_t^{\top}$ |
+| Mamba-2 | $S_t = \alpha_t S_{t-1} + \mathbf{v}_t\mathbf{k}_t^{\top}$ |
+| DeltaNet | $S_t = S_{t-1}(I - \beta_t\mathbf{k}_t\mathbf{k}_t^{\top}) + \beta_t\mathbf{v}_t\mathbf{k}_t^{\top}$ |
+| Gated DeltaNet | $S_t = S_{t-1}\big(\alpha_t(I - \beta_t\mathbf{k}_t\mathbf{k}_t^{\top})\big) + \beta_t\mathbf{v}_t\mathbf{k}_t^{\top}$ |
+
+The delta rule is one step of gradient descent on the regression loss $\tfrac12\lVert\mathbf{k}_t S - \mathbf{v}_t\rVert^2$, with the learning rate $\beta_t$ (§3.1). The state is a small linear model that the layer trains while it reads the sequence. The gate $\alpha_t$ acts as a weight decay on that model.
+
+**The evidence.** §3.2 tests 1.3B models on needle-in-a-haystack tasks (S-NIAH, Table 2), and draws three conclusions: "Decay hurts memory retention", "Gating facilitates filtering", and "Delta rule helps memorization". Gated DeltaNet is good in all three settings, and DeltaNet or Mamba-2 is weak in one of them.
+
+**The block around the rule** (§3.4): q, k, and v come from "linear projection, short convolution and SiLU, with L2 normalization applied to q, k for training stability". The output goes through a normalization and a gate. The ablation (Table S.1, 400M parameters) shows the value of these parts: the average perplexity is 27.35 for the full block, 28.95 without the short convolution, and 30.87 with the naive delta rule.
+
+### 🔬 Test the claim: the delta rule removes the crosstalk of old pairs
+
+The cell writes $n_{\text{old}}$ random pairs, then 8 new pairs (unit keys, $d_k = d_v = 32$). Then it reads the 8 new values back from the final state. It compares three update rules: the sum of linear attention, the delta rule ($\beta = 1$, no decay), and the gated delta rule with $\alpha = 0.9$.
+
+%% code
+torch.manual_seed(0)
+d_k = d_v = 32
+print(f"{'old pairs':>9} {'linear (sum)':>13} {'delta rule':>11} {'gated, alpha = 0.9':>19}   (relative error of the 8 new values)")
+for n_old in [0, 32, 64, 128]:
+    n = n_old + 8
+    K, V = la.l2norm(torch.randn(256, n, d_k)), torch.randn(256, n, d_v)
+    ones, zeros = torch.ones(256, n), torch.zeros(256, n)
+    states = {"sum": K.transpose(-2, -1) @ V,
+              "delta": gated_delta_rnn(K, K, V, zeros, ones)[1],
+              "gated": gated_delta_rnn(K, K, V, zeros + math.log(0.9), ones)[1]}
+    Kn, Vn = K[:, n_old:], V[:, n_old:]
+    errs = {name: ((Kn @ S - Vn).norm(dim=-1) / Vn.norm(dim=-1)).mean().item() for name, S in states.items()}
+    print(f"{n_old:9d} {errs['sum']:13.3f} {errs['delta']:11.3f} {errs['gated']:19.3f}")
+
+%% md
+**Result.** With the sum, the error of the 8 new values grows with the number of old pairs, as $\sqrt{(n-1)/d_k}$ predicts. With the delta rule, the error stays almost constant: each write replaces the part of the state that its key reads, so old pairs leave little crosstalk. The error is not zero, because the 8 new keys are not orthogonal: a later write changes a little of the value of an earlier key.
+
+On this test, the decay $\alpha = 0.9$ does not help: its error is a little larger than the error of the delta rule, because the decay also weakens the new pairs. The value of the gate appears when the context has much content that the model must ignore (S-NIAH-2 and S-NIAH-3 in Gated DeltaNet Table 2). This small test does not show that case.
+
+%% md
+### The chunked form of the delta rule
+
+The delta rule is not a simple sum, so the chunked SSD algorithm of Section 4 does not apply directly. Yang et al. (2024, the DeltaNet paper, §3.2) found a chunked form. Inside a chunk, the state changes after each token, so the value that token $r$ writes depends on the writes before it. The **UT transform** solves these dependencies with one triangular solve.
+
+For one chunk with the start state $S_0$, the rows $\mathbf{k}_r, \mathbf{v}_r, \beta_r$ for $r = 0 \dots Q-1$, and no decay:
+$$A = I + \operatorname{strictLower}\big(\operatorname{diag}(\beta)\,KK^{\top}\big), \qquad W = A^{-1}\operatorname{diag}(\beta)\,K, \qquad U = A^{-1}\operatorname{diag}(\beta)\,V .$$
+Then the corrected values that the chunk writes are $\Delta = U - W S_0$, and
+$$O = Q S_0 + \big(QK^{\top}\odot M\big)\Delta, \qquad S_{\text{end}} = S_0 + K^{\top}\Delta,$$
+with $M$ the causal mask that includes the diagonal. These are eqs. 6 to 9 of the Gated DeltaNet paper, in the row form of this notebook.
+
+**With the decay** (Gated DeltaNet §3.3), let $\gamma_r = \alpha_0\alpha_1\cdots\alpha_r$ inside the chunk, and $\Gamma_{ri} = \gamma_r/\gamma_i$. Then $A = I + \operatorname{strictLower}\big(\operatorname{diag}(\beta)(\Gamma\odot KK^{\top})\big)$, and $W = A^{-1}\operatorname{diag}(\beta)\operatorname{diag}(\gamma)K$. $U$ does not change.
+
+### ✍️ Exercise 5 ⭐⭐⭐ — the UT transform
+
+Use `torch.linalg.solve_triangular(A, R, upper=False)` to compute $A^{-1}R$. Do not compute the inverse.
+
+%% code
+def ut_transform(k, v, beta, g=None):
+    # k: (..., Q, d_k), v: (..., Q, d_v), beta: (..., Q), g: (..., Q) log decays, or None
+    # Returns W: (..., Q, d_k), U: (..., Q, d_v)
+    Q = k.shape[-2]
+    # >>> EXERCISE 5: the UT transform
+    # TODO: A = beta[..., :, None] * (k @ k^T)                      (row r is scaled by beta_r)
+    # TODO: if g is not None: A = A * exp(segsum(g))                 (this is Gamma, with 0 above the diagonal)
+    # TODO:                   k = k * exp(cumsum(g))[..., None]      (this is diag(gamma) K)
+    # TODO: A = strict lower part of A + identity
+    # TODO: W = solve(A, beta * k), U = solve(A, beta * v)
+    # ---
+    A = beta[..., :, None] * (k @ k.transpose(-2, -1))
+    if g is not None:
+        A = A * segsum(g).exp()
+        k = k * g.cumsum(-1).exp()[..., None]
+    A = A.tril(-1) + torch.eye(Q, dtype=k.dtype, device=k.device)
+    W = torch.linalg.solve_triangular(A, beta[..., None] * k, upper=False)
+    U = torch.linalg.solve_triangular(A, beta[..., None] * v, upper=False)
+    # <<<
+    return W, U
+
+%% hint
+`exp(segsum(g))[r, i]` is $\alpha_{i+1}\cdots\alpha_r = \gamma_r/\gamma_i$, which is $\Gamma_{ri}$. Above the diagonal it is 0, and `tril(-1)` removes the diagonal later.
+
+%% hint
+`A.tril(-1)` keeps the strict lower part. Add `torch.eye(Q)`. `beta[..., None] * k` is $\operatorname{diag}(\beta)K$.
+
+%% md
+The next cell is given. It uses your `ut_transform` in the chunked algorithm. Compare the loop over chunks with step 3 of Section 4: it is the same idea, with the corrected values $\Delta$.
+
+%% code
+def gated_delta_chunked(q, k, v, g, beta, chunk=16):
+    """The chunked gated delta rule (Gated DeltaNet §3.3). T must be a multiple of chunk."""
+    *batch, T, d_k = q.shape
+    nc = T // chunk
+    q, k, v = (t.reshape(*batch, nc, chunk, t.shape[-1]) for t in (q, k, v))
+    g, beta = g.reshape(*batch, nc, chunk), beta.reshape(*batch, nc, chunk)
+    gc = g.cumsum(-1)                                         # log gamma_r inside each chunk
+    W, U = ut_transform(k, v, beta, g)
+    attn = (q @ k.transpose(-2, -1)) * segsum(g).exp()        # (Q K^T * Gamma), causal with the diagonal
+    q_dec = q * gc.exp()[..., None]                           # q_r decays the start state by gamma_r
+    k_dec = k * (gc[..., -1:] - gc).exp()[..., None]          # k_r decays to the chunk end
+    S, outs = q.new_zeros(*batch, d_k, v.shape[-1]), []
+    for c in range(nc):
+        delta = U[..., c, :, :] - W[..., c, :, :] @ S         # the corrected values
+        outs.append(q_dec[..., c, :, :] @ S + attn[..., c, :, :] @ delta)
+        S = gc[..., c, -1, None, None].exp() * S + k_dec[..., c, :, :].transpose(-2, -1) @ delta
+    return torch.stack(outs, dim=-3).reshape(*batch, T, -1), S
+
+%% code
+# ✅ Check Exercise 5
+from transformers.models.qwen3_next.modeling_qwen3_next import torch_chunk_gated_delta_rule
+
+torch.manual_seed(0)
+# (1) Without decay, W and U must follow the recursions of Gated DeltaNet eqs. 4 and 5 (row form):
+#     w_r = beta_r (k_r - sum_{i<r} (k_i . k_r) w_i),   u_r = beta_r (v_r - sum_{i<r} (k_i . k_r) u_i)
+_k, _v, _b = la.l2norm(torch.randn(3, 8, 6)), torch.randn(3, 8, 5), torch.rand(3, 8)
+_W, _U = ut_transform(_k, _v, _b)
+_Wr, _Ur = [], []
+for _r in range(8):
+    _dots = (_k[:, :_r] * _k[:, _r : _r + 1]).sum(-1, keepdim=True)          # (3, r, 1)
+    _Wr.append(_b[:, _r, None] * (_k[:, _r] - (_dots * torch.stack(_Wr, 1)).sum(1) if _r else _k[:, _r]))
+    _Ur.append(_b[:, _r, None] * (_v[:, _r] - (_dots * torch.stack(_Ur, 1)).sum(1) if _r else _v[:, _r]))
+assert torch.allclose(_W, torch.stack(_Wr, 1), atol=1e-5), "W does not follow eq. 4"
+assert torch.allclose(_U, torch.stack(_Ur, 1), atol=1e-5), "U does not follow eq. 5"
+# (2) With decay, the chunked form must equal your RNN and the chunked code of Hugging Face
+_q, _k = la.l2norm(torch.randn(2, 3, 64, 16)), la.l2norm(torch.randn(2, 3, 64, 16))
+_v, _g, _b = torch.randn(2, 3, 64, 8), -0.3 * torch.rand(2, 3, 64), torch.rand(2, 3, 64)
+_o_rnn, _S_rnn = gated_delta_rnn(_q, _k, _v, _g, _b)
+for _Q in [4, 16, 64]:
+    _o_ch, _S_ch = gated_delta_chunked(_q, _k, _v, _g, _b, chunk=_Q)
+    print(f"chunk = {_Q:2d}: largest difference from the RNN = {(_o_ch - _o_rnn).abs().max():.2e}")
+    assert torch.allclose(_o_ch, _o_rnn, atol=1e-4) and torch.allclose(_S_ch, _S_rnn, atol=1e-4), f"wrong for chunk = {_Q}"
+_o_hf, _ = torch_chunk_gated_delta_rule(_tr(_q), _tr(_k), _tr(_v), _tr(_g), _tr(_b), chunk_size=16)
+assert torch.allclose(_tr(_o_hf), _o_rnn / 4, atol=1e-4), "the result does not match torch_chunk_gated_delta_rule"
+passed(5)
+
+%% md
+<details><summary>🧮 Deep dive: where the UT transform comes from (no decay)</summary>
+
+Inside a chunk, let $\boldsymbol\delta_r = \beta_r(\mathbf{v}_r - \mathbf{k}_r S_{r-1})$ be the row that token $r$ writes, so $S_r = S_{r-1} + \mathbf{k}_r^{\top}\boldsymbol\delta_r$. Then $S_{r-1} = S_0 + \sum_{i<r}\mathbf{k}_i^{\top}\boldsymbol\delta_i$. Put this into $\boldsymbol\delta_r$:
+$$\boldsymbol\delta_r + \beta_r\sum_{i<r}(\mathbf{k}_r\cdot\mathbf{k}_i)\,\boldsymbol\delta_i = \beta_r\mathbf{v}_r - \beta_r\mathbf{k}_r S_0 .$$
+Stack the rows into a matrix $\Delta$. The left side is $A\Delta$ with $A = I + \operatorname{strictLower}(\operatorname{diag}(\beta)KK^{\top})$. The right side is $\operatorname{diag}(\beta)V - \operatorname{diag}(\beta)K S_0$. $A$ is lower triangular with ones on the diagonal, so it is invertible:
+$$\Delta = \underbrace{A^{-1}\operatorname{diag}(\beta)V}_{U} - \underbrace{A^{-1}\operatorname{diag}(\beta)K}_{W}\,S_0 .$$
+The output $\mathbf{o}_r = \mathbf{q}_r S_r = \mathbf{q}_r S_0 + \sum_{i\le r}(\mathbf{q}_r\cdot\mathbf{k}_i)\boldsymbol\delta_i$ gives $O = QS_0 + (QK^{\top}\odot M)\Delta$. The end state is $S_0 + K^{\top}\Delta$.
+
+The triangular solve costs $O(Q^2)$ for each column, and all other work is matrix multiplication. With the decay, each $\mathbf{k}_r S_{r-1}$ and each $S_{r-1}$ picks up the factors $\gamma_r/\gamma_i$ (§3.3 and Appendix A of the paper).
+
+</details>
+
+%% md
+---
+## 6. Hybrid stacks: three linear layers, then one full attention layer
+
+A fixed-size state cannot recall an unlimited amount of context (Sections 2 and 5). Recent models therefore mix the two kinds of layer. The model cards give these layouts:
+
+| Model | Layers | Layout (quoted from the model card) |
+|---|---|---|
+| Qwen3-Next-80B-A3B | 48 | `12 * (3 * (Gated DeltaNet -> MoE) -> 1 * (Gated Attention -> MoE))` |
+| Qwen3.5-0.8B | 24 | `6 × (3 × (Gated DeltaNet → FFN) → 1 × (Gated Attention → FFN))` |
+
+Thus 3 of each 4 layers are Gated DeltaNet, and each 4th layer is softmax attention. In the Hugging Face config of Qwen3.5, this is `full_attention_interval = 4`, and the list `layer_types`. The attention layers have an output gate (`"attn_output_gate": true` in the config of Qwen3.5-0.8B).
+
+### 🧭 Why this design? Why mix, and why this ratio?
+
+**Why mix.** The Mamba-2 paper tested hybrids (§9.2.3). Its authors "hypothesize that the SSM layers function well as a general sequence-to-sequence mapping, and attention layers act as a retrieval mechanism to quickly refer to previous tokens in the sequence instead of forcing the model to compress all the context to its memory (SSM states)". Gated DeltaNet §3.4 gives the same reason: the "fixed state size makes it hard for retrieval tasks". That paper mixes Gated DeltaNet with sliding-window attention (GatedDeltaNet-H1 and H2).
+
+**Which ratio.** Mamba-2 Table 2 trains a 350M model with 48 layers and a different number of attention layers. The perplexity is 8.60 with 0 attention layers, 8.26 with 6, and 8.68 for the pure Transformer++. The paper concludes: "Having around a 10% ratio of attention layers performs best." Qwen3-Next and Qwen3.5 use 25% attention layers. The model cards do not give a reason for 3:1, and this notebook does not claim one. With the cache formula of Exercise 6 you can measure the price of each ratio.
+
+### ✍️ Exercise 6 ⭐ — the layout and the cache size of a hybrid model
+
+**6a.** `layer_types(n_layers, interval)`: layer $i$ (from 0) is `"full_attention"` if $(i+1)$ is a multiple of `interval`, else `"linear_attention"`.
+
+**6b.** `cache_bytes(cfg, T, kv_bytes, state_bytes)`: the bytes that one sequence of $T$ tokens keeps during generation. `cfg` is a Hugging Face `Qwen3_5TextConfig`.
+* A **full attention** layer keeps keys and values: $2 \times$ `num_key_value_heads` $\times$ `head_dim` $\times\, T$ numbers of `kv_bytes` each.
+* A **linear attention** layer keeps the delta-rule state: `linear_num_value_heads` $\times$ `linear_key_head_dim` $\times$ `linear_value_head_dim` numbers of `state_bytes` each. It also keeps the last inputs of the short convolution: `conv_dim` $\times$ `linear_conv_kernel_dim` numbers of `kv_bytes` each, with `conv_dim` $= 2\times$ `linear_num_key_heads` $\times$ `linear_key_head_dim` $+$ `linear_num_value_heads` $\times$ `linear_value_head_dim` (the q, k, and v channels).
+
+%% code
+def layer_types(n_layers, interval):
+    # >>> EXERCISE 6a: the layer layout
+    # TODO: a list of n_layers strings, "full_attention" when (i + 1) % interval == 0, else "linear_attention"
+    # ---
+    return ["full_attention" if (i + 1) % interval == 0 else "linear_attention" for i in range(n_layers)]
+    # <<<
+
+
+def cache_bytes(cfg, T, kv_bytes=2, state_bytes=4):
+    total = 0
+    for kind in cfg.layer_types:
+        # >>> EXERCISE 6b: the cache bytes of one layer
+        # TODO: full_attention: add 2 * num_key_value_heads * head_dim * T * kv_bytes
+        # TODO: linear_attention: add the state (v heads * key dim * value dim * state_bytes)
+        # TODO:                   and the conv state (conv_dim * linear_conv_kernel_dim * kv_bytes)
+        # ---
+        if kind == "full_attention":
+            total += 2 * cfg.num_key_value_heads * cfg.head_dim * T * kv_bytes
+        else:
+            conv_dim = 2 * cfg.linear_num_key_heads * cfg.linear_key_head_dim + cfg.linear_num_value_heads * cfg.linear_value_head_dim
+            total += cfg.linear_num_value_heads * cfg.linear_key_head_dim * cfg.linear_value_head_dim * state_bytes
+            total += conv_dim * cfg.linear_conv_kernel_dim * kv_bytes
+        # <<<
+    return total
+
+%% hint
+Read the fields with `cfg.num_key_value_heads`, `cfg.linear_num_value_heads`, and so on. The cache of a full attention layer grows with `T`. The state of a linear attention layer does not depend on `T`.
+
+%% hint
+For 6a, Python's `%` gives the remainder: `(i + 1) % interval == 0` is true for layers 3, 7, 11, … when `interval = 4`.
+
+%% code
+# ✅ Check Exercise 6: compare with the Hugging Face config, and measure the cache of a real (tiny, random) Qwen3.5 model
+from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
+from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5ForCausalLM
+
+for _n in [4, 8, 10, 24]:
+    assert layer_types(_n, 4) == Qwen3_5TextConfig(num_hidden_layers=_n).layer_types, f"6a is wrong for {_n} layers"
+
+torch.manual_seed(0)
+_cfg = Qwen3_5TextConfig(vocab_size=256, hidden_size=64, intermediate_size=128, num_hidden_layers=8,
+                         num_attention_heads=4, num_key_value_heads=2, head_dim=16, linear_num_key_heads=2,
+                         linear_num_value_heads=2, linear_key_head_dim=16, linear_value_head_dim=16)
+_tiny = Qwen3_5ForCausalLM(_cfg).eval()                 # random weights, float32, about 0.2M parameters
+for _T in [20, 37]:
+    with torch.no_grad():
+        _out = _tiny(torch.randint(0, 256, (1, _T)), use_cache=True)
+    _cache = _out["cache"] if "cache" in _out else _out.past_key_values
+    _measured = 0
+    for _i, _kind in enumerate(_cfg.layer_types):
+        if _kind == "full_attention":
+            _tensors = [_cache.layers[_i].keys, _cache.layers[_i].values]
+        else:
+            _tensors = [_cache.get_recurrent_state(_i), _cache.get_conv_state(_i)]
+        _measured += sum(t.numel() * t.element_size() for t in _tensors)
+    print(f"T = {_T}: measured cache {_measured} bytes, your formula {cache_bytes(_cfg, _T, 4, 4)} bytes")
+    assert _measured == cache_bytes(_cfg, _T, kv_bytes=4, state_bytes=4), "6b does not match the measured cache"
+del _tiny
+passed(6)
+
+%% md
+### 🔬 Test the claim: the hybrid keeps about a quarter of the KV cache
+
+The cell loads the config of the real Qwen3.5-0.8B (only `config.json`, a few KB) and computes the cache of one sequence with bfloat16 keys and values and a float32 delta-rule state. Hugging Face keeps the recurrent state in float32: its `torch_chunk_gated_delta_rule` computes in float32 and returns the state in that dtype. The cell compares three layouts with the same 24 layers: the real 3:1 hybrid, all layers full attention, and all layers Gated DeltaNet.
+
+%% code
+from transformers import AutoConfig
+
+real = AutoConfig.from_pretrained("Qwen/Qwen3.5-0.8B").text_config
+print("Qwen3.5-0.8B:", real.num_hidden_layers, "layers, layer_types[:4] =", real.layer_types[:4])
+layouts = {"3:1 hybrid (real)": real.layer_types,
+           "all full attention": ["full_attention"] * real.num_hidden_layers,
+           "all Gated DeltaNet": ["linear_attention"] * real.num_hidden_layers}
+print(f"\n{'T':>7} " + " ".join(f"{name:>20}" for name in layouts) + f" {'hybrid / full':>14}")
+for T in [1024, 32768, 262144]:
+    mb = {}
+    for name, types in layouts.items():
+        cfg = Qwen3_5TextConfig(**{**real.to_dict(), "layer_types": types})
+        mb[name] = cache_bytes(cfg, T, kv_bytes=2, state_bytes=4) / 2**20
+    print(f"{T:7d} " + " ".join(f"{mb[name]:17.1f} MB" for name in layouts)
+          + f" {mb['3:1 hybrid (real)'] / mb['all full attention']:14.3f}")
+
+%% md
+**Result.** The pure Gated DeltaNet stack keeps the same 25 MB for every length. The all-attention stack grows in proportion to $T$, to 12 GB at 262,144 tokens (the `max_position_embeddings` of this model). The real hybrid keeps 6 of 24 layers as full attention. At short lengths its fixed states are a large part of its cache, so the ratio to the all-attention stack is above 0.25. At long lengths the KV cache of the 6 attention layers dominates, and the ratio goes down to almost exactly 0.25. Notebook 18 uses this formula to plan the memory of a server.
+
+%% md
+---
+## 7. 🧪 Experiment: associative recall on a CPU
+
+**The task.** Multi-query associative recall (MQAR, Arora et al., 2024) tests how well a model looks up information in its context. Mamba-2 §9.1 and the DeltaNet paper §4.1 use it. A sequence lists $n$ key-value pairs, then asks for each key again:
+
+```
+k_1 v_1  k_2 v_2  ...  k_n v_n   q_1 a_1  q_2 a_2 ...      (each q_j is one of the keys, a_j is its value)
+```
+
+The model must predict $a_j$ at each query. `la.mqar_batch` makes these sequences. There are 64 key tokens and 32 value tokens. The keys of one sequence are different from each other.
+
+**The models.** `la.RecallLM` has 2 blocks of (token mixer, MLP), with $d = 64$ and 2 heads of size 32. There is no position embedding. All mixers use the same short convolution and the same q, k, v projections. Only the token mixer changes:
+
+| Name | Token mixer in both blocks |
+|---|---|
+| softmax | causal softmax attention (`F.scaled_dot_product_attention`) |
+| linear | linear attention with $\operatorname{elu}+1$ and the normalizer (Section 2) |
+| ssd | SSD with a learned decay $a_t$ (Section 3), chunked |
+| gdn | Gated DeltaNet (Section 5), chunked |
+| hybrid | softmax attention in block 1, Gated DeltaNet in block 2 |
+
+**The training.** 600 steps of AdamW with a batch of 64 sequences. Each batch has from 2 to 12 pairs. The test uses new sequences with 4 to 48 pairs. Each head of a recurrent mixer has a $32\times 32$ state, so the tests with more than 32 pairs are beyond the exact capacity of Section 2.
+
+This is a very small experiment: 2 layers, 600 steps, one seed. It shows the trend, not a precise result. The 🖥️ cell at the end of this section repeats it with 3 seeds and more steps.
+
+%% code
+configs = {"softmax": ("softmax", "softmax"), "linear": ("linear", "linear"), "ssd": ("ssd", "ssd"),
+           "gdn": ("gdn", "gdn"), "hybrid": ("softmax", "gdn")}
+test_pairs = [4, 8, 12, 16, 24, 32, 48]
+results, models = {}, {}
+for name, kinds in configs.items():
+    model, _, secs = la.train_recall(kinds, n_pairs=(2, 12), steps=600, lr=5e-3, n_keys=64, seed=0)
+    results[name] = [la.recall_accuracy(model, n, n_keys=64) for n in test_pairs]
+    models[name] = model
+    print(f"{name:8s} trained in {secs:5.1f} s | accuracy at {test_pairs} pairs: "
+          + " ".join(f"{a:.2f}" for a in results[name]))
+
+%% code
+plt.figure(figsize=(6, 3.5))
+for name, accs in results.items():
+    plt.plot(test_pairs, accs, "o-", label=name)
+plt.axvspan(2, 12, color="gray", alpha=0.15, label="training range")
+plt.axvline(32, color="k", ls=":", lw=1)
+plt.text(33, 0.05, "state size\nof one head", fontsize=8)
+plt.xlabel("number of key-value pairs in the test"); plt.ylabel("recall accuracy"); plt.ylim(0, 1.05)
+plt.legend(fontsize=8); plt.tight_layout(); plt.show()
+print(f"{'':8s} " + " ".join(f"{n:>5d}" for n in test_pairs))
+for name, accs in results.items():
+    print(f"{name:8s} " + " ".join(f"{a:5.2f}" for a in accs))
+
+%% md
+**Result.** Read the table together with the plot. In this run:
+
+* **Inside the training range** (up to 12 pairs), softmax, ssd, and the hybrid recall more than 90% of the values. Linear attention with the normalizer is the weakest model there.
+* **Beyond the training range**, the softmax model keeps a high accuracy up to 48 pairs. It keeps every pair in its KV cache.
+* **The pure recurrent models** (linear, ssd, gdn) lose accuracy as the number of pairs grows. At 48 pairs, they recall half of the values or fewer. This is the capacity limit of Sections 2 and 5, now in a trained model.
+* **The gdn model drops fastest** in this run. It is already worse than ssd at 12 pairs, and at 48 pairs it recalls only about 1 value in 6. The papers report the opposite at a large scale (Gated DeltaNet Table 2). We saw the same order (ssd better than gdn on many pairs) in our other tiny runs, and we did not find the reason. Thus do not use this tiny experiment to compare gdn with ssd.
+* **The hybrid** has one softmax layer and one Gated DeltaNet layer. It recalls as well as the pure softmax model in this run. Its KV cache is half the size, because only one of its two layers keeps a cache.
+
+**Be careful with these numbers.** In our tests, the result changed with the seed. With one of three seeds, the pure softmax model recalled only 38% of the values at 48 pairs after 600 steps. The order of the layers also mattered: with Gated DeltaNet in block 1 and softmax attention in block 2, the hybrid was close to the pure gdn model in our runs, and much weaker than with attention first. Thus this experiment does not show which ratio or order is best. It shows the trend that the papers report: a fixed-size state limits recall, and a few attention layers restore it.
+
+**Training speed on a CPU.** The softmax model is the fastest here, because PyTorch has a fused kernel for it and the sequences are short. The chunked recurrent mixers are plain PyTorch code with Python loops. On a GPU, kernels from the `flash-linear-attention` library (FLA) compute the same functions. Hugging Face uses them when they are installed ("falling back to its reference PyTorch implementation" otherwise).
+
+%% code gpu
+# Needs: 1 NVIDIA GPU (an L40 is more than enough, about 1 GB of memory). Time: about 10 minutes.
+# The same experiment with 3 seeds, 3000 steps, and two more layouts: the order of the hybrid, and a 4-layer 3:1 stack.
+import statistics
+
+gpu = torch.device("cuda")
+gpu_configs = {"softmax": ("softmax", "softmax"), "linear": ("linear", "linear"), "ssd": ("ssd", "ssd"),
+               "gdn": ("gdn", "gdn"), "hybrid (attn first)": ("softmax", "gdn"),
+               "hybrid (attn last)": ("gdn", "softmax"), "3:1 (4 layers)": ("gdn", "gdn", "gdn", "softmax")}
+for name, kinds in gpu_configs.items():
+    accs = []
+    for seed in range(3):
+        model, _, _ = la.train_recall(kinds, n_pairs=(2, 12), steps=3000, lr=5e-3, n_keys=64, seed=seed, device=gpu)
+        accs.append([la.recall_accuracy(model, n, n_keys=64) for n in test_pairs])
+    mean = [statistics.mean(a[i] for a in accs) for i in range(len(test_pairs))]
+    print(f"{name:20s} mean of 3 seeds: " + " ".join(f"{m:.2f}" for m in mean))
+
+%% code gpu
+# Needs: 1 NVIDIA GPU with about 4 GB free, and a download of the Qwen3.5-0.8B weights into data/hf.
+# Measures the real cache of Qwen3.5-0.8B and compares it with your cache_bytes formula.
+from llmlab.hf import load_small_lm
+
+qwen, tok = load_small_lm("Qwen/Qwen3.5-0.8B", device="cuda", dtype=torch.bfloat16)
+cfg = qwen.config.text_config if hasattr(qwen.config, "text_config") else qwen.config
+for T in [512, 4096]:
+    ids = torch.randint(0, cfg.vocab_size, (1, T), device="cuda")
+    with torch.no_grad():
+        out = qwen(ids, use_cache=True)
+    cache = out["cache"] if "cache" in out else out.past_key_values
+    measured = 0
+    for i, kind in enumerate(cfg.layer_types):
+        tensors = ([cache.layers[i].keys, cache.layers[i].values] if kind == "full_attention"
+                   else [cache.get_recurrent_state(i), cache.get_conv_state(i)])
+        measured += sum(t.numel() * t.element_size() for t in tensors)
+    print(f"T = {T}: measured {measured / 2**20:.1f} MB, formula {cache_bytes(cfg, T, 2, 4) / 2**20:.1f} MB")
+prompt = tok("The capital of France is", return_tensors="pt").to("cuda")
+print(tok.decode(qwen.generate(**prompt, max_new_tokens=12, do_sample=False)[0]))
+del qwen
+
+%% md
+### 🧑‍🔬 Mini-experiments
+1. **A bigger state:** in Section 7, set `n_heads=1` in `la.train_recall`. Each head then has a $64\times 64$ state. Does the gdn model recall more pairs?
+2. **No short convolution:** make a subclass of `la.Mixer` whose `forward` uses `u = x` instead of `u = self.conv(x)`, and use it in a copy of `la.RecallLM`. Gated DeltaNet Table S.1 reports a worse perplexity without it. What happens to recall?
+3. **The decay of SSD:** the `Mixer` starts with a bias of 3 on the decay logit, so $a_t \approx \operatorname{sigmoid}(3) \approx 0.95$. Start it at 0 ($a_t \approx 0.5$). How does the ssd model change?
+4. **Chunk size:** time `gated_delta_chunked` for chunk sizes 8, 16, 32, and 64 at $T = 2048$. Which size is the fastest on your machine?
+
+---
+## 🎓 Summary
+
+| Idea | One-line result |
+|---|---|
+| Linear attention | Replace $\exp(\mathbf{q}\cdot\mathbf{k})$ with $\phi(\mathbf{q})\cdot\phi(\mathbf{k})$. The associative law gives an RNN with a $d_k\times d_v$ state. |
+| Capacity | A sum of $n$ outer products reads back with an error of about $\sqrt{(n-1)/d_k}$. |
+| SSD (Mamba-2) | A scalar decay $a_t$ gives $Y = (L\odot CB^{\top})X$: masked linear attention. The scan and the matrix form are equal. |
+| Chunked algorithm | Quadratic inside chunks, a scan of length $T/Q$ between them. Linear in $T$, mostly matrix multiplication. |
+| Delta rule | Read the old value, write only the difference. One SGD step on $\tfrac12\lVert\mathbf{k}S-\mathbf{v}\rVert^2$. Old pairs leave little crosstalk. |
+| Gated DeltaNet | The delta rule plus the decay of Mamba-2. The UT transform makes it chunked. |
+| Hybrids | Qwen3-Next and Qwen3.5 use 3 Gated DeltaNet layers for each attention layer. At long lengths, the cache is about 1/4 of a pure Transformer. |
+
+**Next:** notebook 10 changes the training objective instead of the mixer. Notebook 12 writes GPU kernels, and the chunked form of this notebook is a good kernel to try. Notebook 16 builds a serving engine. A hybrid model needs two kinds of cache in it: pages of KV for the attention layers, and one fixed state for each linear layer.
+
+### Sources
+* Katharopoulos, Vyas, Pappas, and Fleuret, 2020, "Transformers are RNNs: Fast Autoregressive Transformers with Linear Attention". §3.2 (eqs. 4 to 7), §3.2.1, §3.3, §3.4 (eqs. 16 to 20).
+* Gu and Dao, 2023, "Mamba: Linear-Time Sequence Modeling with Selective State Spaces".
+* Dao and Gu, 2024, "Transformers are SSMs: Generalized Models and Efficient Algorithms Through Structured State Space Duality" (Mamba-2). §2.1, §2.4, §3, §5.1 (eq. 16), Corollary 5.1, §6 and Listing 1, Theorem 6.1, §6.3, §7.1, §9.1, §9.2.3 and Table 2, Appendix B Remark 8.
+* Schlag, Irie, and Schmidhuber, 2021, "Linear Transformers Are Secretly Fast Weight Programmers" (the delta rule for linear attention).
+* Yang, Wang, Zhang, Shen, and Kim, 2024, "Parallelizing Linear Transformers with the Delta Rule over Sequence Length" (DeltaNet). §3.2, §4.1.
+* Yang, Kautz, and Hatamizadeh, 2025, "Gated Delta Networks: Improving Mamba2 with Delta Rule" (ICLR 2025). §2.2 (eqs. 3 to 9), §3.1 (eq. 10, Table 1), §3.2 (Table 2), §3.3, §3.4, Table S.1.
+* Arora et al., 2024, "Zoology: Measuring and Improving Recall in Efficient Language Models" (MQAR).
+* Qwen team, model cards of [Qwen3-Next-80B-A3B-Instruct](https://huggingface.co/Qwen/Qwen3-Next-80B-A3B-Instruct) and [Qwen3.5-0.8B](https://huggingface.co/Qwen/Qwen3.5-0.8B) (the hybrid layouts), and the [Qwen3-Next blog post](https://qwen.ai/blog?id=qwen3-next).
+* Hugging Face `transformers`: `models/mamba2/modeling_mamba2.py` (`segment_sum`), `models/qwen3_next/modeling_qwen3_next.py` (`torch_recurrent_gated_delta_rule`, `torch_chunk_gated_delta_rule`), `models/qwen3_5/` (the config and the cache).

@@ -1,0 +1,1252 @@
+%% md
+# 03 — Train a small GPT
+
+In notebook 01 you built a Transformer and trained it with a plain loop. In this notebook you build each part of a real pretraining loop yourself: the data loader, the optimizer, the learning-rate schedule, gradient clipping, gradient accumulation, the initialization, mixed precision, and checkpoints. Then you build **Muon**, a newer optimizer, and compare it with AdamW on the same model.
+
+| # | Exercise | Difficulty | Used again in |
+|---|---|---|---|
+| 1 | A data loader that reads token shards | ⭐ | 05, 15, 21, 26 |
+| 2 | AdamW from scratch | ⭐⭐ | all training code |
+| 3 | Warmup + cosine and WSD schedules | ⭐ | 15, 21, 26 |
+| 4 | Global gradient-norm clipping | ⭐ | all training code |
+| 5 | Gradient accumulation | ⭐⭐ | 15, 21 |
+| 6 | Newton–Schulz orthogonalization | ⭐⭐⭐ | 06, 15 |
+| 7 | The Muon update | ⭐⭐ | 06, 15 |
+| 8 | Checkpoints that resume exactly | ⭐⭐ | 15, 21, 26 |
+
+### How the notebooks work
+* ✍️ **Exercise cells** contain `# TODO` comments and `raise NotImplementedError`. Replace the `raise` line with your code.
+* ✅ The **check cell** after each exercise tests your code. Most checks compare your code with a PyTorch built-in.
+* 💡 The **Hint** dropdowns help when you are stuck. The **Solution** dropdown is the last resort.
+* Each major idea has four parts: 📐 **Notation**, 🧭 **Why this design?**, 🧮 **Deep dive** (collapsed), and 🔬 **Test the claim**.
+
+The model is `llmlab.gpt.GPT`: pre-norm blocks, learned positions, a GELU MLP, and weight tying. The reference versions of all parts are in `llmlab/train.py`. Later notebooks import them from there.
+
+**The scale of this notebook.** Each training run on the CPU uses a model with 0.9M parameters and 150 steps of 1,024 tokens. These runs are much too short to give a good model. They are long enough to show the differences between the methods. The 🖥️ GPU cells at the end run the same code on a GPT-2-sized model. The full notebook runs on a CPU in about three minutes.
+
+%% md
+## 0. Setup
+
+%% code
+import math
+import shutil
+import tempfile
+import time
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from llmlab import train as ref                       # the reference implementations
+from llmlab.data import tiny_shakespeare
+from llmlab.env import passed, repo_root, setup
+from llmlab.eval import bits_per_byte, perplexity
+from llmlab.gpt import GPT, GPTConfig
+from llmlab.tokenizer import BPETokenizer
+
+device = setup(seed=0)
+
+%% md
+---
+## 1. Data: tokens on disk, read in order
+
+A pretraining dataset is too large for memory. The usual method is to tokenize the text once, and to save the token ids in **shards**: files of a fixed number of tokens. A token id below 65,536 fits in 2 bytes (`uint16`), so 1 billion tokens take 2 GB. The training loop reads the shards in order.
+
+This notebook uses Tiny Shakespeare (1.1 MB) with a byte-level BPE tokenizer of 1,024 tokens, trained with `llmlab.tokenizer` from notebook 02. The first 90% of the text is the training split, and the last 10% is the validation split. The 🖥️ cell in Section 10 makes shards from FineWeb-Edu in the same format.
+
+%% code
+text = tiny_shakespeare()
+n_split = int(0.9 * len(text))
+train_text, val_text = text[:n_split], text[n_split:]
+
+VOCAB = 1024
+tok = BPETokenizer("gpt4").train(train_text, VOCAB)       # trained on the training split only
+train_ids = tok.encode_ordinary(train_text)
+val_ids = tok.encode_ordinary(val_text)
+
+shard_dir = repo_root() / "data" / "shards03"
+shutil.rmtree(shard_dir, ignore_errors=True)
+train_shards = ref.write_shards(train_ids, shard_dir, "train", shard_size=100_000)
+val_shards = ref.write_shards(val_ids, shard_dir, "val", shard_size=1_000_000)
+
+print(f"{len(train_text):,} training characters -> {len(train_ids):,} tokens ({len(train_text) / len(train_ids):.2f} characters per token)")
+print(f"{len(val_ids):,} validation tokens")
+print("shards:", [p.name for p in train_shards + val_shards])
+print(f"bytes per token on disk: {train_shards[0].stat().st_size / 100_000:.2f}")
+print("first tokens:", [tok.decode([i]) for i in train_ids[:12]])
+
+%% md
+### 📐 Notation
+
+| Symbol | Meaning | Range or shape |
+|---|---|---|
+| $B$ | the number of sequences in one batch | 16 here |
+| $T$ | the number of tokens in one sequence (the context length) | 64 here |
+| `pos` | the index of the next unread token in the current shard | $0 \dots$ shard length |
+| $x$, $y$ | the inputs and the targets of a batch. $y_{b,t} = x_{b,t+1}$ in the same stream | `(B, T)` |
+
+One batch takes $BT + 1$ consecutive tokens. The input $x$ is the first $BT$ tokens, and the target $y$ is the same tokens moved by one. Then `pos` moves forward by $BT$, **not** $BT + 1$. The last target of one batch is then the first input of the next batch, so no token is lost as a target.
+
+### ✍️ Exercise 1 ⭐ — read the next batch from the shards
+
+Write `next_batch`. When the current shard has fewer than $BT + 1$ tokens left, go to the next shard and set `pos` to 0. After the last shard, go back to shard 0 and add 1 to `epoch`.
+
+%% code
+class ShardLoader:
+    """Reads token shards in order. Each call to next_batch returns (x, y) with the shape (B, T)."""
+
+    def __init__(self, paths, B, T):
+        self.paths, self.B, self.T = [Path(p) for p in paths], B, T
+        self.shard, self.pos, self.epoch = 0, 0, 0
+        self.tokens = self.load(0)
+
+    def load(self, k):
+        return torch.from_numpy(np.load(self.paths[k]).astype(np.int64))
+
+    def next_batch(self):
+        B, T = self.B, self.T
+        # >>> EXERCISE 1: the next (x, y) batch
+        # TODO 1: if self.pos + B*T + 1 > len(self.tokens): go to the next shard (self.shard += 1).
+        #         After the last shard, set self.shard = 0 and add 1 to self.epoch.
+        #         Then load the new shard into self.tokens and set self.pos = 0.
+        # TODO 2: buf = the B*T + 1 tokens that start at self.pos
+        # TODO 3: x = buf[:-1] and y = buf[1:], both with the shape (B, T). Then add B*T to self.pos.
+        # ---
+        if self.pos + B * T + 1 > len(self.tokens):
+            self.shard += 1
+            if self.shard == len(self.paths):
+                self.shard, self.epoch = 0, self.epoch + 1
+            self.tokens, self.pos = self.load(self.shard), 0
+        buf = self.tokens[self.pos : self.pos + B * T + 1]
+        self.pos += B * T
+        return buf[:-1].view(B, T), buf[1:].view(B, T)
+        # <<<
+
+%% hint
+Make the shard change first. Then the slice `self.tokens[self.pos : self.pos + B * T + 1]` always has $BT + 1$ tokens.
+
+%% hint
+`buf[:-1].view(B, T)` cuts the flat stream into $B$ rows of $T$ tokens. Row $b$ of $y$ is row $b$ of $x$ moved by one token.
+
+%% code
+# ✅ Check Exercise 1: small shards of 0, 1, 2, ... make each mistake easy to see
+_dir = Path(tempfile.mkdtemp())
+_paths = ref.write_shards(np.arange(1000), _dir, "t", shard_size=300)       # shards of 300, 300, 300, 100 tokens
+_mine, _ref = ShardLoader(_paths, 4, 16), ref.ShardedLoader(_paths, 4, 16)
+for _ in range(25):
+    (_x, _y), (_rx, _ry) = _mine.next_batch(), _ref.next_batch()
+    assert _x.shape == (4, 16) and _y.shape == (4, 16), "x and y must have the shape (B, T)"
+    assert torch.equal(_y, _x + 1), "y must be x moved by one token (the shard holds 0, 1, 2, ...)"
+    assert torch.equal(_x, _rx) and torch.equal(_y, _ry), "your batches differ from llmlab.train.ShardedLoader"
+    assert (_mine.shard, _mine.pos, _mine.epoch) == (_ref.shard, _ref.pos, _ref.epoch), "your shard, pos, or epoch is wrong"
+assert _mine.epoch >= 1, "after the last shard the loader must start again at shard 0"
+shutil.rmtree(_dir)
+passed(1)
+
+%% md
+### 🔬 Test the claim: a sequential loader uses each token once per epoch
+
+Many tutorials take random windows instead (for example `get_batch` in `llmlab.gpt`). The cell counts how many training tokens each method uses as a target in one epoch of the sequential loader. The random method gets the same number of batches.
+
+%% code
+B, T = 16, 64
+N = len(train_ids)
+# Shards that hold the POSITION of each token (0, 1, 2, ...) instead of its id. Then y tells which tokens are targets.
+pos_dir = Path(tempfile.mkdtemp())
+pos_shards = ref.write_shards(np.arange(N), pos_dir, "pos", shard_size=100_000, dtype=np.int32)
+seq = ShardLoader(pos_shards, B, T)
+hits = torch.zeros(N, dtype=torch.int32)
+n_batches = 0
+while True:                                   # one epoch: stop when the loader starts again at shard 0
+    _, y = seq.next_batch()
+    if seq.epoch > 0:
+        break
+    hits[y.flatten()] += 1
+    n_batches += 1
+print(f"sequential, one epoch = {n_batches} batches: {(hits > 0).float().mean():.1%} of the tokens are targets, "
+      f"the largest count of one token is {hits.max().item()}")
+shutil.rmtree(pos_dir)
+
+g = torch.Generator().manual_seed(0)
+hits = torch.zeros(N, dtype=torch.int32)
+starts = torch.randint(0, N - T - 1, (n_batches * B,), generator=g)
+for s in starts.tolist():
+    hits[s + 1 : s + 1 + T] += 1
+print(f"random windows: {(hits > 0).float().mean():.1%} of the tokens are targets at least once, "
+      f"{(hits > 1).float().mean():.1%} of them more than once (theory for the first number: 1 - 1/e = {1 - math.exp(-1):.1%})")
+
+%% md
+**Result.** The sequential loader uses about 99% of the tokens as targets in one epoch, each one once. It loses only the short tails of the shards. Random windows use only about 63% of the tokens in the same number of steps, and they repeat others. This is the result for random draws with replacement: the probability that a position is never drawn is $(1 - 1/N)^N \approx 1/e$. At the scale of real pretraining, the data is read about once, so each lost token is lost information. Real loaders also shuffle the order of the documents before they write the shards.
+
+---
+## 2. AdamW
+
+### 📐 Notation
+
+| Symbol | Meaning | Shape |
+|---|---|---|
+| $\theta_t$ | the weights after step $t$. $t = 1, 2, \dots$ | the shape of each parameter |
+| $g_t = \nabla_\theta \mathcal{L}(\theta_{t-1})$ | the gradient of the mini-batch loss at step $t$ | same |
+| $m_t$, $v_t$ | the moving means of $g$ and of $g^2$ (element-wise square) | same |
+| $\beta_1, \beta_2$ | the decay rates of $m$ and $v$ | 0.9 and 0.95 or 0.999 |
+| $\hat m_t, \hat v_t$ | the bias-corrected moments | same |
+| $\eta$ | the learning rate | scalar |
+| $\lambda$ | the weight decay | scalar, often 0.1 |
+| $\epsilon$ | a small number that prevents division by zero | $10^{-8}$ |
+
+$$\theta \leftarrow \theta\,(1 - \eta\lambda), \quad m_t = \beta_1 m_{t-1} + (1-\beta_1)g_t, \quad v_t = \beta_2 v_{t-1} + (1-\beta_2)g_t^2,$$
+$$\hat m_t = \frac{m_t}{1-\beta_1^t}, \quad \hat v_t = \frac{v_t}{1-\beta_2^t}, \quad \theta \leftarrow \theta - \eta\,\frac{\hat m_t}{\sqrt{\hat v_t} + \epsilon}.$$
+
+The first line shrinks the weights. This step does not use the gradient. The second line is Adam (Kingma and Ba, 2015). It divides the mean gradient by its typical size, so each weight moves by about $\eta$ for each step, whatever the scale of its gradient.
+
+<details><summary>🧮 Deep dive: where the bias correction comes from (Kingma and Ba, 2015, §3)</summary>
+
+Start with $v_0 = 0$. Unroll the recursion:
+$$v_t = (1-\beta_2)\sum_{i=1}^{t}\beta_2^{\,t-i} g_i^2.$$
+If the distribution of $g^2$ does not change, take the expectation:
+$$\mathbb{E}[v_t] = \mathbb{E}[g^2]\,(1-\beta_2)\sum_{i=1}^{t}\beta_2^{\,t-i} = \mathbb{E}[g^2]\,(1 - \beta_2^t).$$
+The last step is the sum of a geometric series. Thus $v_t$ is too small by the factor $1-\beta_2^t$, and the division by this factor removes the bias. The same argument applies to $m_t$.
+
+The bias is large at the start. With $\beta_1 = 0.9$ and $\beta_2 = 0.999$, the factors at $t=1$ are $0.1$ and $0.001$. Thus $m_1 = 0.1\,g_1$ and $\sqrt{v_1} = \sqrt{0.001}\,|g_1|$. If you correct $m$ but not $v$, the first step is $1/\sqrt{0.001} \approx 32$ times too large. If you correct neither, it is $0.1/\sqrt{0.001} \approx 3.2$ times too large. Kingma and Ba (§3) state that without the correction the initial steps are "much larger". With both corrections, the first step is exactly $\eta\,\mathrm{sign}(g_1)$ (when $\epsilon$ is negligible).
+
+</details>
+
+### ✍️ Exercise 2 ⭐⭐ — one AdamW step
+
+Change `p`, `m`, and `v` in place (use `mul_`, `add_`, and so on). Use the equations in the order of the notation table.
+
+%% code
+@torch.no_grad()
+def adamw_step(p, g, m, v, t, lr, betas=(0.9, 0.999), eps=1e-8, wd=0.0):
+    """One AdamW step, in place on p, m, v. t is the step number, starting at 1."""
+    b1, b2 = betas
+    # >>> EXERCISE 2: one AdamW step
+    # TODO 1: decoupled weight decay: p = p * (1 - lr * wd)
+    # TODO 2: m = b1 * m + (1 - b1) * g      and      v = b2 * v + (1 - b2) * g * g
+    # TODO 3: m_hat = m / (1 - b1**t)        and      v_hat = v / (1 - b2**t)
+    # TODO 4: p = p - lr * m_hat / (sqrt(v_hat) + eps)
+    # ---
+    p.mul_(1 - lr * wd)
+    m.mul_(b1).add_(g, alpha=1 - b1)
+    v.mul_(b2).addcmul_(g, g, value=1 - b2)
+    m_hat = m / (1 - b1 ** t)
+    v_hat = v / (1 - b2 ** t)
+    p.addcdiv_(m_hat, v_hat.sqrt() + eps, value=-lr)
+    # <<<
+
+%% hint
+`m.mul_(b1).add_(g, alpha=1 - b1)` computes $\beta_1 m + (1-\beta_1)g$ in place. `v.addcmul_(g, g, value=c)` adds $c\,g^2$.
+
+%% hint
+PyTorch multiplies the weight decay by the learning rate: the factor is `1 - lr * wd`, not `1 - wd`. Do the decay before the Adam step.
+
+%% code
+# ✅ Check Exercise 2: compare 30 steps with torch.optim.AdamW
+torch.manual_seed(0)
+_p_ref = nn.Parameter(torch.randn(5, 7))
+_p = _p_ref.detach().clone()
+_m, _v = torch.zeros_like(_p), torch.zeros_like(_p)
+_opt = torch.optim.AdamW([_p_ref], lr=1e-2, betas=(0.9, 0.95), eps=1e-8, weight_decay=0.1)
+for _t in range(1, 31):
+    _g = torch.randn(5, 7) * (0.1 + _t % 3)            # gradients of changing size
+    _p_ref.grad = _g.clone()
+    _opt.step()
+    adamw_step(_p, _g, _m, _v, _t, lr=1e-2, betas=(0.9, 0.95), eps=1e-8, wd=0.1)
+    assert torch.allclose(_p, _p_ref, atol=1e-6), f"step {_t}: your weights differ from torch.optim.AdamW"
+_q = torch.ones(3); adamw_step(_q, torch.zeros(3), torch.zeros(3), torch.zeros(3), 1, lr=0.5, wd=0.2)
+assert torch.allclose(_q, torch.full((3,), 0.9)), "with a zero gradient, only the decay p * (1 - lr * wd) must act"
+passed(2)
+
+%% md
+### 🧭 Why this design? Decoupled weight decay
+
+**The problem.** Weight decay keeps the weights small, and so regularizes the model. The usual implementation adds the L2 penalty $\tfrac{\lambda'}{2}\lVert\theta\rVert^2$ to the loss. Its gradient adds $\lambda'\theta$ to $g$. For SGD, this is the same as weight decay (Loshchilov and Hutter, 2019, Proposition 1).
+
+**The difference for Adam.** Adam divides each gradient by $\sqrt{\hat v}$. With L2, the term $\lambda'\theta$ is divided too. Thus a weight with large gradients gets little decay, and a weight with small gradients gets strong decay. Loshchilov and Hutter (§2, Proposition 2) prove that for an adaptive method no L2 coefficient gives the same steps as weight decay. Their fix, AdamW, applies the decay to the weights directly, outside the adaptive step (Algorithm 2, line 12). Then all weights decay at the same rate.
+
+**A detail of the conventions.** In Algorithm 2, the decay is $\eta_t\lambda\theta$, with the schedule multiplier $\eta_t$ but without the base learning rate $\alpha$. PyTorch (and this notebook) uses $\eta\lambda$, with the full learning rate. Thus a PyTorch `weight_decay=0.1` with `lr=1e-3` shrinks the weights by $10^{-4}$ for each step.
+
+### 🔬 Test the claim: L2 in Adam decays weights unequally, AdamW does not
+
+The cell has four groups of 1,000 weights, all equal to 1. Each step gives each group a random gradient with zero mean, so the loss does not prefer any value. The gradient scales of the groups are 0.01, 0.1, 1, and 10. The cell runs 500 steps of your `adamw_step` with $\eta = 10^{-2}$ in two ways: with decoupled decay ($\lambda = 0.1$), and with the L2 gradient $\lambda\theta$ added to $g$.
+
+%% code
+scales = torch.tensor([0.01, 0.1, 1.0, 10.0])[:, None]
+lr, lam, steps = 1e-2, 0.1, 500
+results = {}
+for mode in ("decoupled (AdamW)", "L2 in the gradient (Adam + L2)"):
+    th, m, v = torch.ones(4, 1000), torch.zeros(4, 1000), torch.zeros(4, 1000)
+    g = torch.Generator().manual_seed(1)
+    for t in range(1, steps + 1):
+        grad = scales * torch.randn(4, 1000, generator=g)
+        if mode.startswith("decoupled"):
+            adamw_step(th, grad, m, v, t, lr, wd=lam)
+        else:
+            adamw_step(th, grad + lam * th, m, v, t, lr, wd=0.0)
+    results[mode] = th.mean(1)
+print("mean weight after 500 steps, for the gradient scales", scales.flatten().tolist())
+for mode, r in results.items():
+    print(f"  {mode:32s}", [f"{x:.3f}" for x in r.tolist()])
+print(f"  pure decay (1 - lr*lambda)^500 = {(1 - lr * lam) ** steps:.3f}")
+
+%% md
+**Result.** With AdamW, all four groups shrink to about 0.61, the value of the pure decay. With L2, the weights with small gradients go to zero, and the weights with the largest gradients keep almost all their value. The regularization then depends on an accident: the scale of the gradient. This is the effect that Proposition 2 describes.
+
+---
+## 3. Learning-rate schedules
+
+### 📐 Notation
+
+| Symbol | Meaning | Range |
+|---|---|---|
+| $s$ | the optimizer step, 0-based | $0 \dots S-1$ |
+| $S$ | the total number of steps | |
+| $W$ | the number of warmup steps | |
+| $\eta_{\max}$, $\eta_{\min}$ | the peak and the final learning rate | |
+| $f_d$ | WSD only: the fraction of the steps in the decay phase | 0.1 – 0.2 |
+
+**Warmup + cosine** (GPT-3 and most models before 2024):
+$$\eta(s) = \begin{cases}\eta_{\max}\,\dfrac{s+1}{W} & s < W \\[4pt] \eta_{\min} + \tfrac12(\eta_{\max}-\eta_{\min})\big(1 + \cos(\pi p)\big), \quad p = \dfrac{s-W}{S-W} & s \ge W\end{cases}$$
+
+**Warmup–Stable–Decay (WSD)** (Hu et al., 2024, MiniCPM, §4.2): the same warmup, then the constant $\eta_{\max}$, then a decay to $\eta_{\min}$ in the last $f_d S$ steps. Let $D = S - \mathrm{round}(f_d S)$ be the first decay step and $p = (s - D)/(S - D)$. The "linear" decay is $\eta = \eta_{\min} + (\eta_{\max}-\eta_{\min})(1-p)$. The "sqrt" decay of Hägele et al. (2024) uses $1 - \sqrt{p}$ instead of $1-p$.
+
+### ✍️ Exercise 3 ⭐ — write both schedules
+
+The functions return the learning rate at step $s$. After the last step ($s \ge S$), return $\eta_{\min}$.
+
+%% code
+def cosine_lr(step, max_lr, warmup, total, min_lr=0.0):
+    # >>> EXERCISE 3: warmup + cosine and WSD
+    # TODO: if step < warmup: return max_lr * (step + 1) / warmup.  If step >= total: return min_lr.
+    # TODO: else p = (step - warmup) / (total - warmup) and return the cosine formula
+    # ---
+    if step < warmup:
+        return max_lr * (step + 1) / warmup
+    if step >= total:
+        return min_lr
+    p = (step - warmup) / max(1, total - warmup)
+    return min_lr + 0.5 * (max_lr - min_lr) * (1 + math.cos(math.pi * p))
+    # <<<
+
+
+def wsd_lr(step, max_lr, warmup, total, decay_frac=0.2, min_lr=0.0, shape="linear"):
+    # >>> EXERCISE 3b: warmup, stable, decay
+    # TODO: the same warmup. Then max_lr until decay_start = total - round(decay_frac * total).
+    # TODO: in the decay, p = (step - decay_start) / (total - decay_start), and the factor is
+    #       1 - p for shape "linear" and 1 - sqrt(p) for shape "sqrt". If step >= total: return min_lr.
+    # ---
+    if step < warmup:
+        return max_lr * (step + 1) / warmup
+    decay_start = total - round(decay_frac * total)
+    if step < decay_start:
+        return max_lr
+    if step >= total:
+        return min_lr
+    p = (step - decay_start) / max(1, total - decay_start)
+    f = 1 - p if shape == "linear" else 1 - math.sqrt(p)
+    return min_lr + (max_lr - min_lr) * f
+    # <<<
+
+%% hint
+The warmup ends at $\eta_{\max}$ at step $W-1$: $(W-1+1)/W = 1$. The cosine starts at $p = 0$, where $\tfrac12(1+\cos 0) = 1$, so the two parts meet.
+
+%% hint
+For WSD, compute `decay_start` first. Before it (and after the warmup) the value is `max_lr`.
+
+%% code
+# ✅ Check Exercise 3: compare cosine with PyTorch's LinearLR + CosineAnnealingLR, and WSD with llmlab
+import warnings
+_W, _S, _min = 10, 100, 0.1
+_p = nn.Parameter(torch.zeros(1)); _o = torch.optim.SGD([_p], lr=1.0)
+_sched = torch.optim.lr_scheduler.SequentialLR(_o, [
+    torch.optim.lr_scheduler.LinearLR(_o, start_factor=1 / _W, end_factor=1.0, total_iters=_W - 1),
+    torch.optim.lr_scheduler.CosineAnnealingLR(_o, T_max=_S - _W, eta_min=_min)], milestones=[_W])
+with warnings.catch_warnings():
+    warnings.simplefilter("ignore")
+    for _s in range(_S):
+        assert abs(cosine_lr(_s, 1.0, _W, _S, _min) - _o.param_groups[0]["lr"]) < 1e-9, f"cosine differs from PyTorch at step {_s}"
+        _o.step(); _sched.step()
+assert cosine_lr(_S, 1.0, _W, _S, _min) == _min, "after the last step, return min_lr"
+for _shape in ("linear", "sqrt"):
+    for _s in range(_S + 2):
+        assert abs(wsd_lr(_s, 3.0, _W, _S, 0.2, 0.3, _shape) - ref.wsd_lr(_s, 3.0, _W, _S, 0.2, 0.3, _shape)) < 1e-12, f"WSD ({_shape}) is wrong at step {_s}"
+assert wsd_lr(50, 1.0, _W, _S) == 1.0 and wsd_lr(79, 1.0, _W, _S) == 1.0 and wsd_lr(80, 1.0, _W, _S) == 1.0, "the stable phase must hold max_lr"
+passed(3)
+
+_steps = np.arange(200)
+plt.figure(figsize=(7, 2.8))
+plt.plot(_steps, [cosine_lr(s, 1, 20, 200, 0.1) for s in _steps], label="warmup + cosine")
+plt.plot(_steps, [wsd_lr(s, 1, 20, 200, 0.2, 0.1) for s in _steps], label="WSD, linear decay")
+plt.plot(_steps, [wsd_lr(s, 1, 20, 200, 0.2, 0.1, "sqrt") for s in _steps], "--", label="WSD, 1 - sqrt decay")
+plt.xlabel("step"); plt.ylabel("lr / max lr"); plt.legend(); plt.tight_layout(); plt.show()
+
+%% md
+### 🧭 Why this design? Warmup, then decay
+
+**Warmup.** At step 1, the weights are random and Adam's moment estimates use one gradient only. A large step at this time can push the model into a bad region. Notebook 01 showed that post-norm Transformers fail without warmup. Pre-norm models are more stable, but almost all published recipes still use a short warmup. GPT-3 used a linear warmup over the first 375 million tokens (Brown et al., 2020, Appendix B). Liu et al. (2020, RAdam) give one explanation: the variance of Adam's adaptive step is large in the first steps.
+
+**Decay.** A high learning rate makes fast progress, but the noise of the mini-batch gradients keeps the loss above the bottom of the valley. A decay at the end lowers the noise, and the loss drops. Cosine decay does this smoothly. GPT-3 decayed to 10% of the peak (Appendix B).
+
+**The problem with cosine.** The cosine shape depends on $S$. To train longer, you must start again, because the learning rate of an existing run is already low. For the same reason, one run cannot give the result for several training lengths. Scaling-law studies (notebook 15) need many lengths.
+
+**WSD.** Hu et al. (2024, §4.2) keep the learning rate constant and decay only at the end. You can continue a stable phase from a checkpoint for as long as you want, and start a decay from any checkpoint. Hägele et al. (2024) show that a constant learning rate with a short cooldown matches cosine. Their Takeaway 2: the $(1-\sqrt{\cdot})$ cooldown "consistently performs better than linear decay". Their Takeaway 3: a cooldown of less than 20% of the steps can reach the same final loss as cosine.
+
+### 🔬 Test the claim: a decay at the end lowers the loss
+
+The cell trains the same model three times for 150 steps. Only the schedule changes. The helper `run` uses the trainer `llmlab.train.train`, which contains the same functions as your exercises. Its settings come from the AdamW-versus-Muon sweep in Section 8: AdamW, $\eta_{\max} = 3\cdot10^{-4}$ for the matrices and $10^{-2}$ for the embeddings and the LayerNorm weights.
+
+%% code
+CFG = GPTConfig(vocab_size=VOCAB, block_size=64, n_layer=4, n_head=4, n_embd=128)
+
+
+def run(steps=150, seed=0, model_fn=None, B=16, T=64, verbose=False, **kw):
+    """Train a fresh GPT with llmlab.train.train. Returns (model, history)."""
+    torch.manual_seed(seed)
+    model = (model_fn or (lambda: GPT(CFG)))()
+    kw = {"lr": 1e-2, "matrix_lr": 3e-4, "warmup": 20, **kw}
+    cfg = ref.TrainConfig(steps=steps, eval_every=steps, eval_iters=10, **kw)
+    loader, val_loader = ref.ShardedLoader(train_shards, B, T), ref.ShardedLoader(val_shards, B, T)
+    hist = ref.train(model, loader, cfg, val_loader, verbose=verbose)
+    return model, hist
+
+
+print(f"model: {sum(p.numel() for p in GPT(CFG).parameters()):,} parameters")
+t0 = time.time()
+sched_runs = {
+    "constant (after warmup)": run(schedule="constant")[1],
+    "warmup + cosine": run(schedule="cosine")[1],
+    "WSD, linear decay (20%)": run(schedule="wsd")[1],
+}
+for name, h in sched_runs.items():
+    print(f"{name:26s} final validation loss {h['val_loss'][-1]:.3f}")
+print(f"({time.time() - t0:.0f} s)")
+
+%% md
+**Result.** The constant learning rate gives the highest validation loss. Both schedules with a decay are better. Cosine is better than WSD in this run. In a run of 150 steps, cosine decays during 130 steps, and WSD decays only during the last 30 steps. The papers compare the schedules at more than 10,000 steps, where a short cooldown is enough. The full run in Section 9 shows the effect of the WSD decay on the loss curve.
+
+### 🔬 Test the claim: warmup and clipping prevent the early loss spike
+
+At a high learning rate ($\eta = 3\cdot10^{-2}$ for all parameters), the cell trains four versions for 100 steps: with and without a 30-step warmup, and with and without gradient clipping at a norm of 1 (Section 4). A loss above $\ln V = \ln 1024 = 6.93$ means that the model is worse than a uniform guess.
+
+%% code
+t0 = time.time()
+print(f"{'warmup':>7s} {'clip':>5s} {'max loss, steps 1-40':>21s} {'final val loss':>15s}")
+for warmup in (0, 30):
+    for clip in (1.0, 0.0):
+        h = run(steps=100, lr=3e-2, matrix_lr=None, warmup=warmup, grad_clip=clip)[1]
+        print(f"{warmup:7d} {clip:5.1f} {max(h['loss'][:40]):21.2f} {h['val_loss'][-1]:15.3f}")
+print(f"(ln V = {math.log(VOCAB):.2f}, {time.time() - t0:.0f} s)")
+
+%% md
+**Result.** Without a warmup and without clipping, the loss jumps far above $\ln V$ in the first steps. Clipping makes the jump much smaller. The warmup alone does not prevent it at this learning rate. Only the version with both guards never goes above its initial loss of 6.94. The final losses are all poor, because $3\cdot10^{-2}$ is too high for this model. At this small scale, the spike does not ruin the run. In large runs, loss spikes can make the training diverge, so the recipes keep both guards.
+
+---
+## 4. Gradient clipping
+
+### 📐 Notation
+
+$$\lVert g \rVert = \sqrt{\sum_{\text{all parameters } j} \lVert g_j\rVert_2^2}, \qquad g_j \leftarrow g_j \cdot \min\!\left(1, \frac{c}{\lVert g\rVert + 10^{-6}}\right).$$
+
+$\lVert g\rVert$ is the **global** norm: the L2 norm of all gradients joined into one vector. $c$ is the maximum norm, often 1.0 (GPT-3, Appendix B). Clipping changes the length of the update, and keeps its direction.
+
+### ✍️ Exercise 4 ⭐ — clip the global gradient norm
+
+Return the norm **before** the clip. Trainers log this value. A sudden increase of the norm often comes before a loss spike.
+
+%% code
+@torch.no_grad()
+def clip_grad_norm(params, max_norm):
+    """Scale all gradients in place so that their global L2 norm is at most max_norm. Returns the norm before the clip."""
+    grads = [p.grad for p in params if p.grad is not None]
+    # >>> EXERCISE 4: global gradient-norm clipping
+    # TODO 1: total = sqrt(sum of the squared L2 norms of all gradients)
+    # TODO 2: coef = min(1, max_norm / (total + 1e-6)). Multiply each gradient by coef in place.
+    # ---
+    total = torch.sqrt(sum(g.pow(2).sum() for g in grads))
+    coef = torch.clamp(max_norm / (total + 1e-6), max=1.0)
+    for g in grads:
+        g.mul_(coef)
+    # <<<
+    return total
+
+%% hint
+`torch.linalg.vector_norm(g)` gives the L2 norm of one tensor. The global norm is the norm of the vector of these norms.
+
+%% hint
+Use `torch.clamp(x, max=1.0)` for the minimum with 1. If the norm is already small, the gradients must not change.
+
+%% code
+# ✅ Check Exercise 4: compare with torch.nn.utils.clip_grad_norm_
+for _scale, _max in [(10.0, 1.0), (0.01, 1.0), (3.0, 0.5)]:
+    torch.manual_seed(0)
+    _a = [nn.Parameter(torch.randn(s)) for s in [(4, 5), (7,), (3, 3)]]
+    _b = [nn.Parameter(p.detach().clone()) for p in _a]
+    for _pa, _pb in zip(_a, _b):
+        _pa.grad = torch.randn_like(_pa) * _scale
+        _pb.grad = _pa.grad.clone()
+    _n_mine = clip_grad_norm(_a, _max)
+    _n_ref = torch.nn.utils.clip_grad_norm_(_b, _max)
+    assert torch.allclose(torch.as_tensor(_n_mine), _n_ref), "the returned norm must be the norm before the clip"
+    for _pa, _pb in zip(_a, _b):
+        assert torch.allclose(_pa.grad, _pb.grad, atol=1e-6), f"clipped gradients differ from PyTorch (scale {_scale})"
+passed(4)
+
+%% md
+---
+## 5. Gradient accumulation
+
+A large batch can be too large for the memory of one device. Gradient accumulation splits the batch into $k$ **micro-batches**. Each one does a forward and a backward pass, and the gradients add up in `.grad`. The optimizer makes one step after the $k$ micro-batches.
+
+The loss is a **mean** over the tokens. The mean over the full batch equals the mean of the $k$ micro-batch means, if all micro-batches have the same number of tokens:
+$$\mathcal{L}_{\text{batch}} = \frac{1}{k}\sum_{i=1}^{k}\mathcal{L}_i \quad\Longrightarrow\quad \nabla\mathcal{L}_{\text{batch}} = \sum_{i=1}^{k}\nabla\!\left(\frac{\mathcal{L}_i}{k}\right).$$
+Thus each micro-batch must call `backward` on $\mathcal{L}_i / k$, not on $\mathcal{L}_i$.
+
+### ✍️ Exercise 5 ⭐⭐ — accumulate gradients over micro-batches
+
+%% code
+def accumulate_grads(model, x, y, n_micro):
+    """Set .grad of the model to the gradient of the mean loss over the batch (x, y),
+    with n_micro forward/backward passes. Returns the mean loss as a float."""
+    model.zero_grad(set_to_none=True)
+    # >>> EXERCISE 5: gradient accumulation
+    # TODO: split x and y along dimension 0 into n_micro equal parts (x.chunk(n_micro)).
+    # TODO: for each part: loss = model(xi, yi)[1], then (loss / n_micro).backward().
+    # TODO: return the mean of the n_micro losses, as a Python float.
+    # ---
+    total = 0.0
+    for xi, yi in zip(x.chunk(n_micro), y.chunk(n_micro)):
+        loss = model(xi, yi)[1]
+        (loss / n_micro).backward()
+        total += loss.item() / n_micro
+    return total
+    # <<<
+
+%% hint
+`backward` adds to `.grad`. It does not replace it. This is why the gradients of the micro-batches add up without extra code.
+
+%% hint
+The model returns `(logits, loss)`, and `loss` is already the mean over the tokens of the micro-batch.
+
+%% code
+# ✅ Check Exercise 5: the gradient of 4 micro-batches equals the gradient of the full batch
+torch.manual_seed(0)
+_model = GPT(CFG)
+_x, _y = ref.ShardedLoader(train_shards, 16, 64).next_batch()
+_model.zero_grad(); _l_full = _model(_x, _y)[1]; _l_full.backward()
+_g_full = {n: p.grad.clone() for n, p in _model.named_parameters()}
+for _k in (1, 4):
+    _l = accumulate_grads(_model, _x, _y, _k)
+    assert abs(_l - _l_full.item()) < 1e-5, f"n_micro={_k}: the returned loss must be the mean loss of the batch"
+    for _n, _pp in _model.named_parameters():
+        assert torch.allclose(_pp.grad, _g_full[_n], rtol=1e-4, atol=1e-7), f"n_micro={_k}: the gradient of {_n} differs (do you divide by n_micro?)"
+passed(5)
+
+%% md
+### 🔬 Test the claim: accumulation gives the same training, and a missing division can hide
+
+The cell trains three copies of the same model for 10 steps on the same batches:
+* A: one batch of 16 sequences for each step.
+* B: 4 micro-batches of 4 sequences, with your `accumulate_grads`.
+* C: the same as B, but without the division by $k$. Its gradient is 4 times too large.
+
+It does this once with plain SGD and once with AdamW (without clipping). Then it gives the largest difference of a weight from version A.
+
+%% code
+def ten_steps(opt_name, n_micro, divide=True):
+    torch.manual_seed(0)
+    model = GPT(CFG)
+    opt = (torch.optim.SGD(model.parameters(), lr=0.5) if opt_name == "SGD"
+           else torch.optim.AdamW(model.parameters(), lr=1e-3, betas=(0.9, 0.95), weight_decay=0.1))
+    loader = ref.ShardedLoader(train_shards, 16, 64)
+    for _ in range(10):
+        x, y = loader.next_batch()
+        accumulate_grads(model, x, y, n_micro)
+        if not divide:
+            for p in model.parameters():
+                p.grad.mul_(n_micro)                     # the result of backward() on L_i instead of L_i / k
+        opt.step()
+    return torch.cat([p.detach().flatten() for p in model.parameters()])
+
+for opt_name in ("SGD", "AdamW"):
+    a = ten_steps(opt_name, 1)
+    print(f"{opt_name:5s}  B (accumulated, correct):  max |w - w_A| = {(ten_steps(opt_name, 4) - a).abs().max():.1e}   "
+          f"C (no division):  {(ten_steps(opt_name, 4, divide=False) - a).abs().max():.1e}")
+
+%% md
+**Result.** The correct accumulation gives the same weights as the full batch, up to float32 rounding. Adam makes the rounding differences a little larger, because it divides by $\sqrt{\hat v}$. With SGD, the missing division multiplies the learning rate by 4, and the run diverges. With AdamW, the same bug changes the weights very little: Adam divides the gradient by its own size, so a constant factor almost cancels. Only $\epsilon$ sees the difference. Thus a loss curve does not show this bug in an AdamW run. The bug comes back when the trainer clips the gradient norm, or logs it, or uses an optimizer that is not scale-invariant.
+
+---
+## 6. Initialization and weight tying
+
+### 📐 Notation
+
+| Symbol | Meaning |
+|---|---|
+| $L$ | the number of blocks. Each block adds **two** residual branches (attention and MLP), so the stream gets $2L$ additions. |
+| $\sigma$ | the standard deviation of the initial weights. `llmlab.gpt.GPT` uses $\sigma = 0.02$. |
+| $\sigma_{\text{proj}} = 0.02/\sqrt{2L}$ | the scaled $\sigma$ of the last linear layer of each branch (`attn.proj` and `mlp.proj`) |
+| $W_E$ | the token embedding, `(V, d)`. With weight tying, the output layer is $\mathbf{z} = \mathbf{h}W_E^{\top}$. |
+
+The residual stream is a sum: $\mathbf{x}^{(L)} = \mathbf{x}^{(0)} + \sum_{j=1}^{2L} \mathbf{f}_j$. At initialization, the branch outputs $\mathbf{f}_j$ are almost independent, so their variances add. If each branch has the variance $\sigma_f^2$, the stream has the variance $\mathrm{Var}(\mathbf{x}^{(0)}) + 2L\,\sigma_f^2$, which grows linearly with the depth. If the last layer of each branch has its $\sigma$ divided by $\sqrt{2L}$, each $\sigma_f^2$ is divided by $2L$, and the sum stays the same for each depth.
+
+GPT-2 (Radford et al., 2019, §2.3) describes this: "We scale the weights of residual layers at initialization by a factor of $1/\sqrt{N}$ where $N$ is the number of residual layers." `llmlab.gpt.GPT` uses $N = 2L$, as nanoGPT does.
+
+### 🔬 Test the claim: the scaled initialization keeps the residual stream constant over depth
+
+%% code
+x_ids = torch.randint(0, VOCAB, (8, 64), generator=torch.Generator().manual_seed(0))
+print(f"{'L':>3s} {'std of x(0)':>12s} {'std of x(L), scaled init':>25s} {'std of x(L), plain 0.02':>24s}")
+for L in (4, 16, 64):
+    stds = []
+    for scaled in (True, False):
+        torch.manual_seed(0)
+        model = GPT(GPTConfig(vocab_size=VOCAB, block_size=64, n_layer=L, n_head=4, n_embd=128))
+        if not scaled:
+            for name, p in model.named_parameters():
+                if name.endswith("proj.weight"):
+                    nn.init.normal_(p, 0.0, 0.02)
+        with torch.no_grad():
+            h = model.wte(x_ids) + model.wpe(torch.arange(64))
+            s0 = h.std().item()
+            for blk in model.blocks:
+                h = blk(h)
+        stds.append(h.std().item())
+    print(f"{L:3d} {s0:12.4f} {stds[0]:25.4f} {stds[1]:24.4f}")
+
+%% md
+**Result.** With the scaled initialization, the standard deviation of the output stream is the same at 4, 16, and 64 blocks. With the plain $\sigma = 0.02$, it grows with the depth: from 4 to 64 blocks ($\times16$), it grows by about $\times 4.4$, close to $\sqrt{16} = 4$. In a pre-norm model, each block sees its input through a LayerNorm, so the size of the stream does not break the forward pass. But the contribution of each new block to a larger stream is relatively smaller, so the deep layers of a plain-initialized model start with little effect.
+
+### 🧭 Why this design? Weight tying
+
+The input embedding maps a token id to a vector. The output layer maps a vector to a score for each token id. Press and Wolf (2017) show that the output matrix "constitutes a valid word embedding", and they recommend one shared matrix for both. GPT-2 and `llmlab.gpt.GPT` tie them. In the code, the tie is one line: `self.lm_head.weight = self.wte.weight`. Both modules then hold the same `Parameter`, and its gradient is the sum of the two uses.
+
+The saving is large for small models with large vocabularies. Qwen3-0.6B has $V = 151{,}936$ and $d = 1024$ (its `config.json`), so one embedding matrix has 155.6M parameters, about a quarter of the model. Its config has `"tie_word_embeddings": true`, and so do SmolLM2-135M and Qwen2.5-0.5B.
+
+### 🔬 Test the claim: tying saves parameters. Does it help the loss here?
+
+%% code
+def untied_gpt():
+    model = GPT(CFG)
+    model.lm_head.weight = nn.Parameter(torch.randn_like(model.wte.weight) * 0.02)   # a separate output matrix
+    return model
+
+t0 = time.time()
+for name, fn in (("tied", None), ("untied", untied_gpt)):
+    model, h = run(model_fn=fn)
+    n = sum(p.numel() for p in model.parameters())                  # a shared Parameter is counted once
+    print(f"{name:7s} {n:>9,} parameters   final validation loss {h['val_loss'][-1]:.3f}")
+print(f"({time.time() - t0:.0f} s)")
+
+%% md
+**Result.** Tying removes 131,072 parameters, 12% of this model. In this short run, the untied model has a lower validation loss, by about 0.2. Thus this cell does not show the gain that Press and Wolf report for word-level language models. The cell has one seed, 150 steps, and a vocabulary of only 1,024 tokens, and it cannot tell which of these conditions causes the difference. The saving of parameters is exact. Its value increases with $V$, and for Qwen3-0.6B it is about a quarter of the model.
+
+---
+## 7. Mixed precision and `torch.compile`
+
+### 📐 Notation: three float formats
+
+| Format | Exponent bits | Mantissa bits | Largest value | $\epsilon$ (the gap after 1.0) |
+|---|---|---|---|---|
+| float32 | 8 | 23 | $3.4\cdot10^{38}$ | $1.2\cdot10^{-7}$ |
+| float16 | 5 | 10 | 65,504 | $9.8\cdot10^{-4}$ |
+| bfloat16 | 8 | 7 | $3.4\cdot10^{38}$ | $7.8\cdot10^{-3}$ |
+
+bfloat16 keeps the exponent of float32 and cuts the mantissa. Thus it has the range of float32 and a low precision. float16 has more precision but a small range, so small gradients become zero (underflow) and large values become `inf`. Training in float16 needs **loss scaling** (Micikevicius et al., 2018). Training in bfloat16 does not need it. The cell measures these properties.
+
+%% code
+for dt in (torch.float32, torch.float16, torch.bfloat16):
+    fi = torch.finfo(dt)
+    print(f"{str(dt):15s} max {fi.max:9.3g}   eps {fi.eps:.2e}   smallest normal {fi.tiny:.2e}")
+print("70000 in float16:", torch.tensor(70000.0).half().item(), "  in bfloat16:", torch.tensor(70000.0).bfloat16().item())
+print("1 + 0.001 in bfloat16:", (torch.tensor(1.0, dtype=torch.bfloat16) + 0.001).item(),
+      "  -> a small update to a bfloat16 weight is lost")
+
+%% md
+The last line is the reason that **mixed** precision keeps the weights, the optimizer state, and the update in float32. `torch.autocast` runs only some operations in bfloat16: the matrix multiplications, where most of the time goes. It keeps the operations that need precision in float32: LayerNorm, softmax, and the loss. The cell records the output type of each module in one forward pass under autocast on the CPU.
+
+%% code
+torch.manual_seed(0)
+model = GPT(CFG)
+x, y = ref.ShardedLoader(train_shards, 16, 64).next_batch()
+out_dtypes = {}
+
+
+def record_dtype(mod, inputs, out):                # a forward hook that returns None does not change the output
+    out_dtypes.setdefault(type(mod).__name__, (out[0] if isinstance(out, tuple) else out).dtype)
+
+
+hooks = [mod.register_forward_hook(record_dtype) for name, mod in model.named_modules() if name]
+with torch.no_grad():
+    loss32 = model(x, y)[1]
+    out_dtypes.clear()
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        logits16, loss16 = model(x, y)
+for h in hooks:
+    h.remove()
+print("output type of each module under autocast:", {k: str(v).replace("torch.", "") for k, v in out_dtypes.items()})
+print(f"loss: float32 {loss32.item():.5f}   autocast bf16 {loss16.item():.5f} ({loss16.dtype})   weights stay {model.wte.weight.dtype}")
+
+%% md
+**Result.** Under autocast, the `Linear` layers give bfloat16, the `LayerNorm` gives float32, and the loss is float32. The weights stay float32. The loss differs from the float32 loss only in the fourth or fifth digit.
+
+On the CPU, bfloat16 is usually not faster. On a GPU with Tensor Cores (the L40), a bfloat16 matrix multiplication is faster than a float32 one. The 🖥️ cell in Section 10 measures the speed.
+
+### `torch.compile`
+
+In eager mode, PyTorch runs each operation as soon as Python calls it. `torch.compile` first records the operations into a graph (TorchDynamo). Then a backend (by default TorchInductor) fuses the small element-wise operations into fewer kernels. Thus the GPU reads and writes the activations fewer times. A **graph break** happens when Dynamo cannot follow the Python code, for example a branch on the value of a tensor. Then the model runs as several graphs with Python between them. The cell asks Dynamo for its graphs without compiling them. This works on a CPU.
+
+%% code
+explained = torch._dynamo.explain(model)(x, y)
+print(f"GPT: {explained.graph_count} graph(s), {explained.graph_break_count} graph break(s), "
+      f"{len(explained.ops_per_graph[0])} operations in the first graph")
+
+
+def with_branch(t):
+    h = torch.sin(t) * 2
+    if h.sum() > 0:                  # a Python branch on the VALUE of a tensor
+        h = h + 1
+    return h.cos()
+
+e2 = torch._dynamo.explain(with_branch)(torch.randn(8))
+print(f"with_branch: {e2.graph_count} graphs, {e2.graph_break_count} graph break(s), reason: {str(e2.break_reasons[0].reason)[:40]}")
+torch._dynamo.reset()
+
+%% md
+**Result.** The GPT forward pass is one graph with no break, so the compiler can see all of it. The small function with a branch on a tensor value breaks into two graphs. To get a fast compiled model, keep data-dependent Python branches out of the forward pass.
+
+---
+## 8. Muon
+
+### 📐 Notation
+
+| Symbol | Meaning | Shape |
+|---|---|---|
+| $W$ | one 2-D weight matrix of a hidden layer, `(A, B)` = (out, in) | `(A, B)` |
+| $G = \nabla_W\mathcal{L}$ | its gradient | `(A, B)` |
+| $M_t$ | the momentum buffer | `(A, B)` |
+| $\mu$ | the momentum | 0.95 |
+| $G = U S V^{\top}$ | the singular value decomposition. $S = \mathrm{diag}(s_1, \dots, s_r)$, $r = \min(A, B)$ | |
+| $O = UV^{\top}$ | the orthogonalized matrix: all singular values set to 1 | `(A, B)` |
+
+Muon (Jordan et al., 2024) updates each hidden matrix with
+$$M_t = \mu M_{t-1} + (1-\mu)G_t, \quad U_t = (1-\mu)G_t + \mu M_t \ (\text{Nesterov}), \quad O_t \approx \mathrm{orth}(U_t), \quad W \leftarrow W(1 - \eta\lambda) - \eta\cdot 0.2\sqrt{\max(A,B)}\; O_t.$$
+
+**Why orthogonalize?** Jordan reports that the updates of SGD-momentum and Adam for Transformer matrices "typically have very high condition number", that is "they are almost low-rank matrices". A few directions take almost all of the step. Orthogonalization gives the same size to all directions, so "rare directions" also learn. The 🔬 cell after Exercise 7 measures this on the GPT of this notebook.
+
+**Newton–Schulz.** An SVD on a GPU is slow. Muon uses an iteration that needs only matrix multiplications. Start with $X_0 = G/\lVert G\rVert_F$, so all singular values are in $(0, 1]$. Then repeat
+$$X \leftarrow aX + b\,(XX^{\top})X + c\,(XX^{\top})^2X.$$
+With $X = USV^{\top}$, $XX^{\top}X = US^3V^{\top}$. Thus each step maps each singular value through the polynomial $\varphi(s) = as + bs^3 + cs^5$, and does not change $U$ and $V$.
+
+<details><summary>🧮 Deep dive: the coefficients, the scale 0.2√max(A,B), and the norm view</summary>
+
+**The coefficients.** The cubic $\varphi(s) = \tfrac32 s - \tfrac12 s^3$ has the fixed point 1, and it converges for all $s \in (0, \sqrt3)$. But near 0 its slope is only $\tfrac32$, so a singular value of $10^{-3}$ needs many steps to grow. Jordan picks a quintic with a large slope at 0: $(a, b, c) = (3.4445, -4.7750, 2.0315)$. The post says that the aim is to "make $a$ as large as possible", and it accepts that the result does not converge to exactly 1: the values end in a band around 1 (the post gives the target $[0.7, 1.3]$). The 🔬 cell measures this band. Moonlight (Liu et al., 2025) uses the same coefficients (§2.1) and 5 steps (§2.2).
+
+**Wide matrices.** The cost of $XX^{\top}$ is smaller when $X$ has fewer rows than columns. For a tall matrix, the iteration works on $X^{\top}$ and transposes the result back. The result is the same.
+
+**The scale.** $O = UV^{\top}$ of shape $(A, B)$ has $r = \min(A,B)$ singular values equal to 1, so $\lVert O\rVert_F^2 = r$ and the root-mean-square of its entries is $\sqrt{r/(AB)} = 1/\sqrt{\max(A,B)}$. The factor $0.2\sqrt{\max(A,B)}$ thus gives an update with an RMS of $0.2$ times $\eta$ for each matrix shape. Liu et al. (2025, §2.2, Equation 4) chose 0.2 because "AdamW's update RMS is usually around 0.2 to 0.4". Then "Muon can directly reuse the learning rate and weight decay tuned for AdamW." The original implementation of Jordan scales by $\sqrt{\max(1, A/B)}$ instead.
+
+**The norm view.** Liu et al. (§2.1) cite Bernstein and Newhouse (2024): an optimizer is steepest descent under a norm. For a matrix $G$, the matrix $O$ with spectral norm at most 1 that maximizes $\langle G, O\rangle$ is $UV^{\top}$, and the maximum is the sum of the singular values. Muon is thus steepest descent under the spectral norm. By the same argument, sign descent (Adam without its moving averages) is steepest descent under the max norm of the entries.
+
+**Which parameters.** Muon is for 2-D hidden matrices only. The post says that "AdamW should be used for the embedding and final classifier head layers", and that the "scalar and vector parameters" need a standard method. `llmlab.train.muon_param_groups` makes this split.
+
+</details>
+
+### ✍️ Exercise 6 ⭐⭐⭐ — Newton–Schulz orthogonalization
+
+%% code
+NS_COEFFS = (3.4445, -4.7750, 2.0315)
+
+
+def newton_schulz(G, steps=5, coeffs=NS_COEFFS, eps=1e-7):
+    """Approximate U V^T of G = U S V^T with the quintic Newton-Schulz iteration (float32)."""
+    a, b, c = coeffs
+    X = G.float()
+    # >>> EXERCISE 6: Newton-Schulz
+    # TODO 1: if X has more rows than columns, work on X.T (remember to transpose back at the end)
+    # TODO 2: divide X by its Frobenius norm (X.norm()), clamped below at eps
+    # TODO 3: repeat `steps` times: A = X @ X.T, then X = a*X + (b*A + c*A@A) @ X
+    # ---
+    tall = X.size(0) > X.size(1)
+    if tall:
+        X = X.T
+    X = X / X.norm().clamp_min(eps)
+    for _ in range(steps):
+        A = X @ X.T
+        X = a * X + (b * A + c * A @ A) @ X
+    if tall:
+        X = X.T
+    # <<<
+    return X.to(G.dtype)
+
+%% hint
+$(XX^{\top})X = A X$ and $(XX^{\top})^2X = A(AX) = (A A)X$. Group the terms as `(b * A + c * A @ A) @ X`: then you multiply by `X` once.
+
+%% hint
+After the Frobenius normalization, the largest singular value is at most 1, because $s_1^2 \le \sum_i s_i^2 = \lVert X\rVert_F^2$.
+
+%% code
+# ✅ Check Exercise 6: the result must be U diag(phi^5(s / ||G||_F)) V^T, computed with an exact SVD
+def _phi_n(s, n=5, coeffs=NS_COEFFS):
+    a, b, c = coeffs
+    for _ in range(n):
+        s = a * s + b * s ** 3 + c * s ** 5
+    return s
+
+torch.manual_seed(0)
+for _shape in [(32, 64), (96, 48), (40, 40)]:
+    _G = torch.randn(_shape, dtype=torch.float64) * torch.logspace(-2, 0, _shape[1], dtype=torch.float64)   # a wide range of singular values
+    _U, _S, _Vh = torch.linalg.svd(_G, full_matrices=False)
+    _expected = _U @ torch.diag(_phi_n(_S / _G.norm())) @ _Vh
+    _O = newton_schulz(_G.float())
+    assert _O.shape == _shape, "the output must have the shape of G"
+    assert torch.allclose(_O.double(), _expected, atol=2e-4), f"shape {_shape}: the result differs from U phi(S) V^T"
+from torch.optim._muon import _zeropower_via_newtonschulz      # PyTorch's version (private API, bfloat16)
+_G = torch.randn(48, 96)
+assert torch.allclose(newton_schulz(_G), _zeropower_via_newtonschulz(_G, NS_COEFFS, 5, 1e-7).float(), atol=0.03), "differs from torch.optim.Muon"
+passed(6)
+
+%% md
+### 🔬 Test the claim: the quintic brings all singular values near 1 in 5 steps
+
+The cell applies 5 steps of $\varphi$ to singular values from $10^{-3}$ to 1, with the quintic and with the cubic $(\tfrac32, -\tfrac12, 0)$.
+
+%% code
+s = torch.logspace(-3, 0, 1000, dtype=torch.float64)
+for name, coeffs in (("quintic (3.4445, -4.7750, 2.0315)", NS_COEFFS), ("cubic (1.5, -0.5, 0)", (1.5, -0.5, 0.0))):
+    out = _phi_n(s, 5, coeffs)
+    print(f"{name:34s} after 5 steps: s=0.001 -> {out[0]:.3f}, s=0.01 -> {out[333]:.3f}, s=1 -> {out[-1]:.3f}, "
+          f"range over [0.001, 1]: [{out.min():.2f}, {out.max():.2f}]")
+plt.figure(figsize=(6, 2.8))
+plt.semilogx(s, _phi_n(s, 5, NS_COEFFS), label="quintic, 5 steps")
+plt.semilogx(s, _phi_n(s, 5, (1.5, -0.5, 0.0)), label="cubic, 5 steps")
+plt.axhline(1, c="gray", ls=":"); plt.xlabel("singular value of X0"); plt.ylabel("after 5 steps"); plt.legend(); plt.tight_layout(); plt.show()
+
+%% md
+**Result.** After 5 steps, the quintic maps each singular value in $[10^{-3}, 1]$ into a band of about $[0.47, 1.20]$. The cubic leaves the small values almost unchanged: $10^{-3}$ becomes $0.008$. The quintic thus trades exactness for speed: it does not give $UV^{\top}$ exactly, but it lifts all directions in 5 steps. Its band is a little wider than the target $[0.7, 1.3]$ of the post at the smallest values. Jordan reports that this imprecision does not hurt the loss.
+
+### ✍️ Exercise 7 ⭐⭐ — one Muon step
+
+Use your `newton_schulz`. The order of the operations is the same as in `torch.optim.Muon`.
+
+%% code
+@torch.no_grad()
+def muon_step(p, grad, buf, lr, momentum=0.95, wd=0.0, nesterov=True):
+    """One Muon step for a 2-D weight p, in place on p and on the momentum buffer buf."""
+    # >>> EXERCISE 7: the Muon update
+    # TODO 1: buf = momentum * buf + (1 - momentum) * grad        (in place: buf.lerp_(grad, 1 - momentum))
+    # TODO 2: u = (1 - momentum) * grad + momentum * buf if nesterov, else u = buf
+    # TODO 3: O = newton_schulz(u)
+    # TODO 4: p = p * (1 - lr * wd) - lr * 0.2 * sqrt(max(A, B)) * O, with (A, B) = p.shape
+    # ---
+    buf.lerp_(grad, 1 - momentum)
+    u = grad.lerp(buf, momentum) if nesterov else buf
+    O = newton_schulz(u)
+    p.mul_(1 - lr * wd)
+    p.add_(O, alpha=-lr * 0.2 * math.sqrt(max(p.shape)))
+    # <<<
+
+%% hint
+`a.lerp(b, w)` computes $a + w(b - a) = (1-w)a + wb$. Thus `grad.lerp(buf, momentum)` is $(1-\mu)G + \mu M$.
+
+%% hint
+The weight decay is decoupled, as in AdamW: first shrink `p`, then add the scaled orthogonal update.
+
+%% code
+# ✅ Check Exercise 7: compare 10 steps with llmlab.train.Muon (float32) and with torch.optim.Muon (bfloat16 inside)
+torch.manual_seed(0)
+_w0 = torch.randn(64, 32) * 0.1
+_p, _buf = _w0.clone(), torch.zeros(64, 32)
+_pa, _pb = nn.Parameter(_w0.clone()), nn.Parameter(_w0.clone())
+_oa = ref.Muon([_pa], lr=0.02, momentum=0.95, weight_decay=0.1)
+_ob = torch.optim.Muon([_pb], lr=0.02, momentum=0.95, weight_decay=0.1, adjust_lr_fn="match_rms_adamw")
+for _ in range(10):
+    _g = torch.randn(64, 32)
+    _pa.grad, _pb.grad = _g.clone(), _g.clone()
+    _oa.step(); _ob.step()
+    muon_step(_p, _g, _buf, lr=0.02, momentum=0.95, wd=0.1)
+assert torch.allclose(_p, _pa, atol=1e-5), "your Muon step differs from llmlab.train.Muon"
+assert torch.allclose(_p, _pb, atol=5e-3), "your Muon step differs from torch.optim.Muon"
+assert torch.allclose(_buf, _oa.state[_pa]["momentum_buffer"], atol=1e-6), "the momentum buffer is wrong"
+passed(7)
+
+%% md
+### 🔬 Test the claim: Adam and momentum updates are almost low-rank, and Newton–Schulz spreads them
+
+The cell trains the GPT for 60 steps with Muon. Then it takes the momentum buffer of three matrices and measures the **stable rank** $\sum_i s_i^2 / s_1^2$. The stable rank is 1 for a rank-1 matrix and $r$ when all $r$ singular values are equal. It also measures the RMS of one update for AdamW and for Muon, relative to $\eta$.
+
+%% code
+torch.manual_seed(0)
+model = GPT(CFG)
+cfg = ref.TrainConfig(steps=60, lr=1e-2, matrix_lr=1e-2, optimizer="muon", warmup=10, eval_every=0)
+opts = ref.make_optimizers(model, cfg)
+ref.train(model, ref.ShardedLoader(train_shards, 16, 64), cfg, optimizers=opts, verbose=False)
+
+
+def stable_rank(M):
+    s = torch.linalg.svdvals(M.float())
+    return (s.pow(2).sum() / s[0] ** 2).item()
+
+params = dict(model.named_parameters())
+print(f"{'matrix':26s} {'shape':>11s} {'stable rank: momentum':>22s} {'after Newton-Schulz':>20s} {'max (min(A,B))':>15s}")
+for name in ("blocks.1.attn.qkv.weight", "blocks.1.mlp.fc.weight", "blocks.2.attn.proj.weight"):
+    buf = opts[0].state[params[name]]["momentum_buffer"]
+    print(f"{name:26s} {str(tuple(buf.shape)):>11s} {stable_rank(buf):22.1f} {stable_rank(newton_schulz(buf)):20.1f} {min(buf.shape):15d}")
+
+# The RMS of one update divided by the learning rate
+W = params["blocks.1.mlp.fc.weight"]
+O = newton_schulz(opts[0].state[W]["momentum_buffer"])
+print(f"\nMuon update RMS / lr for {tuple(W.shape)}: {(0.2 * math.sqrt(max(W.shape)) * O).pow(2).mean().sqrt():.3f} (0.2 for an exact U V^T)")
+torch.manual_seed(0)
+model_a = GPT(CFG)
+opt_a = ref.AdamW(model_a.parameters(), lr=1e-3, betas=(0.9, 0.95), weight_decay=0.0)
+loader = ref.ShardedLoader(train_shards, 16, 64)
+Wa, rms = model_a.blocks[1].mlp.fc.weight, []
+for step in range(100):
+    x, y = loader.next_batch()
+    model_a(x, y)[1].backward()
+    before = Wa.detach().clone()
+    opt_a.step(); opt_a.zero_grad()
+    rms.append(((Wa.detach() - before).pow(2).mean().sqrt() / 1e-3).item())
+print(f"AdamW update RMS / lr for the same matrix: step 1 {rms[0]:.2f}, mean of steps 51-100 {np.mean(rms[50:]):.2f}")
+
+%% md
+**Result.** The momentum buffers have a stable rank of less than 6, out of a maximum of 128: a few directions dominate. After Newton–Schulz, the stable rank is more than 60: the step is spread over many directions. This agrees with the observation of Jordan.
+
+The RMS of the Muon update is close to $0.2\,\eta$, a little less, because the singular values after 5 steps are in a band around 1 and not exactly 1. The AdamW update starts at $1\cdot\eta$ (the first step is $\eta\,\mathrm{sign}(g)$) and falls to about $0.28\,\eta$. This agrees with the "0.2 to 0.4" that Moonlight reports. Thus the scale $0.2\sqrt{\max(A,B)}$ gives the two optimizers steps of about the same size.
+
+### 🔬 Test the claim: Muon against AdamW on the same tiny GPT
+
+A fair comparison tunes the learning rate of each optimizer. The cell trains for 150 steps with three learning rates for the hidden matrices for each optimizer. All other parameters (embeddings, LayerNorm) use AdamW at $10^{-2}$ in all runs. Then it repeats the best setting of each optimizer with two more seeds.
+
+%% code
+t0 = time.time()
+sweep = {}
+for opt_name, lrs in (("adamw", (1e-4, 3e-4, 1e-3)), ("muon", (3e-3, 1e-2, 3e-2))):
+    for mlr in lrs:
+        _, h = run(optimizer=opt_name, matrix_lr=mlr)
+        sweep[(opt_name, mlr)] = h
+        print(f"{opt_name:6s} matrix lr {mlr:.0e}: final validation loss {h['val_loss'][-1]:.3f}   ({h['time'][-1] / 150 * 1000:.0f} ms per step)")
+best = {o: min((k for k in sweep if k[0] == o), key=lambda k: sweep[k]["val_loss"][-1]) for o in ("adamw", "muon")}
+print("\nbest settings, 3 seeds:")
+for o, (_, mlr) in best.items():
+    vals = [sweep[(o, mlr)]["val_loss"][-1]] + [run(optimizer=o, matrix_lr=mlr, seed=s)[1]["val_loss"][-1] for s in (1, 2)]
+    print(f"  {o:6s} matrix lr {mlr:.0e}: {', '.join(f'{v:.3f}' for v in vals)}   mean {np.mean(vals):.3f}")
+print(f"({time.time() - t0:.0f} s)")
+
+plt.figure(figsize=(7, 3))
+for o, k in best.items():
+    l = np.array(sweep[k]["loss"])
+    plt.plot(np.convolve(l, np.ones(10) / 10, "valid"), label=f"{o}, matrix lr {k[1]:.0e}")
+plt.xlabel("step"); plt.ylabel("training loss (mean of 10 steps)"); plt.legend(); plt.tight_layout(); plt.show()
+
+%% md
+**Result.** At its best learning rate, Muon reaches a lower validation loss than AdamW at its best learning rate, and the gap is larger than the spread over the seeds. Muon is also less sensitive to its learning rate in this sweep: over a factor of 10, its loss changes by less than 0.05, and the loss of AdamW changes by about 0.15. The step times in the output are not reliable, because other programs share the CPU. Jordan estimates the FLOP overhead of Muon at "below 1%" for real model sizes.
+
+The size of the gain here (150 steps, 0.9M parameters) does not predict the gain at scale. Moonlight reports that Muon "achieves ∼2× computational efficiency compared to AdamW" in its scaling-law experiments (Liu et al., 2025, abstract and Figure 1).
+
+---
+## 9. A full run: loss curves, perplexity, and checkpoints
+
+### Checkpoints
+
+A long run stops: a node fails, or the job reaches its time limit. A checkpoint must contain everything that changes during the training. Then the run after the restart is **bit for bit** the same as a run without a stop:
+
+| State | Why |
+|---|---|
+| model weights | the obvious part |
+| optimizer state ($m$, $v$, the step counter $t$, the Muon buffers) | without $t$, Adam's bias correction starts again, and the first steps are too large |
+| the step $s$ | the learning-rate schedule depends on it |
+| the loader position (shard, `pos`, epoch) | without it, the run sees the first batches again |
+| the RNG states (torch, numpy, Python, CUDA) | dropout and random sampling depend on them |
+
+Write the file to a temporary name, then rename it. A rename is atomic on POSIX file systems, so a crash during the write does not destroy the last good checkpoint.
+
+### ✍️ Exercise 8 ⭐⭐ — save and load a checkpoint
+
+Use `ref.rng_state()` and `ref.set_rng_state(state)` for the RNG states. Each optimizer and the loader have `state_dict()` and `load_state_dict()`.
+
+%% code
+def save_checkpoint(path, model, optimizers, step, loader):
+    # >>> EXERCISE 8: checkpoints
+    # TODO 1: make a dict with "model", "optimizers" (a list of state dicts), "step", "loader", and "rng"
+    # TODO 2: torch.save it to path + ".tmp", then rename the temporary file to path (Path.replace)
+    # ---
+    ckpt = {"model": model.state_dict(), "optimizers": [o.state_dict() for o in optimizers],
+            "step": step, "loader": loader.state_dict(), "rng": ref.rng_state()}
+    tmp = Path(str(path) + ".tmp")
+    torch.save(ckpt, tmp)
+    tmp.replace(path)
+    # <<<
+
+
+def load_checkpoint(path, model, optimizers, loader):
+    """Restore the state that save_checkpoint stored. Returns the step to continue from."""
+    # >>> EXERCISE 8b: load a checkpoint
+    # TODO: torch.load(path, weights_only=False). Restore the model, each optimizer, the loader, and the RNG states.
+    # TODO: return the step
+    # ---
+    ckpt = torch.load(path, weights_only=False)
+    model.load_state_dict(ckpt["model"])
+    for o, s in zip(optimizers, ckpt["optimizers"]):
+        o.load_state_dict(s)
+    loader.load_state_dict(ckpt["loader"])
+    ref.set_rng_state(ckpt["rng"])
+    return ckpt["step"]
+    # <<<
+
+%% hint
+`weights_only=False` is necessary because the file contains Python objects (the numpy and Python RNG states), not only tensors. Load only files that you made yourself.
+
+%% hint
+Restore the RNG states **last**. Other operations in the load function must not consume random numbers after the restore.
+
+%% code
+# ✅ Check Exercise 8: train 30 steps without a stop, and 15 + 15 steps with a save and a load in a NEW model
+DROP_CFG = GPTConfig(vocab_size=VOCAB, block_size=64, n_layer=2, n_head=4, n_embd=64, dropout=0.1)   # dropout uses the RNG
+_cfg = ref.TrainConfig(steps=30, lr=1e-2, matrix_lr=1e-2, optimizer="muon", warmup=5, eval_every=0)
+
+def _fresh(seed):
+    torch.manual_seed(seed)
+    m = GPT(DROP_CFG)
+    return m, ref.make_optimizers(m, _cfg), ref.ShardedLoader(train_shards, 8, 64)
+
+_mA, _oA, _lA = _fresh(0)
+ref.train(_mA, _lA, _cfg, optimizers=_oA, verbose=False)                          # run A: 30 steps
+_mB, _oB, _lB = _fresh(0)
+ref.train(_mB, _lB, _cfg, optimizers=_oB, stop_step=15, verbose=False)            # run B: 15 steps, then save
+_path = Path(tempfile.mkdtemp()) / "ckpt.pt"
+save_checkpoint(_path, _mB, _oB, 15, _lB)
+assert _path.exists() and not Path(str(_path) + ".tmp").exists(), "write to a .tmp file, then rename it"
+torch.manual_seed(123); torch.randn(1000)                                         # disturb the RNG
+_mC, _oC, _lC = _fresh(7)                                                          # a different init
+_start = load_checkpoint(_path, _mC, _oC, _lC)
+assert _start == 15, "load_checkpoint must return the saved step"
+ref.train(_mC, _lC, _cfg, optimizers=_oC, start_step=_start, verbose=False)       # 15 more steps
+for (_n, _a), _c in zip(_mA.named_parameters(), _mC.parameters()):
+    assert torch.equal(_a, _c), f"{_n} differs after the resume: the resume is not exact"
+passed(8)
+
+%% md
+### 🔬 Test the claim: each part of the checkpoint is necessary
+
+The cell repeats the resume of the check, but each time it leaves out one part of the state. It gives the largest weight difference from the run without a stop.
+
+%% code
+def resume_test(drop):
+    m, o, l = _fresh(0)
+    ref.train(m, l, _cfg, optimizers=o, stop_step=15, verbose=False)
+    save_checkpoint(_path, m, o, 15, l)
+    m2, o2, l2 = _fresh(7)
+    start = load_checkpoint(_path, m2, o2, l2)
+    if drop == "optimizer state":
+        o2 = ref.make_optimizers(m2, _cfg)
+    elif drop == "loader position":
+        l2 = ref.ShardedLoader(train_shards, 8, 64)
+    elif drop == "RNG state":
+        torch.manual_seed(999)
+    ref.train(m2, l2, _cfg, optimizers=o2, start_step=start, verbose=False)
+    return max((a - b).abs().max().item() for a, b in zip(_mA.parameters(), m2.parameters()))
+
+for drop in ("nothing", "optimizer state", "loader position", "RNG state"):
+    print(f"without {drop:16s} max |w - w_A| = {resume_test(drop):.2e}")
+
+%% md
+**Result.** The full checkpoint gives a difference of exactly 0. Without any one of the three parts, the weights differ: the run is a different run. A loss curve does not show such a difference. Thus an exact resume test, like the check of Exercise 8, is the only way to know that a resume is correct. Here the RNG matters because the model uses dropout. Most modern pretraining runs use no dropout, but data shuffling and sampling also use the RNG.
+
+### The full run
+
+The last CPU run uses the best setting of Section 8: Muon at its best matrix learning rate, with the WSD schedule, for 400 steps. It saves a checkpoint every 100 steps and evaluates every 100 steps.
+
+%% code
+t0 = time.time()
+ckpt_path = repo_root() / "data" / "03_gpt_ckpt.pt"
+torch.manual_seed(0)
+final_model = GPT(CFG)
+final_cfg = ref.TrainConfig(steps=400, lr=1e-2, matrix_lr=best["muon"][1], optimizer="muon", schedule="wsd",
+                            warmup=20, eval_every=100, eval_iters=10)
+final_hist = ref.train(final_model, ref.ShardedLoader(train_shards, 16, 64), final_cfg,
+                       ref.ShardedLoader(val_shards, 16, 64), ckpt_path=ckpt_path, ckpt_every=100)
+print(f"({time.time() - t0:.0f} s, checkpoint: {ckpt_path.name}, {ckpt_path.stat().st_size / 1e6:.1f} MB)")
+
+fig, ax = plt.subplots(1, 2, figsize=(10, 3))
+l = np.array(final_hist["loss"])
+ax[0].plot(l, alpha=0.3, label="training loss")
+ax[0].plot(np.arange(9, len(l)), np.convolve(l, np.ones(10) / 10, "valid"), label="training, mean of 10")
+ax[0].plot(final_hist["val_step"], final_hist["val_loss"], "o-", label="validation")
+ax[0].set_xlabel("step"); ax[0].set_ylabel("loss (nats per token)"); ax[0].legend()
+ax[1].plot(final_hist["lr"]); ax[1].set_xlabel("step"); ax[1].set_ylabel("lr of the embeddings (WSD)")
+plt.tight_layout(); plt.show()
+
+%% md
+### 📐 Perplexity and bits per byte
+
+| Quantity | Formula | Meaning |
+|---|---|---|
+| loss $\mathcal{L}$ | $-\frac1N\sum_t \ln q_\theta(y_t \mid y_{<t})$ | mean NLL in nats per token |
+| perplexity | $e^{\mathcal{L}}$ | the number of equally likely choices that give the same loss. A uniform model over $V$ tokens has the perplexity $V$. |
+| bits per byte | $\frac{N\mathcal{L}}{n_{\text{bytes}}\ln 2}$ | the same total NLL, divided by the number of UTF-8 bytes of the text. It does not depend on the tokenizer (notebook 04). |
+
+The cell evaluates the final model on the full validation split, and compares it with two baselines: a uniform model, and a unigram model that knows only the frequency of each token.
+
+%% code
+val_tokens = torch.tensor(val_ids)
+nll, n_tok = ref.eval_nll(final_model, val_tokens, T=64)     # non-overlapping windows of 64 + 1 tokens
+pred_ids = val_ids[1 : n_tok + 1]                              # the tokens that the windows predict
+n_bytes = len(tok.decode_bytes(pred_ids))                      # their UTF-8 bytes
+
+counts = np.bincount(np.array(train_ids), minlength=VOCAB) + 1                  # add-one smoothing
+logp = np.log(counts / counts.sum())
+uni_nll = -logp[np.array(pred_ids)].sum()
+print(f"{'model':22s} {'loss (nats/token)':>18s} {'perplexity':>11s} {'bits per byte':>14s}")
+for name, total in (("uniform over 1,024", len(pred_ids) * math.log(VOCAB)), ("unigram (train counts)", uni_nll), ("trained GPT (Muon)", nll)):
+    print(f"{name:22s} {total / len(pred_ids):18.3f} {perplexity(total, len(pred_ids)):11.1f} {bits_per_byte(total, n_bytes):14.3f}")
+
+print("\nsample:", repr(tok.decode(final_model.generate(torch.tensor([tok.encode_ordinary("ROMEO:")]), 60, temperature=0.8, top_k=50)[0].tolist())))
+
+%% md
+**Result.** The loss curve shows the WSD effect. During the stable phase (steps 20 to 320), the validation loss decreases slowly. Between step 300 and step 400, which contain the decay phase, it drops by more than 0.5. After 400 steps (about 0.4M tokens, a little more than one epoch), the GPT has a much lower perplexity than both baselines. It has learned more than the token frequencies. The sample has the form of a play (speaker names, line breaks, common words), but little meaning. This is the expected quality for a 0.9M-parameter model after one epoch. Notebook 04 evaluates models with tasks, and notebook 24 looks inside this kind of model.
+
+The checkpoint file also lets you continue: `ref.load_checkpoint(ckpt_path, model, optimizers, loader)` returns step 400. With WSD, you can also load the checkpoint at step 300 (before the decay), train longer at the constant rate, and decay later.
+
+---
+## 10. 🖥️ The same code on a GPU
+
+The cells in this section need an NVIDIA GPU (written for an L40, 48 GB, sm_89) and network access. They are not tested on the CPU. They use the same `llmlab.train` code at the size of GPT-2 small.
+
+### FineWeb-Edu shards
+
+The cell streams documents from the `sample-10BT` config of FineWeb-Edu (the dataset of the GPT-2 reproduction `build-nanogpt`), tokenizes 20M tokens with the GPT-2 tokenizer, and writes shards of 1M tokens in the same `uint16` format. Each document starts with the `<|endoftext|>` token. The first shard is the validation split.
+
+%% code gpu
+# Needs: network access and about 100 MB of downloads. No GPU is necessary for this cell.
+# tiktoken gives the same ids as BPETokenizer.from_tiktoken("gpt2") (notebook 02), and it is much faster.
+import tiktoken
+from datasets import load_dataset
+
+gpt2 = tiktoken.get_encoding("gpt2")
+EOT = gpt2.eot_token                                                         # 50256
+fw_dir = repo_root() / "data" / "fineweb_edu_gpt2"
+stream = load_dataset("HuggingFaceFW/fineweb-edu", name="sample-10BT", split="train", streaming=True)
+buf, n_written, SHARD, N_TOKENS = [], 0, 1_000_000, 20_000_000
+for doc in stream:
+    buf.append(EOT)
+    buf.extend(gpt2.encode_ordinary(doc["text"]))
+    while len(buf) >= SHARD:
+        k = n_written // SHARD
+        ref.write_shards(buf[:SHARD], fw_dir, "val" if k == 0 else f"train{k:03d}", shard_size=SHARD)
+        buf, n_written = buf[SHARD:], n_written + SHARD
+    if n_written >= N_TOKENS:
+        break
+fw_train = sorted(fw_dir.glob("train*.npy"))
+fw_val = sorted(fw_dir.glob("val*.npy"))
+print(f"{len(fw_train)} training shards, {len(fw_val)} validation shard in {fw_dir}")
+
+%% md
+### Speed: float32, TF32, bf16 autocast, and `torch.compile`
+
+The cell measures the time of one training step of a 124M-parameter GPT ($L = 12$, $d = 768$, $T = 1024$) in four modes. The vocabulary is 50,304: the GPT-2 vocabulary of 50,257, rounded up to a multiple of 64, as in nanoGPT. GPU matrix multiplications are usually faster when the dimensions are multiples of a power of 2.
+
+%% code gpu
+# Needs: 1 NVIDIA GPU with bfloat16 Tensor Cores (L40, 48 GB). About 3 minutes (torch.compile takes about 1 minute).
+assert torch.cuda.is_available(), "this cell needs a CUDA GPU"
+gpu = torch.device("cuda")
+BIG = GPTConfig(vocab_size=50304, block_size=1024, n_layer=12, n_head=12, n_embd=768)
+
+
+def bench(name, tf32=False, bf16=False, compile=False, B=8, steps=20):
+    torch.backends.cuda.matmul.allow_tf32 = tf32
+    torch.backends.cudnn.allow_tf32 = tf32
+    torch.manual_seed(0)
+    model = GPT(BIG).to(gpu)
+    opt = torch.optim.AdamW(model.parameters(), lr=3e-4, fused=True)
+    fwd = torch.compile(model) if compile else model
+    x = torch.randint(0, BIG.vocab_size, (B, BIG.block_size), device=gpu)
+    for i in range(steps + 5):                                 # 5 steps of warmup (and compilation)
+        if i == 5:
+            torch.cuda.synchronize(); t0 = time.time()
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=bf16):
+            _, loss = fwd(x, x)
+        loss.backward()
+        opt.step(); opt.zero_grad(set_to_none=True)
+    torch.cuda.synchronize()
+    dt = (time.time() - t0) / steps
+    print(f"{name:30s} {dt * 1000:7.1f} ms/step {B * BIG.block_size / dt:10,.0f} tokens/s "
+          f"peak memory {torch.cuda.max_memory_allocated() / 2**30:5.1f} GiB")
+    del model, opt, fwd
+    torch.cuda.empty_cache(); torch.cuda.reset_peak_memory_stats()
+
+print(f"{sum(p.numel() for p in GPT(BIG).parameters()) / 1e6:.0f}M parameters")
+bench("float32")
+bench("TF32 matmul", tf32=True)
+bench("TF32 + bf16 autocast", tf32=True, bf16=True)
+bench("TF32 + bf16 + torch.compile", tf32=True, bf16=True, compile=True)
+torch.backends.cuda.matmul.allow_tf32 = False
+
+%% md
+### A short pretraining run on FineWeb-Edu: AdamW against Muon
+
+The cell trains a 124M-parameter GPT for 600 steps of 64 × 1,024 tokens (39M tokens, two passes over the 20M tokens of the shards) with bf16 autocast and `torch.compile`, once with AdamW and once with Muon. The learning rates are common values for this size, not tuned: AdamW $6\cdot10^{-4}$ (GPT-3 Small, Brown et al., 2020, Table 2.1), and Muon $0.02$ with the scale of the original implementation. If the FineWeb-Edu cell did not run, the cell uses the Shakespeare shards.
+
+%% code gpu
+# Needs: 1 NVIDIA GPU (L40, 48 GB), the shards of the FineWeb-Edu cell. About 15 minutes for the two runs.
+torch.backends.cuda.matmul.allow_tf32 = True
+have_fw = (repo_root() / "data" / "fineweb_edu_gpt2").exists()
+tr_sh = sorted((repo_root() / "data" / "fineweb_edu_gpt2").glob("train*.npy")) if have_fw else train_shards
+va_sh = sorted((repo_root() / "data" / "fineweb_edu_gpt2").glob("val*.npy")) if have_fw else val_shards
+gcfg = GPTConfig(vocab_size=50304 if have_fw else VOCAB, block_size=1024, n_layer=12, n_head=12, n_embd=768)
+gpu_hist = {}
+for opt_name, lr, matrix_lr in (("adamw", 6e-4, None), ("muon", 6e-4, 0.02)):
+    torch.manual_seed(0)
+    model = GPT(gcfg).to(gpu)
+    tcfg = ref.TrainConfig(steps=600, lr=lr, matrix_lr=matrix_lr, optimizer=opt_name, schedule="wsd", warmup=50,
+                           accum=4, autocast_dtype=torch.bfloat16, eval_every=100, eval_iters=20)
+    opts = ref.make_optimizers(model, tcfg)                    # build the optimizers before the compile
+    if opt_name == "muon":
+        for g in opts[0].param_groups:
+            g["adjust"] = "original"                          # sqrt(max(1, A/B)), the scale of Keller Jordan's code
+    gpu_hist[opt_name] = ref.train(torch.compile(model), ref.ShardedLoader(tr_sh, 16, 1024, device=gpu), tcfg,
+                                   ref.ShardedLoader(va_sh, 16, 1024, device=gpu), optimizers=opts)
+    del model, opts; torch.cuda.empty_cache()
+plt.figure(figsize=(6, 3))
+for k, h in gpu_hist.items():
+    plt.plot(h["val_step"], h["val_loss"], "o-", label=k)
+plt.xlabel("step"); plt.ylabel("validation loss"); plt.legend(); plt.tight_layout(); plt.show()
+
+%% md
+---
+## 🎓 Summary
+
+| Idea | One-line result |
+|---|---|
+| Token shards | `uint16` files read in order. Each token is a target once per epoch. Random windows use only about 63%. |
+| AdamW | Adam with the decay outside the adaptive step. All weights decay at the same rate. With L2, the rate depends on the gradient scale. |
+| Bias correction | $v_t$ is too small by $1-\beta_2^t$ at the start. The correction makes the first step $\eta\,\mathrm{sign}(g)$. |
+| Warmup + cosine, WSD | A decay at the end lowers the loss. WSD does not fix the length of the run in advance. |
+| Warmup and clipping | They prevent the early loss spike at a high learning rate. |
+| Gradient accumulation | Divide each micro-batch loss by $k$. AdamW hides a missing division, SGD and clipping do not. |
+| Scaled initialization | $\sigma/\sqrt{2L}$ for the residual projections keeps the stream constant over depth. |
+| Weight tying | One matrix for the input and the output. It saves $Vd$ parameters. |
+| bf16 autocast | float32 range with 8 bits of precision. Matrix multiplications in bf16, weights and LayerNorm in float32. |
+| `torch.compile` | One graph for the whole GPT. A branch on a tensor value breaks the graph. |
+| Muon | Momentum, then Newton–Schulz orthogonalization, then a step with RMS $0.2\eta$. It beats tuned AdamW on this tiny GPT. |
+| Checkpoints | Weights, optimizer state, step, loader position, and RNG. Only an exact resume test proves that all are there. |
+
+**Next:** notebook 04 evaluates the model of this notebook and a small open model. Notebook 06 replaces the parts of the block (RMSNorm, RoPE, SwiGLU, GQA) and compares them with this GPT at the same compute. Notebook 15 uses the WSD schedule for scaling laws.
+
+### Sources
+* Kingma and Ba, 2015, "Adam: A Method for Stochastic Optimization". §2 (the algorithm) and §3 (the bias correction).
+* Loshchilov and Hutter, 2019, "Decoupled Weight Decay Regularization". §2, Propositions 1 and 2, Algorithm 2.
+* Brown et al., 2020, "Language Models are Few-Shot Learners" (GPT-3). Appendix B (Adam betas, clipping at 1.0, cosine decay to 10%, warmup, weight decay 0.1) and Table 2.1.
+* Liu et al., 2020, "On the Variance of the Adaptive Learning Rate and Beyond" (RAdam).
+* Hu et al., 2024, "MiniCPM: Unveiling the Potential of Small Language Models with Scalable Training Strategies". §4.2 (WSD).
+* Hägele et al., 2024, "Scaling Laws and Compute-Optimal Training Beyond Fixed Training Durations". §3, Takeaways 2 and 3.
+* Radford et al., 2019, "Language Models are Unsupervised Multitask Learners" (GPT-2). §2.3 (scaled initialization).
+* Press and Wolf, 2017, "Using the Output Embedding to Improve Language Models" (weight tying).
+* Micikevicius et al., 2018, "Mixed Precision Training" (loss scaling for float16).
+* Jordan et al., 2024, "Muon: An optimizer for hidden layers in neural networks", kellerjordan.github.io/posts/muon.
+* Liu et al., 2025, "Muon is Scalable for LLM Training" (Moonlight). §2.1 (Newton–Schulz), §2.2 (weight decay and the update RMS).
+* Bernstein and Newhouse, 2024, "Old Optimizer, New Norm: An Anthology".
+* Karpathy, `build-nanogpt` (`fineweb.py`): the FineWeb-Edu shard format.

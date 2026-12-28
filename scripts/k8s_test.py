@@ -146,7 +146,8 @@ def run(k: Kube, kind: str, notebooks: list[str], jobs: int) -> int:
     k.cp(str(archive), f"{pod}:/work/repo-{run_id}.tar.gz")
     archive.unlink()
     archive.parent.rmdir()
-    gpu = "export LLMLAB_RUN_GPU=1" if kind == "gpu" else "export LLMLAB_DEVICE=cpu"
+    # TRITON_INTERPRET must be set before triton is imported (the same as scripts/docker_test.sh).
+    gpu = "export LLMLAB_RUN_GPU=1" if kind == "gpu" else "export LLMLAB_DEVICE=cpu TRITON_INTERPRET=1"
     nbs = notebooks or [p.name[:2] for p in sorted((ROOT / "src").glob("*.nb"))]
     threads = max(1, int(KINDS[kind]["CPU"]) // max(1, min(jobs, len(nbs))))
     res = k.sh(pod, f"""set -o pipefail

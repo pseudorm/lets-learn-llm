@@ -1,0 +1,979 @@
+%% md
+# 23 — Reasoning with RL: GRPO
+
+In this notebook you train a model with reinforcement learning (RL) and a reward that a program computes. The task is two-digit addition. A rule gives the reward 1 for the correct sum and 0 for each other output. You build GRPO from its parts, train a small GPT with it on a CPU, and measure how the reward goes up. Then you study the fixes of DAPO and Dr. GRPO, the use of more compute at test time, and the training recipe of DeepSeek-R1.
+
+| # | Exercise | Difficulty | Used again in |
+|---|---|---|---|
+| 1 | The group-relative advantage | ⭐ | 26 (capstone) |
+| 2 | The clipped surrogate for each token | ⭐⭐ | 26 |
+| 3 | The k3 estimator of the KL divergence | ⭐ | 26 |
+| 4 | Three ways to average the loss (GRPO, DAPO, Dr. GRPO) | ⭐⭐ | 26 |
+| 5 | One GRPO step: sample, score, update | ⭐⭐⭐ | 26 |
+| 6 | The soft overlong penalty of DAPO | ⭐ | 26 |
+| 7 | The unbiased pass@k estimator | ⭐⭐ | 04, 26 |
+
+### How the notebooks work
+* ✍️ **Exercise cells** contain `# TODO` comments and `raise NotImplementedError`. Replace the `raise` line with your code.
+* ✅ The **check cell** after each exercise tests your code.
+* 💡 The **Hint** dropdowns help when you are stuck. The **Solution** dropdown is the last resort.
+* Each major idea has four parts: 📐 **Notation**, 🧭 **Why this design?**, 🧮 **Deep dive** (collapsed), and 🔬 **Test the claim**.
+
+The main sources are:
+* Shao et al., 2024, "DeepSeekMath" (arXiv 2402.03300). It introduces GRPO in §4.1. "Eq. 3" in this notebook means Equation 3 of that paper.
+* Yu et al., 2025, "DAPO" (arXiv 2503.14476).
+* Liu et al., 2025, "Understanding R1-Zero-Like Training: A Critical Perspective" (arXiv 2503.20783). It introduces Dr. GRPO.
+* DeepSeek-AI, 2025, "DeepSeek-R1" (arXiv 2501.12948).
+
+Notebook 22 explains PPO and the KL-constrained objective. This notebook repeats the parts that it needs. The reference code is in `llmlab/rl.py`. The full notebook runs on a CPU in a few minutes. All training runs are short, and the notebook says so at each run.
+
+%% md
+## 0. Setup
+
+%% code
+import copy
+import math
+import random
+import time
+
+import matplotlib.pyplot as plt
+import torch
+import torch.nn.functional as F
+
+from llmlab import rl
+from llmlab.env import passed, setup
+
+device = setup(seed=0)
+
+%% md
+---
+## 1. The task and the starting policy
+
+### Verifiable rewards
+
+RL for LLMs needs a reward for each output. In RLHF (notebook 22), a learned reward model gives the reward. A learned reward model can be wrong, and the policy can learn to exploit its errors ("reward hacking"). For math and code, a program can compute the reward exactly: compare the final answer with the known answer, or run the unit tests. This setting has the name **RL with verifiable rewards**.
+
+DeepSeek-R1-Zero uses only rule-based rewards for reasoning tasks. The paper gives the reason (DeepSeek-R1, §2.2): "neural reward models are susceptible to reward hacking during large-scale reinforcement learning."
+
+### The task
+
+A prompt is `"a+b="` with $10 \le a, b \le 99$. The correct completion is the sum, then a period: `"47+85="` → `"132."`. The reward is 1.0 if the completion is exactly the correct sum with the period, else 0.0. `rl.AdditionTask` has the vocabulary (13 characters), the prompts, and the reward.
+
+### The starting policy
+
+RL improves a model that can already solve some problems. If the model never gives a correct answer, all rewards are 0 and RL gets no signal (Section 9 measures this). Thus the cell first trains a small GPT (`llmlab.gpt.GPT`, 2 layers, about 0.1M parameters) with supervised learning for only 200 steps. This "SFT model" is weak on purpose: it solves some problems, and RL has room to improve it.
+
+%% code
+task = rl.AdditionTask()
+eval_problems = task.problems(400, seed=123)           # a fixed test set
+
+t0 = time.time()
+sft_model = rl.sft_addition_gpt(task, steps=200, device=device)
+print(f"SFT model: {sum(p.numel() for p in sft_model.parameters()):,} parameters, trained in {time.time() - t0:.1f} s")
+print(f"accuracy, greedy decoding        : {rl.accuracy(sft_model, task, eval_problems, greedy=True):.1%}")
+print(f"accuracy, one sample at τ = 1     : {rl.accuracy(sft_model, task, eval_problems, greedy=False):.1%}")
+
+g = torch.Generator().manual_seed(0)
+ro = rl.sample_groups(sft_model, task, [(47, 85)], G=8, generator=g)
+print("\n8 samples for '47+85=' :", ro.texts, " rewards:", [task.reward(t, 47, 85) for t in ro.texts])
+
+%% md
+The samples for one prompt differ: some are correct, and some are wrong. GRPO uses this difference. It compares the samples of one prompt with each other.
+
+---
+## 2. The group-relative advantage
+
+### From PPO to GRPO
+
+PPO (Schulman et al., 2017) needs an **advantage** $A_t$ for each token: how much better the action is than the average action in that state. PPO for LLMs gets $A_t$ from a learned **value model** (a critic), which is usually as large as the policy. Shao et al. (§4.1.1) give two problems with the critic:
+1. It "brings a substantial memory and computational burden."
+2. The reward model usually scores only the last token. This "may complicate the training of a value function that is accurate at each token."
+
+GRPO removes the critic. For each question $q$, it samples a **group** of $G$ outputs and uses the mean reward of the group as the baseline.
+
+### 📐 Notation
+
+| Symbol | Meaning | Range or shape |
+|---|---|---|
+| $q$ | a question (prompt) | |
+| $G$ | the group size: the number of outputs for each question | 16 here, 64 in DeepSeekMath §4.2 |
+| $o_i$ | output $i$ of the group, a sequence of tokens | $i = 1 \dots G$ |
+| $\lvert o_i\rvert$ | the number of tokens in $o_i$ | |
+| $o_{i,t}$ | token $t$ of output $i$ | $t = 1 \dots \lvert o_i\rvert$ |
+| $r_i$ | the reward of output $i$ | 0 or 1 here |
+| $\hat A_{i,t}$ | the advantage of token $t$ of output $i$ | scalar |
+| $\pi_\theta$, $\pi_{\theta_{old}}$, $\pi_{ref}$ | the current policy, the policy that sampled the outputs, the frozen reference policy | |
+
+With rewards only at the end of an output ("outcome supervision", §4.1.2), each token of $o_i$ gets the same advantage:
+$$\hat A_{i,t} = \tilde r_i = \frac{r_i - \operatorname{mean}(\mathbf r)}{\operatorname{std}(\mathbf r)}, \qquad \mathbf r = (r_1, \dots, r_G).$$
+
+In code, the rewards of a batch have shape `(B * G,)`, and the $G$ outputs of one question are next to each other. `.view(-1, G)` gives one row for each question.
+
+### ✍️ Exercise 1 ⭐ — the group-relative advantage
+
+Write `group_advantages(rewards, G, scale_std=True)`:
+* Subtract the mean of each group.
+* If `scale_std` is true, divide by `std + eps`. Use the sample standard deviation (`torch.std`, with Bessel correction), as TRL does. The `eps` prevents a division by zero when all rewards of a group are equal.
+* If `scale_std` is false, do not divide. This is the Dr. GRPO version (Section 7).
+
+%% code
+def group_advantages(rewards, G, scale_std=True, eps=1e-4):
+    """rewards (B * G,) -> advantages (B * G,). Each group of G rows is normalized on its own."""
+    # >>> EXERCISE 1: the group-relative advantage
+    # TODO: reshape rewards to (B, G) and subtract the mean of each row
+    # TODO: if scale_std, divide each row by its std (torch.std, unbiased) plus eps
+    # TODO: return a (B * G,) tensor
+    # ---
+    r = rewards.view(-1, G)
+    adv = r - r.mean(dim=1, keepdim=True)
+    if scale_std:
+        adv = adv / (r.std(dim=1, keepdim=True) + eps)
+    return adv.reshape(-1)
+    # <<<
+
+%% hint
+`r.mean(dim=1, keepdim=True)` has shape `(B, 1)`. It broadcasts against `r` with shape `(B, G)`.
+
+%% hint
+A group with equal rewards has `std = 0`. Then the numerator is also 0, so the advantage is 0, not NaN, because of `eps`.
+
+%% code
+# ✅ Check Exercise 1
+_r = torch.tensor([1.0, 0, 0, 1,   0, 0, 0, 0,   1, 0, 0, 0])
+_a = group_advantages(_r, 4)
+assert _a.shape == (12,), "the output must have the same shape as the rewards"
+assert torch.allclose(_a[:4], torch.tensor([1.0, -1, -1, 1]) * 0.5 / (math.sqrt(1 / 3) + 1e-4), atol=1e-6), "group 0 is wrong (use the sample std)"
+assert torch.all(_a[4:8] == 0), "a group with equal rewards must get the advantage 0"
+assert torch.allclose(_a[8:].sum(), torch.tensor(0.0), atol=1e-6), "the advantages of a group must sum to 0"
+assert torch.allclose(group_advantages(_r, 4, scale_std=False), rl.group_advantages(_r, 4, scale_std=False)), "scale_std=False must only center"
+_rr = torch.rand(40)
+assert torch.allclose(group_advantages(_rr, 8), rl.group_advantages(_rr, 8), atol=1e-6), "does not match the reference"
+passed(1)
+
+%% md
+<details><summary>🧮 Deep dive: why a baseline does not change the expected gradient</summary>
+
+The policy-gradient theorem for one question gives
+$$\nabla_\theta\, \mathbb E_{o\sim\pi_\theta}[r(o)] = \mathbb E_{o\sim\pi_\theta}\big[r(o)\,\nabla_\theta \log \pi_\theta(o)\big].$$
+Subtract a constant $b$ from the reward. The extra term has expectation 0:
+$$\mathbb E_{o\sim\pi_\theta}\big[b\,\nabla_\theta \log \pi_\theta(o)\big] = b \sum_o \pi_\theta(o)\frac{\nabla_\theta\pi_\theta(o)}{\pi_\theta(o)} = b\,\nabla_\theta \sum_o \pi_\theta(o) = b\,\nabla_\theta 1 = 0.$$
+Thus any baseline that does not depend on the sampled output keeps the expected gradient. A good baseline makes the **variance** smaller. The best constant baseline is near the expected reward. PPO learns it with a critic. GRPO estimates it with the mean of the group.
+
+**A small fine print.** The mean of the group contains $r_i$ itself, so it is not exactly independent of $o_i$. The leave-one-out mean $\frac{1}{G-1}\sum_{j\ne i} r_j$ is independent of $o_i$. With this baseline, the advantage $r_i - \frac{1}{G-1}\sum_{j\ne i} r_j$ equals $\frac{G}{G-1}(r_i - \operatorname{mean}(\mathbf r))$. Thus the two advantages differ only by a constant factor. Kool et al. (2019, "Buy 4 REINFORCE Samples, Get a Baseline for Free!") use this leave-one-out baseline.
+
+**The std division.** For 0/1 rewards with $c$ correct answers in a group, $\operatorname{std}(\mathbf r) \approx \sqrt{p(1-p)}$ with $p = c/G$. Thus a question with $p = 1/16$ gets advantages about $1/\sqrt{p(1-p)} \approx 4.1$ times larger than without the division. A question with $p = 1/2$ gets a factor 2. Section 7 shows why Dr. GRPO removes this weight.
+
+</details>
+
+### 🔬 Test the claim: a baseline makes the gradient less noisy
+
+The cell estimates the policy gradient $-\nabla_\theta \frac1N\sum_i A_i \log\pi_\theta(o_i)$ 100 times, each time from new samples (8 questions, $G = 8$). It compares three choices of $A_i$:
+* $r_i$, no baseline,
+* $r_i + 1$, the same task with a shifted reward,
+* $r_i - \operatorname{mean}$, the GRPO baseline. It gives the same value for $r$ and for $r+1$.
+
+It reports the cosine between the mean gradient of each choice and the mean gradient for $r$, and the mean squared distance of a single estimate from its mean (the noise).
+
+%% code
+_probs, _G = task.problems(8, seed=5), 8
+_params = list(sft_model.parameters())
+_gen = torch.Generator().manual_seed(0)
+grads = {"r": [], "r + 1": [], "r - group mean": []}
+for _ in range(100):
+    _ro = rl.sample_groups(sft_model, task, _probs, _G, generator=_gen)
+    _rew = torch.tensor([task.reward(t, a, b) for t, (a, b) in zip(_ro.texts, [p for p in _probs for _ in range(_G)])])
+    _lp = (rl.token_logps(sft_model, _ro.ids, task.prompt_len) * _ro.mask).sum(1)       # log pi(o_i)
+    for name, A in [("r", _rew), ("r + 1", _rew + 1), ("r - group mean", group_advantages(_rew, _G, scale_std=False))]:
+        g = torch.autograd.grad(-(_lp * A).mean(), _params, retain_graph=True)
+        grads[name].append(torch.cat([x.reshape(-1) for x in g]))
+_ref_mean = torch.stack(grads["r"]).mean(0)
+print(f"{'advantage':16s} {'cos(mean, mean for r)':>22s} {'noise E|g - mean|^2':>20s}")
+for name, gs in grads.items():
+    gs = torch.stack(gs); mu = gs.mean(0)
+    print(f"{name:16s} {F.cosine_similarity(mu, _ref_mean, dim=0).item():22.3f} {((gs - mu) ** 2).sum(1).mean().item():20.2f}")
+
+%% md
+**Result.** All three choices point in almost the same mean direction (cosine near 1): the baseline does not change the expected gradient. The shift by 1 makes the noise much larger, because each sample now pushes up its own probability, correct or not. The group mean removes the shift: the advantage for $r + 1$ is the same as for $r$. Here $r$ without a baseline is about as quiet as the centered version. The reason is that most rewards are 0, and 0 is already near the mean. A reward of $\pm 1$ (DAPO Eq. 7 uses $\pm 1$) needs the baseline.
+
+---
+## 3. The clipped ratio
+
+GRPO samples the outputs with $\pi_{\theta_{old}}$ and then does $\mu$ gradient steps on them (DeepSeekMath, Algorithm 1). After the first step, $\pi_\theta \ne \pi_{\theta_{old}}$, so the samples come from an older policy. PPO corrects this with the **probability ratio** and limits it with a **clip**:
+$$\rho_{i,t} = \frac{\pi_\theta(o_{i,t}\mid q, o_{i,<t})}{\pi_{\theta_{old}}(o_{i,t}\mid q, o_{i,<t})}, \qquad
+s_{i,t} = \min\!\Big(\rho_{i,t}\hat A_{i,t},\ \operatorname{clip}(\rho_{i,t}, 1-\varepsilon_{low}, 1+\varepsilon_{high})\,\hat A_{i,t}\Big).$$
+GRPO uses one $\varepsilon$ for both sides (Eq. 3). DAPO uses two values (Section 7). The `min` makes the objective pessimistic:
+* If $\hat A > 0$ and $\rho > 1 + \varepsilon_{high}$, the clipped term wins. Its gradient is 0, so the step does not push the probability higher.
+* If $\hat A < 0$ and $\rho < 1 - \varepsilon_{low}$, the clipped term wins again, with gradient 0.
+* In the other cases the unclipped term wins. Thus a step that went the wrong way is always corrected.
+
+### ✍️ Exercise 2 ⭐⭐ — the clipped surrogate
+
+Write `clipped_surrogate(ratio, adv, eps_low, eps_high)`. `ratio` has shape `(N, L)` (one value for each token), and `adv` has shape `(N,)` (one value for each output). Return $s_{i,t}$ with shape `(N, L)`.
+
+%% code
+def clipped_surrogate(ratio, adv, eps_low=0.2, eps_high=0.2):
+    """ratio (N, L), adv (N,) -> min(ratio * A, clip(ratio, 1 - eps_low, 1 + eps_high) * A), shape (N, L)."""
+    # >>> EXERCISE 2: the clipped surrogate
+    # TODO: give adv a token dimension, so that it broadcasts against ratio
+    # TODO: return the elementwise minimum of the unclipped and the clipped term
+    # ---
+    a = adv[:, None]
+    return torch.minimum(ratio * a, ratio.clamp(1 - eps_low, 1 + eps_high) * a)
+    # <<<
+
+%% hint
+`adv[:, None]` has shape `(N, 1)`. Use `ratio.clamp(lo, hi)` and `torch.minimum`.
+
+%% hint
+Do not clip `adv`. Only the ratio is clipped. The `min` is over the two products.
+
+%% code
+# ✅ Check Exercise 2: values and gradients
+_ratio = torch.tensor([[1.1, 1.3, 0.7, 0.9]], requires_grad=True).repeat(2, 1)
+_ratio.retain_grad()
+_adv = torch.tensor([1.0, -1.0])
+_s = clipped_surrogate(_ratio, _adv, 0.2, 0.2)
+assert _s.shape == (2, 4), "wrong shape"
+assert torch.allclose(_s[0], torch.tensor([1.1, 1.2, 0.7, 0.9])), "A > 0: the ratio is capped at 1 + eps from above only"
+assert torch.allclose(_s[1], torch.tensor([-1.1, -1.3, -0.8, -0.9])), "A < 0: the ratio is capped at 1 - eps from below only"
+_s.sum().backward()
+assert torch.allclose(_ratio.grad, torch.tensor([[1.0, 0.0, 1.0, 1.0], [-1.0, -1.0, 0.0, -1.0]])), \
+    "the gradient must be 0 exactly where the clipped term wins"
+assert torch.allclose(clipped_surrogate(torch.tensor([[1.25]]), torch.tensor([1.0]), 0.2, 0.28), torch.tensor([[1.25]])), \
+    "eps_high = 0.28 must allow a ratio of 1.25"
+passed(2)
+
+%% md
+### 🔬 Test the claim: the upper clip limits rare tokens most (DAPO §3.1)
+
+DAPO §3.1 gives an example. With $\varepsilon = 0.2$ and $\hat A > 0$, a token with $\pi_{\theta_{old}} = 0.01$ can get to at most $0.012$ in one update, and a token with $0.9$ can get to $1.08$. In absolute terms, the clip lets a likely token change by much more than a rare token. DAPO calls the rare tokens "exploration" tokens. It raises only $\varepsilon_{high}$ to 0.28 (§4.1) and keeps $\varepsilon_{low} = 0.2$. The cell computes the largest probability after one clipped update, for both values.
+
+%% code
+for p_old in [0.001, 0.01, 0.1, 0.5, 0.9]:
+    print(f"pi_old = {p_old:5.3f}   max pi_new with eps_high = 0.2: {min(1.0, p_old * 1.2):.4f} "
+          f"(+{p_old * 0.2:.4f})   with eps_high = 0.28: {min(1.0, p_old * 1.28):.4f} (+{p_old * 0.28:.4f})")
+
+%% md
+The absolute increase is proportional to $\pi_{\theta_{old}}$. A rare token can grow only a little in each update, and a larger $\varepsilon_{high}$ gives it more room. DAPO reports that this change "effectively enhances the policy's entropy" (§3.1, Figure 2). The paper keeps $\varepsilon_{low}$ small "because increasing it will suppress the probability of these tokens to 0".
+
+---
+## 4. The KL penalty and the k3 estimator
+
+GRPO adds a penalty that keeps $\pi_\theta$ near the reference policy $\pi_{ref}$ (usually the SFT model). PPO for RLHF puts the penalty into the reward of each token (DeepSeekMath Eq. 2, and notebook 22). GRPO instead adds it **directly to the loss**, "avoiding complicating the calculation of $\hat A_{i,t}$" (§4.1.1). The full objective (Eq. 3) is
+$$\mathcal J_{GRPO}(\theta) = \mathbb E\Bigg[\frac1G\sum_{i=1}^G \frac{1}{\lvert o_i\rvert}\sum_{t=1}^{\lvert o_i\rvert}\Big\{ s_{i,t} - \beta\, \mathbb D_{KL}\big[\pi_\theta \Vert \pi_{ref}\big] \Big\}\Bigg].$$
+
+The exact KL needs a sum over the full vocabulary at each position. GRPO uses an estimate from the sampled token only (Eq. 4, from Schulman, 2020, "Approximating KL divergence"):
+$$\hat{\mathbb D}_{KL} = \frac{\pi_{ref}(o_{i,t}\mid\cdot)}{\pi_\theta(o_{i,t}\mid\cdot)} - \log\frac{\pi_{ref}(o_{i,t}\mid\cdot)}{\pi_\theta(o_{i,t}\mid\cdot)} - 1.$$
+Schulman's post names this estimator "k3". The paper says that it "is guaranteed to be positive".
+
+### ✍️ Exercise 3 ⭐ — the k3 estimator
+
+Write `k3_kl(logp, ref_logp)` from the log-probabilities of the sampled tokens. Work in log space: $\pi_{ref}/\pi_\theta = \exp(\log\pi_{ref} - \log\pi_\theta)$.
+
+%% code
+def k3_kl(logp, ref_logp):
+    """Per-token k3 estimate of KL(pi || pi_ref). logp, ref_logp: log-probs of the sampled tokens, same shape."""
+    # >>> EXERCISE 3: the k3 estimator (DeepSeekMath Eq. 4)
+    # TODO: x = ref_logp - logp is log(pi_ref / pi)
+    # TODO: return exp(x) - x - 1
+    # ---
+    x = ref_logp - logp
+    return torch.exp(x) - x - 1
+    # <<<
+
+%% hint
+The function $e^x - x - 1$ has its minimum 0 at $x = 0$. Thus each value is $\ge 0$, and it is 0 where the two policies agree on the token.
+
+%% code
+# ✅ Check Exercise 3
+_lp, _rlp = torch.log(torch.tensor([0.5, 0.25, 0.1])), torch.log(torch.tensor([0.5, 0.5, 0.05]))
+_k = k3_kl(_lp, _rlp)
+assert torch.allclose(_k, torch.tensor([0.0, 2 - math.log(2) - 1, 0.5 - math.log(0.5) - 1]), atol=1e-6), "wrong values"
+assert (k3_kl(torch.randn(1000), torch.randn(1000)) >= 0).all(), "k3 must never be negative"
+passed(3)
+
+%% md
+<details><summary>🧮 Deep dive: k3 is unbiased and positive</summary>
+
+Write $r(x) = \pi_{ref}(x)/\pi_\theta(x)$ for a token $x$ sampled from $\pi_\theta$. The three estimators of Schulman's post are
+$$k_1 = -\log r, \qquad k_2 = \tfrac12(\log r)^2, \qquad k_3 = (r - 1) - \log r.$$
+
+**Unbiased.** $\mathbb E_{x\sim\pi_\theta}[r(x)] = \sum_x \pi_\theta(x)\frac{\pi_{ref}(x)}{\pi_\theta(x)} = 1$, thus $\mathbb E[r - 1] = 0$. Also $\mathbb E[-\log r] = \sum_x \pi_\theta \log\frac{\pi_\theta}{\pi_{ref}} = \mathrm{KL}(\pi_\theta\Vert\pi_{ref})$. Thus $\mathbb E[k_3] = \mathbb E[k_1] = \mathrm{KL}$. The term $r - 1$ is a control variate: it has mean 0 and it is negatively correlated with $\log r$, so it removes noise.
+
+**Positive.** $\log r \le r - 1$ for each $r > 0$, because $\log$ is concave and $r - 1$ is its tangent at $r = 1$. Thus each single $k_3 \ge 0$. A single $k_1$ can be negative.
+
+**Biased.** $k_2$ has a bias, but often a small one.
+
+</details>
+
+### 🔬 Test the claim: bias, noise, and the gradient of the KL term
+
+The cell takes a random $\pi_\theta$ and $\pi_{ref}$ over 6 tokens. It samples 100,000 tokens from $\pi_\theta$ and reports the mean and the standard deviation of each estimator. Then it asks a second question: when you differentiate the k3 term as a loss (as GRPO does, with the samples from $\pi_\theta$), which KL does the gradient minimize?
+
+%% code
+torch.manual_seed(0)
+_ref = torch.softmax(torch.randn(6), 0)
+_logits = torch.randn(6, requires_grad=True)
+_pi = torch.softmax(_logits, 0)
+_logp = torch.log_softmax(_logits, 0)
+kl_fwd = (_pi * (_logp - _ref.log())).sum()          # KL(pi || ref): the target of Eq. 3
+kl_rev = (_ref * (_ref.log() - _logp)).sum()         # KL(ref || pi)
+_x = torch.multinomial(_pi.detach(), 100_000, replacement=True)
+estimators = {"k1": _logp - _ref.log(), "k2": 0.5 * (_logp - _ref.log()) ** 2, "k3": k3_kl(_logp, _ref.log())}
+print(f"true KL(pi || ref) = {kl_fwd.item():.4f}")
+for name, k in estimators.items():
+    s = k.detach()[_x]
+    print(f"{name}: mean of samples = {s.mean():.4f}   std of one sample = {s.std():.4f}")
+
+# The loss that GRPO differentiates: the mean of k3 over tokens sampled from pi (the sampling itself has no gradient).
+_loss_k3 = (_pi.detach() * estimators["k3"]).sum()
+g_k3, = torch.autograd.grad(_loss_k3, _logits, retain_graph=True)
+g_fwd, = torch.autograd.grad(kl_fwd, _logits, retain_graph=True)
+g_rev, = torch.autograd.grad(kl_rev, _logits, retain_graph=True)
+print(f"\ncos(grad of the k3 loss, grad KL(pi || ref)) = {F.cosine_similarity(g_k3, g_fwd, dim=0):.3f}")
+print(f"cos(grad of the k3 loss, grad KL(ref || pi)) = {F.cosine_similarity(g_k3, g_rev, dim=0):.3f}")
+print(f"max |grad k3 loss - grad KL(ref || pi)|     = {(g_k3 - g_rev).abs().max():.1e}")
+
+%% md
+**Result.** k1 and k3 are both unbiased, and k3 is much less noisy. k2 is biased upward here. The second result is a surprise. As a **value**, k3 estimates $\mathrm{KL}(\pi_\theta\Vert\pi_{ref})$. But the **gradient** of the k3 loss with on-policy samples is exactly the gradient of the other direction, $\mathrm{KL}(\pi_{ref}\Vert\pi_\theta)$. You can derive it: $\nabla \sum_x \pi(x)\,[\pi_{ref}(x)/\pi(x) - \log\pi_{ref}(x) + \log\pi(x)]$ with $\pi$ held fixed outside the bracket gives $\sum_x \nabla\pi(x)\,(1 - \pi_{ref}(x)/\pi(x))$, which is $\nabla\,\mathrm{KL}(\pi_{ref}\Vert\pi)$. Tang and Munos (2025, "On a few pitfalls in KL divergence gradient estimation for RL") study this class of errors. Both directions are 0 only at $\pi_\theta = \pi_{ref}$, so the penalty still pulls the policy back to the reference.
+
+### 🧭 Why this design? KL in the loss, and DAPO without KL
+
+* **PPO (Ouyang et al., 2022)** puts $-\beta\log(\pi_\theta/\pi_{ref})$ into the reward of each token. Then the critic and the advantage must handle the penalty.
+* **GRPO** puts the KL into the loss, so the advantage is only the group-normalized task reward. It uses $\beta = 0.04$ (DeepSeekMath §4.2). DeepSeek-R1-Zero uses $\beta = 0.001$ (DeepSeek-R1 §2.1).
+* **DAPO removes the KL** (§2.3): "during training the long-CoT reasoning model, the model distribution can diverge significantly from the initial model, thus this restriction is not necessary." TRL follows this: its `GRPOConfig` has `beta=0.0` as the default, and then it does not load a reference model.
+
+---
+## 5. Average over tokens: three choices
+
+The per-token loss is $\ell_{i,t} = -s_{i,t} + \beta\,\hat{\mathbb D}_{KL}$. The outputs have different lengths, so a mask marks the real tokens. The three methods average $\ell$ in three different ways:
+
+| Mode | Formula | Paper |
+|---|---|---|
+| `"seq"` | $\frac1G\sum_i \frac{1}{\lvert o_i\rvert}\sum_t \ell_{i,t}$: a mean over the tokens of each output, then over outputs | GRPO, Eq. 3 |
+| `"token"` | $\frac{1}{\sum_i \lvert o_i\rvert}\sum_i\sum_t \ell_{i,t}$: one mean over all tokens of the batch | DAPO, Eq. 12 |
+| `"constant"` | $\frac{1}{G \cdot L_{max}}\sum_i\sum_t \ell_{i,t}$: the sum, divided by a constant | Dr. GRPO, Listing 1 (`MAX_TOKENS`) |
+
+In `"constant"` mode, $L_{max}$ is the generation budget, a constant for all of training. TRL uses `max_completion_length` for it (`loss_type="dr_grpo"`).
+
+### ✍️ Exercise 4 ⭐⭐ — the three aggregations
+
+Write `aggregate(per_token, mask, mode, max_len)`. `per_token` and `mask` have shape `(N, L)`. The mask is 1 for a real token and 0 for padding. Return a scalar.
+
+%% code
+def aggregate(per_token, mask, mode="seq", max_len=None):
+    """Reduce a (N, L) per-token loss to a scalar: "seq" (GRPO), "token" (DAPO), or "constant" (Dr. GRPO)."""
+    # >>> EXERCISE 4: three ways to average the loss
+    # TODO: x = per_token * mask (padding contributes 0)
+    # TODO: "seq": the sum of each row / the number of real tokens in that row, then the mean over rows
+    # TODO: "token": the sum of x / the number of real tokens in the batch
+    # TODO: "constant": the sum of x / (N * max_len). If max_len is None, use L.
+    # ---
+    x = per_token * mask
+    if mode == "seq":
+        return (x.sum(-1) / mask.sum(-1).clamp(min=1)).mean()
+    if mode == "token":
+        return x.sum() / mask.sum().clamp(min=1)
+    if mode == "constant":
+        return x.sum() / (mask.size(0) * (max_len or mask.size(1)))
+    raise ValueError(mode)
+    # <<<
+
+%% hint
+`mask.sum(-1)` gives the length of each output. Use `.clamp(min=1)` so that an empty row does not divide by 0.
+
+%% code
+# ✅ Check Exercise 4
+_l = torch.tensor([[1.0, 2.0, 3.0], [4.0, 9.0, 9.0]])
+_m = torch.tensor([[1.0, 1.0, 1.0], [1.0, 0.0, 0.0]])
+assert torch.allclose(aggregate(_l, _m, "seq"), torch.tensor((2.0 + 4.0) / 2)), "seq: mean of (mean of row 0 = 2, mean of row 1 = 4)"
+assert torch.allclose(aggregate(_l, _m, "token"), torch.tensor(10.0 / 4)), "token: (1 + 2 + 3 + 4) / 4 real tokens"
+assert torch.allclose(aggregate(_l, _m, "constant", max_len=5), torch.tensor(10.0 / (2 * 5))), "constant: 10 / (N * max_len)"
+assert torch.allclose(aggregate(_l, _m, "constant"), torch.tensor(10.0 / 6)), "constant without max_len uses L = 3"
+for _mode in ["seq", "token", "constant"]:
+    _x, _mm = torch.randn(7, 9), (torch.rand(7, 9) > 0.3).float()
+    assert torch.allclose(aggregate(_x, _mm, _mode, 12), rl.aggregate(_x, _mm, _mode, 12), atol=1e-6), f"{_mode} does not match the reference"
+passed(4)
+
+%% md
+### The full loss, and a hand example
+
+The next cell puts the three parts together. You do not write it: it only calls your functions. It returns the loss (the negative objective) and two numbers to watch: the mean KL and the fraction of clipped tokens.
+
+**Hand example.** One question, $G = 2$, rewards $(1, 0)$. Then the mean is $0.5$ and the sample std is $\sqrt{0.5} = 0.7071$. Thus $\hat A = 0.5/0.7071 = \pm 0.7071$ (the `eps` changes the fourth decimal only). Output 1 has 2 tokens with ratios $1.1$ and $1.3$. Output 2 has 1 token with ratio $0.7$. With $\varepsilon = 0.2$ and $\beta = 0$:
+* Output 1, $\hat A > 0$: $s = 1.1\hat A$ and $\min(1.3, 1.2)\,\hat A = 1.2\hat A$.
+* Output 2, $\hat A < 0$: $s = \min(0.7\hat A, 0.8\hat A) = 0.8\hat A$, with $\hat A = -0.7071$. Thus the loss of the token is $-s = +0.8 \cdot 0.7071$.
+* `"seq"`: $\frac12\big(-\frac{1.1 + 1.2}{2} + 0.8\big)\cdot 0.7071 = -0.175 \cdot 0.7071 = -0.1237$.
+* `"token"`: $\frac13\big(-(1.1 + 1.2) + 0.8\big)\cdot 0.7071 = -0.5\cdot 0.7071 = -0.3536$.
+* `"constant"` with $L_{max} = 2$: $\frac{1}{2\cdot 2}(-1.5)\cdot 0.7071 = -0.2652$.
+
+The three modes give different numbers for the same data. With $\beta = 0.1$ and $\pi_{ref}/\pi_\theta = 2$ on the first token, k3 adds $0.1\,(2 - \ln 2 - 1) = 0.0307$ to that token, and the `"token"` mean divides it by 3.
+
+%% code
+def grpo_loss(logp, old_logp, ref_logp, adv, mask, eps_low=0.2, eps_high=0.2, beta=0.04, mode="seq", max_len=None):
+    """The negative GRPO objective (Eq. 3) built from Exercises 2-4. Returns (loss, stats)."""
+    ratio = torch.exp(logp - old_logp)
+    per_token = -clipped_surrogate(ratio, adv, eps_low, eps_high)
+    kl = torch.zeros_like(logp)
+    if beta != 0.0:
+        kl = k3_kl(logp, ref_logp)
+        per_token = per_token + beta * kl
+    a = adv[:, None]
+    clipped = ((ratio < 1 - eps_low) & (a < 0)) | ((ratio > 1 + eps_high) & (a > 0))
+    n = mask.sum().clamp(min=1)
+    stats = dict(kl=((kl * mask).sum() / n).item(), clip_frac=((clipped.float() * mask).sum() / n).item())
+    return aggregate(per_token, mask, mode, max_len), stats
+
+
+# the hand example
+_adv = group_advantages(torch.tensor([1.0, 0.0]), 2)
+_old = torch.zeros(2, 2)
+_new = torch.log(torch.tensor([[1.1, 1.3], [0.7, 1.0]]))
+_mask = torch.tensor([[1.0, 1.0], [1.0, 0.0]])
+for _mode, _want in [("seq", -0.1237), ("token", -0.3536), ("constant", -0.2652)]:
+    _loss, _st = grpo_loss(_new, _old, None, _adv, _mask, beta=0.0, mode=_mode, max_len=2)
+    print(f"{_mode:8s}: loss = {_loss.item():+.4f}   (by hand: {_want:+.4f})   clipped tokens: {_st['clip_frac']:.0%}")
+    assert abs(_loss.item() - _want) < 1e-3
+_ref = _new.clone(); _ref[0, 0] += math.log(2)
+_loss_kl, _ = grpo_loss(_new, _old, _ref, _adv, _mask, beta=0.1, mode="token")
+print(f"token mode with beta = 0.1: {_loss_kl.item():+.4f}  (by hand: {-0.3536 + 0.1 * (1 - math.log(2)) / 3:+.4f})")
+assert abs(_loss_kl.item() - (-0.3536 + 0.1 * (1 - math.log(2)) / 3)) < 1e-3
+
+# the same function as the reference on random data
+_N, _L = 12, 5
+_lp, _olp, _rlp = -torch.rand(3, _N, _L)
+_a, _mk = torch.randn(_N), (torch.rand(_N, _L) > 0.2).float()
+for _mode in ["seq", "token", "constant"]:
+    assert torch.allclose(grpo_loss(_lp, _olp, _rlp, _a, _mk, 0.2, 0.28, 0.04, _mode, 5)[0],
+                          rl.grpo_loss(_lp, _olp, _rlp, _a, _mk, 0.2, 0.28, 0.04, _mode, 5)[0], atol=1e-6)
+print("grpo_loss matches llmlab.rl.grpo_loss in all three modes")
+
+%% md
+<details><summary>🧮 Deep dive: the gradient of the loss, and the "unified paradigm" of DeepSeekMath</summary>
+
+On the first update, $\pi_\theta = \pi_{\theta_{old}}$, so $\rho = 1$ and the clip is not active. Then $\nabla_\theta \rho_{i,t} = \nabla_\theta \log\pi_\theta(o_{i,t})$, and the gradient of the surrogate in `"seq"` mode is
+$$\nabla_\theta \mathcal J = \frac1G\sum_i \hat A_i\,\frac{1}{\lvert o_i\rvert}\sum_t \nabla_\theta\log\pi_\theta(o_{i,t}\mid q, o_{i,<t}).$$
+This is REINFORCE with a group baseline. DeepSeekMath §5.2.1 writes each training method in one form: data source, reward function, and a **gradient coefficient** in front of $\nabla\log\pi_\theta$:
+* **SFT:** the coefficient is 1 on human data.
+* **Rejection sampling fine-tuning (RFT):** the coefficient is 1 for correct samples of the SFT model, and 0 for wrong samples.
+* **Online RFT:** the same, but the samples come from the current policy.
+* **GRPO:** the coefficient is $\hat A_i$, positive for good samples and **negative** for bad ones.
+
+DeepSeekMath reports that GRPO is better than online RFT (§5.2.1, Figure 5), and gives this reason: Online RFT "does not penalize incorrect responses".
+
+</details>
+
+---
+## 6. Train the policy with GRPO
+
+### ✍️ Exercise 5 ⭐⭐⭐ — one GRPO step
+
+Write `grpo_step`. It does one iteration of the inner loop of DeepSeekMath Algorithm 1:
+1. Sample `cfg.G` outputs for each problem with the current policy: `rl.sample_groups(...)`. The policy is $\pi_{\theta_{old}}$ for this step.
+2. Score each output with `task.reward(text, a, b)`.
+3. Compute the advantages with your `group_advantages`.
+4. Without gradients, compute `old_logp` (policy) and `ref_logp` (reference) with `rl.token_logps(model, ids, task.prompt_len, cfg.temperature)`.
+5. Do `cfg.mu` updates: compute `logp` with the gradient, the loss with `grpo_loss`, then `zero_grad`, `backward`, gradient clipping to norm 1.0, and `opt.step()`.
+
+Return a dict with the keys `reward` (the mean reward of the samples), `kl`, and `clip_frac` (from the stats of the last update).
+
+%% code
+def grpo_step(policy, ref, opt, task, problems, cfg, generator=None, device="cpu"):
+    """One GRPO step on a list of (a, b) problems. Returns dict(reward=..., kl=..., clip_frac=...)."""
+    # >>> EXERCISE 5: one GRPO step
+    # TODO: ro = rl.sample_groups(policy, task, problems, cfg.G, cfg.max_new, cfg.temperature, generator, device)
+    # TODO: rewards: one float for each row of ro. Row j belongs to problems[j // cfg.G].
+    # TODO: adv = group_advantages(rewards, cfg.G, cfg.scale_std)
+    # TODO: old_logp and ref_logp under torch.no_grad() with rl.token_logps
+    # TODO: cfg.mu times: logp, loss (grpo_loss with cfg.eps_low, cfg.eps_high, cfg.beta, cfg.mode, cfg.max_new), update
+    # ---
+    ro = rl.sample_groups(policy, task, problems, cfg.G, cfg.max_new, cfg.temperature, generator, device)
+    owners = [p for p in problems for _ in range(cfg.G)]
+    rewards = torch.tensor([task.reward(t, a, b) for t, (a, b) in zip(ro.texts, owners)])
+    adv = group_advantages(rewards, cfg.G, cfg.scale_std)
+    P = task.prompt_len
+    with torch.no_grad():
+        old_logp = rl.token_logps(policy, ro.ids, P, cfg.temperature)
+        ref_logp = rl.token_logps(ref, ro.ids, P, cfg.temperature)
+    for _ in range(cfg.mu):
+        logp = rl.token_logps(policy, ro.ids, P, cfg.temperature)
+        loss, stats = grpo_loss(logp, old_logp, ref_logp, adv, ro.mask, cfg.eps_low, cfg.eps_high,
+                                cfg.beta, cfg.mode, cfg.max_new)
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(policy.parameters(), 1.0)
+        opt.step()
+    return dict(reward=rewards.mean().item(), kl=stats["kl"], clip_frac=stats["clip_frac"])
+    # <<<
+
+%% hint
+`owners = [p for p in problems for _ in range(cfg.G)]` repeats each problem G times, in the same order as the rows of `ro`.
+
+%% hint
+`old_logp` must not change during the `mu` updates. Compute it once, before the loop, under `torch.no_grad()`. Only `logp` inside the loop has a gradient.
+
+%% code
+# ✅ Check Exercise 5: one step with your code and one step with the reference give the same weights
+_cfg = rl.GRPOConfig(G=8, mu=2, lr=1e-3, beta=0.04)
+_probs = task.problems(4, seed=11)
+_runs = []
+for _fn in [grpo_step, rl.grpo_step]:
+    _pol, _ref = copy.deepcopy(sft_model).train(), copy.deepcopy(sft_model).eval()
+    _opt = torch.optim.AdamW(_pol.parameters(), lr=_cfg.lr, betas=(0.9, 0.99), weight_decay=0.0)
+    _st = _fn(_pol, _ref, _opt, task, _probs, _cfg, torch.Generator().manual_seed(3), device)
+    _runs.append((_st, torch.cat([p.detach().reshape(-1) for p in _pol.parameters()])))
+(_mine, _w1), (_theirs, _w2) = _runs
+assert set(["reward", "kl", "clip_frac"]) <= set(_mine), "return reward, kl, and clip_frac"
+assert abs(_mine["reward"] - _theirs["reward"]) < 1e-6, "the mean reward is wrong (is row j scored with problems[j // G]?)"
+assert not torch.allclose(_w1, torch.cat([p.reshape(-1) for p in sft_model.parameters()])), "the step did not change the weights"
+assert torch.allclose(_w1, _w2, atol=1e-5), "the weights after the step differ from the reference (old_logp fixed? mu updates?)"
+assert _mine["kl"] > 0, "after mu = 2 updates the KL to the reference must be positive"
+passed(5)
+
+%% md
+### 🔬 Test the claim: GRPO makes the reward go up
+
+The cell trains a copy of the SFT model with your `grpo_step`. The settings: 150 steps, 16 problems for each step, $G = 16$, $\mu = 2$, learning rate $3\cdot10^{-4}$, $\beta = 0.04$, $\varepsilon = 0.2$. Each step uses new random problems. Every 10 steps the cell measures the greedy accuracy on the fixed test set of 400 problems, which the training never sees. This is a short run on a toy task, and it takes some seconds on a CPU.
+
+%% code
+cfg = rl.GRPOConfig(steps=150, prompts_per_step=16, G=16, lr=3e-4, mu=2, beta=0.04, eps_low=0.2, eps_high=0.2)
+policy = copy.deepcopy(sft_model)
+t0 = time.time()
+history = rl.grpo_train(policy, task, cfg, eval_problems=eval_problems, device=device, log_every=25, step_fn=grpo_step)
+print(f"\n{cfg.steps} GRPO steps in {time.time() - t0:.0f} s")
+print(f"{'':28s} {'SFT model':>10s} {'after GRPO':>11s}")
+print(f"{'accuracy, greedy':28s} {rl.accuracy(sft_model, task, eval_problems):10.1%} {rl.accuracy(policy, task, eval_problems):11.1%}")
+print(f"{'accuracy, one sample, τ = 1':28s} {rl.accuracy(sft_model, task, eval_problems, greedy=False):10.1%} "
+      f"{rl.accuracy(policy, task, eval_problems, greedy=False):11.1%}")
+
+_rew = torch.tensor([h["reward"] for h in history])
+_smooth = torch.nn.functional.avg_pool1d(_rew[None, None], 10, 1).squeeze()
+fig, ax = plt.subplots(1, 2, figsize=(11, 3))
+ax[0].plot(_rew, alpha=0.3, label="mean reward of the samples"); ax[0].plot(range(9, len(_rew)), _smooth, label="mean of 10 steps")
+_ev = [(i, h["eval_greedy"]) for i, h in enumerate(history) if "eval_greedy" in h]
+ax[0].plot(*zip(*_ev), "o-", label="test accuracy, greedy"); ax[0].set_xlabel("GRPO step"); ax[0].legend(fontsize=8)
+ax[1].plot([h["kl"] for h in history]); ax[1].set_xlabel("GRPO step"); ax[1].set_ylabel("mean k3 KL to the reference")
+plt.tight_layout(); plt.show()
+
+%% md
+**Result.** The mean reward of the training samples goes up, and the accuracy on the unseen test problems also goes up, for both greedy decoding and sampling. The test accuracy during training is noisy from one measurement to the next, because each GRPO step uses only 16 problems. The KL to the reference grows: the policy moves away from the SFT model, and $\beta$ limits how far. The reward goes up without a value model, without a reward model, and without one example of a solution. The only signal is the 0/1 rule.
+
+The improvement on sampling at $\tau = 1$ is large compared with the start. Section 8 asks what this improvement is: new skills, or a sharper distribution over answers that the model already gave sometimes.
+
+---
+## 7. The fixes of DAPO and Dr. GRPO
+
+Two papers from 2025 found problems in GRPO when the outputs are long chains of thought.
+
+### DAPO (Yu et al., 2025)
+
+DAPO is "Decoupled Clip and Dynamic sAmpling Policy Optimization". It has four techniques (§1, §3):
+1. **Clip-Higher** (§3.1): two clip values, $\varepsilon_{low} = 0.2$ and $\varepsilon_{high} = 0.28$ (§4.1). Section 3 showed the reason.
+2. **Dynamic Sampling** (§3.2): if all $G$ outputs of a question are correct (or all are wrong), each advantage is 0, and the question gives no gradient. DAPO over-samples and keeps only the groups with $0 < \#\text{correct} < G$ (Eq. 11), until the batch is full.
+3. **Token-Level Policy Gradient Loss** (§3.3): the `"token"` mode of Exercise 4. In `"seq"` mode, "tokens within longer responses ... may have a disproportionately lower contribution to the overall loss".
+4. **Overlong Reward Shaping** (§3.4): a truncated output gets a soft penalty that grows with the length, not a fixed punishment (Eq. 13). DAPO also tests "Overlong Filtering", which masks the loss of truncated outputs.
+
+DAPO also removes the KL term (§2.3) and uses rewards of $\pm 1$ (Eq. 7). On AIME 2024 with Qwen2.5-32B, DAPO Table 1 gives 30 points for naive GRPO, then 36, 38, 41, 42, and 50 as it adds overlong filtering, clip-higher, the soft overlong punishment, the token-level loss, and dynamic sampling.
+
+### Dr. GRPO (Liu et al., 2025)
+
+Dr. GRPO is "GRPO Done Right". The paper finds two biases in GRPO (§3.1):
+* **Response-level length bias**, from the division by $\lvert o_i\rvert$. For a correct output ($\hat A > 0$), a short output gets a larger update for each token. For a wrong output ($\hat A < 0$), "longer responses are penalized less due to their larger $\lvert o_i\rvert$, causing the policy to prefer lengthier responses among incorrect ones."
+* **Question-level difficulty bias**, from the division by $\operatorname{std}(\mathbf r)$. Questions that are "too easy or too hard" have a small std, so they "are given higher weights during policy updates".
+
+The fix (§3.2) is "to simply remove the $\frac{1}{\lvert o_i\rvert}$ and $\operatorname{std}$ normalization terms". In code, the loss divides by a constant (`MAX_TOKENS`), and the advantage is only centered: `scale_std=False` in Exercise 1 and `"constant"` in Exercise 4. The paper also reports (Table 2) that the PPO losses of trl, OpenRLHF, verl, SimpleRL-Zero, and Open-Reasoner-Zero normalize by length.
+
+### ✍️ Exercise 6 ⭐ — the soft overlong penalty (DAPO Eq. 13)
+
+$$R_{length}(y) = \begin{cases} 0, & \lvert y\rvert \le L_{max} - L_{cache} \\[2pt] \dfrac{(L_{max} - L_{cache}) - \lvert y\rvert}{L_{cache}}, & L_{max} - L_{cache} < \lvert y\rvert \le L_{max} \\[6pt] -1, & L_{max} < \lvert y\rvert \end{cases}$$
+DAPO adds this penalty to the correctness reward. In §4.1, $L_{max} = 16{,}384$ and $L_{cache} = 4{,}096$, so the generation limit is $20{,}480$ tokens.
+
+%% code
+def overlong_penalty(length, l_max, l_cache):
+    """DAPO Eq. 13. length: a tensor of output lengths -> a tensor of penalties in [-1, 0]."""
+    length = torch.as_tensor(length, dtype=torch.float32)
+    # >>> EXERCISE 6: the soft overlong punishment
+    # TODO: 0 up to l_max - l_cache, a linear ramp from 0 down to -1 at l_max, then -1
+    # ---
+    ramp = ((l_max - l_cache) - length) / l_cache
+    out = torch.where(length <= l_max - l_cache, torch.zeros_like(length), ramp)
+    return torch.where(length > l_max, torch.full_like(length, -1.0), out)
+    # <<<
+
+%% hint
+Compute the ramp for all lengths, then pick the correct branch with two `torch.where` calls.
+
+%% code
+# ✅ Check Exercise 6
+_len = torch.tensor([100, 12288, 13312, 14336, 16384, 16385, 30000])
+_pen = overlong_penalty(_len, 16384, 4096)
+assert torch.allclose(_pen, torch.tensor([0.0, 0.0, -0.25, -0.5, -1.0, -1.0, -1.0])), f"wrong values: {_pen}"
+assert torch.allclose(overlong_penalty(torch.arange(0, 40), 20, 8), rl.overlong_penalty(torch.arange(0, 40), 20, 8))
+passed(6)
+
+plt.figure(figsize=(5, 2.4))
+_l = torch.arange(10000, 22000, 50)
+plt.plot(_l, overlong_penalty(_l, 16384, 4096)); plt.axvline(16384 - 4096, ls=":"); plt.axvline(16384, ls=":")
+plt.xlabel("output length |y| (tokens)"); plt.ylabel("R_length"); plt.title("DAPO Eq. 13"); plt.tight_layout(); plt.show()
+
+%% md
+### 🔬 Test the claim: the division by $\lvert o_i\rvert$ makes wrong outputs longer
+
+The addition task has outputs of 3 or 4 tokens, so it cannot show a length effect. The cell uses a toy policy with two parameters instead. A fair coin decides if an output is correct (the reward does not depend on the length). Then the output continues token by token, and at each token it stops with probability $\sigma(\theta_c)$. There is one stop logit $\theta_c$ for correct outputs and one for wrong outputs. The start length is about 8 tokens.
+
+The cell measures the expected gradient step on each stop logit (the mean of 400 batches of 512 outputs, $G = 16$, centered advantages) for each aggregation mode. A positive value makes the outputs shorter, and a negative value makes them longer. An unbiased loss must give 0, because the length has no effect on the reward.
+
+%% code
+def length_drift(mode, reps=400, N=512, G=16, L_max=60):
+    th = torch.full((2,), -2.0, requires_grad=True)           # stop logits for [wrong, correct] outputs
+    grads = []
+    for _ in range(reps):
+        c = (torch.rand(N) < 0.5).long()                        # correct or not: independent of the length
+        with torch.no_grad():
+            L = (torch.distributions.Geometric(torch.sigmoid(th[c])).sample().long() + 1).clamp(max=L_max)
+        t = torch.arange(L_max)[None]
+        mask = (t < L[:, None]).float()
+        is_stop = (t == L[:, None] - 1) & (L[:, None] < L_max)
+        logp = torch.where(is_stop, F.logsigmoid(th[c])[:, None], F.logsigmoid(-th[c])[:, None])
+        adv = group_advantages(c.float(), G, scale_std=False)
+        loss = aggregate(-adv[:, None] * logp, mask, mode, L_max)
+        grads.append(torch.autograd.grad(loss, th)[0])
+    g = torch.stack(grads)
+    return -g.mean(0), g.std(0) / math.sqrt(reps)              # a descent step moves th by -lr * grad
+
+torch.manual_seed(0)
+print(f"{'mode':9s} {'step on the stop logit, wrong outputs':>40s} {'correct outputs':>24s}")
+for mode in ["seq", "token", "constant"]:
+    m, se = length_drift(mode)
+    print(f"{mode:9s} {m[0]:+32.4f} ± {se[0]:.4f} {m[1]:+16.4f} ± {se[1]:.4f}")
+
+%% md
+**Result.** With the GRPO mean over each output (`"seq"`), the step on the stop logit of wrong outputs is negative: wrong outputs become **longer**. The step for correct outputs is positive: correct outputs become shorter. This is the length bias that Dr. GRPO describes, measured with a reward that does not depend on the length. The constant normalizer of Dr. GRPO gives 0 (within the error). The token-level mean of DAPO also gives 0 here, because one normalizer is shared by all outputs of the batch, so it acts like a constant. Liu et al. (Figure 5) report the consequence at scale: with GRPO, the incorrect outputs keep getting longer during training, and Dr. GRPO prevents this.
+
+### 🔬 Test the claim: groups with zero advantage, and dynamic sampling
+
+A group gives no gradient when all its rewards are equal. If one question has the success rate $p$, this happens with the probability $p^G + (1 - p)^G$. The cell estimates $p$ for each test question with 64 samples. Then it computes the expected fraction of useless groups for $G = 16$, for a weak model (SFT, 150 steps), the SFT model, and the GRPO policy.
+
+%% code
+weak_model = rl.sft_addition_gpt(task, steps=150, device=device)
+
+@torch.no_grad()
+def success_rates(model, problems, n=64, seed=1):
+    ro = rl.sample_groups(model, task, problems, n, generator=torch.Generator().manual_seed(seed))
+    return torch.tensor([sum(task.reward(t, a, b) for t in ro.texts[i * n:(i + 1) * n]) / n for i, (a, b) in enumerate(problems)])
+
+_G = 16
+for name, m in [("weak SFT (150 steps)", weak_model), ("SFT (200 steps)", sft_model), ("after GRPO", policy)]:
+    p = success_rates(m, eval_problems[:200])
+    frac = (p ** _G + (1 - p) ** _G).mean()
+    print(f"{name:22s} mean success rate {p.mean():6.1%}   all wrong: {((1 - p) ** _G).mean():5.1%}"
+          f"   all correct: {(p ** _G).mean():5.1%}   -> useless groups: {frac:5.1%}")
+
+%% md
+**Result.** For the weak model, about half of the groups are all wrong, so half of the samples give no gradient. The GRPO policy has few useless groups on this task. DAPO reports the other end: during training, "the number of samples with accuracy equal to 1 continues to increase" (§3.2, Figure 3b). Dynamic sampling pays for a full batch with more sampling. The next cell measures this cost.
+
+### 🔬 Test the claim: the variants on this task
+
+The cell trains the SFT model with four variants, each for 100 steps (short runs) with 2 seeds:
+* **GRPO**: as in Section 6.
+* **Dr. GRPO**: `scale_std=False`, `"constant"` mode.
+* **DAPO**: no KL, $\varepsilon_{high} = 0.28$, `"token"` mode, dynamic sampling.
+* **Online RFT**: the advantage is the 0/1 reward, so only the correct samples get a gradient (DeepSeekMath §5.2.1).
+
+It reports the mean training reward of the last 20 steps, the greedy test accuracy, and the number of sampled questions (a measure of the sampling cost).
+
+%% code
+variants = {
+    "GRPO": dict(),
+    "Dr. GRPO": dict(scale_std=False, mode="constant"),
+    "DAPO": dict(beta=0.0, eps_high=0.28, mode="token", dynamic_sampling=True),
+    "Online RFT": dict(advantage="rft"),
+}
+print(f"{'variant':12s} {'seed':>4s} {'train reward, last 20':>22s} {'test greedy':>12s} {'questions sampled':>18s}")
+t0 = time.time()
+results = {}
+for name, kw in variants.items():
+    for seed in [0, 1]:
+        m = copy.deepcopy(sft_model)
+        h = rl.grpo_train(m, task, rl.GRPOConfig(steps=100, lr=3e-4, mu=2, seed=seed, **kw), verbose=False)
+        acc = rl.accuracy(m, task, eval_problems)
+        results.setdefault(name, []).append(acc)
+        print(f"{name:12s} {seed:4d} {sum(x['reward'] for x in h[-20:]) / 20:22.3f} {acc:12.1%} {sum(x['n_sampled'] for x in h):18d}")
+print(f"({time.time() - t0:.0f} s)")
+
+%% md
+**Result.** All variants improve the SFT model in 100 steps. The differences between the variants are about as large as the differences between the two seeds of one variant. Thus this toy task does not show that one variant is better. This is expected: the outputs are 3 or 4 tokens long, so there is no length bias to fix and no truncation. DAPO samples more questions for the same number of updates, because it drops the groups with zero advantage. The fixes of DAPO and Dr. GRPO target long chains of thought, and their papers measure them on AIME with models of 1.5B to 32B parameters.
+
+---
+## 8. More compute at test time: best-of-N and majority voting
+
+A model can also use more compute **at inference**. Sample $N$ answers, then pick one:
+* **Best-of-N with a verifier.** If a perfect checker exists (unit tests, a proof checker), the problem is solved if one of the $N$ answers is correct. This is **pass@N** (coverage).
+* **Majority voting** ("self-consistency", Wang et al., 2023): pick the most frequent final answer. It needs no verifier. DeepSeekMath calls it Maj@K, and DeepSeek-R1 calls it cons@64.
+* **Best-of-N with a score:** pick the answer with the highest score from a reward model or from the model itself.
+
+### The pass@k estimator
+
+The plug-in estimate $1 - (1 - \hat p)^k$ with $\hat p = c/n$ is biased (Chen et al., 2021, Appendix A). Chen et al. sample $n \ge k$ answers, count the $c$ correct ones, and use (Eq. 1)
+$$\text{pass@}k = 1 - \frac{\binom{n-c}{k}}{\binom{n}{k}}.$$
+The fraction is the probability that $k$ answers, drawn without replacement from the $n$, are all wrong. The binomial coefficients get very large. Chen et al. (Figure 3) give a stable product form: $\frac{\binom{n-c}{k}}{\binom{n}{k}} = \prod_{i=n-c+1}^{n}\left(1 - \frac{k}{i}\right)$.
+
+### ✍️ Exercise 7 ⭐⭐ — the unbiased pass@k
+
+%% code
+def pass_at_k(n, c, k):
+    """Unbiased pass@k from n samples with c correct (Chen et al. 2021, Eq. 1)."""
+    # >>> EXERCISE 7: the unbiased pass@k estimator
+    # TODO: if n - c < k, each choice of k samples contains a correct one: return 1.0
+    # TODO: else return 1 - prod_{i = n - c + 1}^{n} (1 - k / i)
+    # ---
+    if n - c < k:
+        return 1.0
+    return 1.0 - math.prod(1.0 - k / i for i in range(n - c + 1, n + 1))
+    # <<<
+
+%% hint
+`math.prod(1.0 - k / i for i in range(n - c + 1, n + 1))` is the product. It has $c$ factors.
+
+%% hint
+When $c = 0$, the product is empty (it equals 1), so pass@k is 0.
+
+%% code
+# ✅ Check Exercise 7
+for _n, _c, _k in [(10, 3, 1), (10, 3, 4), (200, 7, 50), (20, 0, 5), (20, 18, 3), (5, 5, 5)]:
+    _want = 1 - math.comb(_n - _c, _k) / math.comb(_n, _k)
+    assert abs(pass_at_k(_n, _c, _k) - _want) < 1e-9, f"pass_at_k({_n}, {_c}, {_k}) must be {_want}"
+assert abs(pass_at_k(10, 3, 1) - 0.3) < 1e-12, "pass@1 must be c / n"
+# unbiased: the exact expectation over c ~ Binomial(n, p) is 1 - (1 - p)^k
+_n, _p = 16, 0.15
+_pmf = [math.comb(_n, c) * _p ** c * (1 - _p) ** (_n - c) for c in range(_n + 1)]
+for _k in [1, 4, 8]:
+    _exp = sum(w * pass_at_k(_n, c, _k) for c, w in enumerate(_pmf))
+    _plugin = sum(w * (1 - (1 - c / _n) ** _k) for c, w in enumerate(_pmf))
+    print(f"k = {_k}: true pass@k = {1 - (1 - _p) ** _k:.4f}   E[unbiased] = {_exp:.4f}   E[plug-in 1-(1-c/n)^k] = {_plugin:.4f}")
+    assert abs(_exp - (1 - (1 - _p) ** _k)) < 1e-9, "the estimator must be unbiased"
+passed(7)
+
+%% md
+The plug-in estimate is too low for $k > 1$. The reason: $1 - (1 - x)^k$ is concave in $x$, so by Jensen's inequality its mean is below its value at the mean.
+
+### 🔬 Test the claim: RL improves majority voting more than coverage
+
+DeepSeekMath §5.2.2 compares the SFT model and the RL model with Pass@K and Maj@K on GSM8K and MATH (Figure 7). The paper reports: "RL enhances Maj@K's performance but not Pass@K." Its interpretation: the improvement comes "from boosting the correct response from TopK rather than the enhancement of fundamental capabilities."
+
+The cell samples $N = 64$ answers for each of 200 test problems, from the SFT model and from the GRPO policy of Section 6. For $k = 1 \dots 64$ it reports:
+* pass@k (unbiased, from all 64 samples),
+* maj@k (majority vote over the first $k$ samples),
+* best-of-k by likelihood: the answer with the highest $\log\pi(o)$ among the first $k$ samples. No verifier, no voting.
+
+%% code
+@torch.no_grad()
+def test_time_curves(model, problems, N=64, ks=(1, 2, 4, 8, 16, 32, 64), seed=1):
+    ro = rl.sample_groups(model, task, problems, N, generator=torch.Generator().manual_seed(seed))
+    seq_logp = (rl.token_logps(model, ro.ids, task.prompt_len) * ro.mask).sum(1).view(len(problems), N)
+    out = {k: [0.0, 0.0, 0.0] for k in ks}
+    for i, (a, b) in enumerate(problems):
+        texts = ro.texts[i * N:(i + 1) * N]
+        correct = [task.reward(t, a, b) for t in texts]
+        answers = [task.answer_of(t) for t in texts]
+        for k in ks:
+            out[k][0] += pass_at_k(N, int(sum(correct)), k)
+            out[k][1] += float(rl.majority_vote(answers[:k]) == str(a + b))
+            out[k][2] += correct[int(seq_logp[i, :k].argmax())]
+    return {k: [v / len(problems) for v in vals] for k, vals in out.items()}
+
+curves = {name: test_time_curves(m, eval_problems[:200]) for name, m in [("SFT", sft_model), ("GRPO", policy)]}
+print(f"{'k':>3s} | {'pass@k SFT':>10s} {'GRPO':>6s} {'gap':>6s} | {'maj@k SFT':>9s} {'GRPO':>6s} {'gap':>6s} | {'best logp SFT':>13s} {'GRPO':>6s}")
+for k in curves["SFT"]:
+    s, g = curves["SFT"][k], curves["GRPO"][k]
+    print(f"{k:3d} | {s[0]:10.1%} {g[0]:6.1%} {g[0] - s[0]:+6.1%} | {s[1]:9.1%} {g[1]:6.1%} {g[1] - s[1]:+6.1%} | {s[2]:13.1%} {g[2]:6.1%}")
+
+fig, ax = plt.subplots(1, 2, figsize=(10, 3), sharey=True)
+for j, title in enumerate(["pass@k (perfect verifier)", "maj@k (majority vote)"]):
+    for name in curves:
+        ks = list(curves[name]); ax[j].plot(ks, [curves[name][k][j] for k in ks], "o-", label=name)
+    ax[j].set_xscale("log", base=2); ax[j].set_xlabel("k (samples per problem)"); ax[j].set_title(title); ax[j].legend()
+plt.tight_layout(); plt.show()
+
+%% md
+**Result.** At $k = 1$, GRPO is much better than SFT. As $k$ grows, the pass@k gap gets small: with 64 samples and a perfect verifier, the SFT model solves almost as many problems as the GRPO policy. Thus GRPO did not teach many new solutions. It moved probability to the correct answers that the SFT model already sampled sometimes. The maj@k gap stays large, because voting needs the correct answer to be the **most frequent** one, and RL makes it more frequent. This matches DeepSeekMath Figure 7 on a much smaller scale.
+
+Two more points from the table:
+* Majority voting grows with $k$ for both models, but it stays far below pass@k. A vote cannot find a correct answer that most samples miss. For the SFT model, maj@64 is even below the greedy accuracy of Section 1.
+* Best-of-k by the model's own likelihood is close to greedy decoding: a high $\log\pi$ is not the same as a correct answer.
+
+Snell et al. (2024, "Scaling LLM Test-Time Compute Optimally ...") study how to spend the test-time compute for each prompt. They report that a "compute-optimal" strategy can be "more than 4×" as efficient as best-of-N. Brown et al. (2024, "Large Language Monkeys") report that coverage often grows log-linearly with the number of samples. DeepSeek-R1 (Supplementary E) reports that majority voting raises its AIME 2024 accuracy from 79.8% to 86.7%.
+
+### 🔬 Test the claim on a real instruction model
+
+The same measurement with `SmolLM2-135M-Instruct` (135M parameters). The prompt asks for the sum. The answer is the last number in the output. With 30 problems and 16 samples at $\tau = 0.7$, the numbers have a large sampling error: one problem is 3.3 percentage points.
+
+%% code
+from llmlab.hf import load_small_lm
+import re
+
+lm, lm_tok = load_small_lm("smollm2-135m-instruct", device=device)
+lm_tok.padding_side = "left"
+lm_probs = task.problems(30, seed=7)
+chats = [lm_tok.apply_chat_template([{"role": "user", "content": f"What is {a} + {b}? Reply with only the number."}],
+                                    tokenize=False, add_generation_prompt=True) for a, b in lm_probs]
+enc = lm_tok(chats, return_tensors="pt", padding=True).to(device)
+
+def last_number(text):
+    nums = re.findall(r"-?\d+", text)
+    return nums[-1] if nums else None
+
+N = 16
+torch.manual_seed(0)
+t0 = time.time()
+with torch.no_grad():
+    greedy = lm.generate(**enc, do_sample=False, max_new_tokens=24, pad_token_id=lm_tok.pad_token_id)
+    sampled = lm.generate(**enc, do_sample=True, temperature=0.7, top_p=1.0, top_k=0, max_new_tokens=24,
+                          num_return_sequences=N, pad_token_id=lm_tok.pad_token_id)
+P_len = enc.input_ids.shape[1]
+g_text = lm_tok.batch_decode(greedy[:, P_len:], skip_special_tokens=True)
+s_text = lm_tok.batch_decode(sampled[:, P_len:], skip_special_tokens=True)
+print(f"generation: {time.time() - t0:.0f} s. Two samples: {s_text[0]!r}, {s_text[3]!r}")
+print(f"samples with no number in the output: {sum(last_number(t) is None for t in s_text) / len(s_text):.1%}")
+print(f"greedy accuracy: {sum(last_number(t) == str(a + b) for t, (a, b) in zip(g_text, lm_probs)) / len(lm_probs):.1%}")
+for k in [1, 2, 4, 8, 16]:
+    pk = mk = 0.0
+    for i, (a, b) in enumerate(lm_probs):
+        ans = [last_number(t) for t in s_text[i * N:(i + 1) * N]]
+        pk += pass_at_k(N, sum(x == str(a + b) for x in ans), k)
+        mk += rl.majority_vote(ans[:k]) == str(a + b)
+    print(f"k = {k:2d}: pass@k = {pk / len(lm_probs):6.1%}   maj@k = {mk / len(lm_probs):6.1%}")
+del lm
+
+%% md
+**Result.** On a real model, pass@k grows steadily with $k$. maj@k grows less, and it does not always grow: a vote over more samples can change a correct majority into a wrong one. For $k \ge 2$, maj@k is below pass@k, as for the toy model. At $k = 1$ the two numbers estimate the same quantity, and their difference is sampling noise. With 30 problems, treat differences of a few points as noise.
+
+---
+## 9. The DeepSeek-R1 recipe
+
+DeepSeek-R1 (DeepSeek-AI, 2025) trains in several stages.
+
+**DeepSeek-R1-Zero** (§2). GRPO directly on DeepSeek-V3-Base, with no SFT before it. The rewards are rule-based: an accuracy reward and a format reward (the reasoning must be inside `<think>` tags), added with the same weight (Eq. 4). §2.1 gives the settings: learning rate 3e-6, KL coefficient 0.001, $G = 16$, 32 questions for each step, a maximum length of 32,768 tokens (65,536 after step 8.2k), and 10,400 steps. The AIME 2024 pass@1 grows "from an initial 15.6% to 77.9%" (§2.3), and the response length grows during training. The model shows an "aha moment" with more use of the word "wait". But R1-Zero has "poor readability, and language mixing" (§3).
+
+**DeepSeek-R1** (§3, Figure 2):
+1. **Cold start.** SFT on "thousands of cold-start data that exhibits a conversational, human-aligned thinking process" (§3). Supplementary B.3.2 says that the motivation "is primarily product-driven".
+2. **First RL stage.** GRPO on reasoning prompts with rule-based rewards and a **language consistency reward**: the fraction of target-language words in the chain of thought (Eq. 7). §3.2.1 reports that this reward costs some performance but makes the output more readable.
+3. **Rejection sampling and SFT.** Sample many responses from the RL checkpoint and "retain only the correct ones" (Supplementary B.3.3), about 600k reasoning samples. Add about 200k non-reasoning samples (writing, factual QA, translation). Then fine-tune again (§3).
+4. **Second RL stage** (§3.2.2): rule-based rewards for reasoning, reward models for helpfulness and harmlessness, and a sampling temperature of 0.7.
+
+**Distillation.** The 800k samples also fine-tune smaller open models (Qwen2.5 and Llama, Supplementary B.4.3, Table 6). This is plain SFT, with no RL.
+
+### 🔬 Test the claim: RL needs a non-zero start, and rejection sampling transfers the gains
+
+Two small experiments test two parts of the recipe:
+1. **RL from zero.** A model that never gives a correct answer gets only zero advantages. The cell runs 20 GRPO steps from a model with 1 SFT step. Its success rate is almost 0.
+2. **Rejection sampling SFT.** The cell samples 8 outputs for each of 512 new problems, keeps only the correct ones, and fine-tunes a fresh copy of the SFT model on them for 150 steps. It does this twice: with samples from the SFT model itself (RFT), and with samples from the GRPO policy (as in R1 step 3, and as in distillation).
+
+%% code
+zero_model = rl.sft_addition_gpt(task, steps=1, device=device)
+zero_rl = copy.deepcopy(zero_model)
+h0 = rl.grpo_train(zero_rl, task, rl.GRPOConfig(steps=20, lr=3e-4, mu=2), verbose=False)
+print(f"RL from a model with 1 SFT step: mean reward of 20 steps {sum(x['reward'] for x in h0) / len(h0):.3f}, "
+      f"largest reward of a step {max(x['reward'] for x in h0):.3f}, "
+      f"groups with zero advantage {sum(x['frac_zero_adv'] for x in h0) / len(h0):.1%}")
+
+rs_problems = task.problems(512, seed=999)
+print(f"\n{'SFT data from':16s} {'kept':>6s} {'distinct problems':>18s} {'test greedy':>12s} {'test sample':>12s}")
+print(f"{'(no RS, start)':16s} {'':>6s} {'':>18s} {rl.accuracy(sft_model, task, eval_problems):12.1%} "
+      f"{rl.accuracy(sft_model, task, eval_problems, greedy=False):12.1%}")
+for name, teacher in [("SFT model", sft_model), ("GRPO policy", policy)]:
+    ro = rl.sample_groups(teacher, task, rs_problems, 8, generator=torch.Generator().manual_seed(5))
+    owners = [p for p in rs_problems for _ in range(8)]
+    keep = [f"{a}+{b}={t}" for t, (a, b) in zip(ro.texts, owners) if task.reward(t, a, b) > 0]
+    student = rl.finetune_on_texts(copy.deepcopy(sft_model), task, keep, steps=150, lr=1e-3)
+    print(f"{name:16s} {len(keep):6d} {len(set(k.split('=')[0] for k in keep)):18d} "
+          f"{rl.accuracy(student, task, eval_problems):12.1%} {rl.accuracy(student, task, eval_problems, greedy=False):12.1%}")
+for name, m in [("GRPO policy", policy)]:
+    print(f"{'(the teacher)':16s} {'':>6s} {'':>18s} {rl.accuracy(m, task, eval_problems):12.1%} "
+          f"{rl.accuracy(m, task, eval_problems, greedy=False):12.1%}")
+
+%% md
+**Result.**
+1. From a model with a success rate of almost 0, almost each group is all wrong. Then each advantage in the group is 0, and the policy-gradient term of the group is 0. The reward stays at about 0. (The weights still change a little: the KL term and Adam act on gradients that are almost 0.) R1-Zero works because DeepSeek-V3-Base already solves some problems: its AIME pass@1 is 15.6% at the start. Liu et al. (§2.3) report that "nearly all base models already exhibit the “Aha moment”", before RL. A cold start, or a stronger base model, gives RL a non-zero start.
+2. Rejection sampling SFT improves the SFT model with both teachers. The data from the GRPO policy has more correct samples and covers more problems, and its student is better. Here the student is even better than its teacher with greedy decoding. This is the mechanism of R1 step 3 and of distillation: the RL policy finds correct outputs, and plain SFT copies them into a model.
+3. On this easy task, RFT on the samples of the SFT model itself is about as good as 150 GRPO steps. This is one seed and one task. DeepSeekMath (§5.2.1, Figure 5) reports that GRPO is better than RFT and online RFT on GSM8K and MATH.
+
+---
+## 10. The same recipe at scale with TRL
+
+The cell trains `Qwen/Qwen2.5-0.5B-Instruct` on GSM8K with the TRL `GRPOTrainer`. The configuration uses the fixes of this notebook: `loss_type="dr_grpo"` (the constant normalizer), `scale_rewards="none"` (no std), `epsilon_high=0.28` (clip-higher), `beta=0.0` (no KL, as in DAPO), and `mask_truncated_completions=True` (the overlong filtering of DAPO §3.4). The reward is a rule: the last number of the completion must equal the answer after `####`. In TRL 1.20 (the version in this repository), the default `loss_type` is `"dapo"`.
+
+%% code gpu
+# Needs: 1 NVIDIA GPU with at least 24 GB (tested target: L40S, 48 GB) and TRL >= 1.0.
+# Downloads Qwen2.5-0.5B-Instruct (about 1 GB) and 2,000 GSM8K questions. 50 steps for a quick test.
+import re
+from datasets import load_dataset
+from trl import GRPOConfig as TRLGRPOConfig, GRPOTrainer
+from llmlab.env import repo_root
+
+SYSTEM = "Solve the math problem step by step. At the end, write the final answer as a number after '####'."
+gsm = load_dataset("openai/gsm8k", "main", split="train[:2000]")
+gsm = gsm.map(lambda row: {"prompt": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": row["question"]}],
+                           "answer": row["answer"].split("####")[-1].strip().replace(",", "")},
+              remove_columns=gsm.column_names)
+
+def correctness_reward(completions, answer, **kwargs):
+    """1.0 if the last number in the completion equals the reference answer."""
+    out = []
+    for comp, ref in zip(completions, answer):
+        nums = re.findall(r"-?\d+(?:\.\d+)?", comp[0]["content"].replace(",", ""))
+        out.append(1.0 if nums and abs(float(nums[-1]) - float(ref)) < 1e-6 else 0.0)
+    return out
+
+args = TRLGRPOConfig(
+    output_dir=str(repo_root() / "data" / "23_trl_grpo"),
+    loss_type="dr_grpo", scale_rewards="none", epsilon_high=0.28, beta=0.0, mask_truncated_completions=True,
+    num_generations=8, per_device_train_batch_size=8, gradient_accumulation_steps=4,
+    max_completion_length=384, temperature=1.0, learning_rate=1e-6, max_steps=50,
+    logging_steps=5, bf16=True, report_to="none", save_strategy="no",
+)
+trainer = GRPOTrainer(model="Qwen/Qwen2.5-0.5B-Instruct", reward_funcs=correctness_reward, args=args, train_dataset=gsm)
+trainer.train()
+for rec in trainer.state.log_history:
+    if "reward" in rec:
+        print(f"step {rec['step']:4d}  reward {rec['reward']:.3f}  completion length {rec.get('completions/mean_length', float('nan')):.0f}")
+
+%% md
+### 🧑‍🔬 Bonus challenges
+1. **Harder task:** use 3-digit numbers (`rl.AdditionTask(lo=100, hi=999)`, and `max_new=6`). Does GRPO still work from a weak SFT model?
+2. **Rewards of ±1:** change the reward to +1 / −1, as in DAPO Eq. 7. Repeat the baseline experiment of Section 2. Which advantage has the most noise now?
+3. **Without the clip:** set `eps_low = eps_high = 10` and `mu = 8`. What happens to the KL and to the reward?
+4. **Length on a real model:** in the GPU cell, compare `loss_type="grpo"` with `loss_type="dr_grpo"`, and plot the mean completion length.
+
+---
+## 🎓 Summary
+
+| Idea | One-line result |
+|---|---|
+| Verifiable reward | A rule gives the reward. There is no reward model to exploit. |
+| Group-relative advantage | The mean of $G$ samples of one question replaces the critic. A baseline keeps the expected gradient and removes noise. |
+| Clipped ratio | Reuses one batch for $\mu$ updates. A clipped token gets the gradient 0. |
+| k3 KL | Unbiased and never negative as a value. Its gradient as a loss is the gradient of $\mathrm{KL}(\pi_{ref}\Vert\pi_\theta)$. |
+| GRPO on CPU | 150 steps raise the reward and the test accuracy of a 0.1M-parameter GPT. |
+| Clip-Higher | The upper clip limits rare tokens most. DAPO uses $\varepsilon_{high} = 0.28$. |
+| Dynamic sampling | Drops groups with zero advantage. It costs more sampling. |
+| Token-level or constant normalizer | Removes the length bias that the per-output mean of GRPO adds. |
+| No std division | Removes the extra weight of very easy and very hard questions. |
+| Test-time compute | RL raises maj@k much more than pass@k. |
+| R1 recipe | R1-Zero (pure RL), then cold start, RL, rejection sampling SFT, and RL again. |
+
+**Next:** notebook 24 opens the model and looks inside. Notebook 26 puts SFT and GRPO into one pipeline.
+
+### Sources
+* Shao et al., 2024, "DeepSeekMath: Pushing the Limits of Mathematical Reasoning in Open Language Models" (arXiv 2402.03300). §4.1 (GRPO, Eq. 1-4, Algorithm 1), §4.2 (settings), §5.2.1 (unified paradigm), §5.2.2 and Figure 7 (Maj@K and Pass@K).
+* Yu et al., 2025, "DAPO: An Open-Source LLM Reinforcement Learning System at Scale" (arXiv 2503.14476). §2.3, §3.1-3.4, Eq. 7-13, §4.1, Table 1.
+* Liu et al., 2025, "Understanding R1-Zero-Like Training: A Critical Perspective" (arXiv 2503.20783, COLM 2025). §3.1, §3.2, Listing 1, Table 2, Figure 5.
+* DeepSeek-AI, 2025, "DeepSeek-R1: Incentivizing Reasoning Capability in LLMs via Reinforcement Learning" (arXiv 2501.12948). §2, §3, Supplementary B.3 and B.4.3.
+* Schulman, 2020, "Approximating KL divergence" (blog post, joschu.net).
+* Tang and Munos, 2025, "On a few pitfalls in KL divergence gradient estimation for RL" (arXiv 2506.09477).
+* Schulman et al., 2017, "Proximal Policy Optimization Algorithms".
+* Chen et al., 2021, "Evaluating Large Language Models Trained on Code" (arXiv 2107.03374). Eq. 1, Figure 3, Appendix A.
+* Wang et al., 2023, "Self-Consistency Improves Chain of Thought Reasoning in Language Models" (arXiv 2203.11171).
+* Snell et al., 2024, "Scaling LLM Test-Time Compute Optimally can be More Effective than Scaling Model Parameters" (arXiv 2408.03314).
+* Brown et al., 2024, "Large Language Monkeys: Scaling Inference Compute with Repeated Sampling" (arXiv 2407.21787).
+* Kool, van Hoof, and Welling, 2019, "Buy 4 REINFORCE Samples, Get a Baseline for Free!".
