@@ -1,0 +1,987 @@
+%% md
+# 26 — Capstone: pretrain, evaluate, SFT, GRPO, quantize, serve, evaluate again
+
+In this notebook you take one model through the full life cycle of an LLM. The model is a nano Llama with less than one million parameters. Each stage is a short version of a full notebook of the series:
+
+```
+ text ─► BPE tokenizer ─► pretrain ─► evaluate ─► SFT ─► GRPO ─► quantize ─► serve ─► evaluate again ─► model card
+ (02)       (02)           (03, 06)     (04)       (21)   (23)     (17)       (16, 20)     (04)
+```
+
+At the end, a **model card** lists the result and the cost (wall time and FLOPs) of each stage.
+
+| # | Exercise | Difficulty | Stage |
+|---|---|---|---|
+| 1 | Count the FLOPs of one token | ⭐⭐ | cost of every stage |
+| 2 | An SFT example with a loss mask on the prompt | ⭐ | SFT |
+| 3 | The GRPO loss | ⭐⭐ | GRPO |
+| 4 | Group-wise INT-k quantization | ⭐ | quantize |
+| 5 | The scheduler of a continuous-batching engine | ⭐⭐⭐ | serve |
+| 6 | Rename the weights for Hugging Face and vLLM | ⭐⭐ | export |
+
+### How the notebooks work
+* ✍️ **Exercise cells** contain `# TODO` comments and `raise NotImplementedError`. Replace the `raise` line with your code.
+* ✅ The **check cell** after each exercise tests your code.
+* 💡 The **Hint** dropdowns help when you are stuck. The **Solution** dropdown is the last resort.
+* Each major idea has four parts: 📐 **Notation**, 🧭 **Why this design?**, 🧮 **Deep dive** (collapsed), and 🔬 **Test the claim**.
+* The stages depend on each other. Run the cells from top to bottom.
+
+The reference code is in `llmlab/capstone.py`. It repeats small parts of notebooks 06, 16, 17, 21 and 23, so that this notebook runs without them. The full notebook runs on a CPU in a few minutes. All training runs are very short, and the notebook says so at each run. The `🖥️` cells export the model and serve it with `vllm serve` on a GPU.
+
+%% md
+## 0. Setup
+
+The cell starts a clock for the whole notebook and makes an empty model card. Each stage adds one row to the card.
+
+%% code
+import copy
+import math
+import random
+import time
+from contextlib import contextmanager
+
+import matplotlib.pyplot as plt
+import torch
+import torch.nn.functional as F
+from IPython.display import Markdown, display
+
+from llmlab import capstone as C
+from llmlab.data import tiny_shakespeare
+from llmlab.env import passed, repo_root, setup
+from llmlab.eval import bits_per_byte, bootstrap_ci, loglik_choice, make_gpt_scorer, perplexity
+
+device = setup(seed=0)
+T_START = time.time()
+card = []                       # one dict per stage: stage, result, seconds, flops
+
+
+@contextmanager
+def stage_clock(store: dict, key: str = "seconds"):
+    """Measure the wall time of a block and write it to store[key]."""
+    t0 = time.perf_counter()
+    yield
+    store[key] = time.perf_counter() - t0
+
+%% md
+---
+## 1. The pipeline
+
+### 🧭 Why this order?
+
+InstructGPT (Ouyang et al., 2022, §3.1) gives the recipe that most chat models still use. Start with a pretrained model. Fine-tune it on demonstrations (SFT). Then improve it with RL. DeepSeekMath (Shao et al., 2024, §4) uses the same order, with GRPO for the RL stage and a rule-based reward for math.
+
+Each stage needs the one before it:
+* **Pretraining** gives the model the language and most of its knowledge. In a real model, it uses almost all of the compute. Section 10 shows that this nano pipeline is different.
+* **SFT** teaches the format of the answers. Without it, RL starts from a policy that never writes a correct answer, so every reward is 0 and the gradient is 0 (notebook 23 measures this).
+* **RL** improves the policy with a reward. It does not need correct demonstrations, only a way to score an answer.
+* **Quantization and serving** come last, because each changes the numbers that the model computes. Thus you must **evaluate again** after you deploy.
+
+### The model card
+
+Mitchell et al. (2019, "Model Cards for Model Reporting", §4) propose a short document for each trained model. It has nine sections, for example "Model Details", "Intended Use", "Metrics", "Training Data", and "Quantitative Analyses". Section 10 of this notebook writes a card with these sections. It adds one column that most cards leave out: the cost of each stage.
+
+---
+## 2. Stage 1: pretrain a nano Llama
+
+### The data and the tokenizer
+
+The data is Tiny Shakespeare (about 1.1 MB). The first 90% of the characters is the training text. The last 10% is the validation text. The tokenizer of notebook 02 learns 256 merges on the training text only. It also gets three special tokens for the chat format of Section 4.
+
+%% code
+tok_info = {}
+with stage_clock(tok_info):
+    text = tiny_shakespeare()
+    n_split = int(0.9 * len(text))
+    train_text, val_text = text[:n_split], text[n_split:]
+    tok = C.train_tokenizer(train_text, vocab_size=512)
+    train_ids = torch.tensor(tok.encode_ordinary(train_text))
+    val_ids = torch.tensor(tok.encode_ordinary(val_text))
+bytes_per_token = len(train_text.encode()) / len(train_ids)
+print(tok)
+print(f"train: {len(train_ids):,} tokens   val: {len(val_ids):,} tokens   {bytes_per_token:.2f} bytes per token"
+      f"   ({tok_info['seconds']:.1f} s)")
+print("special tokens:", tok.special_tokens)
+card.append(dict(stage="Tokenizer (BPE)", result=f"{tok.n_vocab} tokens, {bytes_per_token:.2f} bytes/token",
+                 seconds=tok_info["seconds"], flops=None))
+
+%% md
+### The model
+
+`C.NanoLlama` is the block of notebook 06: RMSNorm before each sub-layer, rotary position embeddings (RoPE), a SwiGLU feed-forward network, and grouped-query attention (GQA). Llama (Touvron et al., 2023, §2.2) lists the first three changes. The input embedding and the output layer share one matrix (tied embeddings), as in small models such as SmolLM2.
+
+### 📐 Notation
+
+| Symbol | Meaning | Value here |
+|---|---|---|
+| $V$ | vocabulary size | 515 |
+| $d$ | width of the residual stream (`n_embd`) | 128 |
+| $L$ | number of blocks (`n_layer`) | 4 |
+| $h$, $h_{kv}$ | query heads, key/value heads | 2, 1 |
+| $d_k$ | head dimension, $d/h$ | 64 |
+| $d_{ff}$ | SwiGLU hidden width | 384 |
+| $T$ | sequence length (context) | at most 128 |
+| $N$ | number of parameters | about 0.85 M |
+| $D$ | number of training tokens | |
+| $C$ | training compute in FLOPs | |
+
+%% code
+torch.manual_seed(0)
+cfg = C.NanoConfig(vocab_size=tok.n_vocab)
+model = C.NanoLlama(cfg)
+N_total, N_nonemb = model.num_params(non_embedding=False), model.num_params()
+print(cfg)
+print(f"parameters: {N_total:,} in total, {N_nonemb:,} without the (tied) embedding matrix")
+
+%% md
+### Count the cost: FLOPs per token
+
+A model card needs the cost of each stage. The standard estimate of training compute is $C \approx 6ND$: 2 FLOPs per weight for the forward pass, and 4 for the backward pass (Kaplan et al., 2020, §2.1). This estimate leaves out two terms: the attention scores, and (with Kaplan's $N$) the output layer. For a nano model, these terms are not small.
+
+`torch.utils.flop_counter.FlopCounterMode` counts the FLOPs of each matrix multiplication that PyTorch runs. It counts 2 FLOPs for each multiply-add. Your function must give the same number as the counter.
+
+### ✍️ Exercise 1 ⭐⭐ — FLOPs of one token
+
+Count the matrix multiplications of one token in a sequence of length $T$:
+* Each `nn.Linear` with $n_{in}$ inputs and $n_{out}$ outputs costs $2\,n_{in}\,n_{out}$. Each block has 7 linear layers: `wq`, `wk`, `wv`, `wo`, `w_gate`, `w_up`, `w_down`. The model has one more, `lm_head`.
+* Attention costs two products in each block: $QK^\top$ and $AV$. For one token and one query head, each costs $2\,T\,d_k$. The counter does not subtract the masked half of a causal mask.
+* For training, the backward pass of a linear layer costs 2× its forward pass. The backward pass of attention costs 2.5× (5 products instead of 2).
+
+%% code
+def flops_per_token(cfg, T, train=False):
+    d, hd, L = cfg.n_embd, cfg.head_dim, cfg.n_layer
+    # >>> EXERCISE 1: FLOPs of one token
+    # TODO: linear = FLOPs of all linear layers of one token: 7 per block (use n_head * hd and n_kv_head * hd
+    # TODO:          for the widths of q and k/v) and the lm_head (d -> vocab_size)
+    # TODO: attn = L * (QK^T and AV) = L * 2 * (2 * T * hd) * n_head
+    # TODO: return linear + attn for a forward pass, or 3 * linear + 3.5 * attn for training
+    # ---
+    linear = L * (2 * d * cfg.n_head * hd             # wq
+                  + 2 * 2 * d * cfg.n_kv_head * hd    # wk, wv
+                  + 2 * cfg.n_head * hd * d           # wo
+                  + 3 * 2 * d * cfg.d_ff)             # w_gate, w_up, w_down
+    linear += 2 * d * cfg.vocab_size                  # lm_head
+    attn = L * 2 * (2 * T * hd) * cfg.n_head
+    return 3 * linear + 3.5 * attn if train else linear + attn
+    # <<<
+
+%% hint
+With GQA, `wk` and `wv` have $d \cdot h_{kv} \cdot d_k$ weights each, not $d^2$. Here $h_{kv} = 1$, so each of them is half the size of `wq`.
+
+%% hint
+The embedding lookup `tok_emb(idx)` is not a matrix multiplication, so it costs 0 FLOPs. The `lm_head` uses the same matrix, but it is a real matrix multiplication of size $d \times V$.
+
+%% code
+# ✅ Check Exercise 1
+for _T, _B in [(128, 2), (32, 4)]:
+    _x = torch.randint(0, cfg.vocab_size, (_B, _T))
+    with torch.no_grad():
+        _fwd = C.measured_flops(lambda: model(_x))
+    _train = C.measured_flops(lambda: model(_x, _x)[1].backward())
+    model.zero_grad(set_to_none=True)
+    assert flops_per_token(cfg, _T) * _B * _T == _fwd, f"forward, T={_T}: {flops_per_token(cfg, _T) * _B * _T:.4g} != {_fwd:.4g}"
+    assert flops_per_token(cfg, _T, train=True) * _B * _T == _train, f"training, T={_T}: wrong"
+    assert flops_per_token(cfg, _T, True) == C.flops_per_token(cfg, _T, True)
+print(f"T = 128: {flops_per_token(cfg, 128) / 1e6:.3f} MFLOPs per token (forward), "
+      f"{flops_per_token(cfg, 128, True) / 1e6:.3f} MFLOPs per token (training)")
+passed(1)
+
+%% md
+### 🔬 Test the claim: 6N is a low estimate for a nano model
+
+Kaplan et al. (2020, §2.1) drop the attention term for models with $d_{model} > n_{ctx}/12$. They also do not count the embedding matrices in $N$. The cell splits the training FLOPs of one token into parts.
+
+%% code
+_T = 128
+d, hd, L = cfg.n_embd, cfg.head_dim, cfg.n_layer
+parts = {
+    "linear layers in the blocks": 3 * L * (2 * d * hd * (2 * cfg.n_head + 2 * cfg.n_kv_head) + 6 * d * cfg.d_ff),
+    "lm_head (d x V)": 3 * 2 * d * cfg.vocab_size,
+    "attention scores and AV": 3.5 * L * 4 * _T * hd * cfg.n_head,
+}
+total = flops_per_token(cfg, _T, train=True)
+for k, v in parts.items():
+    print(f"{k:30s} {v / 1e6:6.3f} MFLOPs  {v / total:5.1%}")
+print(f"{'total':30s} {total / 1e6:6.3f} MFLOPs")
+print(f"6N with N = non-embedding params ({N_nonemb:,}): {6 * N_nonemb / 1e6:.3f} MFLOPs  -> {6 * N_nonemb / total:.0%} of the total")
+print(f"6N with N = all params           ({N_total:,}): {6 * N_total / 1e6:.3f} MFLOPs  -> {6 * N_total / total:.0%} of the total")
+
+%% md
+**Result.** The attention term is about 15% of the cost. Its share grows with $T/d$, and here $T = d = 128$. $6N$ with all the parameters is closer, but it is still low. For a large model ($d$ in the thousands) the linear layers dominate, and $6N$ is a good estimate. This notebook uses the exact count of Exercise 1 for every stage.
+
+### Train
+
+The cell trains for 600 steps of 16 × 128 tokens, about 1.2 M tokens. This is very short. Chinchilla (Hoffmann et al., 2022, Table 3) gives 8.0 billion tokens for a compute-optimal 400M model, about 20 tokens per parameter. With 20 tokens per parameter, this model needs about 17 M tokens.
+
+%% code
+pre = {}
+STEPS, B, T = 600, 16, 128
+with stage_clock(pre):
+    torch.manual_seed(0)
+    pre_losses = C.train_lm(model, train_ids, steps=STEPS, B=B, T=T, lr=3e-3, log_every=150, val=val_ids)
+pre["tokens"] = STEPS * B * T
+pre["flops"] = pre["tokens"] * flops_per_token(cfg, T, train=True)
+print(f"{pre['tokens']:,} training tokens ({pre['tokens'] / N_total:.1f} per parameter) | "
+      f"{pre['flops']:.2e} FLOPs | {pre['seconds']:.0f} s | {pre['flops'] / pre['seconds'] / 1e9:.1f} GFLOP/s")
+pretrained = copy.deepcopy(model)
+plt.figure(figsize=(5, 2.5)); plt.plot(pre_losses); plt.xlabel("step"); plt.ylabel("train loss (nats/token)"); plt.tight_layout(); plt.show()
+
+%% md
+---
+## 3. Stage 2: evaluate the base model
+
+### Perplexity and bits per byte
+
+Notebook 04 defines both metrics:
+* **Perplexity** is $\exp(\text{mean NLL per token})$. It depends on the tokenizer: a tokenizer with longer tokens has fewer, harder predictions.
+* **Bits per byte** divides the total NLL (in bits) by the number of UTF-8 bytes of the text. It does not depend on the tokenizer.
+
+The cell scores 32,768 validation tokens in windows of 128. For context, it also scores two baselines that see no context: a uniform model, and the unigram frequencies of the training tokens.
+
+%% code
+ev = {}
+with stage_clock(ev):
+    nll, n_tok = C.corpus_nll(model, val_ids, T=128, max_tokens=32768)
+    n_bytes = len(tok.decode_bytes(val_ids[1:n_tok + 1].tolist()))
+    uni = C.unigram_nll(train_ids, val_ids[1:n_tok + 1], cfg.vocab_size)
+val_loss_pre = nll / n_tok
+bpb_pre = bits_per_byte(nll, n_bytes)
+print(f"{'model':28s} {'loss (nats/token)':>18s} {'perplexity':>11s} {'bits/byte':>10s}")
+print(f"{'uniform over V':28s} {math.log(cfg.vocab_size):18.3f} {cfg.vocab_size:11.1f} {bits_per_byte(n_tok * math.log(cfg.vocab_size), n_bytes):10.3f}")
+print(f"{'unigram (no context)':28s} {uni / n_tok:18.3f} {math.exp(uni / n_tok):11.1f} {bits_per_byte(uni, n_bytes):10.3f}")
+print(f"{'nano Llama, 600 steps':28s} {val_loss_pre:18.3f} {perplexity(nll, n_tok):11.1f} {bpb_pre:10.3f}")
+
+%% md
+The model is far better than the unigram baseline, so it uses the context. A character model of notebook 01 or 03 reports nats per character. Compare it with bits per byte, not with perplexity.
+
+### A small task: the true word order
+
+A loss is not a task. The cell makes a small cloze task from the validation text, in the style of notebook 04. Each item has 200 characters of context and four continuations of 8 words. One continuation is the true text. The other three have the same words in a random order. Thus all four choices have the same characters, and only a model that knows the language can find the true order. Chance is 25%.
+
+The scorer `make_gpt_scorer` of `llmlab.eval` works with this model, because `NanoLlama` returns `(logits, loss)` and has `cfg.block_size`. `bootstrap_ci` gives a 95% confidence interval.
+
+%% code
+items = C.word_order_task(val_text, n=200, seed=0)
+print("context:", repr(items[0]["ctx"][-80:]))
+for i, c in enumerate(items[0]["choices"]):
+    print(f"  {'*' if i == items[0]['gold'] else ' '} {c!r}")
+
+
+def word_order_acc(m):
+    score = make_gpt_scorer(m.eval())
+    hits = [float(loglik_choice(score, tok.encode_ordinary(it["ctx"]), [tok.encode_ordinary(c) for c in it["choices"]])
+                  == it["gold"]) for it in items]
+    return bootstrap_ci(hits)
+
+
+cloze_tokens = sum(len(tok.encode_ordinary(it["ctx"] + c)) for it in items for c in it["choices"])
+torch.manual_seed(0)
+with stage_clock(ev, "cloze_seconds"):
+    wo_random = word_order_acc(C.NanoLlama(cfg))
+    wo_pre = word_order_acc(model)
+print(f"\nword order, random weights : {wo_random[0]:.1%}  (95% CI {wo_random[1]:.1%} to {wo_random[2]:.1%})")
+print(f"word order, pretrained     : {wo_pre[0]:.1%}  (95% CI {wo_pre[1]:.1%} to {wo_pre[2]:.1%})")
+cloze_len = cloze_tokens / (len(items) * 4)                        # mean tokens of one scored sequence
+ev["flops"] = n_tok * flops_per_token(cfg, 128) + 2 * cloze_tokens * flops_per_token(cfg, round(cloze_len))   # 2 models
+card.append(dict(stage="Pretrain (600 steps)", result=f"val {val_loss_pre:.3f} nats/token, {bpb_pre:.3f} bits/byte",
+                 seconds=pre["seconds"], flops=pre["flops"]))
+card.append(dict(stage="Evaluate base model", result=f"ppl {perplexity(nll, n_tok):.1f}, word order {wo_pre[0]:.0%} (chance 25%)",
+                 seconds=ev["seconds"] + ev["cloze_seconds"], flops=ev["flops"]))
+
+%% md
+**Result.** With random weights the score is near chance, as it must be. The pretrained model finds the true order much more often, and the two confidence intervals do not overlap. The FLOPs of the cloze task use the mean length of a scored sequence, so they are an estimate.
+
+---
+## 4. Stage 3: supervised fine-tuning (SFT)
+
+### The chat format
+
+The base model continues text. A chat model must answer a question and then stop. SFT teaches this with demonstrations in a **chat template**:
+
+```
+<|user|>What is 47+85?<|end|><|assistant|>132<|end|>
+```
+
+The task is two-digit addition, the same task as notebook 23. `C.ArithmeticChat` makes all 8,100 pairs $(a, b)$ with $10 \le a, b \le 99$. It keeps 500 pairs for the test and trains on the other 7,600. A rule scores an answer: the text before the first `<|end|>` must be the correct sum.
+
+%% code
+task = C.ArithmeticChat(tok, n_test=500, seed=0)
+N_TEST = len(task.test)
+_ids = task.prompt_ids(47, 85) + task.answer_ids(47, 85)
+print([tok.decode([i]) for i in _ids])
+print(f"prompt length: {task.prompt_len} tokens | train pairs: {len(task.train)} | test pairs: {len(task.test)}")
+print(f"accuracy of the base model (greedy): {C.accuracy(model, task, task.test):.1%}")
+
+%% md
+The tokenizer splits each digit into its own token: the GPT-4 pattern splits numbers into groups of at most 3 digits, and the Shakespeare text has almost no digits to merge. Thus each prompt has the same length, and a batch needs no padding.
+
+### 📐 Notation
+
+| Symbol | Meaning | Shape |
+|---|---|---|
+| $\mathbf{p}$ | prompt tokens, from `<|user|>` to `<|assistant|>` | `(P,)`, $P = 12$ |
+| $\mathbf{r}$ | response tokens: the digits of the sum, then `<|end|>` | `(R,)`, $R$ = 3 or 4 |
+| $\mathbf{x}$, $\mathbf{y}$ | model input and next-token targets. $y_t = x_{t+1}$. | `(T,)` |
+| $m_t$ | loss mask: 1 if $y_t$ is a response token, else 0 | `(T,)` |
+
+The SFT loss is the mean NLL of the response tokens only:
+$$\mathcal{L}_{\text{SFT}} = -\frac{1}{\sum_t m_t}\sum_t m_t \log q_\theta(y_t \mid x_{\le t}).$$
+
+### ✍️ Exercise 2 ⭐ — an SFT example with a loss mask
+
+Build `(x, y)` of length `T` from the prompt and the response:
+* Concatenate the prompt and the response, then pad with `pad_id` to `T + 1` tokens.
+* `x` is tokens `0 … T-1`. `y` is tokens `1 … T`.
+* Set `y` to `-100` everywhere except the response targets. `F.cross_entropy` ignores the target `-100`.
+
+%% code
+def build_sft_example(prompt_ids, answer_ids, T, pad_id):
+    # >>> EXERCISE 2: an SFT example with a loss mask
+    # TODO: row = prompt + answer, padded with pad_id to length T + 1
+    # TODO: x = row[:-1], y = row[1:] (as tensors)
+    # TODO: keep y only at the positions whose target is an answer token; set all other y to -100
+    # ---
+    row = list(prompt_ids) + list(answer_ids)
+    row = row + [pad_id] * (T + 1 - len(row))
+    x, y = torch.tensor(row[:-1]), torch.tensor(row[1:])
+    keep = torch.zeros(T, dtype=torch.bool)
+    P, R = len(prompt_ids), len(answer_ids)
+    keep[P - 1:P - 1 + R] = True          # y[t] = row[t + 1], so the first answer token is the target at t = P - 1
+    return x, torch.where(keep, y, torch.full_like(y, -100))
+    # <<<
+
+%% hint
+`y[t]` is the token at position `t + 1` of the row. The first answer token is at position `P` of the row, so it is the target `y[P - 1]`.
+
+%% hint
+The last answer token is `<|end|>`. Keep it in the loss: the model must learn to stop.
+
+%% code
+# ✅ Check Exercise 2
+for (_a, _b) in [(47, 85), (10, 10), (99, 99)]:
+    _p, _r = task.prompt_ids(_a, _b), task.answer_ids(_a, _b)
+    _x, _y = build_sft_example(_p, _r, 16, task.end_id)
+    _xr, _yr = C.build_sft_example(_p, _r, 16, task.end_id)
+    assert _x.shape == _y.shape == (16,), "x and y must have the length T"
+    assert torch.equal(_x, _xr), "x is wrong"
+    assert (_y != -100).sum() == len(_r), f"the loss must cover the {len(_r)} answer tokens"
+    assert _y[_y != -100].tolist() == _r, "the unmasked targets must be the answer tokens, in order"
+    assert torch.equal(_y, _yr), "y is wrong"
+passed(2)
+
+%% md
+### 🧭 Why mask the prompt?
+
+The prompt comes from the user, not from the model. A loss on the prompt teaches the model to write questions, and it spends model capacity on text that the model never writes at inference time. Notebook 21 measures the effect. InstructGPT trains SFT on labeler demonstrations (Ouyang et al., 2022, §3.5).
+
+### 🔬 Test the claim: SFT on a narrow task makes the model forget
+
+The SFT data has one format and 10 digits. With only this data, the model can forget the language that it learned in pretraining. InstructGPT saw a similar problem after RL and named it an "alignment tax" (Ouyang et al., 2022, §4.2). Their fix (PPO-ptx, Eq. 2) mixes the pretraining loss into the RL loss.
+
+The cell trains two copies for 1,200 steps of 64 rows. One copy sees only chat examples. The other copy replaces 25% of each batch with 16-token windows of the pretraining text. The cell then measures the arithmetic accuracy and the validation loss on Shakespeare.
+
+%% code
+sft = {}
+sft_runs = {}
+for name, mix in [("chat data only", 0.0), ("chat + 25% pretraining text", 0.25)]:
+    m = copy.deepcopy(pretrained)
+    t0 = time.perf_counter()
+    C.train_sft(m, task, steps=1200, B=64, lr=3e-3, T=16, log_every=600, example_fn=build_sft_example,
+                mix_data=train_ids, mix_frac=mix, seed=0)
+    secs = time.perf_counter() - t0
+    v, _ = C.corpus_nll(m, val_ids, T=128, max_tokens=32768)
+    sft_runs[name] = dict(model=m, seconds=secs, acc=C.accuracy(m, task, task.test), val=v / n_tok)
+print(f"\n{'SFT data':30s} {'test accuracy':>14s} {'val loss on Shakespeare':>24s}")
+print(f"{'(pretrained model)':30s} {C.accuracy(pretrained, task, task.test):14.1%} {val_loss_pre:24.3f}")
+for name, r in sft_runs.items():
+    print(f"{name:30s} {r['acc']:14.1%} {r['val']:24.3f}")
+
+%% md
+**Result.** With chat data only, the validation loss on Shakespeare becomes many times larger than the loss of a uniform model ($\log V \approx 6.2$). The model is now confidently wrong on all ordinary text. The mix keeps the loss close to the pretrained value.
+
+The accuracy after 1,200 steps is not stable. In our test runs with 4 seeds and the same data, 3 runs learned addition (more than 90%) and one run stayed near 20%. The number of CPU threads also changes the result, because it changes the order of the float sums. Thus your accuracy can be different from the accuracy in the saved outputs.
+
+The capstone continues with the mixed model.
+
+%% code
+model = sft_runs["chat + 25% pretraining text"]["model"]
+sft_model = copy.deepcopy(model)
+sft["seconds"] = sft_runs["chat + 25% pretraining text"]["seconds"]
+sft["flops"] = 1200 * 64 * 16 * flops_per_token(cfg, 16, train=True)
+acc_sft = C.accuracy(model, task, task.test, per_item=True)
+acc_sft_sample = sum(C.accuracy(model, task, task.test, temperature=1.0, seed=s) for s in range(3)) / 3
+print(f"SFT model: greedy {sum(acc_sft) / len(acc_sft):.1%} | one sample at temperature 1 (mean of 3 seeds) {acc_sft_sample:.1%}")
+for a, b in task.test[:4]:
+    out = C.naive_greedy(model, task.prompt_ids(a, b), 5, task.end_id)
+    print(f"  {a}+{b} -> {tok.decode(out)!r}   correct: {a + b}")
+card.append(dict(stage="SFT (1,200 steps, 25% mix)", result=f"test {sum(acc_sft) / len(acc_sft):.1%} greedy, val {sft_runs['chat + 25% pretraining text']['val']:.3f}",
+                 seconds=sft["seconds"], flops=sft["flops"]))
+
+%% md
+---
+## 5. Stage 4: GRPO with a verifiable reward
+
+### 📐 Notation
+
+| Symbol | Meaning | Shape |
+|---|---|---|
+| $q$ | a prompt (a question) | |
+| $G$ | group size: completions sampled for each prompt | 8 |
+| $o_i$ | completion $i$ of the group, $i = 1 \dots G$ | `(L,)` |
+| $r_i$ | reward of $o_i$: 1 if the sum is correct, else 0 | scalar |
+| $\hat A_i = \dfrac{r_i - \operatorname{mean}(\mathbf r)}{\operatorname{std}(\mathbf r)}$ | group-relative advantage, the same for all tokens of $o_i$ | scalar |
+| $\rho_{i,t} = \dfrac{\pi_\theta(o_{i,t}\mid q, o_{i,<t})}{\pi_{\theta_{old}}(o_{i,t}\mid q, o_{i,<t})}$ | probability ratio of the token to the sampling policy | `(N, L)` |
+| $\varepsilon$, $\beta$ | clip range, KL coefficient | 0.2, 0.04 |
+
+The GRPO objective (Shao et al., 2024, Eq. 3) is the mean over the group, and over the tokens of each completion, of
+$$\min\big(\rho_{i,t}\hat A_i,\ \operatorname{clip}(\rho_{i,t}, 1-\varepsilon, 1+\varepsilon)\hat A_i\big) - \beta\,\mathbb{D}_{KL}[\pi_\theta \Vert \pi_{ref}].$$
+The KL term uses the estimator of Eq. 4 for each token: $\dfrac{\pi_{ref}}{\pi_\theta} - \log\dfrac{\pi_{ref}}{\pi_\theta} - 1$.
+
+### ✍️ Exercise 3 ⭐⭐ — the GRPO loss
+
+Return the **negative** objective (a loss to minimize), and the mean KL per completion token. The tensors `logp`, `old_logp`, `ref_logp` are log-probabilities of the sampled tokens. `mask` is 1 for the completion tokens up to and including `<|end|>`.
+
+%% code
+def grpo_loss(logp, old_logp, ref_logp, adv, mask, eps=0.2, beta=0.04):
+    # logp, old_logp, ref_logp, mask: (N, L). adv: (N,)
+    # >>> EXERCISE 3: the GRPO loss
+    # TODO: ratio = exp(logp - old_logp); surr = min(ratio * A, clip(ratio, 1 - eps, 1 + eps) * A)
+    # TODO: kl = exp(ref_logp - logp) - (ref_logp - logp) - 1      (Eq. 4)
+    # TODO: per-token loss = -surr + beta * kl, masked; mean over the tokens of each row, then mean over rows
+    # TODO: return (loss, mean of kl over the masked tokens as a float)
+    # ---
+    ratio = torch.exp(logp - old_logp)
+    a = adv[:, None]
+    surr = torch.minimum(ratio * a, ratio.clamp(1 - eps, 1 + eps) * a)
+    log_r = ref_logp - logp
+    kl = torch.exp(log_r) - log_r - 1
+    per_token = (-surr + beta * kl) * mask
+    loss = (per_token.sum(-1) / mask.sum(-1).clamp(min=1)).mean()
+    return loss, ((kl * mask).sum() / mask.sum().clamp(min=1)).item()
+    # <<<
+
+%% hint
+`adv` has the shape `(N,)`. Use `adv[:, None]` to broadcast it over the `L` tokens of each row.
+
+%% hint
+"Mean over the tokens of each row" is `(x * mask).sum(-1) / mask.sum(-1)`. Then take `.mean()` over the rows. This is the "seq" mode of `llmlab.rl.aggregate` (notebook 23).
+
+%% code
+# ✅ Check Exercise 3
+from llmlab import rl
+
+torch.manual_seed(0)
+_N, _L = 12, 5
+_logp = (torch.randn(_N, _L) * 0.5 - 1).requires_grad_()
+_old = _logp.detach() + torch.randn(_N, _L) * 0.3
+_ref = _logp.detach() + torch.randn(_N, _L) * 0.3
+_adv = torch.randn(_N)
+_mask = (torch.arange(_L)[None] < torch.randint(1, _L + 1, (_N, 1))).float()
+_loss, _kl = grpo_loss(_logp, _old, _ref, _adv, _mask, 0.2, 0.04)
+_ref_loss, _st = rl.grpo_loss(_logp, _old, _ref, _adv, _mask, eps_low=0.2, eps_high=0.2, beta=0.04, mode="seq")
+assert torch.allclose(_loss, _ref_loss, atol=1e-6), f"loss {_loss.item():.6f} != llmlab.rl {_ref_loss.item():.6f}"
+assert abs(_kl - _st["kl"]) < 1e-6, "the mean KL is wrong"
+_g1 = torch.autograd.grad(_loss, _logp)[0]
+_g2 = torch.autograd.grad(rl.grpo_loss(_logp, _old, _ref, _adv, _mask, 0.2, 0.2, 0.04, "seq")[0], _logp)[0]
+assert torch.allclose(_g1, _g2, atol=1e-6), "the gradient is different"
+assert torch.all(_g1[_mask == 0] == 0), "padding tokens must get no gradient"
+passed(3)
+
+%% md
+### 🔬 Test the claim: a warmup protects the first RL steps
+
+Adam divides each gradient by its running RMS. In the first step, this makes the step of almost every weight about equal to the learning rate, whatever the size of its gradient. For a small model that is close to a good policy, one such step can change the policy a lot.
+
+The cell runs 5 GRPO steps at the learning rate $5\cdot10^{-4}$, with and without a linear warmup over 10 steps. It prints the KL to the reference model at each step.
+
+%% code
+for warm in [1, 10]:
+    m = copy.deepcopy(sft_model)
+    hist, _, _ = C.grpo_train(m, task, C.GRPOConfig(steps=5, lr=5e-4, prompts_per_step=32, warmup=warm, seed=0),
+                              loss_fn=grpo_loss, log_every=0)
+    print(f"warmup {warm:2d} step(s): KL after each step = {[round(h['kl'], 3) for h in hist]}")
+
+%% md
+**Result.** Without a warmup, the KL after the first step is many times larger than with the warmup: the first update moves the policy far from the reference. With the warmup, the KL starts near 0 and grows slowly. The capstone uses a smaller learning rate and a warmup of 5 steps.
+
+### Train with GRPO
+
+The cell runs 60 steps. Each step samples $G = 8$ completions for each of 64 training prompts, scores them with the rule, and makes $\mu = 2$ gradient steps on the clipped loss. The learning rate is $10^{-4}$.
+
+%% code
+grpo = {}
+with stage_clock(grpo):
+    hist, fwd_tok, train_tok = C.grpo_train(
+        model, task, C.GRPOConfig(steps=60, lr=1e-4, prompts_per_step=64, G=8, mu=2, warmup=5, seed=0),
+        loss_fn=grpo_loss, eval_pairs=task.test, log_every=15)
+L_full = task.prompt_len + 5
+grpo["flops"] = fwd_tok * flops_per_token(cfg, L_full) + train_tok * flops_per_token(cfg, L_full, train=True)
+acc_grpo = C.accuracy(model, task, task.test, per_item=True)
+acc_grpo_sample = sum(C.accuracy(model, task, task.test, temperature=1.0, seed=s) for s in range(3)) / 3
+v, _ = C.corpus_nll(model, val_ids, T=128, max_tokens=32768)
+val_loss_grpo = v / n_tok
+diff = bootstrap_ci([g - s for g, s in zip(acc_grpo, acc_sft)])
+print(f"\n{'':10s} {'greedy':>8s} {'sample, T=1':>12s} {'val loss':>9s}")
+print(f"{'SFT':10s} {sum(acc_sft) / N_TEST:8.1%} {acc_sft_sample:12.1%} {sft_runs['chat + 25% pretraining text']['val']:9.3f}")
+print(f"{'GRPO':10s} {sum(acc_grpo) / N_TEST:8.1%} {acc_grpo_sample:12.1%} {val_loss_grpo:9.3f}")
+print(f"paired difference, greedy: {diff[0]:+.1%} (95% CI {diff[1]:+.1%} to {diff[2]:+.1%}) | {grpo['seconds']:.0f} s | {grpo['flops']:.2e} FLOPs")
+print("the 95% interval of the difference", "does not include 0" if diff[1] > 0 or diff[2] < 0 else "includes 0: this run cannot separate the two models")
+plt.figure(figsize=(5, 2.5)); plt.plot([h["reward"] for h in hist], alpha=0.5, label="mean reward of the step")
+plt.plot([i for i, h in enumerate(hist) if "eval" in h], [h["eval"] for h in hist if "eval" in h], "o-", label="test greedy")
+plt.xlabel("GRPO step"); plt.legend(); plt.tight_layout(); plt.show()
+card.append(dict(stage="GRPO (60 steps)", result=f"test {sum(acc_grpo) / N_TEST:.1%} greedy (SFT {sum(acc_sft) / N_TEST:.1%})",
+                 seconds=grpo["seconds"], flops=grpo["flops"]))
+
+%% md
+**Result.** Read the printed interval. The paired difference compares the two models on the same 500 problems, so it is more precise than two separate accuracies. The validation loss on Shakespeare stays close to the SFT value: the KL term and the small learning rate keep the policy near the reference. The reward curve is noisy, because each step has only 512 samples.
+
+A short RL run is fragile. The accuracy of the SFT model, and the gain of 60 GRPO steps, change a lot with the seed and even with the number of CPU threads, because the float sums change. Notebook 23 compares seeds and variants.
+
+### 🔬 Test the claim: is RL better than more SFT?
+
+GRPO needs only a checker, not correct demonstrations. Here you have the demonstrations, so a fair question is: what does the same wall time of SFT give? The cell continues the SFT model with more SFT steps for about the wall time of the GRPO run.
+
+%% code
+m = copy.deepcopy(sft_model)
+t0 = time.perf_counter()
+extra = 0
+while time.perf_counter() - t0 < grpo["seconds"]:
+    C.train_sft(m, task, steps=50, B=64, lr=1e-3, T=16, log_every=0, mix_data=train_ids, mix_frac=0.25, seed=100 + extra)
+    extra += 50
+print(f"SFT for {extra} more steps ({time.perf_counter() - t0:.0f} s): test greedy {C.accuracy(m, task, task.test):.1%}"
+      f"   GRPO ({grpo['seconds']:.0f} s): {sum(acc_grpo) / N_TEST:.1%}")
+del m
+
+%% md
+**Result.** In the same wall time, more SFT gives a much higher accuracy than GRPO. On this task, SFT gets a dense signal: the correct digit at each position. GRPO gets one bit for each completion. Thus, when you have correct demonstrations, more SFT is a strong baseline. RL is the tool for tasks where you can check an answer but you cannot write it, for example long proofs, or code with unit tests. Notebook 23 shows the DeepSeek-R1 recipe that uses both.
+
+---
+## 6. Stage 5: quantize
+
+The weights are float32: 4 bytes for each weight. Group-wise integer quantization (notebook 17) stores each weight in $b$ bits, plus one scale for each group of $g$ weights along a row.
+
+### ✍️ Exercise 4 ⭐ — group-wise INT-$b$ quantization (symmetric absmax)
+
+For each group of `group_size` values along the last dimension (the whole row if `group_size` is `None`):
+* `scale = max(|w|) / (2^(bits-1) - 1)`
+* `q = clamp(round(w / scale), -(2^(bits-1) - 1), 2^(bits-1) - 1)`
+* return `q * scale` (the dequantized weight, same shape and dtype as `w`)
+
+%% code
+def fake_quant_groupwise(w, bits, group_size=None):
+    # >>> EXERCISE 4: group-wise symmetric quantization
+    # TODO: reshape w to (-1, g) with g = group_size or w.shape[-1]
+    # TODO: compute the scale of each group (clamp it at 1e-12 for an all-zero group)
+    # TODO: round, clamp, multiply by the scale, reshape back to w.shape
+    # ---
+    g = w.shape[-1] if group_size is None else group_size
+    x = w.float().reshape(-1, g)
+    qmax = 2 ** (bits - 1) - 1
+    scale = (x.abs().amax(-1, keepdim=True) / qmax).clamp(min=1e-12)
+    return (torch.clamp(torch.round(x / scale), -qmax, qmax) * scale).reshape(w.shape).to(w.dtype)
+    # <<<
+
+%% hint
+`x.abs().amax(-1, keepdim=True)` has the shape `(n_groups, 1)`, so `x / scale` broadcasts over each group.
+
+%% hint
+A group of zeros has `scale = 0`, and `0 / 0` is NaN. `clamp(min=1e-12)` prevents it.
+
+%% code
+# ✅ Check Exercise 4
+from llmlab import quant
+
+torch.manual_seed(0)
+_w = torch.randn(64, 128)
+_w[3, :32] = 0.0                                         # an all-zero group
+for _bits, _g in [(8, None), (4, None), (4, 32), (3, 16), (2, 128)]:
+    _q = fake_quant_groupwise(_w, _bits, _g)
+    assert _q.shape == _w.shape and _q.dtype == _w.dtype, "keep the shape and the dtype"
+    assert not _q.isnan().any(), "an all-zero group gives NaN: clamp the scale"
+    assert torch.allclose(_q, quant.fake_quant(_w, _bits, _g, symmetric=True), atol=1e-6), f"bits={_bits}, g={_g} is wrong"
+    _levels = _q.reshape(-1, _g or 128)[5].unique().numel()
+    assert _levels <= 2 ** _bits - 1, f"a group has {_levels} levels, more than 2^bits - 1"
+passed(4)
+
+%% md
+### Measure the loss of quality
+
+`C.quantize_model` quantizes each linear weight in the blocks. The tied embedding stays in float32, as in most INT4 weight-only formats. The cell measures the validation loss (more tokens than the test, so less noise), the arithmetic accuracy, and the bytes of the weights with one 16-bit scale for each group.
+
+%% code
+qz = {}
+with stage_clock(qz):
+    rows = []
+    for name, bits, g in [("float32", None, None), ("INT8, per row", 8, None), ("INT4, per row", 4, None),
+                          ("INT4, g = 32", 4, 32), ("INT3, g = 32", 3, 32), ("INT2, g = 32", 2, 32)]:
+        qm = model if bits is None else C.quantize_model(model, bits, g, quant_fn=fake_quant_groupwise)
+        v, _ = C.corpus_nll(qm, val_ids, T=128, max_tokens=32768)
+        rows.append((name, bits, g, v / n_tok, C.accuracy(qm, task, task.test), C.weight_bytes(model, bits, g)))
+print(f"{'weights':16s} {'val loss':>9s} {'test acc':>9s} {'weight bytes':>13s} {'block bytes vs fp32':>20s}")
+fp_blocks = C.weight_bytes(model) - 4 * model.tok_emb.weight.numel()
+for name, bits, g, v, a, nb in rows:
+    blocks = nb - 4 * model.tok_emb.weight.numel()
+    print(f"{name:16s} {v:9.4f} {a:9.1%} {nb:13,d} {blocks / fp_blocks:20.1%}")
+qz["flops"] = len(rows) * (n_tok * flops_per_token(cfg, 128) + N_TEST * 17 * 5 * flops_per_token(cfg, 17))
+deploy = C.quantize_model(model, 8, None, quant_fn=fake_quant_groupwise)
+q8, q4g = rows[1], rows[3]
+card.append(dict(stage="Quantize", result=f"INT8: Δloss {q8[3] - rows[0][3]:+.4f}, acc {q8[4]:.1%}; INT4 g32: Δloss {q4g[3] - rows[0][3]:+.4f}",
+                 seconds=qz["seconds"], flops=qz["flops"]))
+
+%% md
+**Result.** INT8 changes the loss by a very small amount. INT4 per row costs more. Groups of 32 give a loss that is equal to or lower than the per-row loss, for 6% more bytes. INT3 costs more again, and INT2 breaks the model. The accuracies are on 500 problems, so a difference of a few points is noise (95% intervals are about ±4 points). The loss on 32,768 tokens is the more precise metric.
+
+GPTQ (Frantar et al., 2023, §5) reports the same effect of groups at a large scale: groups of 128 improve the 4-bit perplexity of OPT-175B and BLOOM-176B. The capstone deploys the INT8 model.
+
+### 🔬 Test the claim: groups help because of outliers in a row
+
+A per-row scale must cover the largest value of the whole row. Then the small values of the row get few levels. A small group has a smaller maximum, so its levels are closer together.
+
+The cell measures two numbers for each weight of block 0, per row and with groups of 32:
+* The mean ratio $\max|w| / \operatorname{rms}(w)$ of a row or a group. A larger ratio puts the levels farther apart, relative to a typical weight.
+* The relative error $\lVert W - Q(W)\rVert / \lVert W\rVert$ of INT4.
+
+%% code
+blk = model.blocks[0]
+
+
+def max_over_rms(w, g):
+    x = w.reshape(-1, g)
+    return (x.abs().amax(-1) / x.pow(2).mean(-1).sqrt()).mean().item()
+
+
+print(f"{'weight':8s} {'max/rms, row':>13s} {'max/rms, g=32':>14s} {'ratio':>6s} | {'INT4 error, row':>16s} {'g=32':>6s} {'ratio':>6s}")
+for name, w in [("wq", blk.attn.wq.weight), ("wk", blk.attn.wk.weight), ("wo", blk.attn.wo.weight),
+                ("w_up", blk.mlp.w_up.weight), ("w_down", blk.mlp.w_down.weight)]:
+    w = w.detach()
+    err = lambda g: ((w - fake_quant_groupwise(w, 4, g)).norm() / w.norm()).item()
+    r_row, r_g = max_over_rms(w, w.shape[-1]), max_over_rms(w, 32)
+    print(f"{name:8s} {r_row:13.2f} {r_g:14.2f} {r_row / r_g:6.2f} | {err(None):16.1%} {err(32):6.1%} {err(None) / err(32):6.2f}")
+
+%% md
+**Result.** For each weight, a group of 32 has a smaller max/RMS ratio than a full row, and INT4 with groups has a smaller error. The two ratios in each line are almost equal: the error of round-to-nearest grows with the distance between the levels. `w_down` has the largest outliers in its rows, so it gains the most. Notebook 17 shows the outlier features of activations, which make INT8 activations much harder than INT8 weights.
+
+---
+## 7. Stage 6: serve with continuous batching
+
+A server gets requests at different times, with different lengths. **Static batching** starts a batch, and waits until the longest request of the batch is done. **Continuous batching** (iteration-level scheduling) decides after **each** step: it removes the requests that are done and adds waiting requests to the free places. The vLLM paper (Kwon et al., 2023, §2.3) describes this method, from Orca (Yu et al., 2022).
+
+`C.Engine` is a minimal engine:
+* A **KV cache** with `n_slots` rows. Each running request owns one row (one "slot") until it is done. Notebook 16 replaces the slots with paged blocks.
+* `step()` calls the scheduler, runs one **prefill** forward pass for each new request, then one **decode** forward pass for all other running requests together.
+
+### ✍️ Exercise 5 ⭐⭐⭐ — the scheduler
+
+Write `schedule(engine)`. It runs at the start of each step:
+1. **Retire.** For each request in `engine.running` that `engine.is_done(r)`: remove it from `running`, give its slot back to `engine.free_slots`, set `r.t_done = time.perf_counter()`, and put it in `engine.finished[r.rid]`.
+2. **Admit.** If `engine.continuous` is True, or no request is running (static batching): while there are waiting requests and free slots, take the first waiting request, give it the first free slot, and append it to `running`.
+3. Return the list of the requests that you admitted in this call.
+
+%% code
+def schedule(engine):
+    # >>> EXERCISE 5: retire finished requests, admit waiting ones
+    # TODO: retire: move each done request from engine.running to engine.finished, free its slot
+    # TODO: admit (only if engine.continuous or not engine.running): pop from engine.waiting (FIFO),
+    # TODO:        r.slot = engine.free_slots.pop(0), engine.running.append(r)
+    # TODO: return the admitted requests
+    # ---
+    for r in [r for r in engine.running if engine.is_done(r)]:
+        engine.running.remove(r)
+        engine.free_slots.append(r.slot)
+        r.t_done = time.perf_counter()
+        engine.finished[r.rid] = r
+    admitted = []
+    if engine.continuous or not engine.running:
+        while engine.waiting and engine.free_slots:
+            r = engine.waiting.pop(0)
+            r.slot = engine.free_slots.pop(0)
+            engine.running.append(r)
+            admitted.append(r)
+    return admitted
+    # <<<
+
+%% hint
+Do not remove items from `engine.running` while you loop over it. Loop over a copy: `for r in list(engine.running)`.
+
+%% hint
+In static mode, the engine admits a new batch only when `engine.running` is empty. Thus the retire step must come before the admit step.
+
+%% code
+# ✅ Check Exercise 5
+torch.manual_seed(0)
+_prompts = [tok.encode_ordinary(val_text[i:i + 50]) for i in range(0, 2000, 100)]
+_lens = [random.Random(i).choice([2, 5, 20, 40]) for i in range(len(_prompts))]
+_ref = [C.naive_greedy(deploy, p, n) for p, n in zip(_prompts, _lens)]
+_eng = {}
+for _cont in [True, False]:
+    _e = C.Engine(deploy, n_slots=6, stop_id=None, continuous=_cont, schedule_fn=schedule)
+    _out = _e.generate(_prompts, _lens)
+    assert _out == _ref, "the engine output must be the same as naive greedy decoding"
+    assert not _e.running and not _e.waiting and sorted(_e.free_slots) == list(range(6)), "all slots must be free at the end"
+    _eng[_cont] = _e.n_forward
+assert _eng[True] < _eng[False], f"continuous batching must need fewer forward passes ({_eng[True]} vs {_eng[False]})"
+print(f"forward passes: continuous {_eng[True]}, static {_eng[False]}")
+passed(5)
+
+%% md
+### 🔬 Test the claim: continuous batching wins when the lengths differ
+
+The cell sends 64 requests with 8 slots. In one run all requests want 16 tokens. In the other run the lengths are 2, 4, 8, or 60 tokens. The cell counts the forward passes and measures the wall time.
+
+%% code
+_prompts = [tok.encode_ordinary(val_text[i:i + 40]) for i in range(0, 64 * 80, 80)]
+for label, lens in [("all 16 tokens", [16] * 64), ("2, 4, 8 or 60 tokens", [random.Random(i).choice([2, 4, 8, 60]) for i in range(64)])]:
+    for cont in [False, True]:
+        e = C.Engine(deploy, n_slots=8, stop_id=None, continuous=cont, schedule_fn=schedule)
+        t0 = time.perf_counter()
+        e.generate(_prompts, lens)
+        dt = time.perf_counter() - t0
+        print(f"{label:22s} {'continuous' if cont else 'static':10s}: {e.n_forward:4d} forward passes, {dt:5.2f} s, "
+              f"{sum(lens) / dt:6.0f} tokens/s")
+
+%% md
+**Result.** With equal lengths, the two schedulers do the same work. With mixed lengths, a static batch waits for its 60-token request, and the other slots are empty. Continuous batching fills each free slot at the next step, so it needs fewer passes and less time. The token counts are equal in each pair of runs.
+
+### An HTTP endpoint
+
+`C.serve_http` puts the engine behind a small server with the two routes of the OpenAI API that the evaluation needs: `GET /v1/models` and `POST /v1/completions`. The server binds to `127.0.0.1`, so only this machine can connect. It has no authentication, so do not bind it to another address. `vllm serve` gives the same API (Section 9).
+
+%% code
+srv_info = {}
+engine = C.Engine(deploy, n_slots=16, stop_id=task.end_id, schedule_fn=schedule)
+server, base_url = C.serve_http(engine, tok, model_name="nano-llama-int8")
+print("serving on", base_url, "->", C.post_json(base_url + "/completions", {"prompt": C.ArithmeticChat.prompt(47, 85), "max_tokens": 5}))
+
+%% md
+---
+## 8. Stage 7: evaluate the endpoint
+
+Evaluate the system that you deploy, not only the checkpoint. The endpoint runs a different code path: the INT8 weights, the KV cache, the batch of the engine, and the tokenizer of the server. `C.eval_endpoint` sends the 500 test prompts over HTTP and scores the text that comes back.
+
+%% code
+with stage_clock(srv_info):
+    acc_ep, texts_ep = C.eval_endpoint(base_url, "nano-llama-int8", task.test, batch=50)
+offline = C.accuracy(deploy, task, task.test, per_item=True)
+same = sum((t.split("<|end|>")[0].strip() == str(a + b)) == bool(o) for t, (a, b), o in zip(texts_ep, task.test, offline))
+srv_info["flops"] = engine.n_tokens * flops_per_token(cfg, 17)
+print(f"endpoint accuracy: {acc_ep:.1%} | offline accuracy of the INT8 model: {sum(offline) / N_TEST:.1%} | "
+      f"items with the same score: {same}/{N_TEST}")
+print(f"{srv_info['seconds']:.2f} s for {N_TEST} requests: {N_TEST / srv_info['seconds']:.0f} requests/s, "
+      f"{engine.n_tokens / srv_info['seconds']:.0f} tokens/s through the model")
+print("first completions:", texts_ep[:4])
+server.shutdown()
+card.append(dict(stage="Serve INT8 + evaluate endpoint (CPU)", result=f"endpoint {acc_ep:.1%} (offline {sum(offline) / N_TEST:.1%})",
+                 seconds=srv_info["seconds"], flops=srv_info["flops"]))
+
+%% md
+**Result.** The endpoint gives the same score as the offline evaluation on each item. This is the expected result here: one process, the same weights, the same tokenizer, and float32 math. A real server can differ: `vllm serve` computes in 16-bit floats, and its batch shapes change the order of the sums. Section 9 measures this on a GPU.
+
+---
+## 9. Stage 8: export to Hugging Face and serve with vLLM
+
+`vllm serve` and `transformers` load a folder with `config.json`, the weights in `model.safetensors`, and the tokenizer files. The architecture of `NanoLlama` is the architecture of `LlamaForCausalLM`, so the export only renames the weights.
+
+### 🧭 Why the "rotate half" form of RoPE?
+
+RoPE turns pairs of dimensions. Meta's original Llama code turns the pairs `(0, 1), (2, 3), …`. The Hugging Face `LlamaForCausalLM` turns the pairs `(0, d/2), (1, d/2 + 1), …` with `rotate_half`. Both are correct if the $W_Q$ and $W_K$ rows are in the matching order. Thus the conversion script of `transformers` (`convert_llama_weights_to_hf.py`) applies a `permute` to `wq` and `wk` ("permute for sliced rotary"). `NanoLlama` uses `rotate_half` from the start, so its export needs no permutation.
+
+### ✍️ Exercise 6 ⭐⭐ — rename the weights
+
+Return a dict with the `LlamaForCausalLM` names. `C.HF_NAMES` maps each short name to its Hugging Face name:
+* `blocks.{i}.{rest}` → `model.layers.{i}.{C.HF_NAMES[rest]}`
+* `tok_emb.weight` and `norm.weight` → `C.HF_NAMES[...]` directly
+* Leave out `lm_head.weight`: it is the same tensor as the embedding (tied).
+
+%% code
+print({k: v for k, v in list(C.HF_NAMES.items())[:4]}, "...")
+
+
+def to_hf_state_dict(model):
+    # >>> EXERCISE 6: rename the weights for LlamaForCausalLM
+    # TODO: loop over model.state_dict().items(); skip "lm_head.weight"
+    # TODO: for "blocks.{i}.{rest}" use f"model.layers.{i}.{C.HF_NAMES[rest]}", else C.HF_NAMES[key]
+    # ---
+    out = {}
+    for k, v in model.state_dict().items():
+        if k == "lm_head.weight":
+            continue
+        if k.startswith("blocks."):
+            _, i, rest = k.split(".", 2)
+            out[f"model.layers.{i}.{C.HF_NAMES[rest]}"] = v
+        else:
+            out[C.HF_NAMES[k]] = v
+    return out
+    # <<<
+
+%% hint
+`"blocks.3.attn.wq.weight".split(".", 2)` gives `["blocks", "3", "attn.wq.weight"]`.
+
+%% hint
+`state_dict()` lists `lm_head.weight` even when it is tied. `LlamaForCausalLM` with `tie_word_embeddings=True` makes the link again in `tie_weights()`.
+
+%% code
+# ✅ Check Exercise 6
+import os
+os.environ.setdefault("TRANSFORMERS_VERBOSITY", "error")
+import warnings
+warnings.filterwarnings("ignore", message="IProgress not found")   # tqdm has no widgets in a plain kernel
+from transformers import AutoModelForCausalLM, AutoTokenizer
+from transformers.utils import logging as hf_logging
+
+hf_logging.disable_progress_bar()
+
+exp = {}
+with stage_clock(exp):
+    export_dir = C.export_hf(model, tok, repo_root() / "data" / "26_capstone" / "nano-llama-grpo", sd_fn=to_hf_state_dict)
+    hf_model = AutoModelForCausalLM.from_pretrained(export_dir).eval()
+    hf_tok = AutoTokenizer.from_pretrained(export_dir)
+print("files:", sorted(os.listdir(export_dir)))
+_s = val_text[:400]
+_ids = tok.encode_ordinary(_s)
+assert hf_tok(_s, add_special_tokens=False).input_ids == _ids, "the exported tokenizer gives other ids"
+assert hf_tok(C.ArithmeticChat.prompt(47, 85), add_special_tokens=False).input_ids == task.prompt_ids(47, 85)
+with torch.no_grad():
+    _diff = (hf_model(torch.tensor([_ids[:128]])).logits - model(torch.tensor([_ids[:128]]))[0]).abs().max().item()
+assert _diff < 1e-4, f"the logits of LlamaForCausalLM differ by {_diff}"
+_gen = hf_model.generate(torch.tensor([task.prompt_ids(47, 85)]), max_new_tokens=5, do_sample=False)
+print(f"max |logits difference| = {_diff:.1e} | transformers generate: {hf_tok.decode(_gen[0, task.prompt_len:])!r}")
+print("chat template:", repr(hf_tok.apply_chat_template([{"role": "user", "content": "What is 47+85?"}], tokenize=False, add_generation_prompt=True)))
+del hf_model
+passed(6)
+
+%% md
+The exported folder holds the float32 GRPO model. `vllm serve` loads it in a 16-bit format (`--dtype auto` uses FP16 for a float32 model). For a smaller deployment, vLLM can also load pre-quantized checkpoints, for example GPTQ or AWQ. Notebook 17 covers these formats.
+
+### 🖥️ Serve the export with `vllm serve` and evaluate it again
+
+The `🖥️` cell starts `vllm serve` on `127.0.0.1` with the exported folder and runs `C.eval_endpoint` against it. This is the same evaluation as Section 8. vLLM can need a different version of PyTorch than this notebook. Thus the cell installs vLLM and its PyTorch in a separate folder under `data/`, and talks to the server only over HTTP.
+
+%% code gpu
+# Needs: 1 NVIDIA GPU (written for an L40S, 48 GB), internet access to PyPI, and about 10 GB of disk for vllm
+# and its own torch in data/26_vllm (pip --prefix, so the torch of this kernel stays unchanged).
+# The install takes about 5 to 10 minutes the first time. Not tested on CPU.
+import glob
+import shutil
+import subprocess
+import sys
+import urllib.request
+
+prefix = repo_root() / "data" / "26_vllm"
+vllm_bin, env = shutil.which("vllm"), dict(os.environ)
+if vllm_bin is None:
+    vllm_bin = str(prefix / "bin" / "vllm")
+    if not os.path.exists(vllm_bin):
+        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--prefix", str(prefix), "--ignore-installed", "vllm"],
+                       check=True)
+    site = glob.glob(str(prefix / "lib" / "python3*" / "site-packages"))[0]
+    env["PYTHONPATH"] = site                                    # the vllm process uses the torch that vllm installed
+log = open(repo_root() / "data" / "26_capstone" / "vllm.log", "w")
+vllm_server = subprocess.Popen(
+    [vllm_bin, "serve", str(export_dir), "--host", "127.0.0.1", "--port", "8026",
+     "--served-model-name", "nano-llama", "--max-model-len", "128", "--gpu-memory-utilization", "0.3",
+     "--dtype", "auto"],
+    stdout=log, stderr=subprocess.STDOUT, env=env)
+try:
+    for _ in range(180):                                        # wait for the server, at most 15 minutes
+        try:
+            urllib.request.urlopen("http://127.0.0.1:8026/v1/models", timeout=2)
+            break
+        except Exception:
+            assert vllm_server.poll() is None, "vllm serve stopped: read data/26_capstone/vllm.log"
+            time.sleep(5)
+    t0 = time.perf_counter()
+    acc_vllm, texts_vllm = C.eval_endpoint("http://127.0.0.1:8026/v1", "nano-llama", task.test, batch=100)
+    dt_vllm = time.perf_counter() - t0
+    fp32 = C.accuracy(model, task, task.test, per_item=True)
+    agree = sum((t.split("<|end|>")[0].strip() == str(a + b)) == bool(o) for t, (a, b), o in zip(texts_vllm, task.test, fp32))
+    print(f"vllm serve (FP16): accuracy {acc_vllm:.1%} | the same model in float32 on CPU: {sum(fp32) / N_TEST:.1%} | "
+          f"same score on {agree}/{N_TEST} items | {dt_vllm:.2f} s for {N_TEST} requests")
+    print("first completions:", texts_vllm[:4])
+    # A larger load: 4000 requests with training prompts, for the throughput.
+    many = task.train[:4000]
+    t0 = time.perf_counter()
+    acc_many, _ = C.eval_endpoint("http://127.0.0.1:8026/v1", "nano-llama", many, batch=500)
+    dt_many = time.perf_counter() - t0
+    print(f"4000 requests: {4000 / dt_many:.0f} requests/s (train accuracy {acc_many:.1%})")
+    card.append(dict(stage="Export + vllm serve + evaluate (GPU)", result=f"endpoint {acc_vllm:.1%} (FP16), {4000 / dt_many:.0f} req/s",
+                     seconds=dt_vllm, flops=None))
+finally:
+    vllm_server.terminate()
+    vllm_server.wait()
+    log.close()
+
+%% md
+---
+## 10. The model card
+
+The table lists each stage with its main result, its wall time on this machine, and its FLOPs from Exercise 1. The FLOPs count only the matrix multiplications. The wall time includes all the Python overhead of a nano model, so it is not proportional to the FLOPs.
+
+The GRPO FLOPs include the sampling. The sampler of `C.grpo_train` has no KV cache, so each new token runs the whole row again. This makes sampling cost more than the `Engine` of Section 7.
+
+%% code
+card.insert(7, dict(stage="Export to Hugging Face", result="logits equal to LlamaForCausalLM", seconds=exp["seconds"], flops=None))
+display(Markdown(C.model_card(card)))
+total_flops = sum(r["flops"] or 0 for r in card)
+print(f"pretraining: {pre['flops'] / total_flops:.0%} of all counted FLOPs | "
+      f"SFT + GRPO: {(sft['flops'] + grpo['flops']) / total_flops:.0%}")
+
+%% md
+**Result.** In this nano pipeline, SFT and GRPO together use more FLOPs than pretraining. The reason is the very short pretraining: 1.4 tokens per parameter. A real model trains on trillions of tokens, and its post-training is a much smaller part of the total.
+
+The card follows the sections of Mitchell et al. (2019, §4). The numbers come from the runs of this notebook.
+
+%% code
+display(Markdown(f"""
+### Model card: nano-llama-grpo
+
+* **Model details.** A Llama-style decoder (RMSNorm, RoPE, SwiGLU, GQA with {cfg.n_head} query heads and {cfg.n_kv_head} key/value head, tied embeddings).
+  {N_total:,} parameters, {cfg.n_layer} layers, $d$ = {cfg.n_embd}, context {cfg.block_size} tokens. Byte-level BPE tokenizer, {tok.n_vocab} tokens.
+* **Intended use.** Teaching only. It answers two-digit addition in the chat format of this notebook. It is not a general assistant.
+* **Factors.** Results are for $10 \\le a, b \\le 99$. Other numbers, other formats, and other languages are not evaluated.
+* **Metrics.** Bits per byte and perplexity on held-out Shakespeare. Exact-match accuracy with greedy decoding on 500 held-out pairs, with bootstrap intervals.
+* **Evaluation data.** The last 10% of Tiny Shakespeare. 500 addition pairs that are not in the SFT or RL data.
+* **Training data.** The first 90% of Tiny Shakespeare ({pre['tokens']:,} tokens seen), 7,600 addition pairs for SFT and RL.
+* **Quantitative analyses.** Base model: {bpb_pre:.3f} bits per byte, word order {wo_pre[0]:.0%}. SFT: {sum(acc_sft) / N_TEST:.1%}. GRPO: {sum(acc_grpo) / N_TEST:.1%}.
+  INT8 endpoint: {acc_ep:.1%}. Total pipeline: {total_flops:.2e} counted FLOPs.
+* **Ethical considerations.** The training text is public-domain plays. The model is too small to give harmful help.
+* **Caveats and recommendations.** All runs are short and use one seed. Differences of a few points on 500 items are noise. The SFT and GRPO results change with the seed.
+"""))
+
+%% md
+### 🧑‍🔬 Bonus challenges
+1. **Your own data:** pretrain on the filtered data of notebook 05 instead of Shakespeare. Compare the bits per byte on the same held-out text.
+2. **Compute-optimal:** train for 17 M tokens (about 20 tokens per parameter). Does the word-order score saturate?
+3. **Dr. GRPO:** pass an `adv_fn` to `C.grpo_train` that does not divide by the standard deviation (notebook 23). Compare the accuracy after 60 steps with 3 seeds.
+4. **Chunked prefill:** change `Engine.step` so that a long prompt goes in chunks of 16 tokens together with the decode batch (notebook 16).
+5. **Real INT4 serving:** save an INT4 checkpoint with GPTQ or AWQ, serve it with `vllm serve`, and run Section 9 again.
+
+---
+## 🎓 Summary
+
+| Stage | One-line result |
+|---|---|
+| Cost | Count FLOPs exactly. For a nano model, $6N$ is too low: attention and the output layer matter. |
+| Pretrain | 1.2 M tokens is far below the compute-optimal 20 tokens per parameter. At this size, post-training uses more FLOPs than pretraining. |
+| Evaluate | Bits per byte does not depend on the tokenizer. A small cloze task with a chance level tests what the loss cannot show. |
+| SFT | Mask the prompt. A narrow SFT set makes the model forget. A mix of pretraining text prevents it. |
+| GRPO | A checker is enough. A warmup protects the first steps. Short runs are noisy. With demonstrations, more SFT is a strong baseline. |
+| Quantize | INT8 is almost free. INT4 needs groups. Measure the loss on many tokens. |
+| Serve | Continuous batching fills free slots at each step. It wins when lengths differ. |
+| Evaluate again | Evaluate the endpoint that you deploy: it has other weights, other kernels, and another tokenizer path. |
+
+**Next:** this is the last notebook of the series. Each stage links back to the notebook that teaches it in depth.
+
+### Sources
+* Ouyang et al., 2022, "Training language models to follow instructions with human feedback" (InstructGPT, arXiv 2203.02155). §3.1 (the three steps), §3.5 (SFT, PPO, PPO-ptx, Eq. 2), §4.2 ("alignment tax").
+* Shao et al., 2024, "DeepSeekMath" (arXiv 2402.03300). §4.1 (GRPO, Eq. 3 and Eq. 4, Algorithm 1).
+* Touvron et al., 2023, "LLaMA: Open and Efficient Foundation Language Models" (arXiv 2302.13971). §2.2 (pre-normalization with RMSNorm, SwiGLU, RoPE).
+* Ainslie et al., 2023, "GQA: Training Generalized Multi-Query Transformer Models from Multi-Head Checkpoints" (arXiv 2305.13245).
+* Kaplan et al., 2020, "Scaling Laws for Neural Language Models" (arXiv 2001.08361). §2.1, Eq. 2.1 and 2.2, Table 1 ($C \approx 6N$).
+* Hoffmann et al., 2022, "Training Compute-Optimal Large Language Models" (Chinchilla, arXiv 2203.15556). Table 3.
+* Frantar et al., 2023, "GPTQ: Accurate Post-Training Quantization for Generative Pre-trained Transformers" (arXiv 2210.17323). §5 (grouping).
+* Kwon et al., 2023, "Efficient Memory Management for Large Language Model Serving with PagedAttention" (vLLM, arXiv 2309.06180). §2.3 (batching).
+* Yu et al., 2022, "Orca: A Distributed Serving System for Transformer-Based Generative Models" (OSDI 2022), iteration-level scheduling.
+* Mitchell et al., 2019, "Model Cards for Model Reporting" (arXiv 1810.03993). §4 (the sections of a card).
+* Hugging Face `transformers`: `models/llama/convert_llama_weights_to_hf.py` (`permute` for "sliced rotary"). vLLM docs: `vllm serve` CLI (`--dtype`, `--max-model-len`, `--served-model-name`).
+
+%% code
+print(f"total notebook time: {time.time() - T_START:.0f} s")

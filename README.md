@@ -42,7 +42,7 @@ This repository is a series of 27 hands-on Jupyter notebooks. The series starts 
 | 24 | Interpretability: logit lens, induction heads, probes, SAEs, steering | | | | 🚧 |
 | 25 | Refusal directions and abliteration | | | | 🚧 |
 | **H** | **Capstone** | | | | |
-| 26 | Pretrain → evaluate → SFT → GRPO → quantize → serve → evaluate again | | | | 🚧 |
+| 26 | [Capstone: pretrain → evaluate → SFT → GRPO → quantize → serve → evaluate again](notebooks/26_capstone.ipynb) | 6 | 1 | – | ✅ |
 
 The 🖥️ cells of the ✅ notebooks are written for an NVIDIA L40S or a `trn2.48xlarge`. They have not run on that hardware yet.
 
