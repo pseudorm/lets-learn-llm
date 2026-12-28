@@ -1,24 +1,75 @@
 # Learn LLMs: from a Transformer to a frontier model
 
-A series of hands-on Jupyter notebooks. Each notebook explains one topic, gives you exercises with `# TODO` markers, and tests your code with check cells. [`PLAN.md`](PLAN.md) describes the full series of 27 notebooks.
+This repository is a series of 27 hands-on Jupyter notebooks. The series starts with a small Transformer and ends with frontier methods from 2025 and 2026. Each notebook explains one topic, gives you exercises with `# TODO` markers, and tests your code with check cells. [`PLAN.md`](PLAN.md) is the full specification of the series.
+
+## Notebooks
+
+✅ means that the notebook is in this repository and that its solution passed a full CPU run on the EKS test runner. 🚧 means that the notebook is in progress. The 🖥️ cells (GPU or Trainium) and the 🐧 cells (Linux only) are counted separately. The CPU run skips the 🖥️ cells.
+
+| # | Notebook | Exercises | 🖥️ | 🐧 | Status |
+|---|---|---|---|---|---|
+| **A** | **Foundations** | | | | |
+| 00 | [Math and notation primer](notebooks/00_math_primer.ipynb) | 5 | – | – | ✅ |
+| 01 | [Transformer from scratch](notebooks/01_transformer.ipynb) | 8 | – | – | ✅ |
+| 02 | [Tokenization: byte-level BPE from scratch](notebooks/02_tokenization.ipynb) | 7 | – | – | ✅ |
+| 03 | [Train a small GPT](notebooks/03_train_gpt.ipynb) | 8 | 3 | – | ✅ |
+| 04 | Evaluate and benchmark an LLM | | | | 🚧 |
+| 05 | Pretraining data: from Common Crawl to a quality dataset | | | | 🚧 |
+| **B** | **Architecture** | | | | |
+| 06 | [The modern block (Llama-style and later)](notebooks/06_modern_block.ipynb) | 8 | 2 | – | ✅ |
+| 07 | [Mixture of Experts](notebooks/07_moe.ipynb) | 6 | 1 | – | ✅ |
+| 08 | [Long-context attention: MLA, CSA, HCA](notebooks/08_long_context.ipynb) | 7 | 2 | – | ✅ |
+| 09 | [Beyond softmax attention: linear attention, SSMs, hybrids](notebooks/09_beyond_softmax.ipynb) | 6 | 2 | – | ✅ |
+| 10 | [Beyond next-token prediction: MTP, diffusion LMs, LLM-JEPA](notebooks/10_beyond_ntp.ipynb) | 5 | 1 | – | ✅ |
+| **C** | **Hardware** | | | | |
+| 11 | [How accelerators run a model](notebooks/11_accelerators.ipynb) | 8 | 4 | – | ✅ |
+| 12 | [GPU kernels: CUDA, Triton, FlashAttention](notebooks/12_gpu_kernels.ipynb) | 9 | 4 | 11 | ✅ |
+| 13 | [Trainium in depth: NKI](notebooks/13_trainium_nki.ipynb) | 6 | 4 | 7 | ✅ |
+| 14 | TPU and AMD compared | | | | 🚧 |
+| **D** | **Scale** | | | | |
+| 15 | Scaling laws and distributed training | | | | 🚧 |
+| **E** | **Inference** | | | | |
+| 16 | [How vLLM works: build a mini-vLLM](notebooks/16_mini_vllm.ipynb) | 7 | 3 | – | ✅ |
+| 17 | Sampling and quantization | | | | 🚧 |
+| 18 | Memory footprint: offloading and KV cache tiering | | | | 🚧 |
+| 19 | Speculative decoding: from the proof to DFlash | | | | 🚧 |
+| 20 | Multi-GPU and multi-node serving, and disaggregated prefill/decode | | | | 🚧 |
+| **F** | **Post-training** | | | | |
+| 21 | SFT and LoRA | | | | 🚧 |
+| 22 | Preference alignment: reward models and DPO | | | | 🚧 |
+| 23 | [Reasoning with RL: GRPO](notebooks/23_grpo.ipynb) | 7 | 1 | – | ✅ |
+| **G** | **Inside the model** | | | | |
+| 24 | Interpretability: logit lens, induction heads, probes, SAEs, steering | | | | 🚧 |
+| 25 | Refusal directions and abliteration | | | | 🚧 |
+| **H** | **Capstone** | | | | |
+| 26 | Pretrain → evaluate → SFT → GRPO → quantize → serve → evaluate again | | | | 🚧 |
+
+The 🖥️ cells of the ✅ notebooks are written for an NVIDIA L40S or a `trn2.48xlarge`. They have not run on that hardware yet.
+
+## Each notebook
+
+* ✍️ An **exercise cell** has `# TODO` comments and a `raise NotImplementedError` line. Replace the `raise` line with your code.
+* ✅ The **check cell** after each exercise tests your code. Most checks compare your code with a library reference.
+* 💡 The **Hint** dropdowns help when you are stuck. The **Solution** dropdown is the last resort.
+* Each major idea has four parts: 📐 **Notation**, 🧭 **Why this design?** (with the paper and the section), 🧮 **Deep dive** (collapsed), and 🔬 **Test the claim** (an experiment with measured numbers).
+* 🖥️ A **GPU or Trainium cell** needs that hardware. Each important idea also has a version that runs on a CPU.
+* 🐧 A **Linux cell** needs Linux on a CPU, for the Triton interpreter or the NKI simulator.
+
+You can start any notebook without the earlier ones. Later notebooks import the code of earlier ones from `llmlab/`.
 
 ## Layout
 
 | Path | Content |
 |---|---|
-| `notebooks/` | Exercise notebooks. Open these to learn. |
-| `solutions/` | The same notebooks with all solutions and outputs. |
+| `notebooks/` | The exercise notebooks. Open these to learn. |
+| `solutions/` | The same notebooks with all solutions and the outputs of a CPU run. |
 | `src/` | The source of each notebook. The build script makes both versions from it. |
-| `llmlab/` | Reference code that later notebooks import. You can start any notebook without the earlier ones. |
+| `llmlab/` | The reference code of each notebook, which later notebooks import. |
 | `scripts/` | The build and test scripts. |
+| `k8s/` | The pod template for the EKS test runner. |
+| `docker/` | The Linux CPU image for the 🐧 cells. |
 | `NOTATION.md` | The symbols that all notebooks use. |
-
-## Status
-
-| Batch | Notebooks | Status |
-|---|---|---|
-| 1 | 00 Math primer, 01 Transformer, 02 Tokenization | In progress |
-| 2–6 | 03–26 | Not started |
+| `PLAN.md` | The specification of the series. |
 
 ## Install (CPU)
 
@@ -30,24 +81,47 @@ uv venv .venv --python 3.12
 VIRTUAL_ENV=$PWD/.venv uv pip install -r requirements.txt -e .
 ```
 
+For notebook 13 on a Trainium host, also install `requirements-neuron.txt` with the Neuron pip index (the file shows the command).
+
 ## Use
 
-1. Start Jupyter with the `.venv` Python and open a notebook in `notebooks/`.
-2. Run the setup cell first. It sets the cache folders and selects the device (CUDA, then Neuron, then CPU).
-3. Replace each `raise NotImplementedError(...)` with your code. Then run the check cell after it.
+1. Start Jupyter with the `.venv` Python, then open a notebook in `notebooks/`.
+2. Run the setup cell first. It sets the cache folders and selects the device: CUDA, then Neuron, then CPU.
+3. Replace each `raise NotImplementedError(...)` line with your code. Then run the check cell after it.
 
 ## Build and test
 
+Do not edit the `.ipynb` files in `notebooks/` or `solutions/`. Edit `src/NN_name.nb`, then build again. The docstring of `scripts/build_notebooks.py` gives the source format.
+
+**On your computer:**
+
 ```bash
-scripts/run_all.sh          # build all notebooks and run all solutions on CPU
-scripts/run_all.sh 00 01    # build and run some notebooks
+scripts/run_all.sh                    # build all notebooks and run all solutions on CPU
+scripts/run_all.sh 00 01              # build and run some notebooks
 LLMLAB_RUN_GPU=1 scripts/run_all.sh   # on a GPU or Trainium host: also run the 🖥️ cells
-scripts/docker_test.sh 12  # Linux-only CPU cells (Triton interpreter) in Docker
-PLATFORM=linux/amd64 scripts/docker_test.sh 13   # NKI simulator (x86_64 only)
+scripts/docker_test.sh 12             # the 🐧 cells, in a Linux container
+PLATFORM=linux/amd64 scripts/docker_test.sh 13   # the NKI simulator (x86_64 only)
 ```
 
 The Docker container mounts only this folder. Docker stores its images in the Docker Desktop VM.
 
-Do not edit the `.ipynb` files in `notebooks/` or `solutions/` directly. Edit `src/NN_name.nb`, then build again. The format is in the docstring of `scripts/build_notebooks.py`.
+**On the EKS cluster** (`<CLUSTER>`, namespace `<NAMESPACE>`):
+
+```bash
+aws eks update-kubeconfig --region us-east-1 --name <CLUSTER> --alias <CLUSTER> \
+    --kubeconfig .cache/kubeconfig --profile <AWS_PROFILE>
+.venv/bin/python scripts/k8s_test.py up cpu          # start the CPU runner and install the packages
+.venv/bin/python scripts/k8s_test.py run cpu 03 06   # run notebooks; the outputs come back to solutions/
+.venv/bin/python scripts/k8s_test.py up gpu          # start the GPU runner (1 L40S)
+.venv/bin/python scripts/k8s_test.py run gpu 16      # also runs the 🖥️ cells; outputs go to .cache/gpu-solutions/
+.venv/bin/python scripts/k8s_test.py down cpu        # delete the pod and its volume
+```
+
+* The CPU runner uses an on-demand `c6a.8xlarge` node with 28 vCPUs. The GPU runner uses an on-demand `g6e.2xlarge` node with one L40S (48 GB).
+* The script copies this repository into the pod. It runs up to 8 notebooks in parallel (`--jobs`), then copies back the notebooks that passed.
+* The pods open no ports, and the script puts no credentials into the cluster. The kube config stays in `.cache/`.
+* CAUTION: The nodes cost money while the pods exist. Run `down cpu` and `down gpu` when you finish.
+
+## Other files
 
 `notebooks/transformer_exercises.ipynb` is the original notebook. Notebook 01 replaces it.
