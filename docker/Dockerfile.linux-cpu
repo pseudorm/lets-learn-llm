@@ -10,6 +10,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends build-essential
 WORKDIR /repo
 COPY requirements.txt /tmp/requirements.txt
 RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch \
-    && pip install --no-cache-dir -r /tmp/requirements.txt triton
+    && pip install --no-cache-dir -r /tmp/requirements.txt
 
 ENV LLMLAB_DEVICE=cpu

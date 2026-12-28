@@ -71,6 +71,16 @@ class Kube:
         return subprocess.run(cmd, check=check, input=input, text=isinstance(input, str) or capture,
                               capture_output=capture, env=self.env)
 
+    def cp(self, src: str, dst: str, tries: int = 4):
+        """kubectl cp with retries. A busy API server can time out a large copy."""
+        for attempt in range(1, tries + 1):
+            r = self("cp", "--retries=5", src, dst, check=False)
+            if r.returncode == 0:
+                return r
+            print(f"kubectl cp failed (attempt {attempt}/{tries}), retrying in {10 * attempt}s", flush=True)
+            time.sleep(10 * attempt)
+        raise subprocess.CalledProcessError(r.returncode, ["kubectl", "cp", src, dst])
+
     def sh(self, pod: str, script: str, check=True):
         return self("exec", pod, "--", "bash", "-lc", script, check=check)
 
@@ -97,7 +107,7 @@ def up(k: Kube, kind: str, nodepool: str | None) -> None:
     req = "requirements.txt"
     torch_cmd = ("pip install --index-url https://download.pytorch.org/whl/cpu torch" if kind == "cpu"
                  else "true  # the image already has CUDA torch")
-    k("cp", str(ROOT / req), f"llmlab-{kind}:/work/{req}")
+    k.cp(str(ROOT / req), f"llmlab-{kind}:/work/{req}")
     k.sh(f"llmlab-{kind}", f"""set -e
 mkdir -p /work/home /work/repo
 if [ ! -f /work/venv/bin/activate ]; then rm -rf /work/venv; python -m venv {'--system-site-packages --without-pip' if kind == 'gpu' else ''} /work/venv; fi
@@ -133,7 +143,7 @@ def run(k: Kube, kind: str, notebooks: list[str], jobs: int) -> int:
     run_id = f"{time.strftime('%H%M%S')}-{os.getpid()}"
     rdir = f"/work/runs/{run_id}"
     archive = pack()
-    k("cp", str(archive), f"{pod}:/work/repo-{run_id}.tar.gz")
+    k.cp(str(archive), f"{pod}:/work/repo-{run_id}.tar.gz")
     archive.unlink()
     archive.parent.rmdir()
     gpu = "export LLMLAB_RUN_GPU=1" if kind == "gpu" else "export LLMLAB_DEVICE=cpu"
@@ -156,7 +166,7 @@ cat {rdir}/run.log | grep -E '^(✅|❌|built )' || true
     dest = ROOT / "solutions" if kind == "cpu" else ROOT / ".cache" / "gpu-solutions"
     dest.mkdir(parents=True, exist_ok=True)
     for name in passed:
-        k("cp", f"{pod}:{rdir}/solutions/{name}", str(dest / name))
+        k.cp(f"{pod}:{rdir}/solutions/{name}", str(dest / name))
     failed = [line for line in log.splitlines() if line.startswith("❌")]
     (ROOT / ".cache" / f"k8s-{kind}-{run_id}.log").write_text(log)
     print(f"\npassed: {len(passed)}  failed: {len(failed)}  full log: .cache/k8s-{kind}-{run_id}.log")

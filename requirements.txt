@@ -19,3 +19,19 @@ pandas
 tqdm
 einops
 pypdf
+# Notebook 04 (evaluation)
+lm_eval
+tenacity
+# Notebook 05 (pretraining data)
+trafilatura
+resiliparse
+warcio
+xxhash
+fasttext-wheel
+# Notebook 14 (TPU and AMD): JAX on CPU, for Pallas interpret mode
+jax[cpu]
+# Notebooks 21-23 (post-training)
+peft
+trl
+# Notebook 12: the Triton interpreter (TRITON_INTERPRET=1) for the linux cells. No macOS wheels.
+triton; sys_platform == "linux"
