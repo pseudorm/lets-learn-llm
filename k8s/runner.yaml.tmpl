@@ -1,0 +1,53 @@
+# Test runner pod for the notebook series. scripts/k8s_test.py fills in the
+# placeholder values and applies this file. The pod opens no ports and has no
+# Service: the Jupyter kernels talk over IPC socket files inside the pod.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: llmlab-${KIND}
+  namespace: ${NAMESPACE}
+  labels: {app: llmlab-notebook-tests}
+spec:
+  storageClassName: ebs-gp3
+  accessModes: [ReadWriteOnce]
+  resources: {requests: {storage: ${STORAGE}}}
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: llmlab-${KIND}
+  namespace: ${NAMESPACE}
+  labels: {app: llmlab-notebook-tests, kind: ${KIND}}
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  terminationGracePeriodSeconds: 5
+  ${NODE_PLACEMENT}
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    fsGroup: 1000
+  containers:
+    - name: runner
+      image: ${IMAGE}
+      command: ["sleep", "infinity"]
+      workingDir: /work/repo
+      env:
+        - {name: HOME, value: /work/home}
+        - {name: PIP_CACHE_DIR, value: /work/pip-cache}
+        - {name: LLMLAB_KERNEL_DIR, value: /tmp/llmlab-kernels}
+        - {name: PYTHON, value: /work/venv/bin/python}
+      resources:
+        requests: {cpu: "${CPU}", memory: ${MEMORY}${GPU_REQUEST}}
+        limits: {memory: ${MEMORY}${GPU_LIMIT}}
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities: {drop: [ALL]}
+      volumeMounts:
+        - {name: work, mountPath: /work}
+        - {name: shm, mountPath: /dev/shm}
+  volumes:
+    - name: work
+      persistentVolumeClaim: {claimName: llmlab-${KIND}}
+    - name: shm
+      emptyDir: {medium: Memory, sizeLimit: 8Gi}

@@ -34,7 +34,7 @@ Cells that need hardware that the CPU tests cannot use have this label: `🖥️
 
 | Platform | Details | Effect on the series |
 |---|---|---|
-| NVIDIA L40 | 48 GB GDDR6, Ada Lovelace (sm_89), PCIe, no NVLink. 1 GPU per node, 1–2 nodes. | FP8 Tensor Cores exist. MXFP4 and NVFP4 are Blackwell formats, so the series emulates them. With 1 GPU per node, all multi-GPU traffic goes over the network between nodes. Notebook 20 measures this. |
+| NVIDIA L40S on EKS (`g6e.2xlarge`: 1 GPU, 8 vCPU, 64 GiB RAM) | 48 GB GDDR6, Ada Lovelace (sm_89), PCIe, no NVLink. 1 GPU per node. Karpenter (`<GPU_NODEPOOL>`) can start up to 10 GPUs. | FP8 Tensor Cores exist. MXFP4 and NVFP4 are Blackwell formats, so the series emulates them. With 1 GPU per node, all multi-GPU traffic goes over the network between nodes. Notebook 20 measures this. |
 | AWS `trn2.48xlarge` | 16 Trainium2 chips | Notebook 13 runs the performance cells here. I will check the core count, HBM size, and NeuronLink details in the Neuron docs before I write it. |
 
 Each notebook also has a small CPU configuration.
@@ -414,15 +414,21 @@ The notebooks are in this order for a reason:
   - Expert parallelism with all-to-all (DeepEP).
   - Context parallelism (ring attention).
 - **Many replicas:** data-parallel replicas with routing that knows the prefix cache.
-- **Disaggregated prefill/decode** with KV transfer (NIXL, Dynamo, llm-d).
+- **Disaggregated inference: split prefill and decode** (a full section, with exercises and a lab):
+  - 🧭 **Why split them.** Prefill is compute-bound and decode is bandwidth-bound. On one GPU, each phase slows the other: prefill increases the inter-token latency of the decode requests, and decode increases TTFT. DistServe (Zhong et al., 2024) and Splitwise (Patel et al., 2024) measure this interference.
+  - 🧮 **Cost model.** Derive when disaggregation wins from the prefill and decode throughput, the KV bytes per token (notebook 08), the link bandwidth, and the TTFT and ITL targets. Include the ratio of prefill workers to decode workers.
+  - ✍️ **Build it on CPU.** One prefill worker and one decode worker in separate processes. The prefill worker sends the KV blocks through a queue or a socket. The decode worker continues the generation. The output must be the same as normal generation.
+  - ✍️ **Simulate it.** A discrete-event simulation of colocated against disaggregated serving for a request trace. Measure goodput under TTFT and ITL targets.
+  - **Real systems.** vLLM disaggregated prefill with the KV-connector API, NIXL, LMCache, llm-d, NVIDIA Dynamo, and Mooncake. I will check the current names and flags in the docs before I write this part.
+  - 🖥️ **Lab on 2 nodes with 1 L40S each.** Node 1 runs prefill and node 2 runs decode. The KV cache goes over the network between the nodes. Measure TTFT, ITL, and goodput against one colocated node and against 2 colocated replicas. Compare the results with the cost model.
 - **Speed benchmarks:**
   - TTFT, ITL, goodput under SLOs.
   - Sweeps of the request rate with `vllm bench serve`.
-- 🖥️ **Lab on 2 nodes with 1 L40 each:**
+- 🖥️ **Lab on 2 g6e.2xlarge nodes with 1 L40S each:**
   - Measure the bandwidth and latency of the link between the nodes with an all-reduce benchmark. These numbers are α and β of the cost model.
   - Compare 2 × TP=1 replicas with TP=2 and with PP=2 across the nodes. Each TP layer does an all-reduce over the network, so the cost model predicts that replicas and PP win. The lab measures it.
-  - Serve a model that does not fit on one L40 (48 GB) with PP=2, for example a 32B model in BF16 (about 64 GB of weights).
-  - I will ask for the network type between the nodes (Ethernet speed, or EFA) before I write this lab.
+  - Serve a model that does not fit on one L40S (48 GB) with PP=2, for example a 32B model in BF16 (about 64 GB of weights).
+  - The network is known (section 8): 5 Gbps baseline, no EFA on g6e.2xlarge. The lab measures it, and also covers TP=4 inside one g6e.12xlarge.
 
 ### Part F — Post-training
 
@@ -513,13 +519,14 @@ I deliver one batch at a time. I stop for your review after each batch. Before e
 ## 7. Decisions
 
 1. **SCA** means **CSA** (Compressed Sparse Attention, DeepSeek-V4). Notebook 08 covers it together with HCA.
-2. **GPUs:** NVIDIA L40, 1 GPU per node, 1–2 nodes.
+2. **GPUs:** NVIDIA L40S (`g6e.2xlarge` on the EKS cluster `<CLUSTER>`, namespace `<NAMESPACE>`), 1 GPU per node, 2 or more nodes.
+5. **Test runs:** `scripts/k8s_test.py` runs the solution notebooks in a pod on the cluster. The `cpu` runner tests the CPU path. The `gpu` runner also runs the 🖥️ cells.
 3. **Trainium:** `trn2.48xlarge`.
 4. **Containers:** use Docker for the Linux-only CPU tests (Triton interpreter, NKI simulator).
 
 ## 8. Open questions
 
-1. **Network between the L40 nodes:** Ethernet speed, or EFA? Notebook 20 needs it. This is not needed before Batch 5.
+1. **Network between the GPU nodes** (from `aws ec2 describe-instance-types`): a `g6e.2xlarge` has a 5 Gbps baseline, bursts to 20 Gbps, and has no EFA. A `g6e.12xlarge` has 4 L40S, 100 Gbps, and EFA. The GPUs inside one g6e node have no NVLink. The notebook 20 lab measures the real numbers on 2 × `g6e.2xlarge`. An optional second lab uses one `g6e.12xlarge` for TP=4 over PCIe.
 
 ## 9. Sources found during planning
 
