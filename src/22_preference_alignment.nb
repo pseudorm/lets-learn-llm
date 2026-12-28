@@ -1,0 +1,1082 @@
+%% md
+# 22 — Preference alignment: reward models and DPO
+
+An SFT model (notebook 21) copies good answers. It does not know which of two answers a person likes more. Preference alignment uses comparisons of the form "answer A is better than answer B" to move the model toward the answers that people prefer.
+
+This notebook builds the four main methods from their equations, and tests each one with numbers:
+
+| # | Exercise | Difficulty | Used again in |
+|---|---|---|---|
+| 1 | The Bradley-Terry loss of a reward model | ⭐ | 23 (reward models), 26 |
+| 2 | The log-probability of a completion, with the prompt masked | ⭐⭐ | 23 (GRPO), 25 |
+| 3 | The closed-form optimum of the KL-constrained objective | ⭐⭐ | 23 (KL penalty) |
+| 4 | The DPO loss, checked against `trl` | ⭐⭐ | 26 |
+| 5a | The SimPO loss | ⭐ | |
+| 5b | The KTO loss | ⭐⭐ | |
+| 6a | Per-token rewards with a KL penalty (RLHF with PPO) | ⭐⭐ | 23 |
+| 6b | The clipped surrogate loss of PPO | ⭐⭐ | 23 (GRPO uses the same clip) |
+
+### How the notebooks work
+* ✍️ **Exercise cells** contain `# TODO` comments and `raise NotImplementedError`. Replace the `raise` line with your code.
+* ✅ The **check cell** after each exercise tests your code. Most checks compare your code with a hand-computed formula or with the `trl` library.
+* 💡 The **Hint** dropdowns help when you are stuck. The **Solution** dropdown is the last resort.
+* Each major idea has four parts: 📐 **Notation**, 🧭 **Why this design?**, 🧮 **Deep dive** (collapsed), and 🔬 **Test the claim**.
+
+The main sources are Rafailov et al., 2023, "Direct Preference Optimization: Your Language Model is Secretly a Reward Model" (DPO), and Ouyang et al., 2022, "Training language models to follow instructions with human feedback" (InstructGPT). The reference code is in `llmlab.preference`. It has the same functions as the solutions. The experiments use two settings:
+* A **bandit**: a "model" that picks one of a few answers. All quantities are exact, so you can see the theory work.
+* **SmolLM2-135M-Instruct** with LoRA, trained with DPO on 240 pairs from UltraFeedback. This run is very small, and the notebook says what it can and cannot show.
+
+The full notebook runs on a CPU in about five minutes. Most of the time is in Section 7.
+
+%% md
+## 0. Setup
+
+%% code
+import math
+import time
+
+import matplotlib.pyplot as plt
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+import llmlab.preference as P
+from llmlab.env import passed, repo_root, setup
+from llmlab.eval import bootstrap_ci
+
+device = setup(seed=0)
+
+%% md
+---
+## 1. The pipeline: from comparisons to a policy
+
+The classic recipe has three stages (InstructGPT, §3.1 and Figure 2):
+
+```
+1. SFT          pretrained LM ──(demonstrations)──► π_SFT
+2. reward model π_SFT samples answers ─► people compare them ─► train r_φ(x, y) on the comparisons
+3. RL (PPO)     maximize  E[r_φ(x, y)] − β · KL(π_θ ‖ π_SFT)   ──►  π_θ
+```
+
+DPO (Section 4) removes stage 3 and the separate reward model. It trains the policy directly on the comparisons, with a loss that has the same optimum as stage 3. Sections 2 to 4 build the parts in this order: the reward model, the KL-constrained objective and its optimum, and the DPO loss.
+
+### 📐 Notation
+
+| Symbol | Meaning | Shape |
+|---|---|---|
+| $x$ | a prompt | token ids |
+| $y$ | a completion (the answer), $y = (y_1, \dots, y_{\lvert y\rvert})$ | token ids |
+| $y_w,\ y_l$ | the preferred ("winner", chosen) and the dispreferred ("loser", rejected) completion | |
+| $\mathcal{D} = \{(x, y_w, y_l)\}$ | the preference dataset | $N$ triples |
+| $\pi_\theta(y \mid x) = \prod_t \pi_\theta(y_t \mid x, y_{<t})$ | the policy: the language model that you train | |
+| $\pi_{\text{ref}}$ | the reference policy, a frozen copy of the SFT model | |
+| $\log \pi(y \mid x) = \sum_t \log \pi(y_t \mid x, y_{<t})$ | the **sequence log-probability**, summed over the completion tokens only | `(B,)` |
+| $r(x, y)$ | a scalar reward | `(B,)` |
+| $\sigma(z) = 1/(1 + e^{-z})$ | the logistic function. $\log\sigma(z) = -\log(1 + e^{-z})$ | |
+| $\beta > 0$ | the strength of the KL constraint | scalar |
+| $D_{\mathrm{KL}}(\pi \,\Vert\, \pi_{\text{ref}}) = \mathbb{E}_{y\sim\pi}\big[\log \tfrac{\pi(y\mid x)}{\pi_{\text{ref}}(y\mid x)}\big]$ | the KL divergence of notebook 00, over whole completions | scalar |
+
+---
+## 2. A Bradley-Terry reward model
+
+The Bradley-Terry (BT) model says: each answer has a hidden score $r^*(x, y)$, and a person prefers $y_1$ to $y_2$ with the probability
+
+$$p^*(y_1 \succ y_2 \mid x) = \frac{e^{r^*(x, y_1)}}{e^{r^*(x, y_1)} + e^{r^*(x, y_2)}} = \sigma\big(r^*(x, y_1) - r^*(x, y_2)\big).$$
+
+This is DPO Eq. 1. It is the Elo rating of chess: the difference of two ratings gives the probability that one player wins. A reward model $r_\phi$ is fit by maximum likelihood on $\mathcal{D}$. The negative log-likelihood is a binary cross-entropy (DPO Eq. 2, InstructGPT Eq. 1):
+
+$$\mathcal{L}_R(\phi) = -\,\mathbb{E}_{(x, y_w, y_l)\sim\mathcal{D}}\big[\log \sigma\big(r_\phi(x, y_w) - r_\phi(x, y_l)\big)\big].$$
+
+In an LLM, $r_\phi$ is a language model with its output layer replaced by a linear layer that gives one number. The number is read at the last token of $(x, y)$.
+
+### ✍️ Exercise 1 ⭐ — the Bradley-Terry loss
+
+Write the batch mean of $-\log\sigma(r_w - r_l)$. Use `F.logsigmoid`, not `torch.log(torch.sigmoid(...))`.
+
+%% code
+def bt_loss(r_chosen, r_rejected):
+    # r_chosen, r_rejected: (B,) rewards of the preferred and the dispreferred completion -> scalar
+    # >>> EXERCISE 1: Bradley-Terry loss
+    # TODO: the mean over the batch of -log sigmoid(r_chosen - r_rejected)
+    # ---
+    return -F.logsigmoid(r_chosen - r_rejected).mean()
+    # <<<
+
+%% hint
+The loss is a binary cross-entropy with the label 1 and the logit $r_w - r_l$. `F.binary_cross_entropy_with_logits(z, torch.ones_like(z))` gives the same value.
+
+%% hint
+`torch.log(torch.sigmoid(z))` is `-inf` for $z < -104$ in float32, because `sigmoid` gives 0. `F.logsigmoid(z)` computes $-\log(1 + e^{-z})$ in a stable form.
+
+%% code
+# ✅ Check Exercise 1
+_rw, _rl = torch.randn(64) * 3, torch.randn(64) * 3
+_z = _rw - _rl
+assert torch.allclose(bt_loss(_rw, _rl), F.binary_cross_entropy_with_logits(_z, torch.ones_like(_z)), atol=1e-6), "does not match the binary cross-entropy"
+assert torch.isfinite(bt_loss(torch.tensor([-500.0]), torch.tensor([500.0]))), "use F.logsigmoid: the loss overflows"
+assert torch.allclose(bt_loss(_rw + 7.0, _rl + 7.0), bt_loss(_rw, _rl)), "the loss must depend only on the difference"
+assert abs(bt_loss(torch.zeros(3), torch.zeros(3)).item() - math.log(2)) < 1e-6, "equal rewards must give log 2"
+passed(1)
+
+%% md
+The third assertion shows an important property. If you add the same constant to all rewards of a prompt, the loss does not change. Comparisons fix only the **differences** of rewards. InstructGPT §3.5 says the same: "since the RM loss is invariant to shifts in reward, we normalize the reward model using a bias so that the labeler demonstrations achieve a mean score of 0 before doing RL."
+
+### 🧭 Why this design? Comparisons and not scores
+
+**The problem.** A person can say that an answer is "good". But a "7 out of 10" from one person is a "5" from the next person, and a "9" from the same person on another day.
+
+**The alternative.** Ask for an absolute score and fit it with regression. Christiano et al. (2017, §3.3) tested both. They wrote: "we found it much easier for humans to provide consistent comparisons than consistent absolute scores". For continuous control tasks, "predicting comparisons worked much better than predicting scores."
+
+**Why BT won.** The BT model needs only the order of two answers, and its loss is a plain logistic regression. Christiano et al. (§2.2.3) also assume "a 10% chance that the human responds uniformly at random", because people make mistakes at a constant rate. InstructGPT (§3.5) shows 4 to 9 answers for each prompt and trains on all $\binom{K}{2}$ pairs of a prompt as one batch element, because the pairs of one prompt are correlated.
+
+### The data: UltraFeedback
+
+`HuggingFaceH4/ultrafeedback_binarized` has prompts with four completions from several models. GPT-4 gave each completion a score. The dataset card says: "we picked the highest `overall_score` as the "chosen" completion, and one of the remaining 3 at random as the "rejected" one."
+
+`P.load_preference_pairs` streams the `train_prefs` split and keeps the first pairs with a score gap of at least 3 and short texts. A small model needs short texts on a CPU. A large gap gives clearer labels: many pairs with a gap of 0.5 are close to random. These choices make the data easier than the full dataset, so the accuracies in this notebook are higher than on the full test split.
+
+%% code
+t0 = time.time()
+pairs = P.load_preference_pairs(400, min_gap=3.0, max_chars=700)
+N_TRAIN = 240                                  # pairs 0-239 train, pairs 240-399 test
+train_pairs, test_pairs = pairs[:N_TRAIN], pairs[N_TRAIN:]
+print(f"{len(pairs)} pairs streamed in {time.time() - t0:.0f} s: {len(train_pairs)} train, {len(test_pairs)} test")
+ex = pairs[3]
+print("\nPROMPT  :", ex["prompt"][:300])
+print("CHOSEN  :", ex["chosen"][:300])
+print("REJECTED:", ex["rejected"][:300])
+print("score gap:", ex["gap"])
+
+%% md
+### A tiny reward model: a frozen SmolLM2 and a linear head
+
+A real reward model trains all its weights on many thousands of comparisons. The InstructGPT reward-model dataset has 33k training prompts, each with 4 to 9 ranked answers (§3.2, §3.5). On a CPU, the notebook trains only a **reward head** on top of a frozen SmolLM2-135M-Instruct: the head reads the last-layer vector of the last token and gives one number. This is the InstructGPT design (§3.5) with a frozen body.
+
+The next cell runs the frozen model once over all chosen and rejected completions. It keeps three results for each completion:
+* The hidden vector of the last token, for the reward head.
+* The summed log-probability $\log\pi_{\text{ref}}(y\mid x)$, for DPO in Section 7. The frozen model is the reference policy.
+* The number of completion tokens.
+
+`P.completion_logps` uses `P.sequence_logps`. That is the function of Exercise 2.
+
+%% code
+from llmlab.hf import load_small_lm
+
+MAX_LEN = 128                                   # prompt + completion tokens, to fit the CPU budget
+model, tok = load_small_lm("smollm2-135m-instruct", device=device)
+print(f"SmolLM2-135M-Instruct: {sum(p.numel() for p in model.parameters()) / 1e6:.0f}M parameters, "
+      f"{model.config.num_hidden_layers} layers, d = {model.config.hidden_size}")
+t0 = time.time()
+base = P.score_pairs(model, tok, pairs, max_len=MAX_LEN, hidden=True)
+print(f"one pass over {2 * len(pairs)} completions: {time.time() - t0:.0f} s")
+ref_c, ref_r = base["chosen"]["sum"], base["rejected"]["sum"]          # log pi_ref(y | x), shape (400,)
+
+%% code
+torch.manual_seed(0)
+H_c, H_r = base["chosen"]["hidden"], base["rejected"]["hidden"]
+rm_head = P.RewardHead(H_c.size(1))
+opt = torch.optim.AdamW(rm_head.parameters(), lr=1e-3)
+rm_losses = []
+for epoch in range(200):                         # full-batch training on the 240 train pairs
+    loss = bt_loss(rm_head(H_c[:N_TRAIN]), rm_head(H_r[:N_TRAIN]))
+    opt.zero_grad(); loss.backward(); opt.step(); rm_losses.append(loss.item())
+
+with torch.no_grad():
+    rm_train = (rm_head(H_c[:N_TRAIN]) > rm_head(H_r[:N_TRAIN])).float()
+    rm_test = (rm_head(H_c[N_TRAIN:]) > rm_head(H_r[N_TRAIN:])).float()
+print(f"BT loss: {rm_losses[0]:.3f} -> {rm_losses[-1]:.3f}   (log 2 = {math.log(2):.3f})")
+print(f"train pair accuracy: {rm_train.mean():.1%}")
+m, lo, hi = bootstrap_ci(rm_test.tolist())
+print(f"test pair accuracy:  {m:.1%}  (95% CI {lo:.1%} - {hi:.1%}, {len(test_pairs)} pairs)")
+
+%% md
+### 🔬 Test the claim: the reward model learns a signal, and it is weak
+
+**Claim.** A reward model learns something about the preference that simple rules do not know. With 240 pairs, it also overfits strongly.
+
+The cell compares the reward head with three rules that need no training. Each rule picks the answer with the larger value:
+* **Length**: the number of completion tokens.
+* **Summed log-probability** under the frozen model.
+* **Mean log-probability** per token under the frozen model.
+
+%% code
+def pair_acc(a, b):
+    """Accuracy and 95% CI of the rule 'pick chosen when a > b' on the test pairs."""
+    return bootstrap_ci((a[N_TRAIN:] > b[N_TRAIN:]).float().tolist())
+
+rules = {
+    "longer answer": (base["chosen"]["n_tokens"], base["rejected"]["n_tokens"]),
+    "higher sum log p": (ref_c, ref_r),
+    "higher mean log p": (base["chosen"]["mean"], base["rejected"]["mean"]),
+}
+print(f"{'rule':22s} {'test accuracy':>14s}   95% CI")
+for name, (a, b) in rules.items():
+    m, lo, hi = pair_acc(a, b)
+    print(f"{name:22s} {m:14.1%}   {lo:.1%} - {hi:.1%}")
+m, lo, hi = bootstrap_ci(rm_test.tolist())
+print(f"{'reward head (trained)':22s} {m:14.1%}   {lo:.1%} - {hi:.1%}")
+
+plt.figure(figsize=(5, 3)); plt.plot(rm_losses); plt.axhline(math.log(2), ls="--", c="gray", label="log 2")
+plt.xlabel("full-batch step"); plt.ylabel("BT loss (train)"); plt.legend(); plt.tight_layout(); plt.show()
+
+%% md
+**Result.** Read the intervals, not only the means. The reward head is the only predictor whose interval does not include 50%, but its lower bound is close to 50%. The train accuracy is much higher than the test accuracy: with 240 pairs and 1,729 head weights (a LayerNorm and a linear layer), the head memorizes. Length alone does not predict the preference on this sample.
+
+Real reward models train all their weights on many more comparisons. InstructGPT used 6B reward models for 175B policies: "175B RM training could be unstable and thus was less suitable to be used as the value function during RL" (§3.5).
+
+---
+## 3. The KL-constrained objective and its closed-form optimum
+
+Stage 3 of the pipeline maximizes the reward, with a penalty for moving away from the reference policy (DPO Eq. 3):
+
+$$\max_{\pi}\ \ \mathbb{E}_{x\sim\mathcal{D},\ y\sim\pi(\cdot\mid x)}\big[r(x, y)\big] \;-\; \beta\, D_{\mathrm{KL}}\big(\pi(\cdot\mid x)\,\Vert\,\pi_{\text{ref}}(\cdot\mid x)\big).$$
+
+For a fixed prompt, this objective has a **closed-form** solution (DPO Eq. 4):
+
+$$\pi^*(y \mid x) = \frac{1}{Z(x)}\,\pi_{\text{ref}}(y \mid x)\,\exp\!\Big(\frac{r(x, y)}{\beta}\Big), \qquad Z(x) = \sum_y \pi_{\text{ref}}(y \mid x)\exp\!\Big(\frac{r(x, y)}{\beta}\Big).$$
+
+The optimum is the reference policy, tilted toward high reward. $\beta$ is a temperature: a large $\beta$ keeps $\pi^* \approx \pi_{\text{ref}}$, and $\beta \to 0$ puts all the mass on the best answer. $Z(x)$ is a sum over **all** possible completions, so you cannot compute it for a language model. In a bandit with a few answers, you can.
+
+<details><summary>🧮 Deep dive: derive the optimum (DPO Appendix A.1)</summary>
+
+Fix $x$ and write $\pi$ for $\pi(\cdot\mid x)$. Put the KL inside the expectation:
+$$\mathbb{E}_{y\sim\pi}[r(y)] - \beta\,\mathbb{E}_{y\sim\pi}\Big[\log\frac{\pi(y)}{\pi_{\text{ref}}(y)}\Big] = -\beta\,\mathbb{E}_{y\sim\pi}\Big[\log\frac{\pi(y)}{\pi_{\text{ref}}(y)} - \frac{r(y)}{\beta}\Big].$$
+Thus maximizing the objective is the same as minimizing $\mathbb{E}_{y\sim\pi}\big[\log \pi(y) - \log\big(\pi_{\text{ref}}(y)\, e^{r(y)/\beta}\big)\big]$.
+
+The term $\pi_{\text{ref}}(y) e^{r(y)/\beta}$ is positive but does not sum to 1. Divide it by its sum $Z$ to get a distribution $\pi^*(y) = \pi_{\text{ref}}(y)e^{r(y)/\beta}/Z$. Then $\log\big(\pi_{\text{ref}}(y)e^{r(y)/\beta}\big) = \log\pi^*(y) + \log Z$, and
+$$\mathbb{E}_{y\sim\pi}\big[\log\pi(y) - \log\pi^*(y)\big] - \log Z = D_{\mathrm{KL}}(\pi\,\Vert\,\pi^*) - \log Z.$$
+$Z$ does not depend on $\pi$. The KL divergence is at least 0, and it is 0 only when $\pi = \pi^*$ (Gibbs' inequality, notebook 00). Thus $\pi^*$ is the unique optimum, and the optimal value is $\beta \log Z$.
+
+The same algebra gives the "soft" Bellman form of RL with an entropy bonus. DPO cites earlier work for this result (§4, refs [31, 30, 19, 15]).
+
+</details>
+
+### ✍️ Exercise 3 ⭐⭐ — the optimal policy of a bandit
+
+`ref_probs` has shape `(..., K)` and holds $\pi_{\text{ref}}$ over $K$ answers. `reward` has shape `(K,)` or `(..., K)`. Return $\pi^*$ along the last dimension. Compute it in log space: $\log\pi^* = \log\pi_{\text{ref}} + r/\beta - \log Z$.
+
+%% code
+def optimal_policy(ref_probs, reward, beta):
+    # >>> EXERCISE 3: pi* = pi_ref * exp(r / beta) / Z
+    # TODO: one softmax over the last dim of (log pi_ref + reward / beta)
+    # ---
+    return torch.softmax(torch.log(ref_probs) + reward / beta, dim=-1)
+    # <<<
+
+%% hint
+$\operatorname{softmax}(\mathbf{z})_y = e^{z_y}/\sum_{y'} e^{z_{y'}}$. With $z_y = \log\pi_{\text{ref}}(y) + r(y)/\beta$, the numerator is $\pi_{\text{ref}}(y)e^{r(y)/\beta}$ and the denominator is $Z$.
+
+%% hint
+Do not compute `ref_probs * torch.exp(reward / beta)` directly. For a small $\beta$, the exponential overflows. The softmax subtracts the max (notebook 00, Exercise 3).
+
+%% code
+# ✅ Check Exercise 3: pi* must beat every other policy on the objective
+_ref = torch.softmax(torch.tensor([1.0, 0.5, 0.2, 0.0, -0.5, -1.0]), 0)
+_r = torch.tensor([0.0, 1.0, -0.5, 2.0, 0.5, -1.0])
+_beta = 0.5
+_ps = optimal_policy(_ref, _r, _beta)
+assert torch.allclose(_ps, P.optimal_policy(_ref, _r, _beta), atol=1e-6), "does not match llmlab.preference.optimal_policy"
+assert torch.allclose(_ps.sum(), torch.tensor(1.0)), "pi* must sum to 1"
+_best = P.kl_regularized_objective(_ps, _ref, _r, _beta)
+_rand = torch.softmax(torch.randn(20000, 6, generator=torch.Generator().manual_seed(0)) * 2, -1)
+assert (P.kl_regularized_objective(_rand, _ref, _r, _beta) <= _best + 1e-6).all(), "a random policy beats pi*"
+assert torch.allclose(_best, _beta * torch.logsumexp(_ref.log() + _r / _beta, 0), atol=1e-5), "the optimal value must be beta * log Z"
+assert torch.allclose(optimal_policy(_ref, _r, 1e4), _ref, atol=1e-4), "a very large beta must give pi_ref"
+assert optimal_policy(_ref, _r, 1e-3).argmax() == _r.argmax(), "a very small beta must pick the best answer"
+assert torch.isfinite(optimal_policy(_ref, _r, 1e-4)).all(), "compute in log space: exp(r / beta) overflows"
+passed(3)
+
+%% md
+### 🔬 Test the claim: β trades reward against distance from the reference
+
+**Claim.** When $\beta$ decreases, $\pi^*$ gets more reward and moves further from $\pi_{\text{ref}}$ (a larger KL). No policy is better on both at the same time.
+
+%% code
+def kl_div(p, q):
+    return (torch.xlogy(p, p) - torch.xlogy(p, q)).sum(-1)
+
+print(f"{'beta':>6s} {'E[r] under pi*':>15s} {'KL(pi* || ref)':>15s}   pi*")
+for b in [10.0, 2.0, 1.0, 0.5, 0.2, 0.05]:
+    ps = optimal_policy(_ref, _r, b)
+    print(f"{b:6.2f} {(ps * _r).sum():15.3f} {kl_div(ps, _ref):15.3f}   {[round(v, 2) for v in ps.tolist()]}")
+print(f"\nreference: E[r] = {(_ref * _r).sum():.3f}, best single answer: r = {_r.max():.1f}")
+
+%% md
+**Result.** The table is the reward-KL frontier of the bandit. Each $\beta$ picks one point on it. DPO §6.1 plots the same frontier for real models and compares methods by it: "achieving slightly higher reward but with much higher KL is not necessarily desirable."
+
+### 🧭 Why this design? Why constrain the policy at all
+
+**The problem.** The reward model is a learned proxy. It is accurate only near the answers that it saw in training, and those answers came from $\pi_{\text{SFT}}$.
+
+**What the constraint does.** DPO §3: "The added constraint is important, as it prevents the model from deviating too far from the distribution on which the reward model is accurate, as well as maintaining the generation diversity and preventing mode-collapse to single high-reward answers." Ziegler et al. (2019, §2) and InstructGPT (§3.5) use the same KL penalty for the same reason.
+
+**What happens without it.** Gao, Schulman, and Hilton (2022, "Scaling Laws for Reward Model Overoptimization") call the effect overoptimization: "optimizing its value too much can hinder ground truth performance, in accordance with Goodhart's law." The next experiment shows the effect in a bandit.
+
+### 🔬 Test the claim: a learned reward is a proxy, and too little KL hurts the true reward
+
+**Claim.** If you optimize a learned reward with a smaller and smaller $\beta$, the learned ("proxy") reward always rises. The true ("gold") reward rises first, then falls. More comparisons move the peak to a smaller $\beta$.
+
+The cell makes a bandit with 200 answers and a hidden gold reward. It samples comparisons from the BT model, fits one score for each answer with your `bt_loss`, and computes $\pi^*$ for the proxy reward with your `optimal_policy`.
+
+%% code
+g = torch.Generator().manual_seed(0)
+K = 200
+r_gold = torch.randn(K, generator=g)
+ref_big = torch.softmax(torch.randn(K, generator=g), 0)
+betas = [10, 3, 1, 0.5, 0.3, 0.1, 0.03, 0.01]
+fig, ax = plt.subplots(1, 2, figsize=(10, 3.2))
+for n_cmp in [300, 3000]:
+    i = torch.multinomial(ref_big, n_cmp, replacement=True, generator=g)      # answers sampled from pi_ref
+    j = torch.multinomial(ref_big, n_cmp, replacement=True, generator=g)
+    i_wins = torch.rand(n_cmp, generator=g) < torch.sigmoid(r_gold[i] - r_gold[j])
+    w, l = torch.where(i_wins, i, j), torch.where(i_wins, j, i)
+    s = torch.zeros(K, requires_grad=True)
+    o = torch.optim.Adam([s], lr=0.05)
+    for _ in range(500):
+        loss = bt_loss(s[w], s[l]) + 1e-3 * s.pow(2).sum()                 # a small L2 term fixes the scale
+        o.zero_grad(); loss.backward(); o.step()
+    proxy = s.detach()
+    rows = []
+    for b in betas:
+        pi = optimal_policy(ref_big, proxy, b)
+        rows.append((kl_div(pi, ref_big).item(), (pi * proxy).sum().item(), (pi * r_gold).sum().item()))
+    print(f"{n_cmp} comparisons: correlation(proxy, gold) = {torch.corrcoef(torch.stack([proxy, r_gold]))[0, 1]:.2f}")
+    for b, (k, rp, rg) in zip(betas, rows):
+        print(f"   beta {b:5.2f}   KL {k:5.2f}   proxy reward {rp:5.2f}   gold reward {rg:5.2f}")
+    kls = [r[0] for r in rows]
+    ax[0].plot(kls, [r[1] for r in rows], "o-", label=f"{n_cmp} comparisons")
+    ax[1].plot(kls, [r[2] for r in rows], "o-", label=f"{n_cmp} comparisons")
+for a, t in zip(ax, ["proxy reward (what you optimize)", "gold reward (what you want)"]):
+    a.set_xlabel("KL(π* ‖ π_ref)"); a.set_title(t); a.legend()
+plt.tight_layout(); plt.show()
+
+%% md
+**Result.** With 300 comparisons, the gold reward peaks at a moderate KL and then falls, while the proxy reward keeps rising. With 3000 comparisons, the proxy is more accurate, and the gold reward keeps rising over this range of $\beta$. This agrees with Gao et al. (2022, §3.3): "more data leads to better gold scores and less goodharting." The proxy is least accurate for answers that $\pi_{\text{ref}}$ rarely samples, because few comparisons contain them. A small $\beta$ moves the policy onto exactly these answers.
+
+---
+## 4. DPO: the policy is a reward model
+
+### The four steps
+
+1. Section 3 gave the optimum of the KL-constrained objective for **each** reward $r$: $\pi_r = \pi_{\text{ref}}\, e^{r/\beta}/Z$.
+2. Solve this equation for the reward (DPO Eq. 5): $r(x, y) = \beta \log\dfrac{\pi_r(y\mid x)}{\pi_{\text{ref}}(y\mid x)} + \beta\log Z(x)$.
+3. Put this reward into the BT model. The BT model uses only a **difference** of rewards for the same $x$, so $\beta\log Z(x)$ cancels (DPO Eq. 6).
+4. Fit the policy by maximum likelihood on the comparisons, as in Section 2 (DPO Eq. 7):
+
+$$\mathcal{L}_{\text{DPO}}(\pi_\theta;\pi_{\text{ref}}) = -\,\mathbb{E}_{(x, y_w, y_l)\sim\mathcal{D}}\Big[\log\sigma\Big(\beta\log\frac{\pi_\theta(y_w\mid x)}{\pi_{\text{ref}}(y_w\mid x)} - \beta\log\frac{\pi_\theta(y_l\mid x)}{\pi_{\text{ref}}(y_l\mid x)}\Big)\Big].$$
+
+The quantity $\hat r_\theta(x, y) = \beta\log\frac{\pi_\theta(y\mid x)}{\pi_{\text{ref}}(y\mid x)}$ is the **implicit reward**. DPO is a BT reward model whose reward is a log-ratio of two language models. The paper title says this: "Your Language Model is Secretly a Reward Model".
+
+<details><summary>🧮 Deep dive: the full derivation, from Eq. 3 to Eq. 7, and the gradient</summary>
+
+**Step 1 (Eq. 4).** See the deep dive in Section 3: for any reward $r$, the unique maximizer of $\mathbb{E}_{y\sim\pi}[r] - \beta D_{\mathrm{KL}}(\pi\Vert\pi_{\text{ref}})$ is $\pi_r(y\mid x) = \pi_{\text{ref}}(y\mid x)\, e^{r(x,y)/\beta}/Z(x)$.
+
+**Step 2 (Eq. 5).** Take the log of both sides: $\log\pi_r = \log\pi_{\text{ref}} + r/\beta - \log Z$. Multiply by $\beta$ and solve for $r$:
+$$r(x, y) = \beta\log\frac{\pi_r(y\mid x)}{\pi_{\text{ref}}(y\mid x)} + \beta\log Z(x).$$
+This equation holds for each reward and its optimal policy. In particular, it holds for the true reward $r^*$ and its optimal policy $\pi^*$.
+
+**Step 3 (Eq. 6, Appendix A.2).** Put the expression for $r^*$ into the BT model:
+$$p^*(y_1\succ y_2\mid x) = \frac{e^{\beta\log\frac{\pi^*(y_1)}{\pi_{\text{ref}}(y_1)} + \beta\log Z}}{e^{\beta\log\frac{\pi^*(y_1)}{\pi_{\text{ref}}(y_1)} + \beta\log Z} + e^{\beta\log\frac{\pi^*(y_2)}{\pi_{\text{ref}}(y_2)} + \beta\log Z}}.$$
+The factor $e^{\beta\log Z}$ is in each term, so it cancels:
+$$p^*(y_1\succ y_2\mid x) = \sigma\Big(\beta\log\frac{\pi^*(y_1\mid x)}{\pi_{\text{ref}}(y_1\mid x)} - \beta\log\frac{\pi^*(y_2\mid x)}{\pi_{\text{ref}}(y_2\mid x)}\Big).$$
+The preference probability is now a function of policies only. You do not need $Z$, and you do not need a separate reward model.
+
+**Step 4 (Eq. 7).** Replace the unknown $\pi^*$ with the trained policy $\pi_\theta$, and minimize the negative log-likelihood of the observed comparisons. This gives $\mathcal{L}_{\text{DPO}}$. If $\pi_\theta$ can represent $\pi^*$, the maximum-likelihood solution is the optimum of the KL-constrained problem for the maximum-likelihood BT reward. DPO §5.1 proves that each class of equivalent rewards (rewards that differ by a function of $x$ only) has exactly one such policy.
+
+**The gradient (DPO §4).** Let $u = \hat r_\theta(x, y_w) - \hat r_\theta(x, y_l)$. Then $\frac{d}{du}\big(-\log\sigma(u)\big) = -(1 - \sigma(u)) = -\sigma(-u)$, and $\nabla_\theta u = \beta\big(\nabla_\theta\log\pi_\theta(y_w\mid x) - \nabla_\theta\log\pi_\theta(y_l\mid x)\big)$. Thus
+$$\nabla_\theta\mathcal{L}_{\text{DPO}} = -\beta\,\mathbb{E}\Big[\underbrace{\sigma\big(\hat r_\theta(x, y_l) - \hat r_\theta(x, y_w)\big)}_{\text{large when the implicit reward is wrong}}\big(\nabla_\theta\log\pi_\theta(y_w\mid x) - \nabla_\theta\log\pi_\theta(y_l\mid x)\big)\Big].$$
+The gradient increases the log-probability of $y_w$ and decreases the log-probability of $y_l$. The weight $\sigma(\cdot)$ becomes small when the pair is already ordered correctly. The paper says that "a naïve version of this method without the weighting coefficient can cause the language model to degenerate (Appendix Table 3)." A 🔬 cell in this section tests this claim.
+
+</details>
+
+### ✍️ Exercise 2 ⭐⭐ — the log-probability of a completion
+
+DPO needs $\log\pi(y\mid x)$: the sum of the token log-probabilities over the **completion** tokens only. The prompt tokens must not count.
+
+* `logits` has shape `(B, T, V)`. The logits at position `t` predict the token at position `t + 1`.
+* `input_ids` has shape `(B, T)`: the prompt, the completion, and right padding.
+* `completion_mask` has shape `(B, T)`: 1 on completion tokens, 0 on prompt and padding tokens.
+
+With `average=True`, divide each sum by the number of completion tokens. SimPO uses this average.
+
+%% code
+def sequence_logps(logits, input_ids, completion_mask, average=False):
+    # >>> EXERCISE 2: sum of log p(completion tokens)
+    # TODO: log_softmax of logits[:, :-1] (in float32) over the vocabulary
+    # TODO: gather the log-probability of each next token input_ids[:, 1:]
+    # TODO: multiply by completion_mask[:, 1:] and sum over time; with average=True divide by the mask sum
+    # ---
+    logp = torch.log_softmax(logits[:, :-1].float(), dim=-1)
+    tok_logp = logp.gather(-1, input_ids[:, 1:, None]).squeeze(-1)
+    mask = completion_mask[:, 1:].to(tok_logp.dtype)
+    total = (tok_logp * mask).sum(-1)
+    return total / mask.sum(-1).clamp_min(1) if average else total
+    # <<<
+
+%% hint
+Shift by one: the prediction for `input_ids[:, t]` is in `logits[:, t - 1]`. Thus use `logits[:, :-1]` with the targets `input_ids[:, 1:]` and the mask `completion_mask[:, 1:]`.
+
+%% hint
+`logp.gather(-1, targets[..., None]).squeeze(-1)` picks the log-probability of the target token at each position. The result has the shape `(B, T - 1)`.
+
+%% code
+# ✅ Check Exercise 2: compare with a Python loop, and test the prompt mask
+_g = torch.Generator().manual_seed(0)
+_B, _T, _V = 3, 9, 11
+_logits = torch.randn(_B, _T, _V, generator=_g)
+_ids = torch.randint(0, _V, (_B, _T), generator=_g)
+_mask = torch.zeros(_B, _T, dtype=torch.long)
+_mask[0, 4:] = 1; _mask[1, 2:7] = 1; _mask[2, 5:9] = 1           # completions; row 1 ends with padding
+_loop = torch.zeros(_B)
+for b in range(_B):
+    for t in range(1, _T):
+        if _mask[b, t]:
+            _loop[b] += torch.log_softmax(_logits[b, t - 1], -1)[_ids[b, t]]
+assert torch.allclose(sequence_logps(_logits, _ids, _mask), _loop, atol=1e-5), "the sum does not match a loop over the completion tokens"
+assert torch.allclose(sequence_logps(_logits, _ids, _mask, average=True), _loop / _mask[:, 1:].sum(1), atol=1e-5), "average=True is wrong"
+_logits2 = _logits.clone(); _logits2[0, :3] += 5 * torch.randn(3, _V)    # change the logits that predict prompt tokens only
+assert torch.allclose(sequence_logps(_logits2, _ids, _mask)[0], _loop[0], atol=1e-5), "prompt tokens must not count"
+assert (sequence_logps(_logits, _ids, _mask) <= 0).all(), "a log-probability must be <= 0"
+# The same value as the loss that transformers computes with labels = -100 on the prompt
+_ids_m, _attn_m, _comp_m = P.batch_tensors(tok, [("Name a color.", "Blue is a color.")], 64)
+with torch.no_grad():
+    _out = model(input_ids=_ids_m.to(device), attention_mask=_attn_m.to(device),
+                 labels=_ids_m.masked_fill(_comp_m == 0, -100).to(device))
+_n = _comp_m[:, 1:].sum()
+assert torch.allclose(sequence_logps(_out.logits.cpu(), _ids_m, _comp_m), -_out.loss.cpu() * _n, atol=1e-3), "does not match the transformers loss"
+passed(2)
+
+%% md
+### ✍️ Exercise 4 ⭐⭐ — the DPO loss
+
+The inputs are four sequence log-probabilities of shape `(B,)`: the policy and the reference, for the chosen and the rejected completion. Return three values:
+1. The loss of DPO Eq. 7, the mean over the batch.
+2. The implicit reward of the chosen completion, $\beta(\log\pi_\theta - \log\pi_{\text{ref}})$, detached.
+3. The same for the rejected completion.
+
+The training code logs the rewards. They must not get a gradient.
+
+%% code
+def dpo_loss(pi_chosen, pi_rejected, ref_chosen, ref_rejected, beta=0.1):
+    # >>> EXERCISE 4: DPO loss
+    # TODO: chosen = beta * (pi_chosen - ref_chosen); rejected = the same for the rejected completion
+    # TODO: loss = mean of -logsigmoid(chosen - rejected)
+    # TODO: return loss, chosen.detach(), rejected.detach()
+    # ---
+    chosen = beta * (pi_chosen - ref_chosen)
+    rejected = beta * (pi_rejected - ref_rejected)
+    loss = -F.logsigmoid(chosen - rejected).mean()
+    return loss, chosen.detach(), rejected.detach()
+    # <<<
+
+%% hint
+DPO is your `bt_loss` of Exercise 1, with the reward $\beta(\log\pi_\theta - \log\pi_{\text{ref}})$.
+
+%% hint
+At the start of training $\pi_\theta = \pi_{\text{ref}}$. Thus both rewards are 0 and the loss is $\log 2 \approx 0.693$. If your first loss is different, the reference log-probabilities are wrong.
+
+%% md
+The check cell compares your loss with a hand-computed formula. Then, if `trl` is installed, it compares your loss with `trl.DPOTrainer` on a tiny random Llama model. `trl` makes its own batch from text. Your loss gets the sequence log-probabilities from your `sequence_logps` on the same batch. Thus the check tests Exercises 2 and 4 together.
+
+%% code
+# ✅ Check Exercise 4
+_g = torch.Generator().manual_seed(1)
+_pc, _pr, _rc, _rr = (torch.randn(8, generator=_g) * 20 - 60 for _ in range(4))
+_loss, _chr, _rjr = dpo_loss(_pc, _pr, _rc, _rr, beta=0.1)
+_hand = sum(math.log(1 + math.exp(-0.1 * ((a - c) - (b - d)))) for a, b, c, d in zip(_pc.tolist(), _pr.tolist(), _rc.tolist(), _rr.tolist())) / 8
+assert abs(_loss.item() - _hand) < 1e-5, f"loss {_loss.item():.6f}, hand-computed {_hand:.6f}"
+assert torch.allclose(_chr, 0.1 * (_pc - _rc)) and torch.allclose(_rjr, 0.1 * (_pr - _rr)), "the implicit rewards are wrong"
+_x = torch.zeros(4, requires_grad=True)
+_l, _a, _b = dpo_loss(_x, -_x, torch.zeros(4), torch.zeros(4))
+assert not _a.requires_grad and not _b.requires_grad, "detach the rewards"
+assert abs(_l.item() - math.log(2)) < 1e-6, "pi = pi_ref must give log 2"
+
+try:
+    import copy
+    import datasets
+    from transformers import LlamaConfig, LlamaForCausalLM
+    from trl import DPOConfig, DPOTrainer
+    datasets.disable_progress_bars()
+    HAVE_TRL = True
+except ImportError:
+    HAVE_TRL = False
+    print("trl is not installed: only the hand-computed check ran. Install it with: pip install trl")
+
+if HAVE_TRL:
+    torch.manual_seed(0)
+    _cfg = LlamaConfig(vocab_size=len(tok), hidden_size=32, intermediate_size=64, num_hidden_layers=2,
+                       num_attention_heads=4, num_key_value_heads=2, max_position_embeddings=256)
+    _pol = LlamaForCausalLM(_cfg); _refm = copy.deepcopy(_pol)
+    with torch.no_grad():
+        for _p in _pol.parameters():
+            _p.add_(0.05 * torch.randn_like(_p))                     # policy != reference
+    _rows = [dict(prompt="What is 2+2?", chosen=" It is 4.", rejected=" It is five, I think."),
+             dict(prompt="Name a color.", chosen=" Blue.", rejected=" A car that is fast."),
+             dict(prompt="Say hi.", chosen=" Hi!", rejected=" No.")]
+    _args = DPOConfig(output_dir=str(repo_root() / "data" / "22_trl"), beta=0.1, report_to=[],
+                      use_cpu=True, bf16=False, max_length=None)
+    _tr = DPOTrainer(model=_pol, ref_model=_refm, args=_args, train_dataset=datasets.Dataset.from_list(_rows),
+                     processing_class=tok)
+    _batch = _tr.data_collator([_tr.train_dataset[i] for i in range(len(_rows))])   # chosen rows, then rejected rows
+    with torch.no_grad():
+        _trl = _tr.compute_loss(_tr.model, _batch).item()
+        _kw = dict(input_ids=_batch["input_ids"], attention_mask=_batch["attention_mask"])
+        _lp = sequence_logps(_pol(**_kw).logits, _batch["input_ids"], _batch["completion_mask"])
+        _lr = sequence_logps(_refm(**_kw).logits, _batch["input_ids"], _batch["completion_mask"])
+    _mine = dpo_loss(*_lp.chunk(2), *_lr.chunk(2), beta=0.1)[0].item()
+    print(f"trl DPOTrainer loss = {_trl:.6f}   your loss = {_mine:.6f}")
+    assert abs(_trl - _mine) < 1e-4, "your DPO loss does not match trl"
+passed(4)
+
+%% md
+### 🔬 Test the claim: DPO finds π*, and the version without the weight degenerates
+
+**Claim 1.** If DPO gets the exact preference probabilities of the BT model, its minimizer is $\pi^*$ of Section 3.
+
+**Claim 2.** The gradient weight $\sigma(\hat r_l - \hat r_w)$ is necessary. Without it, the loss only pushes $\log\pi(y_w) - \log\pi(y_l)$ up. This has no optimum, and the policy collapses onto one answer.
+
+The bandit of Exercise 3 has 6 answers. The expected loss sums over all pairs $(y_i, y_j)$ drawn from $\pi_{\text{ref}}$, with the label "$y_i$ wins" at the probability $\sigma(r_i - r_j)$. The policy is a softmax over 6 logits, trained with gradient descent.
+
+%% code
+_W = _ref[:, None] * _ref[None, :]                     # the probability to see the pair (i, j)
+_Pij = torch.sigmoid(_r[:, None] - _r[None, :])         # the probability that i wins
+p_star = optimal_policy(_ref, _r, _beta)
+
+def train_bandit(kind, steps, lr=0.5):
+    theta = _ref.log().clone().requires_grad_(True)      # start at pi_ref
+    o = torch.optim.SGD([theta], lr=lr)
+    log = []
+    for step in range(1, steps + 1):
+        lp = torch.log_softmax(theta, 0)
+        h = _beta * (lp - _ref.log())                     # implicit rewards
+        if kind == "DPO":
+            loss = (_W * _Pij * -F.logsigmoid(h[:, None] - h[None, :])).sum()
+        else:                                             # the same gradient direction without the weight sigma(.)
+            loss = -(_W * _Pij * (h[:, None] - h[None, :])).sum()
+        o.zero_grad(); loss.backward(); o.step()
+        if step in (100, 300, 1000, 3000):
+            p = torch.softmax(theta, 0).detach()
+            log.append((step, kl_div(p, _ref).item(), kl_div(p, p_star).item(), p.max().item()))
+    return log
+
+print(f"pi*: {[round(v, 3) for v in p_star.tolist()]}   KL(pi* || ref) = {kl_div(p_star, _ref):.3f}\n")
+for kind, steps in [("DPO", 3000), ("no weight", 1000)]:
+    print(kind)
+    for step, k_ref, k_star, pmax in train_bandit(kind, steps):
+        print(f"   step {step:4d}   KL(pi || ref) {k_ref:6.3f}   KL(pi || pi*) {k_star:8.5f}   largest prob {pmax:.3f}")
+
+%% md
+**Result.** DPO moves to $\pi^*$: $\mathrm{KL}(\pi\Vert\pi^*)$ goes to almost 0, and $\mathrm{KL}(\pi\Vert\pi_{\text{ref}})$ stops at the value for $\pi^*$. The version without the weight keeps moving away from $\pi_{\text{ref}}$ and puts almost all mass on the best answer. Its loss has no minimum, so more steps only make the collapse worse. On a language model this is the degeneration that DPO reports in Appendix Table 3.
+
+### 🧭 Why this design? DPO compared with RLHF with PPO
+
+**The problem with PPO** (Section 6). RLHF with PPO keeps four models in memory: the policy, the reference, the reward model, and a value model. It samples from the policy during training. It also has many hyperparameters. DPO §5.2 explains some of the instability of actor-critic methods with the normalization term $\beta\log Z$ that the value function must learn.
+
+**What DPO changes.** DPO needs only the policy and the reference, and the reference log-probabilities can be computed once before training. It trains like supervised learning, on a fixed dataset. On the sentiment task of DPO §6.1, "DPO produces by far the most efficient frontier, achieving the highest reward while still achieving low KL."
+
+**What DPO gives up.** DPO is **offline**: it learns only from the answers in $\mathcal{D}$, which another model wrote. PPO samples new answers from the current policy and scores them. Methods that sample new pairs during training (online DPO, and GRPO in notebook 23) close this gap. Xu et al. (2024, "Is DPO Superior to PPO for LLM Alignment?") report that a well-tuned PPO is "able to surpass other alignment methods in all cases" of their benchmarks. This notebook does not test that claim.
+
+---
+## 5. SimPO and KTO: two changes to DPO
+
+### SimPO: no reference model, and the length-normalized likelihood
+
+Meng, Xia, and Chen (2024, "SimPO", §2.2) find two problems with the DPO reward:
+* DPO needs the reference model during training. This costs memory and compute.
+* The reward of DPO is not the score that generation uses. The paper says that with DPO, "only ∼ 50% of the triples from the training set" have the chosen answer ahead on the **average** log-likelihood (Figure 4b).
+
+SimPO uses the average log-probability per token as the reward, and adds a target margin $\gamma > 0$ (SimPO Eq. 6):
+
+$$\mathcal{L}_{\text{SimPO}}(\pi_\theta) = -\,\mathbb{E}\Big[\log\sigma\Big(\frac{\beta}{\lvert y_w\rvert}\log\pi_\theta(y_w\mid x) - \frac{\beta}{\lvert y_l\rvert}\log\pi_\theta(y_l\mid x) - \gamma\Big)\Big].$$
+
+The paper's recommended range is "β between 2.0 and 2.5 and γ between 0.5 and 1.5" (§3). The $\beta$ is much larger than in DPO, because an average log-probability is much smaller than a sum. SimPO has no KL term. The paper relies on "a small learning rate", diverse data, and the robustness of LLMs to stay close to the start (§2.3).
+
+### ✍️ Exercise 5a ⭐ — the SimPO loss
+
+The inputs are the **average** log-probabilities from `sequence_logps(..., average=True)`.
+
+%% code
+def simpo_loss(pi_chosen_avg, pi_rejected_avg, beta=2.0, gamma=1.0):
+    # >>> EXERCISE 5a: SimPO loss
+    # TODO: the mean of -logsigmoid(beta * (chosen_avg - rejected_avg) - gamma)
+    # ---
+    return -F.logsigmoid(beta * (pi_chosen_avg - pi_rejected_avg) - gamma).mean()
+    # <<<
+
+%% hint
+This is `bt_loss` with the rewards $\beta\bar\ell_w$ and $\beta\bar\ell_l$, and a shift of $\gamma$ inside the sigmoid.
+
+%% code
+# ✅ Check Exercise 5a
+_a, _b = -torch.rand(16) * 3, -torch.rand(16) * 3
+_hand = sum(math.log(1 + math.exp(-(2.0 * (u - v) - 0.5))) for u, v in zip(_a.tolist(), _b.tolist())) / 16
+assert abs(simpo_loss(_a, _b, beta=2.0, gamma=0.5).item() - _hand) < 1e-5, "does not match the formula"
+assert simpo_loss(_a, _a, gamma=1.0) > simpo_loss(_a, _a, gamma=0.0), "the margin gamma must increase the loss of a tie"
+if HAVE_TRL:
+    import types
+    import warnings
+    warnings.filterwarnings("ignore", message=".*trl.experimental.*")
+    try:
+        from trl.experimental.cpo import CPOTrainer           # SimPO is a loss_type of CPOTrainer in trl
+        _ns = types.SimpleNamespace(alpha=0.0, loss_type="simpo", simpo_gamma=0.5, beta=2.0, label_smoothing=0.0,
+                                    accelerator=types.SimpleNamespace(device="cpu"))
+        _trl = CPOTrainer.cpo_loss(_ns, _a, _b)[0].mean().item()
+        print(f"trl SimPO loss = {_trl:.6f}   your loss = {simpo_loss(_a, _b, 2.0, 0.5).item():.6f}")
+        assert abs(_trl - simpo_loss(_a, _b, 2.0, 0.5).item()) < 1e-5, "does not match trl"
+    except ImportError:
+        print("trl.experimental.cpo is not available in this trl version: only the hand-computed check ran")
+passed("5a")
+
+%% md
+### 🔬 Test the claim: the summed log-probability prefers short answers
+
+**Claim.** SimPO §2.2: the summed log-probability "suffers from length bias–longer sequences tend to have lower log probabilities." Each extra token adds a negative number to the sum. The average does not have this bias.
+
+The cell uses the reference log-probabilities of the 800 completions from Section 2.
+
+%% code
+n_tok = torch.cat([base["chosen"]["n_tokens"], base["rejected"]["n_tokens"]]).float()
+lp_sum = torch.cat([base["chosen"]["sum"], base["rejected"]["sum"]])
+lp_avg = torch.cat([base["chosen"]["mean"], base["rejected"]["mean"]])
+print(f"correlation(length, sum log p)  = {torch.corrcoef(torch.stack([n_tok, lp_sum]))[0, 1]:+.2f}")
+print(f"correlation(length, mean log p) = {torch.corrcoef(torch.stack([n_tok, lp_avg]))[0, 1]:+.2f}")
+shorter = base["chosen"]["n_tokens"] < base["rejected"]["n_tokens"]
+sum_picks_chosen = ref_c > ref_r
+print(f"the sum picks the shorter answer in {(sum_picks_chosen == shorter).float().mean():.0%} of the pairs")
+fig, ax = plt.subplots(1, 2, figsize=(9, 3))
+ax[0].scatter(n_tok, lp_sum, s=4); ax[0].set_xlabel("completion tokens"); ax[0].set_ylabel("sum log p")
+ax[1].scatter(n_tok, lp_avg, s=4); ax[1].set_xlabel("completion tokens"); ax[1].set_ylabel("mean log p")
+plt.tight_layout(); plt.show()
+
+%% md
+**Result.** The sum depends strongly on the length: each token adds a negative term. The correlation of the average with the length is weaker and has the opposite sign. The completions are cut at 128 tokens in total, so the longest answers all have about the same length here. DPO does not use the raw sum: it uses the difference $\log\pi_\theta - \log\pi_{\text{ref}}$, and much of the length effect cancels in it. SimPO has no reference, so it needs the average. In the SimPO ablation (§4.1, Table 5), removing the length normalization "leads to the generation of long and repetitive patterns".
+
+### KTO: learn from "good" and "bad" labels, without pairs
+
+Ethayarajh et al. (2024, "KTO: Model Alignment as Prospect Theoretic Optimization") start from prospect theory: people judge an outcome relative to a reference point, and losses hurt more than gains. KTO needs only one label for each answer: desirable or undesirable. The data does not need pairs (KTO Eq. 8):
+
+$$\mathcal{L}_{\text{KTO}} = \mathbb{E}_{x,y\sim\mathcal{D}}\big[\lambda_y - v(x, y)\big], \qquad r_\theta = \log\frac{\pi_\theta(y\mid x)}{\pi_{\text{ref}}(y\mid x)},$$
+$$v(x, y) = \begin{cases}\lambda_D\,\sigma\big(\beta(r_\theta(x, y) - z_0)\big) & y \text{ desirable}\\ \lambda_U\,\sigma\big(\beta(z_0 - r_\theta(x, y))\big) & y \text{ undesirable}\end{cases}$$
+
+The reference point $z_0 = D_{\mathrm{KL}}(\pi_\theta\Vert\pi_{\text{ref}})$ gets no gradient. "For more stable training, we do not backpropagate through z0; it exists purely to control the loss saturation" (§4.1). The paper estimates it on mismatched pairs of one batch, $(x_1, y_2), (x_2, y_3), \dots$, as $\hat z_0 = \max\big(0, \frac1m\sum_i \log\frac{\pi_\theta(y_j\mid x_i)}{\pi_{\text{ref}}(y_j\mid x_i)}\big)$. `P.kto_kl_estimate` implements this estimate. The weights $\lambda_D, \lambda_U$ correct for an imbalance: the paper recommends $\lambda_D n_D/(\lambda_U n_U) \in [1, 3/2]$ (Eq. 9).
+
+### ✍️ Exercise 5b ⭐⭐ — the KTO loss
+
+`desirable` is a bool tensor of shape `(B,)`. `z0` is a scalar tensor. Return the mean of $\lambda_y - v(x, y)$.
+
+%% code
+def kto_loss(pi_logps, ref_logps, desirable, z0, beta=0.1, lam_d=1.0, lam_u=1.0):
+    # >>> EXERCISE 5b: KTO loss
+    # TODO: r = pi_logps - ref_logps
+    # TODO: v = lam_d * sigmoid(beta * (r - z0)) where desirable, else lam_u * sigmoid(beta * (z0 - r))
+    # TODO: return the mean of lambda_y - v, with lambda_y = lam_d or lam_u
+    # ---
+    r = pi_logps - ref_logps
+    v = torch.where(desirable, lam_d * torch.sigmoid(beta * (r - z0)), lam_u * torch.sigmoid(beta * (z0 - r)))
+    lam = torch.where(desirable, torch.full_like(r, lam_d), torch.full_like(r, lam_u))
+    return (lam - v).mean()
+    # <<<
+
+%% hint
+`torch.where(desirable, a, b)` picks `a` where `desirable` is True and `b` elsewhere. Both branches are computed for all rows, which is fine here.
+
+%% hint
+For a desirable answer, $\lambda_D - \lambda_D\sigma(\cdot) = \lambda_D(1 - \sigma(\cdot))$. `trl.KTOTrainer` computes `1 - F.sigmoid(self.beta * (chosen_logratios - kl))` and multiplies it by `desirable_weight`.
+
+%% code
+# ✅ Check Exercise 5b: compare with the form that trl.KTOTrainer uses
+_g = torch.Generator().manual_seed(2)
+_pi, _rf = torch.randn(10, generator=_g) * 5 - 40, torch.randn(10, generator=_g) * 5 - 40
+_des = torch.tensor([True, False] * 5)
+_z0 = torch.tensor(0.7)
+_lr = _pi - _rf
+_trl_form = torch.cat([2.0 * (1 - torch.sigmoid(0.1 * (_lr[_des] - _z0))), 1.0 * (1 - torch.sigmoid(0.1 * (_z0 - _lr[~_des])))])
+assert torch.allclose(kto_loss(_pi, _rf, _des, _z0, beta=0.1, lam_d=2.0, lam_u=1.0), _trl_form.mean(), atol=1e-6), "does not match the trl form"
+_x = _pi.clone().requires_grad_(True)
+kto_loss(_x, _rf, _des, _z0).backward()
+assert (_x.grad[_des] < 0).all() and (_x.grad[~_des] > 0).all(), "the loss must push desirable log-probs up and undesirable ones down"
+assert abs(kto_loss(_rf, _rf, _des, torch.tensor(0.0)).item() - 0.5) < 1e-6, "pi = pi_ref and z0 = 0 must give 0.5"
+passed("5b")
+
+%% md
+### 🔬 Test the claim: DPO and KTO both move far beyond SFT on the same data
+
+**Claim.** On the same comparisons, DPO and KTO both reach a much higher true reward than SFT on the chosen answers. KTO uses less information: it does not know which answers were paired.
+
+The bandit of Exercise 3 makes 2000 sampled comparisons. SFT maximizes $\log\pi(y_w)$. DPO uses the pairs. KTO gets each $y_w$ as "desirable" and each $y_l$ as "undesirable". In the bandit, the cell computes $z_0$ as the exact KL. The paper uses the mismatched-pair estimate, because the exact KL needs a sum over all completions.
+
+%% code
+g = torch.Generator().manual_seed(0)
+_i = torch.multinomial(_ref, 2000, True, generator=g); _j = torch.multinomial(_ref, 2000, True, generator=g)
+_keep = _i != _j; _i, _j = _i[_keep], _j[_keep]
+_iw = torch.rand(len(_i), generator=g) < torch.sigmoid(_r[_i] - _r[_j])
+bw, bl = torch.where(_iw, _i, _j), torch.where(_iw, _j, _i)
+
+def train_offline(kind, steps=2000):
+    theta = _ref.log().clone().requires_grad_(True)
+    o = torch.optim.Adam([theta], lr=0.02)
+    lref = _ref.log()
+    for _ in range(steps):
+        lp = torch.log_softmax(theta, 0)
+        if kind == "SFT":
+            loss = -lp[bw].mean()
+        elif kind == "DPO":
+            loss = dpo_loss(lp[bw], lp[bl], lref[bw], lref[bl], _beta)[0]
+        else:
+            z0 = kl_div(lp.exp(), _ref).clamp_min(0).detach()
+            ys = torch.cat([bw, bl])
+            des = torch.cat([torch.ones(len(bw), dtype=torch.bool), torch.zeros(len(bl), dtype=torch.bool)])
+            loss = kto_loss(lp[ys], lref[ys], des, z0, _beta)
+        o.zero_grad(); loss.backward(); o.step()
+    return torch.softmax(theta, 0).detach()
+
+print(f"{len(bw)} comparisons, beta = {_beta}")
+print(f"{'method':10s} {'E[true r]':>10s} {'KL(pi || ref)':>14s}")
+for name, p in [("pi_ref", _ref), ("pi*", p_star)] + [(k, train_offline(k)) for k in ["SFT", "DPO", "KTO"]]:
+    print(f"{name:10s} {(p * _r).sum():10.3f} {kl_div(p, _ref):14.3f}")
+
+%% md
+**Result.** SFT on the chosen answers moves only a little: the chosen answers are themselves samples from $\pi_{\text{ref}}$, with a mild tilt. DPO and KTO both get much closer to the reward of $\pi^*$. With a finite sample, DPO can get more reward than $\pi^*$ at a larger KL, because the sample frequencies differ from the BT probabilities. KTO stays below DPO here. KTO §4.5 says that with clean preference data, "DPO will work better", and that KTO is the natural choice for binary or imbalanced feedback.
+
+---
+## 6. RLHF with PPO: an overview
+
+InstructGPT §3.5 trains the policy with PPO (Schulman et al., 2017) on this objective (InstructGPT Eq. 2):
+
+$$\text{objective}(\phi) = \mathbb{E}_{(x, y)\sim\pi_\phi^{\text{RL}}}\Big[r_\theta(x, y) - \beta\log\frac{\pi_\phi^{\text{RL}}(y\mid x)}{\pi^{\text{SFT}}(y\mid x)}\Big] + \gamma\,\mathbb{E}_{x\sim D_{\text{pretrain}}}\big[\log\pi_\phi^{\text{RL}}(x)\big].$$
+
+The $\gamma$ term mixes in the pretraining loss ("PPO-ptx"). It reduces the loss of scores on public NLP benchmarks. One PPO iteration has these steps:
+
+```
+ ┌─────────────────────────────────────────────────────────────────────────────┐
+ │ 1. rollout   sample y ~ π_θ(·|x) for a batch of prompts              (policy) │
+ │ 2. score     r = r_φ(x, y) at the last token                   (reward model) │
+ │ 3. KL        −β (log π_θ − log π_ref) at EACH token               (reference) │
+ │ 4. advantage A_t = (return from t) − V(prefix up to t), often with GAE (value) │
+ │ 5. update    several epochs of the clipped surrogate on the same samples      │
+ └─────────────────────────────────────────────────────────────────────────────┘
+```
+
+InstructGPT says: "we add a per-token KL penalty from the SFT model at each token to mitigate over-optimization of the reward model. The value function is initialized from the RM." The sum of the per-token terms over a completion is $r - \beta\log\frac{\pi_\theta(y\mid x)}{\pi_{\text{ref}}(y\mid x)}$. Its expectation is the objective of Section 3.
+
+### ✍️ Exercise 6a ⭐⭐ — per-token rewards with a KL penalty
+
+* `score` has shape `(B,)`: the reward-model score of each completion.
+* `logp`, `ref_logp` have shape `(B, T)`: the token log-probabilities of the sampled completion under the policy and the reference.
+* `mask` has shape `(B, T)`: 1 on completion tokens.
+
+Return rewards of shape `(B, T)`: $-\beta(\log\pi - \log\pi_{\text{ref}})$ at each completion token, 0 on other tokens, and add `score` at the **last** completion token of each row.
+
+%% code
+def kl_shaped_rewards(score, logp, ref_logp, mask, beta):
+    # >>> EXERCISE 6a: per-token rewards
+    # TODO: rewards = -beta * (logp - ref_logp) * mask
+    # TODO: find the index of the last 1 in each row of mask, and add score there
+    # ---
+    rewards = -beta * (logp - ref_logp) * mask
+    last = mask.long().cumsum(-1).argmax(-1)
+    rewards[torch.arange(score.size(0)), last] += score
+    return rewards
+    # <<<
+
+%% hint
+`mask.long().cumsum(-1)` counts the completion tokens. Its maximum is at the last 1, and `argmax` returns the first position of the maximum. For a row `[0, 1, 1, 0]` the cumsum is `[0, 1, 2, 2]`, and the argmax is 2.
+
+%% code
+# ✅ Check Exercise 6a
+_g = torch.Generator().manual_seed(3)
+_lp, _lr = -torch.rand(3, 7, generator=_g) * 4, -torch.rand(3, 7, generator=_g) * 4
+_m = torch.tensor([[0, 0, 1, 1, 1, 0, 0], [0, 1, 1, 1, 1, 1, 1], [0, 0, 0, 0, 1, 0, 0]], dtype=torch.float)
+_sc = torch.tensor([2.0, -1.0, 0.5])
+_rew = kl_shaped_rewards(_sc, _lp, _lr, _m, beta=0.05)
+assert _rew.shape == (3, 7), "wrong shape"
+assert torch.allclose(_rew.sum(-1), _sc - 0.05 * ((_lp - _lr) * _m).sum(-1), atol=1e-6), "the sum over t must be score - beta * log(pi / pi_ref)"
+assert torch.allclose(_rew[0, 4], _sc[0] - 0.05 * (_lp[0, 4] - _lr[0, 4])), "the score must be at the last completion token"
+assert (_rew[_m == 0] == 0).all(), "tokens outside the completion must get 0"
+assert torch.allclose(_rew, P.kl_shaped_rewards(_sc, _lp, _lr, _m, 0.05)), "does not match llmlab.preference"
+passed("6a")
+
+%% md
+### The clipped surrogate
+
+PPO takes several gradient steps on the same samples. The policy changes, so the samples come from an older policy $\pi_{\text{old}}$. The probability ratio $\rho_t = \pi_\theta(y_t\mid\cdot)/\pi_{\text{old}}(y_t\mid\cdot)$ corrects for this. The clip stops the update when the ratio moves too far (PPO Eq. 7):
+
+$$L^{\text{CLIP}}(\theta) = \hat{\mathbb{E}}_t\Big[\min\big(\rho_t\hat A_t,\ \operatorname{clip}(\rho_t, 1 - \epsilon, 1 + \epsilon)\,\hat A_t\big)\Big].$$
+
+The paper uses "ϵ = 0.2" in its experiments (§3, §6). If $\hat A_t > 0$ and $\rho_t > 1 + \epsilon$, the clipped term is the minimum, and it does not depend on $\theta$: the gradient is 0. Thus one batch cannot push a token probability up without limit.
+
+### ✍️ Exercise 6b ⭐⭐ — the PPO clip loss
+
+Return the **negative** of $L^{\text{CLIP}}$ (a loss to minimize), the mean over the tokens where `mask` is 1. All inputs have shape `(B, T)`.
+
+%% code
+def ppo_clip_loss(logp_new, logp_old, advantages, mask, eps=0.2):
+    # >>> EXERCISE 6b: PPO clipped surrogate
+    # TODO: ratio = exp(logp_new - logp_old)
+    # TODO: surrogate = min(ratio * A, clamp(ratio, 1 - eps, 1 + eps) * A)
+    # TODO: return -(surrogate * mask).sum() / mask.sum()
+    # ---
+    ratio = torch.exp(logp_new - logp_old)
+    surr = torch.minimum(ratio * advantages, ratio.clamp(1 - eps, 1 + eps) * advantages)
+    return -(surr * mask).sum() / mask.sum()
+    # <<<
+
+%% hint
+Compute the ratio from log-probabilities: `torch.exp(logp_new - logp_old)`. A division of two small probabilities loses precision.
+
+%% code
+# ✅ Check Exercise 6b
+_old = -torch.rand(2, 4) * 3
+_A = torch.tensor([[1.0, 1.0, -1.0, -1.0], [2.0, -2.0, 0.5, 0.0]])
+_mk = torch.ones(2, 4)
+_new = (_old + torch.tensor([[0.5, 0.05, -0.5, 0.05], [0.0, 0.0, 0.1, 0.0]])).requires_grad_(True)
+_loss = ppo_clip_loss(_new, _old, _A, _mk)
+_ratio = torch.exp(_new.detach() - _old)
+_ref_loss = -torch.minimum(_ratio * _A, _ratio.clamp(0.8, 1.2) * _A).mean()
+assert torch.allclose(_loss, _ref_loss, atol=1e-6), "does not match the formula of PPO Eq. 7"
+_loss.backward()
+assert _new.grad[0, 0] == 0, "ratio 1.65 > 1.2 with A > 0: the clip must stop the gradient"
+assert _new.grad[0, 2] == 0, "ratio 0.61 < 0.8 with A < 0: the clip must stop the gradient"
+assert _new.grad[0, 1] != 0 and _new.grad[0, 3] != 0, "inside the clip range the gradient must not be 0"
+_mk2 = torch.tensor([[1.0, 0, 0, 0], [0, 0, 0, 0]])
+assert torch.allclose(ppo_clip_loss(_old, _old, _A, _mk2), -_A[0, 0]), "use the mask: the mean over unmasked tokens only"
+passed("6b")
+
+%% md
+### 🔬 Test the claim: PPO also finds π*, but it needs fresh samples
+
+**Claim.** PPO with the KL-shaped reward optimizes the same objective as DPO. On the bandit it reaches $\pi^*$, but it must sample from the policy at each iteration.
+
+The bandit has one "token", so the cell uses the normalized reward of each sample as the advantage, with no value model. Notebook 23 (GRPO) uses the same idea with a group of samples for each prompt.
+
+%% code
+torch.manual_seed(0)
+theta = _ref.log().clone().requires_grad_(True)
+o = torch.optim.Adam([theta], lr=0.05)
+n_samples = 0
+for it in range(1, 301):
+    with torch.no_grad():
+        lp_old = torch.log_softmax(theta, 0)
+        y = torch.multinomial(lp_old.exp(), 64, replacement=True)                       # 1. rollout
+        mask = torch.ones(64, 1)
+        rew = kl_shaped_rewards(_r[y], lp_old[y][:, None], _ref.log()[y][:, None], mask, _beta).sum(-1)   # 2. + 3.
+        adv = (rew - rew.mean()) / (rew.std() + 1e-8)                                    # 4. no value model
+    n_samples += 64
+    for epoch in range(4):                                                               # 5. 4 epochs on the same samples
+        loss = ppo_clip_loss(torch.log_softmax(theta, 0)[y][:, None], lp_old[y][:, None], adv[:, None], mask)
+        o.zero_grad(); loss.backward(); o.step()
+    if it in (10, 50, 300):
+        p = torch.softmax(theta, 0).detach()
+        print(f"iteration {it:3d}: {n_samples:6d} samples   KL(pi || pi*) = {kl_div(p, p_star):.4f}   "
+              f"objective {P.kl_regularized_objective(p, _ref, _r, _beta):.4f}   (pi*: {P.kl_regularized_objective(p_star, _ref, _r, _beta):.4f})")
+
+%% md
+**Result.** PPO gets close to $\pi^*$ and to its objective value. It used thousands of fresh samples and a reward function that it can call at any time. DPO in Section 4 used no samples from the policy. On a language model, each sample is a full generation, and PPO also trains a value model. This cost is the main reason for the popularity of DPO. The advantage of PPO is the same fact from the other side: it learns from its own answers, not only from the answers in a fixed dataset.
+
+---
+## 7. A tiny DPO run on SmolLM2-135M-Instruct with LoRA
+
+The run trains LoRA adapters (rank 8 on all attention and MLP projections) with your `dpo_loss` on the 240 train pairs, for one epoch with batches of 4 pairs. `llmlab.preference.add_lora` is a minimal copy of the LoRA of notebook 21. Its $B$ matrix starts at zero, so at step 0 the policy is exactly the reference.
+
+Two tricks make DPO cheap:
+* **Precompute the reference.** $\pi_{\text{ref}}$ does not change. Section 2 computed $\log\pi_{\text{ref}}$ for all pairs once (`ref_c`, `ref_r`). `trl.DPOConfig` has the option `precompute_ref_log_probs` for the same purpose.
+* **The reference is the base model.** With LoRA, the reference is the same network with the adapters off. `P.lora_disabled(model)` turns them off. `trl` does the same with a PEFT model and `ref_model=None`.
+
+**The limits of this run.** 60 steps on 240 pairs is a demonstration, not an aligned model. The learning rate is $3\times10^{-4}$, much larger than the $10^{-6}$ of DPO Appendix B, because LoRA trains few weights and the run is short. The test of the claim uses the held-out pairs.
+
+%% code
+lora_params = P.add_lora(model, targets=("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"),
+                         r=8, alpha=16)
+n_lora, n_all = sum(p.numel() for p in lora_params), sum(p.numel() for p in model.parameters())
+print(f"LoRA trains {n_lora / 1e6:.2f}M of {n_all / 1e6:.0f}M parameters ({n_lora / n_all:.1%})")
+
+def policy_logps(batch):
+    items = [(p["prompt"], p["chosen"]) for p in batch] + [(p["prompt"], p["rejected"]) for p in batch]
+    lp = P.completion_logps(model, tok, items, max_len=MAX_LEN)["sum"].cpu()   # ref_c and ref_r are on the CPU
+    return lp.chunk(2)
+
+with torch.no_grad():                            # at step 0 the policy must equal the reference
+    _pc0, _pr0 = policy_logps(train_pairs[:4])
+assert torch.allclose(_pc0, ref_c[:4], atol=1e-3) and torch.allclose(_pr0, ref_r[:4], atol=1e-3)
+print("step 0: policy log-probs == reference log-probs, so the first DPO loss is log 2")
+
+BETA, BATCH = 0.1, 4
+opt = torch.optim.AdamW(lora_params, lr=3e-4)
+model.train()
+perm = torch.randperm(N_TRAIN, generator=torch.Generator().manual_seed(0)).tolist()
+dpo_log = []
+t0 = time.time()
+for step, s in enumerate(range(0, N_TRAIN, BATCH)):
+    idx = perm[s:s + BATCH]
+    pc, pr = policy_logps([train_pairs[i] for i in idx])
+    loss, rw_c, rw_r = dpo_loss(pc, pr, ref_c[idx], ref_r[idx], beta=BETA)
+    opt.zero_grad(); loss.backward(); opt.step()
+    dpo_log.append((loss.item(), (rw_c > rw_r).float().mean().item(), (rw_c - rw_r).mean().item()))
+    if step % 15 == 0:
+        print(f"step {step:3d}  loss {loss.item():.3f}  margin {(rw_c - rw_r).mean():+.3f}  ({time.time() - t0:.0f} s)")
+model.eval()
+print(f"{len(dpo_log)} steps in {time.time() - t0:.0f} s")
+
+%% code
+def smooth(v, k=10):
+    return [sum(v[max(0, i - k + 1): i + 1]) / len(v[max(0, i - k + 1): i + 1]) for i in range(len(v))]
+
+fig, ax = plt.subplots(1, 3, figsize=(12, 3))
+for a, k, title in zip(ax, range(3), ["DPO loss", "batch reward accuracy", "reward margin"]):
+    a.plot([d[k] for d in dpo_log], alpha=0.3); a.plot(smooth([d[k] for d in dpo_log])); a.set_title(title); a.set_xlabel("step")
+ax[0].axhline(math.log(2), ls="--", c="gray")
+plt.tight_layout(); plt.show()
+
+%% md
+### 🔬 Test the claim: DPO learns a reward that generalizes, and it lowers the likelihood of the chosen answers
+
+**Claim 1.** After DPO, the implicit reward $\hat r_\theta = \beta\log(\pi_\theta/\pi_{\text{ref}})$ orders the **held-out** pairs better than chance.
+
+**Claim 2.** The margin grows mostly because $\log\pi_\theta(y_l)$ falls. $\log\pi_\theta(y_w)$ also falls on new data. Pal et al. (2024, "Smaug: DPO-Positive") show "that the standard DPO loss can lead to a reduction of the model's likelihood of the preferred examples". Razin et al. (ICLR 2025) call this "likelihood displacement".
+
+%% code
+t0 = time.time()
+after_test = P.score_pairs(model, tok, test_pairs, max_len=MAX_LEN, hidden=False)
+after_train = P.score_pairs(model, tok, train_pairs[:32], max_len=MAX_LEN, hidden=False)
+print(f"(scored in {time.time() - t0:.0f} s)\n")
+
+def report(name, after, rc, rr):
+    d_c = after["chosen"]["sum"] - rc
+    d_r = after["rejected"]["sum"] - rr
+    acc = bootstrap_ci((d_c > d_r).float().tolist())
+    print(f"{name:20s} reward accuracy {acc[0]:.1%} (95% CI {acc[1]:.1%} - {acc[2]:.1%})   "
+          f"mean change of log p: chosen {d_c.mean():+6.2f}, rejected {d_r.mean():+6.2f}")
+    return d_c, d_r
+
+report("train (32 pairs)", after_train, ref_c[:32], ref_r[:32])
+d_c, d_r = report(f"test ({len(test_pairs)} pairs)", after_test, ref_c[N_TRAIN:], ref_r[N_TRAIN:])
+print(f"test pairs where log p(chosen) fell: {(d_c < 0).float().mean():.0%}")
+m, lo, hi = pair_acc(ref_c, ref_r)
+print(f"\nfor comparison, the reference model's sum log p on the test pairs: {m:.1%} ({lo:.1%} - {hi:.1%})")
+m, lo, hi = bootstrap_ci(rm_test.tolist())
+print(f"for comparison, the reward head of Section 2 on the test pairs:   {m:.1%} ({lo:.1%} - {hi:.1%})")
+
+%% md
+**Result.** Compare the train row with the test row. On the 32 train pairs that the cell scores (the run saw all 240), the implicit reward is almost always right: the run memorizes its training pairs. On test pairs, the accuracy is lower but its interval is above 50%. The mean change of the log-probabilities shows how the margin grows. On train pairs, the chosen log-probability stays almost the same and the rejected one falls far. On test pairs, both fall, and the rejected one falls about twice as much. A higher margin does not mean that the model writes the chosen answers more often. This is one reason for variants with an extra term that keeps $\log\pi(y_w)$ up, such as DPOP (Pal et al.), or an added SFT loss on $y_w$ (in `trl`, the loss type `"sft"` combined with `"sigmoid"`).
+
+### 🔬 Test the claim: does the DPO model write answers that the reward model likes more?
+
+**Claim.** The DPO policy writes answers that get a higher score from the reward head of Section 2 than the answers of the reference model.
+
+This test is weak for three reasons. The reward head has a test accuracy close to chance. The cell uses only 24 prompts. And the scores of the two models come from the same reward head, which can prefer a property such as length. Thus the cell also prints the length.
+
+%% code
+gen_prompts = [p["prompt"] for p in test_pairs[:24]]
+t0 = time.time()
+with P.lora_disabled(model):
+    gen_ref = P.generate(model, tok, gen_prompts, max_new_tokens=48, seed=0)
+gen_dpo = P.generate(model, tok, gen_prompts, max_new_tokens=48, seed=0)
+
+@torch.no_grad()
+def rm_score(prompts, outs):
+    with P.lora_disabled(model):                 # the reward head reads the frozen base model
+        h = torch.cat([P.completion_logps(model, tok, list(zip(prompts[i:i + 12], outs[i:i + 12])), MAX_LEN, hidden=True)["hidden"].cpu()
+                       for i in range(0, len(prompts), 12)])
+    return rm_head(h)
+
+s_ref, s_dpo = rm_score(gen_prompts, gen_ref), rm_score(gen_prompts, gen_dpo)
+len_ref = torch.tensor([len(tok(o)["input_ids"]) for o in gen_ref]).float()
+len_dpo = torch.tensor([len(tok(o)["input_ids"]) for o in gen_dpo]).float()
+print(f"(generated and scored in {time.time() - t0:.0f} s)")
+m, lo, hi = bootstrap_ci((s_dpo - s_ref).tolist())
+print(f"reward-head score: reference {s_ref.mean():+.2f}, DPO {s_dpo.mean():+.2f}, paired difference {m:+.2f} (95% CI {lo:+.2f} to {hi:+.2f})")
+print(f"mean length in tokens: reference {len_ref.mean():.1f}, DPO {len_dpo.mean():.1f} (the limit is 48)")
+_all_s, _all_l = torch.cat([s_ref, s_dpo]), torch.cat([len_ref, len_dpo])
+print(f"correlation(score, length) over all 48 answers: {torch.corrcoef(torch.stack([_all_s, _all_l]))[0, 1]:+.2f}")
+for k in range(2):
+    print(f"\nPROMPT: {gen_prompts[k][:200]}")
+    print(f"  reference: {gen_ref[k][:240]!r}")
+    print(f"  DPO      : {gen_dpo[k][:240]!r}")
+
+%% md
+**Result.** The claim is not shown. The paired interval includes 0, so this small test cannot tell the two policies apart. The DPO answers are longer, and many of them stop at the limit of 48 tokens. The first example shows a repeated phrase. The tiny run learned a style more than a quality. SimPO §4.2 reports the same kind of "length exploitation" for a reward without length normalization.
+
+This result is the honest end of the CPU run. DPO learned an implicit reward that orders new pairs better than chance (the previous cell). That alone does not make better answers. A real evaluation of an aligned model uses hundreds of prompts and a strong judge (notebook 04), and compares win rates with a confidence interval.
+
+### 🧑‍🔬 Mini-experiments
+1. Set `BETA = 0.5`. Does the test accuracy change? What happens to the change of $\log\pi(y_w)$?
+2. Replace `dpo_loss` in the training loop with `simpo_loss` on `average=True` log-probabilities (`P.completion_logps(...)["mean"]`), with $\beta = 2$ and $\gamma = 1$. SimPO does not need `ref_c` and `ref_r`.
+3. Add an SFT term $-\alpha\log\pi_\theta(y_w)/\lvert y_w\rvert$ to the loss with $\alpha = 1$. Does the chosen log-probability still fall on the test pairs?
+
+---
+## 8. 🖥️ The same run with `trl` on a GPU
+
+The cell trains SmolLM2-360M-Instruct with `trl.DPOTrainer` and a PEFT LoRA adapter on 2000 UltraFeedback pairs. It needs one GPU with bfloat16 support (an L40S has 48 GB, and the run uses a small part of it), and the `trl` and `peft` packages. With a PEFT model and no `ref_model`, `trl` uses the base model with the adapter off as the reference. The CPU run in Section 7 is the same algorithm with your own loss.
+
+%% code gpu
+# Needs: 1 CUDA GPU with bfloat16 (for example an L40S), the packages trl and peft, and the Hugging Face Hub
+# (SmolLM2-360M-Instruct is about 0.7 GB, 2400 UltraFeedback pairs are streamed). About 5 to 10 minutes.
+import importlib.util
+import subprocess
+import sys
+
+if importlib.util.find_spec("trl") is None or importlib.util.find_spec("peft") is None:
+    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "trl", "peft"], check=True)   # needs PyPI access
+import datasets
+from datasets import Dataset
+from peft import LoraConfig
+from transformers import AutoModelForCausalLM, AutoTokenizer
+from trl import DPOConfig, DPOTrainer
+
+datasets.disable_progress_bars()
+gpu_pairs = P.load_preference_pairs(2400, min_gap=2.0, max_chars=2000)
+def to_conv(p):
+    return {"prompt": [{"role": "user", "content": p["prompt"]}],
+            "chosen": [{"role": "assistant", "content": p["chosen"]}],
+            "rejected": [{"role": "assistant", "content": p["rejected"]}]}
+gpu_train = Dataset.from_list([to_conv(p) for p in gpu_pairs[:2000]])
+gpu_test = Dataset.from_list([to_conv(p) for p in gpu_pairs[2000:]])
+
+repo = "HuggingFaceTB/SmolLM2-360M-Instruct"
+gtok = AutoTokenizer.from_pretrained(repo)
+gmodel = AutoModelForCausalLM.from_pretrained(repo, dtype=torch.bfloat16)
+gargs = DPOConfig(output_dir=str(repo_root() / "data" / "22_trl_gpu"), beta=0.1, learning_rate=5e-5,
+                  per_device_train_batch_size=8, per_device_eval_batch_size=8, gradient_accumulation_steps=2,
+                  num_train_epochs=1, max_length=512, logging_steps=10, eval_strategy="no", save_strategy="no",
+                  bf16=True, report_to=[])
+trainer = DPOTrainer(model=gmodel, args=gargs, train_dataset=gpu_train, eval_dataset=gpu_test, processing_class=gtok,
+                     peft_config=LoraConfig(r=16, lora_alpha=32, lora_dropout=0.0, target_modules="all-linear",
+                                            task_type="CAUSAL_LM"))
+print("before:", {k: round(v, 3) for k, v in trainer.evaluate().items() if "rewards/accuracies" in k or k == "eval_loss"})
+trainer.train()
+print("after: ", {k: round(v, 3) for k, v in trainer.evaluate().items() if "rewards" in k or k == "eval_loss"})
+del trainer, gmodel
+torch.cuda.empty_cache()
+
+%% md
+---
+## 🎓 Summary
+
+| Idea | One-line result |
+|---|---|
+| Bradley-Terry | $p(y_w \succ y_l) = \sigma(r_w - r_l)$. Comparisons fix only reward differences. |
+| Reward model | A logistic regression on pairs. With few pairs it overfits, and its test accuracy is only a little above chance. |
+| KL constraint | The optimum is $\pi^* \propto \pi_{\text{ref}} e^{r/\beta}$. It keeps the policy where the reward model is accurate. |
+| Overoptimization | A proxy reward keeps rising as the KL grows. The gold reward peaks and falls. |
+| DPO | Put $r = \beta\log(\pi^*/\pi_{\text{ref}}) + \beta\log Z$ into Bradley-Terry: $Z$ cancels, and the policy is the reward model. |
+| The DPO weight | $\sigma(\hat r_l - \hat r_w)$ stops the update on solved pairs. Without it, the policy collapses. |
+| Likelihood displacement | DPO increases the margin mostly by pushing $y_l$ down. $\log\pi(y_w)$ can fall too. A higher margin does not mean better answers. |
+| SimPO | No reference. The average log-probability removes the length bias of the sum, and $\gamma$ is a target margin. |
+| KTO | Binary labels, a value function from prospect theory, and a reference point $z_0$ without a gradient. |
+| PPO | Samples, a reward model, a value model, a per-token KL, and the clip. It is online, and it costs much more. |
+
+**Next:** notebook 23 replaces the learned reward with a verifiable reward on arithmetic and trains with GRPO, a PPO variant without a value model. Notebook 25 shows that the refusal behavior from alignment training is often one direction in the residual stream.
+
+### Sources
+* Rafailov et al., 2023, "Direct Preference Optimization: Your Language Model is Secretly a Reward Model" (NeurIPS 2023). Eq. 1 to 7, §4 (gradient), §5.1, §5.2, §6.1 (Figure 2), Appendix A.1, A.2, B, Table 3.
+* Ouyang et al., 2022, "Training language models to follow instructions with human feedback" (InstructGPT). §3.1, §3.5, Eq. 1 and 2.
+* Christiano et al., 2017, "Deep Reinforcement Learning from Human Preferences". §2.2.3, §3.3.
+* Ziegler et al., 2019, "Fine-Tuning Language Models from Human Preferences". §2.
+* Schulman et al., 2017, "Proximal Policy Optimization Algorithms". Eq. 7, §6.
+* Gao, Schulman, and Hilton, 2022, "Scaling Laws for Reward Model Overoptimization".
+* Meng, Xia, and Chen, 2024, "SimPO: Simple Preference Optimization with a Reference-Free Reward" (NeurIPS 2024). §2.2, §2.3, Eq. 6, §3, §4.1.
+* Ethayarajh et al., 2024, "KTO: Model Alignment as Prospect Theoretic Optimization". §4.1, Eq. 8 and 9, §4.5.
+* Pal et al., 2024, "Smaug: Fixing Failure Modes of Preference Optimisation with DPO-Positive".
+* Razin et al., 2025, "Unintentional Unalignment: Likelihood Displacement in Direct Preference Optimization" (ICLR 2025).
+* Xu et al., 2024, "Is DPO Superior to PPO for LLM Alignment? A Comprehensive Study".
+* Data: `HuggingFaceH4/ultrafeedback_binarized` (from Cui et al., 2023, "UltraFeedback"). Library: `trl` (`DPOTrainer`, `KTOTrainer`, `trl.experimental.cpo.CPOTrainer`).

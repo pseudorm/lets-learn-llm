@@ -4,7 +4,7 @@ This repository is a series of 27 hands-on Jupyter notebooks. The series starts 
 
 ## Notebooks
 
-✅ means that the notebook is in this repository and that its solution passed a full CPU run on the EKS test runner. 🚧 means that the notebook is in progress. The 🖥️ cells (GPU or Trainium) and the 🐧 cells (Linux only) are counted separately. The CPU run skips the 🖥️ cells.
+✅ means that the notebook is in this repository and that its solution passed a full CPU run on the EKS test runner (notebook 04 on macOS, because its code sandbox needs `sandbox-exec` or `unshare`). The 🖥️ cells (GPU or Trainium) and the 🐧 cells (Linux only) are counted separately. The CPU run skips the 🖥️ cells.
 
 | # | Notebook | Exercises | 🖥️ | 🐧 | Status |
 |---|---|---|---|---|---|
@@ -13,8 +13,8 @@ This repository is a series of 27 hands-on Jupyter notebooks. The series starts 
 | 01 | [Transformer from scratch](notebooks/01_transformer.ipynb) | 8 | – | – | ✅ |
 | 02 | [Tokenization: byte-level BPE from scratch](notebooks/02_tokenization.ipynb) | 7 | – | – | ✅ |
 | 03 | [Train a small GPT](notebooks/03_train_gpt.ipynb) | 8 | 3 | – | ✅ |
-| 04 | Evaluate and benchmark an LLM | | | | 🚧 |
-| 05 | Pretraining data: from Common Crawl to a quality dataset | | | | 🚧 |
+| 04 | [Evaluate and benchmark an LLM](notebooks/04_evaluate.ipynb) | 8 | 3 | – | ✅ |
+| 05 | [Pretraining data: from Common Crawl to a quality dataset](notebooks/05_pretraining_data.ipynb) | 8 | 3 | – | ✅ |
 | **B** | **Architecture** | | | | |
 | 06 | [The modern block (Llama-style and later)](notebooks/06_modern_block.ipynb) | 8 | 2 | – | ✅ |
 | 07 | [Mixture of Experts](notebooks/07_moe.ipynb) | 6 | 1 | – | ✅ |
@@ -25,21 +25,21 @@ This repository is a series of 27 hands-on Jupyter notebooks. The series starts 
 | 11 | [How accelerators run a model](notebooks/11_accelerators.ipynb) | 8 | 4 | – | ✅ |
 | 12 | [GPU kernels: CUDA, Triton, FlashAttention](notebooks/12_gpu_kernels.ipynb) | 9 | 4 | 11 | ✅ |
 | 13 | [Trainium in depth: NKI](notebooks/13_trainium_nki.ipynb) | 6 | 4 | 7 | ✅ |
-| 14 | TPU and AMD compared | | | | 🚧 |
+| 14 | [TPU and AMD compared](notebooks/14_tpu_amd.ipynb) | 8 | 2 | 2 | ✅ |
 | **D** | **Scale** | | | | |
-| 15 | Scaling laws and distributed training | | | | 🚧 |
+| 15 | [Scaling laws and distributed training](notebooks/15_scaling_distributed.ipynb) | 7 | 2 | – | ✅ |
 | **E** | **Inference** | | | | |
 | 16 | [How vLLM works: build a mini-vLLM](notebooks/16_mini_vllm.ipynb) | 7 | 3 | – | ✅ |
-| 17 | Sampling and quantization | | | | 🚧 |
-| 18 | Memory footprint: offloading and KV cache tiering | | | | 🚧 |
-| 19 | Speculative decoding: from the proof to DFlash | | | | 🚧 |
-| 20 | Multi-GPU and multi-node serving, and disaggregated prefill/decode | | | | 🚧 |
+| 17 | [Sampling and quantization](notebooks/17_sampling_quant.ipynb) | 8 | 2 | – | ✅ |
+| 18 | [Memory footprint: offloading and KV cache tiering](notebooks/18_memory_offload.ipynb) | 7 | 2 | – | ✅ |
+| 19 | [Speculative decoding: from the proof to DFlash](notebooks/19_speculative.ipynb) | 7 | 1 | – | ✅ |
+| 20 | [Multi-GPU and multi-node serving, and disaggregated prefill/decode](notebooks/20_multi_gpu_serving.ipynb) | 8 | 8 | – | ✅ |
 | **F** | **Post-training** | | | | |
-| 21 | SFT and LoRA | | | | 🚧 |
-| 22 | Preference alignment: reward models and DPO | | | | 🚧 |
+| 21 | [SFT and LoRA](notebooks/21_sft_lora.ipynb) | 6 | 1 | – | ✅ |
+| 22 | [Preference alignment: reward models and DPO](notebooks/22_preference_alignment.ipynb) | 8 | 1 | – | ✅ |
 | 23 | [Reasoning with RL: GRPO](notebooks/23_grpo.ipynb) | 7 | 1 | – | ✅ |
 | **G** | **Inside the model** | | | | |
-| 24 | Interpretability: logit lens, induction heads, probes, SAEs, steering | | | | 🚧 |
+| 24 | [Interpretability: logit lens, induction heads, probes, SAEs, steering](notebooks/24_interpretability.ipynb) | 7 | 1 | – | ✅ |
 | 25 | [Refusal directions and abliteration](notebooks/25_abliteration.ipynb) | 6 | – | – | ✅ |
 | **H** | **Capstone** | | | | |
 | 26 | [Capstone: pretrain → evaluate → SFT → GRPO → quantize → serve → evaluate again](notebooks/26_capstone.ipynb) | 6 | 1 | – | ✅ |

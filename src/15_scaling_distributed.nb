@@ -1,0 +1,1057 @@
+%% md
+# 15 — Scaling laws and distributed training
+
+A frontier model costs about $10^{25}$ FLOPs. Before a lab spends this compute, it must answer two questions:
+
+1. **How large a model, and how many tokens?** Scaling laws answer this. You fit them on many small runs and extrapolate.
+2. **How do the model and its training fit on thousands of GPUs?** Parallelism answers this: data, tensor, sequence, pipeline, and context parallelism, and the memory savings of ZeRO, offload, and activation checkpointing.
+
+In this notebook you count FLOPs, fit a Chinchilla scaling law on a sweep of small GPTs, transfer a learning rate across widths with μP, and write the main parallel algorithms yourself. Each parallel algorithm runs in real processes on the CPU with `torch.distributed` and the `gloo` backend, and each one must give the same numbers as one process.
+
+| # | Exercise | Difficulty | Used again in |
+|---|---|---|---|
+| 1 | FLOPs of a GPT from its shape, compared with $6ND$ | ⭐ | 26 |
+| 2 | The Chinchilla fit: log-sum-exp prediction and Huber objective | ⭐⭐ | 26 |
+| 3 | μP for Adam: initialization, multipliers, learning rates | ⭐⭐ | 26 |
+| 4 | DDP: the gradient all-reduce | ⭐ | 20, 21 |
+| 5 | ZeRO-1: a sharded Adam with reduce-scatter and all-gather | ⭐⭐⭐ | 21 |
+| 6 | Megatron tensor parallelism for an MLP: the $f$ and $g$ operators | ⭐⭐ | 20 |
+| 7 | The 1F1B pipeline schedule | ⭐⭐ | |
+
+### How the notebooks work
+* ✍️ **Exercise cells** contain `# TODO` comments and `raise NotImplementedError`. Replace the `raise` line with your code.
+* ✅ The **check cell** after each exercise tests your code. Most checks compare your code with a single-process reference or a PyTorch built-in.
+* 💡 The **Hint** dropdowns help when you are stuck. The **Solution** dropdown is the last resort.
+* Each major idea has four parts: 📐 **Notation**, 🧭 **Why this design?**, 🧮 **Deep dive** (collapsed), and 🔬 **Test the claim**.
+
+The reference code is in `llmlab/distributed.py` (imported as `ref`). `llmlab/distributed_torchrun.py` is a `torchrun` script for the 🖥️ GPU cells at the end.
+
+**The scale of this notebook.** The scaling sweep trains GPTs with 6k to 400k parameters for at most 1,024 steps. These models are far too small for good text. They are large enough to show the shape of the laws. The parallel code runs on 2 to 4 CPU processes with tiny MLPs. The full notebook runs on a CPU in about 5 minutes.
+
+%% md
+## 0. Setup
+
+Each multi-process cell calls `ref.launch(fn, world_size, *args)`. It starts `world_size` processes, makes a `gloo` process group, and calls `fn(rank, world_size, *args)` in each process. A spawned process cannot import a function that is defined in a notebook cell. Thus `launch` sends the function by value with `cloudpickle`, and the function can be your own exercise code. The gloo warning about the hostname is harmless on a laptop.
+
+%% code
+import math
+import time
+
+import matplotlib.pyplot as plt
+import numpy as np
+import torch
+import torch.distributed as dist
+import torch.nn as nn
+import torch.nn.functional as F
+
+from llmlab import distributed as ref
+from llmlab.env import passed, setup
+from llmlab.gpt import GPT, GPTConfig
+
+device = setup(seed=0)
+
+%% md
+---
+## 1. Compute: count the FLOPs
+
+### 📐 Notation
+
+| Symbol | Meaning | Typical size |
+|---|---|---|
+| $N$ | number of **non-embedding** parameters: the weights of the matrix multiplies in the blocks | $10^6$ – $10^{12}$ |
+| $D$ | number of training tokens | $10^9$ – $10^{13}$ |
+| $C$ | training compute in FLOPs | $10^{18}$ – $10^{26}$ |
+| $L$, $d$, $T$, $V$ | layers, width, sequence length, vocabulary size (notebook 00) | |
+| $B$ | sequences in a batch | |
+
+A GPT block of `llmlab.gpt` has four weight matrices: `qkv` ($3d^2$), `attn.proj` ($d^2$), `mlp.fc` ($4d^2$) and `mlp.proj` ($4d^2$). Thus $N = 12Ld^2$ (Kaplan et al. 2020, Eq. 2.1).
+
+A matrix multiply of a `(T, k)` input with a `(k, n)` weight does $T \cdot k \cdot n$ multiply-adds, which is $2Tkn$ FLOPs. **Each weight gives 2 FLOPs per token in the forward pass.** The backward pass computes two products for each weight matrix: the gradient of the input and the gradient of the weight. Thus it costs about twice the forward pass. In total:
+
+$$C \approx 2N + 4N = 6N \text{ FLOPs per token}, \qquad C \approx 6ND.$$
+
+This rule leaves out three terms. The table gives the forward FLOPs per token:
+
+| Term | Forward FLOPs per token | Included in $6N$? |
+|---|---|---|
+| Block weights | $2N = 24Ld^2$ | yes |
+| Attention scores $QK^\top$ and $AV$ | $2 \cdot 2LTd = 4LTd$ | no |
+| Output layer (tied to the embedding) | $2dV$ | no |
+| Embedding lookup, LayerNorm, softmax, GELU | small | no |
+
+The attention term is small compared with $24Ld^2$ when $T \ll 6d$. Kaplan et al. give the condition $d_\text{model} > n_\text{ctx}/12$ for their exact formula (Section 2.1). The 2× rule for the backward pass is also from Section 2.1.
+
+### ✍️ Exercise 1 ⭐ — the FLOPs of a GPT from its shape
+
+Write `gpt_train_flops(cfg, B, T)`: the FLOPs of one forward **and** backward pass of `llmlab.gpt.GPT` on a `(B, T)` batch. Include the three terms of the table: block weights, attention scores, and the output layer. Count attention on the full $T \times T$ square, as the PyTorch counter does. The check compares your count with `torch.utils.flop_counter.FlopCounterMode` on a real model.
+
+%% code
+def gpt_train_flops(cfg, B, T):
+    """FLOPs of forward + backward of llmlab.gpt.GPT on a (B, T) batch."""
+    d, L, V = cfg.n_embd, cfg.n_layer, cfg.vocab_size
+    # >>> EXERCISE 1: FLOPs per token, then times 3 and times B * T
+    # TODO: forward FLOPs per token = 2 * (12 L d^2) + 4 L T d + 2 d V
+    # TODO: the backward pass costs 2x the forward pass
+    # ---
+    forward_per_token = 2 * 12 * L * d * d + 4 * L * T * d + 2 * d * V
+    return 3 * forward_per_token * B * T
+    # <<<
+
+%% hint
+Use `2 * 12 * L * d * d` for the block weights, `4 * L * T * d` for $QK^\top$ and $AV$, and `2 * d * V` for the output layer.
+
+%% hint
+Forward plus backward is 1 + 2 = 3 times the forward FLOPs.
+
+%% code
+# ✅ Check Exercise 1
+_cfg = GPTConfig(vocab_size=65, block_size=64, n_layer=2, n_head=2, n_embd=64)
+torch.manual_seed(0)
+_m = GPT(_cfg)
+_x = torch.randint(0, 65, (4, 64))
+def _fwd_bwd():
+    _m(_x, _x)[1].backward()
+_measured = ref.measure_flops(_fwd_bwd)
+_mine = gpt_train_flops(_cfg, 4, 64)
+print(f"FlopCounterMode: {_measured:,}   your count: {_mine:,}   ratio {_mine / _measured:.3f}")
+assert abs(_mine / _measured - 1) < 0.03, "your count is more than 3% from the measured FLOPs"
+assert gpt_train_flops(_cfg, 8, 64) == 2 * _mine, "the FLOPs must grow linearly with B"
+passed(1)
+
+%% md
+On the CPU, PyTorch runs attention with a fused kernel. Its backward kernel counts a slightly different number of FLOPs than two plain matrix multiplies. This difference is the reason for the 3% tolerance.
+
+### 🔬 Test the claim: $6ND$ is accurate for large models, not for small ones
+
+The cell builds three GPTs on the `meta` device. A `meta` tensor has a shape but no memory, so a 1.2B-parameter model takes no RAM. `FlopCounterMode` counts the FLOPs of a real forward and backward pass from the shapes. The vocabulary is the GPT-2 vocabulary (50,304 after padding) and $T = d$ for each model.
+
+%% code
+print(f"{'d':>5} {'L':>3} {'N (blocks)':>14} {'measured FLOPs / (6 N T)':>26} {'your formula / measured':>24}")
+for d, L in [(64, 2), (768, 12), (2048, 24)]:
+    cfg = GPTConfig(vocab_size=50304, block_size=d, n_layer=L, n_head=max(1, d // 64), n_embd=d)
+    with torch.device("meta"):
+        model = GPT(cfg)
+        x = torch.randint(0, 50304, (1, d))
+    flops = ref.measure_flops(lambda: model(x, x)[1].backward())
+    N = ref.matmul_params(model)
+    print(f"{d:5d} {L:3d} {N:14,d} {flops / (6 * N * d):26.2f} {gpt_train_flops(cfg, 1, d) / flops:24.3f}")
+del model
+
+%% md
+**Result.** For the tiny model, the true count is many times $6ND$: the output layer with $V = 50\,304$ is larger than all its blocks. For a GPT-2-sized model ($d = 768$) the ratio is about 1.6, and for a 1.2B model it is about 1.25. Hoffmann et al. (Appendix F, Table A4) count the embedding in $N$ and report ratios from 0.99 to 1.10. This notebook uses $6ND$ as an estimate, and the exact count where it matters.
+
+**Use it.** Chinchilla has 70B parameters and trained on 1.4T tokens (Hoffmann et al., Section 4). Thus $C \approx 6 \times 70 \cdot 10^9 \times 1.4 \cdot 10^{12} \approx 5.9 \cdot 10^{23}$ FLOPs. One L40S does 362 TFLOPS in dense BF16 (NVIDIA datasheet). At a utilization of 40%, this run takes $5.9 \cdot 10^{23} / (0.4 \times 3.62 \cdot 10^{14}) \approx 4 \cdot 10^9$ seconds, about 130 years on one GPU.
+
+%% md
+---
+## 2. Scaling laws: fit Chinchilla on a sweep of small GPTs
+
+### 📐 Notation
+
+| Symbol | Meaning |
+|---|---|
+| $L(N, D)$ | the validation loss of a model with $N$ parameters after $D$ tokens, in nats per token |
+| $E$ | the irreducible loss: the entropy of the text |
+| $A/N^\alpha$ | the loss from a finite model |
+| $B/D^\beta$ | the loss from finite training |
+| $a, b, e$ | $\log A$, $\log B$, $\log E$ (the fit uses logs, so that $A, B, E > 0$) |
+| $N_\text{opt}(C)$, $D_\text{opt}(C)$ | the model size and the tokens that give the lowest loss for a compute budget $C$ |
+
+Hoffmann et al. (2022, Section 3.3, Eq. 2) model the loss as
+$$\hat L(N, D) = E + \frac{A}{N^\alpha} + \frac{B}{D^\beta}.$$
+They fit the five numbers with L-BFGS. The objective is the **Huber loss** of the error in **log** space (Eq. 3), from a grid of start points:
+$$\min_{a,b,e,\alpha,\beta} \sum_{\text{runs } i} \operatorname{Huber}_\delta\Big(\operatorname{LSE}\big(a - \alpha\log N_i,\; b - \beta\log D_i,\; e\big) - \log L_i\Big), \qquad \delta = 10^{-3}.$$
+$\operatorname{LSE}$ is the log-sum-exp of notebook 00: $\log(e^{a}/N^\alpha + e^{b}/D^\beta + e^{e}) = \log \hat L$.
+
+### The sweep
+
+The cell trains character GPTs of 2 layers on Tiny Shakespeare, with widths from 16 to 128. A fair fit needs the loss at the **end** of a learning-rate schedule for each $D$. Hoffmann et al. matched the length of the cosine schedule to the number of tokens of each run (Section 3 and Appendix B). This notebook uses the cheaper "cooldown" method of Hägele et al. (2024, Section 5): one run at a constant learning rate for each width. At 80% of each length $S$, a copy of the model decays the learning rate linearly to 0 by step $S$. Thus one run gives the final loss of 4 lengths. The sweep takes about one minute.
+
+%% code
+t0 = time.time()
+sweep = ref.train_sweep(widths=[16, 32, 64, 128], eval_steps=[128, 256, 512, 1024])
+N_s = np.array([r["N"] for r in sweep], float)
+D_s = np.array([r["D"] for r in sweep], float)
+L_s = np.array([r["loss"] for r in sweep])
+print(f"{len(sweep)} (N, D, loss) points in {time.time() - t0:.0f} s. D goes from {D_s.min():,.0f} to {D_s.max():,.0f} tokens.")
+
+%% md
+### ✍️ Exercise 2 ⭐⭐ — the prediction and the objective of the fit
+
+1. `log_pred(theta, N, D)`: $\log\hat L$ with `theta = (a, b, e, alpha, beta)`. Compute it as a stable log-sum-exp of the three terms. Do not compute `exp(a) / N**alpha` directly: for real model sizes, `exp(a)` and `N**alpha` can overflow.
+2. `objective(theta, N, D, L, delta)`: the sum of the Huber losses of `log_pred - log(L)`. $\operatorname{Huber}_\delta(r) = r^2/2$ if $|r| \le \delta$, else $\delta(|r| - \delta/2)$.
+
+`ref.fit_chinchilla` runs L-BFGS from each point of a grid on your objective.
+
+%% code
+def log_pred(theta, N, D):
+    a, b, e, alpha, beta = theta
+    logN, logD = np.log(N), np.log(D)
+    # >>> EXERCISE 2a: log L_hat as a log-sum-exp
+    # TODO: stack the three terms a - alpha log N, b - beta log D, e (same shape as N)
+    # TODO: subtract the max, exp, sum, log, add the max back
+    # ---
+    terms = np.stack([a - alpha * logN, b - beta * logD, np.full_like(logN, e)])
+    m = terms.max(0)
+    return m + np.log(np.exp(terms - m).sum(0))
+    # <<<
+
+def objective(theta, N, D, L, delta=1e-3):
+    # >>> EXERCISE 2b: Huber loss of the log residuals
+    # TODO: r = log_pred(...) - log(L), then the Huber loss of each r, then the sum
+    # ---
+    r = np.abs(log_pred(theta, N, D) - np.log(L))
+    return float(np.where(r <= delta, 0.5 * r ** 2, delta * (r - 0.5 * delta)).sum())
+    # <<<
+
+%% hint
+`np.full_like(logN, e)` makes an array of `e` with the shape of `logN`, so that `np.stack` gets three arrays of the same shape.
+
+%% hint
+`np.where(r <= delta, 0.5 * r**2, delta * (r - 0.5 * delta))` with `r = np.abs(...)` is the Huber loss of each element.
+
+%% code
+# ✅ Check Exercise 2
+from scipy.special import huber as _huber, logsumexp as _lse
+_th = np.array([6.0, 7.0, 0.3, 0.34, 0.28])
+_N, _D = np.array([1e6, 1e9, 7e10]), np.array([1e8, 2e10, 1.4e12])
+_ref = _lse([_th[0] - _th[3] * np.log(_N), _th[1] - _th[4] * np.log(_D), np.full(3, _th[2])], axis=0)
+assert np.allclose(log_pred(_th, _N, _D), _ref), "log_pred does not match scipy logsumexp"
+assert np.isfinite(log_pred(np.array([800.0, 800.0, 0.0, 1.0, 1.0]), _N, _D)).all(), "log_pred overflows"
+_L = np.exp(_ref) * np.array([1.0, 1.0005, 1.1])
+assert np.isclose(objective(_th, _N, _D, _L), _huber(1e-3, _ref - np.log(_L)).sum()), "objective is wrong"
+p_ours, _ = ref.fit_chinchilla(N_s, D_s, L_s, objective=objective)
+p_ref, _ = ref.fit_chinchilla(N_s, D_s, L_s)
+assert all(abs(p_ours[k] - p_ref[k]) <= 1e-3 * max(1, abs(p_ref[k])) for k in p_ref), "your fit differs from ref.fit_chinchilla"
+passed(2)
+print("fit on the sweep:", {k: round(v, 3) for k, v in p_ours.items()})
+
+%% md
+### 🔬 Test the claim: the law predicts a model that it did not see
+
+A scaling law is useful only if it extrapolates. The cell fits the law **without** the largest model ($N = 393\,216$), then predicts the loss of that model at each $D$.
+
+%% code
+small = N_s < N_s.max()
+p_small, _ = ref.fit_chinchilla(N_s[small], D_s[small], L_s[small])
+pred = ref.chinchilla_loss(N_s[~small], D_s[~small], p_small)
+print(f"fit without the largest model: alpha {p_small['alpha']:.3f}, beta {p_small['beta']:.3f}, E {p_small['E']:.3f}")
+print(f"{'D (tokens)':>12} {'measured':>9} {'predicted':>10}")
+for d_, l_, p_ in zip(D_s[~small], L_s[~small], pred):
+    print(f"{d_:12,.0f} {l_:9.3f} {p_:10.3f}")
+err = np.abs(pred - L_s[~small]).mean()
+print(f"mean absolute error {err:.3f} nats   (the loss range of the sweep: {L_s.min():.2f} to {L_s.max():.2f})")
+
+fig, ax = plt.subplots(figsize=(6, 3.5))
+for w in sorted(set(r["width"] for r in sweep)):
+    pts = [(r["D"], r["loss"]) for r in sweep if r["width"] == w]
+    ax.plot(*zip(*pts), "o", label=f"width {w}")
+    Dg = np.geomspace(D_s.min(), D_s.max() * 4, 50)
+    n_w = next(r["N"] for r in sweep if r["width"] == w)
+    ax.plot(Dg, ref.chinchilla_loss(n_w, Dg, p_small), "--", color=ax.lines[-1].get_color())
+ax.set_xscale("log"); ax.set_xlabel("tokens D"); ax.set_ylabel("validation loss"); ax.legend(); plt.tight_layout(); plt.show()
+
+%% md
+**Result.** The fit on the three smaller models predicts the fourth model with a mean error of about 0.05 nats, over an 8× range of $D$. This model has 4 times the parameters of the largest model in the fit. The prediction is too low at the smallest $D$ and too high at the largest $D$. A sweep with 4 short runs per width cannot pin the exponents well. The dashed lines continue past the data to 4 times the largest $D$.
+
+Two limits of this tiny sweep:
+* The fitted $E$ is almost 0, which is not a real entropy. With $N \le 4 \cdot 10^5$ and $D \le 10^6$, the $A$ and $B$ terms are much larger than $E$, so the data cannot measure $E$.
+* The exponents $\alpha$ and $\beta$ are much smaller than the Chinchilla values. The models, the data (characters, not tokens), and the short runs are all different. Do not compare the numbers, compare the method.
+
+### 🔬 Test the claim: our fitter on the Chinchilla data
+
+Hoffmann et al. did not publish their runs. Besiroglu et al. (2024, Section 2) read 245 points from the SVG file of Figure 4 of the paper, and published them. The cell fits these points with the same code, without the 5 runs with the fewest tokens per parameter (as in their Section 2).
+
+%% code
+N_c, D_c, L_c = ref.load_chinchilla_points()
+p_c, _ = ref.fit_chinchilla(N_c, D_c, L_c)
+rows = [("our fit", p_c), ("Besiroglu et al., Eq. 3", ref.EPOCH),
+        ("Hoffmann et al., Eq. 10 (rounded)", ref.HOFFMANN), ("Hoffmann et al., TeX source", ref.HOFFMANN_PRECISE)]
+print(f"{len(N_c)} runs, N from {N_c.min():.1e} to {N_c.max():.1e}, D from {D_c.min():.1e} to {D_c.max():.1e}\n")
+print(f"{'parameters':36s} {'A':>7} {'B':>8} {'E':>6} {'alpha':>6} {'beta':>6} {'RMS error':>10}  {'N_opt at 5.76e23 FLOPs':>22}")
+for name, p in rows:
+    rms = np.sqrt(np.mean((ref.chinchilla_loss(N_c, D_c, p) - L_c) ** 2))
+    n_opt, d_opt = ref.compute_optimal(5.76e23, p)
+    print(f"{name:36s} {p['A']:7.1f} {p['B']:8.1f} {p['E']:6.3f} {p['alpha']:6.3f} {p['beta']:6.3f} {rms:10.4f}  "
+          f"{n_opt / 1e9:8.0f}B params, {d_opt / n_opt:4.0f} tok/param")
+
+%% md
+**Result.** Our fit agrees with the fit of Besiroglu et al. to 2 or 3 digits. Both fit the points better than the published Chinchilla values. The rounded values of Eq. 10 have the largest error. Besiroglu et al. found two causes (abstract): the optimizer of Hoffmann et al. "stopped before convergence due to a poor choice of loss scale", and the rounding of the published values.
+
+The last column uses Eq. 4 of Hoffmann et al.: with $C = 6ND$, the loss is lowest at $N_\text{opt} = G\,(C/6)^{\beta/(\alpha+\beta)}$ with $G = (\alpha A / \beta B)^{1/(\alpha+\beta)}$. For the Gopher budget of $5.76 \cdot 10^{23}$ FLOPs, the refit gives about 18 tokens per parameter. Besiroglu et al. report a ratio of about 20 for their fit, and note that it agrees with Approaches 1 and 2 of Hoffmann et al. The published Approach 3 values give a much smaller model with many more tokens.
+
+### 🧭 Why this design? Kaplan compared with Chinchilla
+
+* **Kaplan et al. (2020, Section 6.1)** found $N_\text{opt} \propto C^{0.73}$: put most new compute into a larger model. GPT-3 (175B parameters, 300B tokens) followed this rule.
+* **Hoffmann et al. (2022, Section 3, Table 2)** found $N_\text{opt} \propto C^{0.5}$ with three methods: grow $N$ and $D$ equally. Chinchilla (70B, 1.4T tokens) used the same compute as Gopher (280B) and was better on most tasks (Section 4.2).
+* **The reason for the difference.** Kaplan et al. used one learning-rate schedule length for all runs. Hoffmann et al. show that a cosine cycle much longer than the run makes the loss of that run too high (Section 2, Appendix B, Figure A1). Thus Kaplan's data made small, short runs look worse than they are.
+* **In practice, after 2023.** Inference cost grows with $N$, not with $D$. Thus many open models train a smaller model on far more than 20 tokens per parameter. The compute-optimal point is the cheapest way to get a loss in training only.
+
+%% md
+---
+## 3. Data-constrained scaling: when repeated data stops helping
+
+The Chinchilla law assumes that each token is new. High-quality text is limited, so large runs repeat data. Muennighoff et al. (2023, Section 3.1) replace $D$ with an **effective** number of tokens. With $U$ unique tokens seen $1 + R$ times ($R$ repetitions):
+$$D' = U + U R^*\big(1 - e^{-R/R^*}\big).$$
+For $R \ll R^*$, $D' \approx U(1 + R) = D$: repeated tokens are worth almost as much as new ones. For $R \to \infty$, $D' \to U(1 + R^*)$: more epochs add nothing. Their fit gives $R^* \approx 15.4$ (Appendix A). They report that "training with up to 4 epochs of repeated data yields negligible changes to loss compared to having unique data" (abstract), and that returns "diminish extremely fast" after about 16 epochs (Section 6).
+
+### 🔬 Test the claim: the same tokens, fewer unique tokens
+
+Each run uses the same model (width 64), the same steps, and the same $D \approx 10^6$ tokens. Only the number of unique tokens changes: $U = D / \text{epochs}$. The unique tokens are 64 equal pieces, spread over the play text. The batches are random windows, so "epochs" is the mean number of passes over each token.
+
+%% code
+t0 = time.time()
+rep = ref.repeat_experiment(epochs=[1, 4, 16, 64])
+print(f"({time.time() - t0:.0f} s)")
+base = rep[0]["val"]
+b_ = p_ref["B"] / rep[0]["D"] ** p_ref["beta"]          # the data term of the sweep fit at D
+print(f"\n{'epochs':>6} {'measured val - 1 epoch':>23} {'prediction with R* = 15.4':>26}")
+for r in rep:
+    Dp = ref.effective_data(r["unique"], r["epochs"] - 1)
+    pred_ = p_ref["B"] / Dp ** p_ref["beta"] - b_
+    print(f"{r['epochs']:6d} {r['val'] - base:+23.3f} {pred_:+26.3f}")
+
+%% md
+**Result.** At 4 epochs, the validation loss is only a few hundredths of a nat higher than with unique data. At 16 epochs the loss grows more, and at 64 epochs the model memorizes its small set: the training loss falls far below the validation loss. The last column takes the data term $B/D^\beta$ of the sweep fit, and puts $D'$ in place of $D$. With the $R^*$ of Muennighoff et al., it predicts the same direction, but more loss than this tiny model shows at 16 and 64 epochs. The data term comes from a different set of runs, and $R^*$ comes from models with 10 to 10,000 times more parameters, so only the trend transfers.
+
+%% md
+---
+## 4. μP: transfer the learning rate from a small model to a large one
+
+A sweep of the learning rate on a 70B model is too expensive. The usual method is to tune a small proxy model and use its values on the large model. In the **standard parametrization** (SP, the PyTorch default), the best learning rate of Adam changes with the width. Thus the values of the proxy are wrong for the large model.
+
+**Why.** After one Adam step, each weight changes by about $\eta$, whatever its gradient. A hidden layer sums `fan_in` inputs, so its output changes by about $\eta \cdot \text{fan\_in}$: a wider layer moves more for the same $\eta$. The **Maximal Update Parametrization** (μP) of Yang et al. (2022) scales the initialization, a multiplier, and the learning rate with the width, so that the change of each activation stays the same.
+
+### 📐 Notation
+
+| Symbol | Meaning |
+|---|---|
+| $n$ | the width of the model |
+| $n_0$ | the base width, where μP equals SP (the proxy) |
+| $r = n_0 / n$ | the width ratio |
+| input weights | map a finite size to the width: the embedding, or `l1` |
+| hidden weights | map width to width: `l2`, `l3` |
+| output weights | map the width to a finite size: the unembedding, or `out` |
+
+Table 8 of Tensor Programs V gives μP for Adam in a form that is easy to implement. Relative to SP:
+
+| | Input weights and all biases | Output weights | Hidden weights |
+|---|---|---|---|
+| Initialization variance | $1/\text{fan\_in}$ (as SP) | $1/\text{fan\_in}$ (as SP), or 0 | $1/\text{fan\_in}$ (as SP) |
+| Multiplier on the output | 1 | $1/\text{fan\_in}$, here $r = n_0/n$ | 1 |
+| Adam learning rate | $\eta$ | $\eta$ | $\eta / \text{fan\_in}$, here $\eta \cdot r$ |
+
+Appendix D.2 recommends a zero initialization for the output layer. The multipliers here are relative to $n_0$, so that μP and SP are the same at $n = n_0$. For a Transformer, μP also uses $q^\top k / d_\text{head}$ in place of $q^\top k / \sqrt{d_\text{head}}$ (Definition 4.1).
+
+The model is `ref.NgramMLP`: it predicts the next character from the 4 characters before it, with one-hot inputs and 3 ReLU layers of width $n$.
+
+### ✍️ Exercise 3 ⭐⭐ — μP for Adam
+
+Write `my_mup_setup(model, lr, base_width)`. It changes the model in place and returns the Adam parameter groups:
+1. Set the output weight `model.out.weight` to zero.
+2. Set the output multiplier `model.out_mult` to $r = n_0 / n$.
+3. Return two groups: the hidden weights `model.hidden()` with the learning rate $\eta r$, and all the other parameters with $\eta$.
+
+%% code
+def my_mup_setup(model, lr, base_width=64):
+    # >>> EXERCISE 3: muP for Adam (Table 8)
+    # TODO: r = base_width / model.width
+    # TODO: zero init of model.out.weight, model.out_mult = r
+    # TODO: return [{"params": hidden, "lr": lr * r}, {"params": the other parameters, "lr": lr}]
+    # ---
+    r = base_width / model.width
+    nn.init.zeros_(model.out.weight)
+    model.out_mult = r
+    hidden = model.hidden()
+    ids = {id(p) for p in hidden}
+    others = [p for p in model.parameters() if id(p) not in ids]
+    return [{"params": hidden, "lr": lr * r}, {"params": others, "lr": lr}]
+    # <<<
+
+%% hint
+Compare the parameters by identity: `ids = {id(p) for p in model.hidden()}`. A `p in list` test compares tensor values, not identity.
+
+%% hint
+`nn.init.zeros_(model.out.weight)` sets the weight to zero in place. The bias of `out` is already zero.
+
+%% code
+# ✅ Check Exercise 3
+def _change_after_one_step(width, setup, lr=2 ** -6):
+    torch.manual_seed(0)
+    model = ref.NgramMLP(width)
+    opt = torch.optim.Adam(setup(model, lr, 64))
+    x, y = ref.ngram_batch(torch.Generator().manual_seed(0))
+    before = model(x).detach()
+    F.cross_entropy(model(x), y).backward()
+    opt.step()
+    return (model(x).detach() - before).abs().mean().item()
+
+_m = ref.NgramMLP(256)
+_g = my_mup_setup(_m, 0.01)
+assert _m.out.weight.abs().sum() == 0 and _m.out_mult == 0.25, "zero init and multiplier r = 64 / 256"
+_lr = {id(p): g["lr"] for g in _g for p in g["params"]}
+assert len(_lr) == len(list(_m.parameters())), "each parameter must be in exactly one group"
+assert _lr[id(_m.l2.weight)] == 0.01 * 0.25 and _lr[id(_m.l1.weight)] == 0.01 and _lr[id(_m.out.weight)] == 0.01
+print(f"{'width':>6} {'mean change of the logits after 1 step: SP':>44} {'muP':>8}")
+_ch = {}
+for w in [64, 256, 1024, 4096]:
+    _ch[w] = (_change_after_one_step(w, ref.sp_setup), _change_after_one_step(w, my_mup_setup))
+    print(f"{w:6d} {_ch[w][0]:44.3f} {_ch[w][1]:8.3f}")
+assert _ch[4096][1] < 2 * _ch[64][1], "in muP the change must not grow with the width"
+assert _ch[4096][0] > 20 * _ch[64][0], "in SP the change grows with the width"
+passed(3)
+
+%% md
+This is the "coordinate check" of Yang et al. (Section 5): in SP, the change of the logits after one step grows quickly with the width. In μP, it stays almost the same.
+
+### 🔬 Test the claim: the best learning rate moves with the width in SP, less in μP
+
+For each width (64, 256, 1024) and each learning rate (half-octave steps), the cell trains an `NgramMLP` with Adam for 300 steps. The best learning rate is the minimum of a parabola through the best grid point and its two neighbors. "Transfer" is the loss of the widest model at the best learning rate of the narrowest model. This experiment takes about 2 minutes.
+
+%% code
+t0 = time.time()
+lrs = 2.0 ** np.arange(-9.5, -3.5, 0.5)
+widths = [64, 256, 1024]
+res = {name: ref.mlp_lr_sweep(widths, lrs, s, steps=300) for name, s in [("SP", ref.sp_setup), ("muP", my_mup_setup)]}
+print(f"({time.time() - t0:.0f} s)")
+fig, axes = plt.subplots(1, 2, figsize=(9, 3.2), sharey=True)
+for ax, (name, r) in zip(axes, res.items()):
+    best = [ref.parabola_argmin(np.log2(lrs), row) for row in r]
+    print(f"{name:4s} best log2(lr) by width: {', '.join(f'{w}: {b:.1f}' for w, b in zip(widths, best))}   "
+          f"shift {best[-1] - best[0]:+.1f} octaves   transfer loss {r[-1, r[0].argmin()]:.3f} (best for width 1024: {r[-1].min():.3f})")
+    for w, row in zip(widths, r):
+        ax.plot(np.log2(lrs), row, "o-", ms=3, label=f"width {w}")
+    ax.set_title(name); ax.set_xlabel("log2(learning rate)"); ax.set_ylim(1.9, 2.8)
+axes[0].set_ylabel("validation loss"); axes[0].legend(); plt.tight_layout(); plt.show()
+
+%% md
+**Result.** In SP, the best learning rate moves down by about 2 octaves (a factor of 4) from width 64 to width 1024. The learning rate of width 64 is then much too large for width 1024: the "transfer loss" is far above the best loss of width 1024. In μP, the best learning rate moves less, and the learning rate of width 64 gives almost the best loss of width 1024. The minimum in μP is not perfectly fixed: it moves up a little with the width. The proxy is very narrow and the runs are short. Yang et al. use proxies of width 128 and more and train for thousands of steps.
+
+### 🧭 Why this design? μP
+
+* **The problem (Section 3).** In SP, wide networks need a smaller learning rate, so a sweep on a proxy does not transfer.
+* **The idea (Section 5).** The derivation picks the scales so that each layer gets updates of the largest size that stays stable as $n \to \infty$, for SGD and for Adam (Table 3, derived in Appendix J).
+* **The result.** The authors tune a 40M proxy and transfer the values to GPT-3 6.7B, which then matches GPT-3 6.7B with tuned values from the GPT-3 paper (abstract).
+* **The limit.** μP transfers across width. Depth, batch size, and the number of steps need other rules (Section 6.1). The simpler habit "scale the learning rate as $1/\text{width}$" for the hidden layers is the hidden-weight row of Table 8.
+
+%% md
+---
+## 5. Data parallelism: DDP, ZeRO, and FSDP
+
+### 📐 Notation
+
+| Symbol | Meaning |
+|---|---|
+| $W$ | number of processes (GPUs), the **world size**. ZeRO calls it $N_d$. |
+| rank $r$ | the index of a process, $0 \dots W-1$ |
+| $\Psi$ | number of parameters |
+| all-reduce | each rank gets the sum of the tensors of all ranks |
+| reduce-scatter | each rank gets the sum of **its** $1/W$ slice |
+| all-gather | each rank gets the concatenation of the slices of all ranks |
+
+A ring all-reduce is a reduce-scatter followed by an all-gather. Each one sends about $(W-1)/W \cdot \Psi$ values per rank. Thus an all-reduce moves about $2\Psi$ values per rank (ZeRO, Section 7.1).
+
+**Data parallelism** keeps a full copy of the model on each rank. Each rank takes a different part of the batch. After the backward pass, the ranks average the gradients, so that all copies take the same optimizer step.
+
+### ✍️ Exercise 4 ⭐ — DDP: the gradient all-reduce
+
+Write `ddp_allreduce(model, world_size)`: replace each `p.grad` with the mean of that gradient over all ranks. Use `dist.all_reduce` (it sums in place), then divide.
+
+%% code
+def ddp_allreduce(model, world_size):
+    for p in model.parameters():
+        if p.grad is None:
+            continue
+        # >>> EXERCISE 4: the mean gradient over all ranks
+        # TODO: dist.all_reduce(p.grad, op=dist.ReduceOp.SUM), then divide by world_size
+        # ---
+        dist.all_reduce(p.grad, op=dist.ReduceOp.SUM)
+        p.grad /= world_size
+        # <<<
+
+def ddp_train(rank, world_size, X, Y, steps):
+    model = ref.make_mlp()                                 # the same seed: the same weights on each rank
+    opt = torch.optim.SGD(model.parameters(), lr=0.1)
+    x, y = X.chunk(world_size)[rank], Y.chunk(world_size)[rank]   # this rank's part of the batch
+    for _ in range(steps):
+        loss = F.mse_loss(model(x), y)
+        opt.zero_grad()
+        loss.backward()
+        ddp_allreduce(model, world_size)
+        opt.step()
+    return [p.detach() for p in model.parameters()]
+
+%% hint
+`dist.all_reduce` changes the tensor in place, and all ranks must call it in the same order.
+
+%% hint
+The loss on each rank is a mean over its own rows. All ranks have the same number of rows, so the mean of the rank gradients equals the gradient of the full-batch mean.
+
+%% code
+# ✅ Check Exercise 4: 4 processes against 1 process on the full batch
+torch.manual_seed(0)
+X, Y = torch.randn(32, 8), torch.randn(32, 4)
+single = ref.train_single(ref.make_mlp(), X, Y, 20, lambda p: torch.optim.SGD(p, lr=0.1))
+t0 = time.time()
+out = ref.launch(ddp_train, 4, X, Y, 20)
+err = max((a - b).abs().max().item() for a, b in zip(out[0], single.parameters()))
+same = max((a - b).abs().max().item() for o in out for a, b in zip(o, out[0]))
+print(f"max difference from 1 process: {err:.1e}   between ranks: {same:.1e}   ({time.time() - t0:.1f} s)")
+assert err < 1e-5 and same == 0
+passed(4)
+
+%% md
+`torch.nn.parallel.DistributedDataParallel` does the same thing, faster in two ways (Li et al. 2020, Section 3.2). It puts many small gradients into **buckets** (25 MB by default) and sends one all-reduce for each bucket, because one large all-reduce is faster than many small ones. It also starts the all-reduce of a bucket during the backward pass, as soon as all its gradients exist. Then the communication overlaps with the rest of the backward pass.
+
+### ZeRO: remove the copies
+
+DDP keeps a full copy of the **model states** on each rank. With mixed-precision Adam, these are 16 bytes per parameter (ZeRO, Section 3.1):
+
+| State | Bytes per parameter |
+|---|---|
+| BF16 / FP16 parameters | 2 |
+| BF16 / FP16 gradients | 2 |
+| FP32 master parameters, momentum, variance ($K = 12$) | 4 + 4 + 4 |
+
+ZeRO (Rajbhandari et al. 2020, Section 5) shards these states over the $W$ ranks in three stages:
+
+| Stage | Sharded | Bytes per parameter per rank | Communication per step |
+|---|---|---|---|
+| DDP | nothing | $16$ | $2\Psi$ (all-reduce) |
+| ZeRO-1 ($P_{os}$) | optimizer states | $4 + 12/W$ | $2\Psi$ (reduce-scatter + all-gather) |
+| ZeRO-2 ($P_{os+g}$) | + gradients | $2 + 14/W$ | $2\Psi$ |
+| ZeRO-3 ($P_{os+g+p}$) | + parameters | $16/W$ | $3\Psi$ (an all-gather of the parameters in the forward and in the backward pass, and a reduce-scatter) |
+
+The communication column is from Section 7.2. **FSDP** in PyTorch is ZeRO-3 (Zhao et al. 2023).
+
+### ✍️ Exercise 5 ⭐⭐⭐ — ZeRO-1: a sharded Adam
+
+Write the `step` of `MyZeRO1Adam`. The constructor already sees all parameters as one flat vector of length `n`, padded to `S * world` values. It also keeps the slice of this rank in `self.shard`, with its own `torch.optim.Adam`. Thus this rank keeps the Adam state (momentum and variance) for $1/W$ of the parameters only.
+
+In `step`:
+1. Flatten the gradients into one vector `g` and pad it to `S * world` values.
+2. `dist.reduce_scatter_tensor(g_shard, g)`: each rank gets the **sum** of its slice. Divide by `world` for the mean.
+3. Set `self.shard.grad` and call `self.opt.step()`.
+4. `dist.all_gather_into_tensor(full, self.shard)` to get all the updated slices, then copy `full[:n]` into the parameters with `vector_to_parameters`.
+
+%% code
+from torch.nn.utils import parameters_to_vector, vector_to_parameters
+
+class MyZeRO1Adam:
+    def __init__(self, params, lr, rank, world):
+        self.params, self.rank, self.world = list(params), rank, world
+        flat = parameters_to_vector(self.params).detach()
+        self.n = flat.numel()
+        self.S = math.ceil(self.n / world)                       # the size of one slice
+        flat = F.pad(flat, (0, self.S * world - self.n))
+        self.shard = flat[rank * self.S:(rank + 1) * self.S].clone().requires_grad_(True)
+        self.opt = torch.optim.Adam([self.shard], lr=lr)         # Adam state for this slice only
+
+    def zero_grad(self):
+        for p in self.params:
+            p.grad = None
+
+    @torch.no_grad()
+    def step(self):
+        # >>> EXERCISE 5: reduce-scatter, Adam on the slice, all-gather
+        # TODO: g = the flat padded gradient; g_shard = torch.empty(self.S)
+        # TODO: dist.reduce_scatter_tensor(g_shard, g); self.shard.grad = g_shard / self.world; self.opt.step()
+        # TODO: full = torch.empty(self.S * self.world); dist.all_gather_into_tensor(full, self.shard.detach())
+        # TODO: vector_to_parameters(full[:self.n], self.params)
+        # ---
+        g = torch.cat([p.grad.reshape(-1) for p in self.params])
+        g = F.pad(g, (0, self.S * self.world - self.n))
+        g_shard = torch.empty(self.S)
+        dist.reduce_scatter_tensor(g_shard, g, op=dist.ReduceOp.SUM)
+        self.shard.grad = g_shard / self.world
+        self.opt.step()
+        full = torch.empty(self.S * self.world)
+        dist.all_gather_into_tensor(full, self.shard.detach())
+        vector_to_parameters(full[:self.n], self.params)
+        # <<<
+
+def zero1_train(rank, world_size, X, Y, steps):
+    model = ref.make_mlp()
+    opt = MyZeRO1Adam(model.parameters(), 0.01, rank, world_size)
+    x, y = X.chunk(world_size)[rank], Y.chunk(world_size)[rank]
+    for _ in range(steps):
+        loss = F.mse_loss(model(x), y)
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+    state = opt.opt.state[opt.shard]
+    return [p.detach() for p in model.parameters()], state["exp_avg"].numel() + state["exp_avg_sq"].numel()
+
+%% hint
+`dist.reduce_scatter_tensor(output, input)` takes an input of `W * S` values and writes slice `rank` of the sum into an output of `S` values. Slice `r` is `input[r * S:(r + 1) * S]`, the same slice that the constructor gave to rank `r`.
+
+%% hint
+Use `self.shard.detach()` in the all-gather: the shard is a leaf tensor that requires a gradient.
+
+%% code
+# ✅ Check Exercise 5: ZeRO-1 on 4 processes against plain Adam on 1 process
+single = ref.train_single(ref.make_mlp(), X, Y, 20, lambda p: torch.optim.Adam(p, lr=0.01))
+t0 = time.time()
+out = ref.launch(zero1_train, 4, X, Y, 20)
+err = max((a - b).abs().max().item() for a, b in zip(out[0][0], single.parameters()))
+n_params = sum(p.numel() for p in single.parameters())
+print(f"max difference from plain Adam: {err:.1e}   ({time.time() - t0:.1f} s)")
+print(f"Adam state values per rank: {[o[1] for o in out]}   without ZeRO: {2 * n_params} on each rank")
+assert err < 1e-5, "ZeRO-1 must give the same parameters as plain Adam"
+assert all(o[1] == 2 * math.ceil(n_params / 4) for o in out), "each rank must keep the state of its slice only"
+passed(5)
+
+%% md
+Adam works on each value alone, so a step on 4 slices equals a step on the full vector. The result is the same as plain Adam, and each rank keeps $1/4$ of the state. ZeRO-2 also frees the gradients outside the slice of the rank after the reduce-scatter. ZeRO-3 also keeps only the slice of the parameters and gathers each layer just before it is used.
+
+### 🔬 Test the claim: FSDP2 is ZeRO-3 and gives the same result
+
+`torch.distributed.fsdp.fully_shard` (FSDP2) works on a CPU mesh with gloo. `ref.fsdp2_worker` shards each `nn.Linear` of the same MLP over 2 processes, trains with Adam, and returns the size of the local shard and the gathered full parameters.
+
+%% code
+t0 = time.time()
+out = ref.launch(ref.fsdp2_worker, 2, ref.make_mlp().state_dict(), X, Y, 20, 0.01)
+err = max((a - b).abs().max().item() for a, b in zip(out[0]["full"], single.parameters()))
+print(f"parameter type: {out[0]['kind']}   values on rank 0: {out[0]['local_numel']} of {n_params}   "
+      f"max difference from plain Adam: {err:.1e}   ({time.time() - t0:.1f} s)")
+
+print("\nModel states per GPU, 7.5B parameters, W = 64 (ZeRO, Figure 1):")
+for stage in range(4):
+    print(f"  {['DDP', 'ZeRO-1', 'ZeRO-2', 'ZeRO-3'][stage]:7s} {ref.zero_model_state_bytes(7.5e9, 64, stage) / 1e9:6.1f} GB")
+
+%% md
+**Result.** Each rank keeps half of the parameters as a sharded `DTensor`. After 20 Adam steps, the gathered parameters equal plain Adam on one process. The model-state formula gives 120, 31.4, 16.6, and 1.9 GB for the 7.5B example, the same values as Figure 1 and Table 1 of the ZeRO paper. One L40S has 48 GB.
+
+### 🧭 Why this design? Shard the states, not the computation
+
+* **The problem (ZeRO, Section 1).** Data parallelism scales the compute well but copies all model states. Model parallelism splits the states but makes each operation small and adds a lot of communication.
+* **The idea.** Most of the 16 bytes are optimizer state that each rank uses only in the step. Shard it, and keep the computation of data parallelism. Stages 1 and 2 cost no extra communication. Stage 3 costs 1.5 times the communication of DDP (Section 7.2.2).
+* **FSDP (Zhao et al. 2023, Section 3.2.2)** adds "hybrid sharding": shard inside a node, where the network is fast, and copy between nodes. With one L40S per node and no NVLink, all of these collectives go over the network between nodes.
+
+%% md
+---
+## 6. Tensor parallelism (Megatron-LM) and sequence parallelism
+
+Data parallelism needs a full copy of the model, or a full gather of each layer, on each rank. **Tensor parallelism** splits each weight matrix over the $t$ ranks of a group. Thus each rank stores $1/t$ of the layer and does $1/t$ of its FLOPs.
+
+For an MLP $Y = \operatorname{GELU}(X A)\,B$ with $A$ of shape `(d, h)` and $B$ of shape `(h, d)`, Megatron-LM (Shoeybi et al. 2019, Section 3) splits:
+* $A = [A_1, \dots, A_t]$ by **columns**. Rank $i$ computes $\operatorname{GELU}(X A_i)$. GELU acts on each element, so no communication is necessary here.
+* $B$ by **rows**. Rank $i$ computes $\operatorname{GELU}(X A_i) B_i$, a partial sum. $Y = \sum_i \operatorname{GELU}(X A_i) B_i$ needs one all-reduce.
+
+Two operators do the communication:
+
+| Operator | Forward pass | Backward pass |
+|---|---|---|
+| $f$ (before the MLP) | identity | all-reduce of the gradient |
+| $g$ (after the MLP) | all-reduce | identity |
+
+$f$ is necessary because each rank computes only part of $\partial \mathcal L / \partial X$: the sum over ranks is the full gradient. A Transformer block needs one $f$ and one $g$ for attention (split by heads) and one pair for the MLP: 2 all-reduces in the forward pass and 2 in the backward pass (Megatron-LM, Section 3).
+
+In PyTorch, `nn.Linear(d, h).weight` has the shape `(h, d)`. Thus "split $A$ by columns" means split `w1` by rows (dim 0), and "split $B$ by rows" means split `w2` by columns (dim 1).
+
+### ✍️ Exercise 6 ⭐⭐ — the $f$ and $g$ operators
+
+Write the two `torch.autograd.Function` classes and the tensor-parallel MLP. `dist.all_reduce` changes its input in place: clone the tensor first.
+
+%% code
+class F_op(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x):
+        # >>> EXERCISE 6a: identity forward
+        # TODO: return x (use x.view_as(x), so that autograd sees a new tensor)
+        # ---
+        return x.view_as(x)
+        # <<<
+
+    @staticmethod
+    def backward(ctx, grad):
+        # >>> EXERCISE 6b: all-reduce backward
+        # TODO: clone grad, dist.all_reduce it, return it
+        # ---
+        grad = grad.clone()
+        dist.all_reduce(grad)
+        return grad
+        # <<<
+
+class G_op(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x):
+        # >>> EXERCISE 6c: all-reduce forward
+        # TODO: clone x, dist.all_reduce it, return it
+        # ---
+        x = x.clone()
+        dist.all_reduce(x)
+        return x
+        # <<<
+
+    @staticmethod
+    def backward(ctx, grad):
+        # >>> EXERCISE 6d: identity backward
+        # TODO: return grad
+        # ---
+        return grad
+        # <<<
+
+def tp_mlp_mine(x, w1, b1, w2, b2):
+    """x: (..., d) on every rank. w1: (h/t, d), b1: (h/t,), w2: (d, h/t), b2: (d,)."""
+    h = F.gelu(F_op.apply(x) @ w1.T + b1)
+    return G_op.apply(h @ w2.T) + b2
+
+def tp_worker(rank, world_size, x, W1, B1, W2, B2):
+    w1 = W1.chunk(world_size, 0)[rank].clone().requires_grad_()   # rows of nn.Linear.weight = columns of A
+    b1 = B1.chunk(world_size)[rank].clone().requires_grad_()
+    w2 = W2.chunk(world_size, 1)[rank].clone().requires_grad_()   # columns of nn.Linear.weight = rows of B
+    b2 = B2.clone().requires_grad_()
+    x = x.clone().requires_grad_()
+    y = tp_mlp_mine(x, w1, b1, w2, b2)
+    y.square().sum().backward()
+    return y.detach(), x.grad, w1.grad, w2.grad
+
+%% hint
+`ctx` is not necessary here: the two operators do not save tensors for the backward pass.
+
+%% hint
+Add `b2` after $g$, not before. If each rank adds `b2` before the all-reduce, the sum contains `b2` $t$ times.
+
+%% code
+# ✅ Check Exercise 6: TP over 2 and 4 processes against the plain MLP
+torch.manual_seed(0)
+d_, h_ = 16, 64
+W1, B1, W2, B2 = torch.randn(h_, d_) / 4, torch.randn(h_), torch.randn(d_, h_) / 8, torch.randn(d_)
+x_tp = torch.randn(5, d_)
+params_ref = [t.clone().requires_grad_() for t in (W1, B1, W2, B2)]
+x_ref = x_tp.clone().requires_grad_()
+y_ref = F.gelu(x_ref @ params_ref[0].T + params_ref[1]) @ params_ref[2].T + params_ref[3]
+y_ref.square().sum().backward()
+for t in (2, 4):
+    out = ref.launch(tp_worker, t, x_tp, W1, B1, W2, B2)
+    errs = [(out[0][0] - y_ref).abs().max(), (out[0][1] - x_ref.grad).abs().max(),
+            (torch.cat([o[2] for o in out], 0) - params_ref[0].grad).abs().max(),
+            (torch.cat([o[3] for o in out], 1) - params_ref[2].grad).abs().max()]
+    print(f"t = {t}: max difference of y, dL/dx, dL/dW1, dL/dW2: " + ", ".join(f"{e:.1e}" for e in errs))
+    assert all(e < 1e-4 * max(1, y_ref.abs().max()) for e in errs), "TP does not match the plain MLP"
+passed(6)
+
+%% md
+The gradient of $W_1$ is split by rows, the same way as $W_1$. Each rank updates only its own part, with no more communication. A real model applies the same split with `torch.distributed.tensor.parallel.parallelize_module` and the styles `ColwiseParallel` and `RowwiseParallel`.
+
+### Sequence parallelism
+
+Tensor parallelism splits the attention and the MLP, but the LayerNorm, the dropout, and the residual add are copied on each rank. Their activations are large: in Eq. 2 of Korthikanti et al. (2022), $10\,sbh$ of the $sbh(10 + 24/t + 5as/(ht))$ bytes per layer are not divided by $t$.
+
+**Sequence parallelism** (Korthikanti et al., Section 4.2.2) splits these parts along the **sequence**: rank $i$ keeps rows $iT/t \dots (i+1)T/t - 1$. The all-reduce of $g$ becomes two collectives:
+
+| Operator | Forward pass | Backward pass |
+|---|---|---|
+| $g$ (before the MLP) | all-gather along the sequence | reduce-scatter |
+| $\bar g$ (after the MLP) | reduce-scatter along the sequence | all-gather |
+
+A ring all-reduce is a reduce-scatter followed by an all-gather. Thus sequence parallelism sends the same number of bytes as tensor parallelism. The paper also stores only the sequence shard of the input of the first linear layer, and gathers it again in the backward pass. `ref.GatherLinear` does this.
+
+### 🔬 Test the claim: the same block, a smaller set of saved activations
+
+`ref.tp_block` is $x + \operatorname{MLP}(\operatorname{LayerNorm}(x))$ with tensor parallelism. `ref.sp_block` is the same block with sequence parallelism. The cell runs both on 4 processes, compares them with one process, and measures the bytes that autograd saves on rank 0. It does not count the parameters, and it does not count the hidden activations of shape `(T, h/t)`, which both blocks split the same way.
+
+%% code
+torch.manual_seed(0)
+T_, hs = 64, 128                  # hs / 4 = 32 is not d_ = 16, so the shape test of the hook finds only (., d) tensors
+ln_w, ln_b = torch.randn(d_), torch.randn(d_)
+W1, B1, W2, B2 = torch.randn(hs, d_) / 4, torch.randn(hs), torch.randn(d_, hs) / 8, torch.randn(d_)
+xs_ = torch.randn(T_, d_)
+def full_block(x, w1):
+    return x + F.gelu(F.layer_norm(x, (d_,), ln_w, ln_b) @ w1.T + B1) @ W2.T + B2
+xb = xs_.clone().requires_grad_(); w1b = W1.clone().requires_grad_()
+yb = full_block(xb, w1b); yb.square().sum().backward()
+
+def sp_tp_worker(rank, world_size, seq_parallel):
+    x = (xs_.chunk(world_size)[rank] if seq_parallel else xs_).clone().requires_grad_()
+    args = (ln_w, ln_b, W1.chunk(world_size, 0)[rank].clone().requires_grad_(), B1.chunk(world_size)[rank],
+            W2.chunk(world_size, 1)[rank], B2)
+    block = ref.sp_block if seq_parallel else ref.tp_block
+    params = {a.untyped_storage().data_ptr() for a in args}
+    saved = {}
+    def pack(t):
+        if t.untyped_storage().data_ptr() not in params and t.dim() == 2 and t.shape[-1] == d_:
+            saved[t.untyped_storage().data_ptr()] = t.untyped_storage().nbytes()
+        return t
+    with torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t):
+        y = block(x, *args)
+    y.square().sum().backward()
+    return y.detach(), x.grad, args[2].grad, sum(saved.values())
+
+for sp_ in (False, True):
+    out = ref.launch(sp_tp_worker, 4, sp_)
+    y_all = torch.cat([o[0] for o in out]) if sp_ else out[0][0]
+    gx = torch.cat([o[1] for o in out]) if sp_ else out[0][1]
+    gw = torch.cat([o[2] for o in out])
+    print(f"{'TP + SP' if sp_ else 'TP only':8s} max diff y {(y_all - yb).abs().max():.1e}, dL/dx {(gx - xb.grad).abs().max():.1e}, "
+          f"dL/dW1 {(gw - w1b.grad).abs().max():.1e}   saved (T, d)-sized activations on rank 0: {out[0][3]:,} bytes")
+
+%% md
+**Result.** Both versions give the same output and gradients as one process. With tensor parallelism only, rank 0 saves the full `(T, d)` input of the LayerNorm and of the first linear layer. With sequence parallelism, it saves only its `(T/4, d)` shard of each, 4 times fewer bytes.
+
+%% md
+---
+## 7. Pipeline parallelism: GPipe and 1F1B
+
+**Pipeline parallelism** gives each of $p$ ranks a contiguous group of layers (a **stage**). Rank $s$ receives activations from rank $s-1$ and sends its output to rank $s+1$. One batch alone keeps only one stage busy. Thus the batch is split into $m$ **microbatches**, and the stages work on different microbatches at the same time.
+
+### 📐 Notation
+
+| Symbol | Meaning |
+|---|---|
+| $p$ | number of pipeline stages (ranks) |
+| $m$ | number of microbatches in a batch |
+| $t_f$, $t_b$ | time of the forward and the backward pass of one microbatch on one stage ($t_b \approx 2t_f$) |
+| `F i`, `B i` | the forward and the backward pass of microbatch $i$ on this stage |
+| bubble | the idle time of the stages, as a fraction of the ideal time $m(t_f + t_b)$ |
+
+**GPipe** (Huang et al. 2019) runs all $m$ forwards, then all $m$ backwards. Narayanan et al. (2021, Section 2.2.1) show that its bubble is $(p-1)/m$. The problem: each stage keeps the activations of **all $m$** microbatches until their backward pass.
+
+**1F1B** (PipeDream-Flush, Narayanan et al., Section 2.2.1) has the same bubble. It starts the backward passes early: stage $s$ does $p - s - 1$ warmup forwards, then it alternates one forward and one backward, and at the end it does the remaining backwards. Thus stage $s$ keeps at most $p - s$ microbatches in flight, not $m$.
+
+### ✍️ Exercise 7 ⭐⭐ — the 1F1B schedule
+
+Write `my_one_f_one_b(p, m, s)`: the list of operations of stage `s`, as tuples `("F", i)` and `("B", i)`.
+1. Warmup: `("F", i)` for `i` in `0 … w-1`, with `w = min(p - s - 1, m)`.
+2. Steady state: while forwards remain, do the next `("F", f)`, then the next `("B", b)`.
+3. Cooldown: the remaining `("B", b)` in order.
+
+`ref.simulate_pipeline` runs a schedule as an event simulation. A forward waits for the forward of the stage before it. A backward waits for its own forward and the backward of the stage after it.
+
+%% code
+def my_one_f_one_b(p, m, s):
+    # >>> EXERCISE 7: 1F1B for stage s of p, with m microbatches
+    # TODO: warmup forwards, then alternate F and B, then the remaining B
+    # ---
+    warm = min(p - s - 1, m)
+    ops = [("F", i) for i in range(warm)]
+    f, b = warm, 0
+    while f < m:
+        ops.append(("F", f)); f += 1
+        ops.append(("B", b)); b += 1
+    ops += [("B", i) for i in range(b, m)]
+    return ops
+    # <<<
+
+%% hint
+The last stage ($s = p - 1$) has no warmup: it does F 0, B 0, F 1, B 1, and so on.
+
+%% hint
+For $p = 4$, $m = 8$, stage 0 is: F0 F1 F2, then F3 B0 F4 B1 F5 B2 F6 B3 F7 B4, then B5 B6 B7.
+
+%% code
+# ✅ Check Exercise 7
+assert my_one_f_one_b(4, 8, 0) == ref.one_f_one_b(4, 8, 0), f"stage 0 of p=4, m=8 is wrong: {my_one_f_one_b(4, 8, 0)}"
+for p_, m_ in [(4, 8), (4, 2), (3, 12), (1, 4)]:
+    for s_ in range(p_):
+        assert my_one_f_one_b(p_, m_, s_) == ref.one_f_one_b(p_, m_, s_), f"p={p_}, m={m_}, stage {s_} is wrong"
+print(f"{'p':>2} {'m':>3} {'schedule':>8} {'time':>6} {'bubble':>7} {'(p-1)/m':>8}   in flight per stage (max)")
+for p_, m_ in [(4, 4), (4, 8), (4, 16)]:
+    for name, fn in [("GPipe", ref.gpipe_schedule), ("1F1B", my_one_f_one_b)]:
+        r = ref.simulate_pipeline(fn, p_, m_)
+        print(f"{p_:2d} {m_:3d} {name:>8} {r['time']:6.0f} {r['bubble']:7.3f} {(p_ - 1) / m_:8.3f}   {r['peak']}")
+passed(7)
+
+%% md
+**Result.** The two schedules take the same time, and the bubble is $(p-1)/m$ in each row. More microbatches make the bubble smaller. GPipe keeps all $m$ microbatches on each stage, 1F1B keeps at most $p - s$ on stage $s$.
+
+### 🔬 Test the claim: a real pipeline on 4 processes
+
+`ref.pipeline_worker` runs your schedule on 4 processes. Each process holds one stage, a `Linear` + `Tanh`. The activations go forward with `dist.isend` / `dist.recv`, and the gradients come back the same way. The loss of each microbatch is divided by $m$, so the gradients must equal one backward pass over the full batch.
+
+%% code
+torch.manual_seed(0)
+p_, m_, dp, mb = 4, 8, 16, 4
+xs_p = [torch.randn(mb, dp) for _ in range(m_)]
+ys_p = [torch.randn(mb, dp) for _ in range(m_)]
+stages = [ref.make_stage(dp, seed=s) for s in range(p_)]
+F.mse_loss(nn.Sequential(*stages)(torch.cat(xs_p)), torch.cat(ys_p)).backward()   # the reference: 1 process
+t0 = time.time()
+for name, fn in [("GPipe", ref.gpipe_schedule), ("1F1B", my_one_f_one_b)]:
+    out = ref.launch(ref.pipeline_worker, p_, dp, xs_p, ys_p, fn)
+    err = max((a - b.grad).abs().max().item() for s in range(p_) for a, b in zip(out[s]["grads"], stages[s].parameters()))
+    print(f"{name:5s}: max gradient difference from 1 process {err:.1e}   microbatches in flight per stage {[o['peak'] for o in out]}")
+print(f"({time.time() - t0:.1f} s)")
+
+%% md
+**Result.** Both schedules give the same gradients as one process, and the in-flight counts are the same as in the simulation. In a real model each stored microbatch is a full set of activations, so 1F1B lets $m$ grow (and the bubble fall) with no growth of memory.
+
+### 🧭 Why this design? Pipelines, and the interleaved schedule
+
+* **The bubble cannot be zero with a flush.** Both schedules wait at the end of the batch, so that all stages use the same weights ("strict optimizer semantics", Narayanan et al., Section 2.2.1).
+* **Interleaving (Section 2.2.2).** Each rank holds $v$ smaller stages. The bubble falls to $\frac{1}{v}\cdot\frac{p-1}{m}$, and the communication grows by $v$.
+* **Where to use it.** Pipelines send only the activations at the stage boundary, once per microbatch. Tensor parallelism sends 4 all-reduces per layer. Thus Megatron-LM uses tensor parallelism inside a node and pipelines between nodes (Narayanan et al., Section 3.2).
+
+%% md
+---
+## 8. Context parallelism: ring attention
+
+A sequence of 1M tokens does not fit on one GPU, even for one layer. Sequence parallelism splits the LayerNorm and the MLP along $T$, but attention needs all keys for each query. **Context parallelism** splits attention too.
+
+**Ring attention** (Liu et al. 2023, Section 3) gives each of $P$ ranks one block of $T/P$ queries, keys, and values. In $P$ steps, each rank computes attention of its queries with one key/value block, then sends that block to the next rank in a ring. It combines the blocks with the online softmax of FlashAttention (notebook 12): a running maximum $m$ and a running sum $\ell$. No rank ever holds all keys. The send of the next block can overlap the computation of the current block.
+
+With a causal mask, rank $r$ needs only the blocks of ranks $0 \dots r$. `ref.ring_attention_worker` skips the other blocks. Thus the last rank does $P$ times the work of the first. Real systems balance this, for example with a "zigzag" order of the blocks.
+
+**DeepSpeed-Ulysses** (Jacobs et al. 2023, Section 3.1) is a different method. An all-to-all changes the split from the sequence to the heads: each rank gets all $T$ positions for $h/P$ heads, computes normal attention, and a second all-to-all changes the split back.
+
+### 🔬 Test the claim: ring attention on 4 processes equals causal attention
+
+%% code
+torch.manual_seed(0)
+T_r, dk = 32, 8
+q, k, v = torch.randn(T_r, dk), torch.randn(T_r, dk), torch.randn(T_r, dk)
+expected = F.scaled_dot_product_attention(q[None], k[None], v[None], is_causal=True)[0]
+def ring_worker(rank, world_size, q, k, v):
+    return ref.ring_attention_worker(rank, world_size, *(t.chunk(world_size)[rank] for t in (q, k, v)))
+out = ref.launch(ring_worker, 4, q, k, v)
+print(f"max difference from F.scaled_dot_product_attention: {(torch.cat(out) - expected).abs().max():.1e}")
+print(f"keys and values held by one rank at a time: {T_r // 4} of {T_r} positions")
+
+%% md
+---
+## 9. Memory for training: activation checkpointing and offload
+
+### Activation checkpointing
+
+The backward pass needs the activations of the forward pass. For a GPT layer, Korthikanti et al. (2022, Eq. 1) count $sbh(34 + 5as/h)$ bytes in 16-bit precision, with $s$ the sequence length, $b$ the batch, $h$ the width and $a$ the heads. **Activation checkpointing** (Chen et al. 2016) keeps only the input of each block and runs the forward pass of the block again in the backward pass. The cost is one extra forward pass, about 33% more FLOPs. Chen et al. show that checkpoints every $\sqrt{n}$ layers give $O(\sqrt n)$ memory for $n$ layers (Section 4.3).
+
+### 🔬 Test the claim: measure the saved activations on the CPU
+
+`ref.saved_tensor_bytes` records each tensor that autograd saves for the backward pass, with `torch.autograd.graph.saved_tensors_hooks`, and adds the sizes of the distinct storages. The parameters are not counted. The model is an 8-layer GPT with $d = 128$, $T = 128$, $B = 8$ in float32.
+
+%% code
+torch.manual_seed(0)
+gpt = GPT(GPTConfig(vocab_size=65, block_size=128, n_layer=8, n_head=4, n_embd=128))
+xg = torch.randint(0, 65, (8, 128))
+t0 = time.time(); plain, loss_a = ref.saved_tensor_bytes(lambda: gpt(xg, xg)[1], list(gpt.parameters())); t_plain = time.time() - t0
+grads = [p.grad.clone() for p in gpt.parameters()]; gpt.zero_grad()
+t0 = time.time(); ckpt, loss_b = ref.saved_tensor_bytes(lambda: ref.checkpointed_gpt_loss(gpt, xg, xg), list(gpt.parameters())); t_ckpt = time.time() - t0
+gdiff = max((g - p.grad).abs().max().item() for g, p in zip(grads, gpt.parameters()))
+B_, T_g, h_g, L_g = 8, 128, 128, 8
+print(f"saved for backward: plain {plain / 2**20:6.1f} MiB   checkpointed {ckpt / 2**20:5.1f} MiB   ratio {plain / ckpt:4.1f}x")
+print(f"one block input: {B_ * T_g * h_g * 4 / 2**20:.1f} MiB x {L_g} blocks = {L_g * B_ * T_g * h_g * 4 / 2**20:.0f} MiB")
+print(f"same loss: {torch.equal(loss_a, loss_b)}   max gradient difference {gdiff:.1e}   time {t_plain:.2f} s -> {t_ckpt:.2f} s")
+del gpt
+
+%% md
+**Result.** Without checkpointing, autograd keeps tens of MiB for this small model. With a checkpoint around each block, it keeps about the 8 block inputs plus the final LayerNorm and logits. The gradients are the same: the recomputation runs the same operations. The time grows because each block runs its forward pass twice. Selective recomputation (Korthikanti et al., Section 5) recomputes only the attention scores, the $5as/h$ term, which is large but cheap to compute.
+
+### ZeRO-Offload and ZeRO-Infinity
+
+ZeRO shards the model states over GPUs. **Offload** puts them in a larger and slower memory:
+
+* **ZeRO-Offload** (Ren et al. 2021, Section 3.5) keeps the FP16 parameters and the forward and backward passes on the GPU. It moves the FP16 gradients to CPU memory, and keeps the FP32 parameters and the Adam states there. The CPU runs the Adam step. This design minimizes the traffic over PCIe: $4\Psi$ bytes per step (Section 3.3). It trains a model of "over 13 billion parameters on a single GPU" (abstract).
+* **ZeRO-Infinity** (Rajbhandari et al. 2021) adds NVMe as a third level for parameters, gradients, and optimizer states, with "memory-centric tiling" for single layers that do not fit (Section 5.1). It trains a model with 32 trillion parameters on 512 V100 GPUs (Figure 1).
+* In DeepSpeed, the config keys are `zero_optimization.offload_optimizer.device` and `zero_optimization.offload_param.device` (`"cpu"` or `"nvme"`). In FSDP2, `CPUOffloadPolicy` moves the sharded parameters, gradients, and optimizer states to the CPU, and the optimizer step runs on the CPU.
+
+The cost model of the cell: an L40S has PCIe Gen4 x16, 64 GB/s in both directions together (NVIDIA datasheet), so about 32 GB/s in one direction. The cell takes the $4\Psi$ bytes of ZeRO-Offload (2Ψ of gradients down, 2Ψ of parameters up) and compares the transfer time with the compute time of a step at 40% of 362 TFLOPS.
+
+%% code
+psi = 13e9
+pcie_one_way = 32e9                                  # bytes/s, half of 64 GB/s bidirectional
+print(f"model states of a {psi / 1e9:.0f}B model: {ref.zero_model_state_bytes(psi, 1, 0) / 1e9:.0f} GB "
+      f"(GPU memory of an L40S: 48 GB). FP16 parameters alone: {2 * psi / 1e9:.0f} GB")
+print(f"{'tokens per step':>16} {'PCIe time (s)':>14} {'compute time (s)':>17}")
+for tokens in [512, 2_048, 8_192, 65_536]:
+    t_pcie = 2 * psi * 2 / pcie_one_way              # 2 psi bytes each way, the two ways overlap at best
+    t_comp = 6 * psi * tokens / (0.4 * 362e12)
+    print(f"{tokens:16,d} {t_pcie:14.2f} {t_comp:17.2f}")
+print(f"the compute time equals the PCIe time at {t_pcie * 0.4 * 362e12 / (6 * psi):,.0f} tokens per step")
+
+%% md
+**Result.** A 13B model needs about 208 GB of model states, so it does not fit on one L40S without offload. Its FP16 parameters (26 GB) fit. The PCIe transfer takes about 1.6 seconds per step in this model. With fewer than about 3,000 tokens per step the transfer is slower than the compute. With more tokens, the compute time is larger, and the transfer can overlap with it. This is why ZeRO-Offload adds the "one-step delayed parameter update" for small batches (Section 5.2). The CPU Adam step has a cost too, which this cost model leaves out.
+
+%% md
+---
+## 10. 🖥️ On GPUs: torchrun on two L40S nodes
+
+The CPU cells use `ref.launch`. On GPUs, the standard launcher is `torchrun` (`python -m torch.distributed.run`). It starts one process for each GPU, sets `RANK`, `WORLD_SIZE`, `LOCAL_RANK`, `MASTER_ADDR`, and `MASTER_PORT`, and the script calls `dist.init_process_group("nccl")`. The script `llmlab/distributed_torchrun.py` trains `llmlab.gpt.GPT` (GPT-2 small shape: $d = 768$, 12 layers, $T = 1024$) with DDP or FSDP2, measures the time per step and the MFU, and has a mode that measures the all-reduce bandwidth.
+
+The first cell needs 1 NVIDIA GPU (the g6e.2xlarge runner). It runs each mode with a world size of 1. The DDP and FSDP collectives then have no peer, so the numbers show the compute and memory of one GPU.
+
+%% code gpu
+# Needs: 1 NVIDIA GPU (L40S, 48 GB). About 2 minutes.
+import subprocess, sys
+from llmlab.env import repo_root
+
+def torchrun(*args, nproc=1):
+    cmd = [sys.executable, "-m", "torch.distributed.run", "--standalone", f"--nproc-per-node={nproc}",
+           "-m", "llmlab.distributed_torchrun", *args]
+    r = subprocess.run(cmd, cwd=repo_root(), capture_output=True, text=True)
+    lines = [l for l in r.stdout.splitlines() if l.startswith(("mode", "peak", "all-reduce"))]
+    print("\n".join(lines) if r.returncode == 0 else r.stdout[-2000:] + r.stderr[-3000:])
+
+torchrun("--mode", "ddp")
+torchrun("--mode", "ddp", "--ckpt")
+torchrun("--mode", "fsdp")
+torchrun("--mode", "fsdp", "--offload")
+
+%% md
+**What to look for.** `--ckpt` must lower the peak GPU memory and make each step slower by about one forward pass. `--offload` moves the parameters, gradients, and Adam states to the CPU. Then the peak GPU memory falls and the step time grows, because each step copies the shards over PCIe and the CPU runs Adam.
+
+One run on the g6e.2xlarge runner (1 L40S, world size 1, 8 × 1024 tokens per step) gave these numbers:
+
+| Mode | Median step | MFU | Peak GPU memory |
+|---|---|---|---|
+| DDP, BF16 autocast | 59 ms | 24% | 4.4 GiB |
+| DDP + checkpointing | 72 ms | 20% | 2.2 GiB |
+| FSDP2, BF16 parameters | 50 ms | 29% | 3.6 GiB |
+| FSDP2 + CPU offload | 326 ms | 4% | 2.3 GiB |
+
+Checkpointing halves the peak memory for 21% more time. Offload is more than 6 times slower for this small model, because the step has little compute to hide the copies and the CPU Adam behind. The MFU uses the dense BF16 peak of 362 TFLOPS. FSDP2 is faster than DDP here. A likely reason is that its `MixedPrecisionPolicy` keeps BF16 copies of the weights, while autocast casts the FP32 weights again in each step. This run did not test that reason.
+
+The second cell needs **2 nodes with 1 L40S each** (2 × g6e.2xlarge). Run the commands in a terminal on each node, not in the notebook. `MASTER_ADDR` is the IP of node 0, and port 29500 must be open between the two nodes inside the private network (a security group rule for the node group). Do not open it to the internet. The cell prints the commands.
+
+%% code gpu
+# Needs: 2 nodes, 1 L40S per node, a private network between them (no EFA on g6e.2xlarge).
+# Run these commands in a shell on each node, with NODE_RANK=0 on node 0 and NODE_RANK=1 on node 1.
+master = "10.0.0.10"            # the private IP of node 0: change it
+for mode in ["bench", "ddp", "fsdp"]:
+    print(f"NCCL_DEBUG=WARN python -m torch.distributed.run --nnodes 2 --nproc-per-node 1 --node-rank $NODE_RANK "
+          f"--rdzv-backend c10d --rdzv-endpoint {master}:29500 --rdzv-id llmlab15 -m llmlab.distributed_torchrun --mode {mode}")
+
+%% md
+**What to expect.** A g6e.2xlarge has a network baseline of 5 Gbps that bursts to 20 Gbps (EC2 instance data), which is at most 2.5 GB/s. The gradients of GPT-2 small in FP32 are about 0.34 GB. The all-reduce of 2 ranks sends about this many bytes in each direction, so one step waits about 0.15 s or more for the network. On one node with NVLink, the same all-reduce takes a few milliseconds. Notebook 20 measures this network for serving. With one GPU per node, FSDP sends 1.5 times the bytes of DDP. It is useful only when the model states do not fit, and offload or a smaller per-GPU batch are the other ways to fit them.
+
+%% md
+---
+## 🎓 Summary
+
+| Idea | One-line result |
+|---|---|
+| FLOPs | $C \approx 6ND$. The output layer and attention add a lot for small models, little for large ones. |
+| Chinchilla law | $L = E + A/N^\alpha + B/D^\beta$, fit with Huber in log space. The refit gives about 18 tokens per parameter. |
+| Extrapolation | A fit on three small models predicts a 4× larger model with a mean error of 0.05 nats. |
+| Repeated data | Up to about 4 epochs is almost as good as new data. $D' = U + UR^*(1 - e^{-R/R^*})$ with $R^* \approx 15$. |
+| μP | Zero output init, output multiplier $n_0/n$, hidden Adam lr $\eta n_0/n$. The lr of a narrow proxy works on a wide model. |
+| DDP | Average the gradients with an all-reduce, $2\Psi$ per step. Bucket and overlap for speed. |
+| ZeRO 1–3 / FSDP | Shard the optimizer states, then the gradients, then the parameters. 16 → $16/W$ bytes per parameter. |
+| Tensor parallelism | Columns then rows: one all-reduce forward ($g$) and one backward ($f$) per MLP. |
+| Sequence parallelism | All-gather and reduce-scatter in place of the all-reduce, same bytes, $1/t$ of the norm activations. |
+| 1F1B | Same bubble $(p-1)/m$ as GPipe, at most $p - s$ microbatches in flight. |
+| Ring attention | Key/value blocks go around a ring, combined with the online softmax. |
+| Checkpointing and offload | Recompute the activations for one extra forward pass. Move the model states to CPU memory or NVMe. |
+
+**Next:** notebook 16 builds a mini-vLLM, and notebook 20 serves a model on two nodes with tensor and expert parallelism. Notebook 26 uses the FLOP count and the scaling law to choose the size of its capstone model.
+
+### Sources
+* Kaplan et al., 2020, "Scaling Laws for Neural Language Models". §2.1 (Eq. 2.1, Table 1, $C \approx 6N$), §6.1 ($N \propto C^{0.73}$).
+* Hoffmann et al., 2022, "Training Compute-Optimal Large Language Models". §3 (Table 2), §3.3 (Eqs. 2–4), §4, Appendix B (Figure A1, cosine length), Appendix D.2 (Eq. 10), Appendix F (Table A4).
+* Besiroglu et al., 2024, "Chinchilla Scaling: A replication attempt". §2 (the data and the five outliers), Eqs. 3 and 4. Data: github.com/epoch-research/analyzing-chinchilla.
+* Hägele et al., 2024, "Scaling Laws and Compute-Optimal Training Beyond Fixed Training Durations". §5 (cooldowns for scaling-law sweeps).
+* Muennighoff et al., 2023, "Scaling Data-Constrained Language Models". §3.1 (Eq. 5), §6, Appendix A ($R^*_D = 15.39$, $R^*_N = 5.31$).
+* Yang et al., 2022, "Tensor Programs V: Tuning Large Neural Networks via Zero-Shot Hyperparameter Transfer". Table 3, Table 8, Definition 4.1, §5, §6.1, Appendix D.2.
+* Li et al., 2020, "PyTorch Distributed: Experiences on Accelerating Data Parallel Training". §3.2 (bucketing, overlap).
+* Rajbhandari et al., 2020, "ZeRO: Memory Optimizations Toward Training Trillion Parameter Models". §3.1, §5, §7, Figure 1, Table 1.
+* Zhao et al., 2023, "PyTorch FSDP: Experiences on Scaling Fully Sharded Data Parallel". §3.2.
+* Shoeybi et al., 2019, "Megatron-LM: Training Multi-Billion Parameter Language Models Using Model Parallelism". §3.
+* Narayanan et al., 2021, "Efficient Large-Scale Language Model Training on GPU Clusters Using Megatron-LM". §2.2.1, §2.2.2, §3.2.
+* Huang et al., 2019, "GPipe: Easy Scaling with Micro-Batch Pipeline Parallelism".
+* Korthikanti et al., 2022, "Reducing Activation Recomputation in Large Transformer Models". §4.1 (Eq. 1), §4.2 (Eqs. 2–4), §5.
+* Liu, Zaharia, and Abbeel, 2023, "Ring Attention with Blockwise Transformers for Near-Infinite Context". §3.
+* Jacobs et al., 2023, "DeepSpeed Ulysses". §3.1.
+* Chen et al., 2016, "Training Deep Nets with Sublinear Memory Cost". §4.3.
+* Ren et al., 2021, "ZeRO-Offload: Democratizing Billion-Scale Model Training". §3.3, §3.5, §5.2.
+* Rajbhandari et al., 2021, "ZeRO-Infinity: Breaking the GPU Memory Wall for Extreme Scale Deep Learning". §5.1, Figure 1.
+* NVIDIA L40S datasheet (362 TFLOPS dense BF16, PCIe Gen4 x16 64 GB/s bidirectional, 48 GB).

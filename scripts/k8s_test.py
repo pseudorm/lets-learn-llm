@@ -147,7 +147,9 @@ def run(k: Kube, kind: str, notebooks: list[str], jobs: int) -> int:
     archive.unlink()
     archive.parent.rmdir()
     # TRITON_INTERPRET must be set before triton is imported (the same as scripts/docker_test.sh).
-    gpu = "export LLMLAB_RUN_GPU=1" if kind == "gpu" else "export LLMLAB_DEVICE=cpu TRITON_INTERPRET=1"
+    # On the GPU runner, skip gpu cells that need other hardware or 15+ minutes (see run_notebooks.py).
+    gpu = "export LLMLAB_RUN_GPU=1 LLMLAB_GPU_ONLY_FAST=1" if kind == "gpu" else "export LLMLAB_DEVICE=cpu TRITON_INTERPRET=1"
+    gpu += " KINETO_LOG_LEVEL=5"   # the PyTorch profiler prints USDT lines on Linux otherwise
     nbs = notebooks or [p.name[:2] for p in sorted((ROOT / "src").glob("*.nb"))]
     threads = max(1, int(KINDS[kind]["CPU"]) // max(1, min(jobs, len(nbs))))
     res = k.sh(pod, f"""set -o pipefail

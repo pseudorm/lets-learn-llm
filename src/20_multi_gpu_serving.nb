@@ -1,0 +1,1388 @@
+%% md
+# 20 — Multi-GPU and multi-node serving with `vllm serve`
+
+One GPU has a limit on memory and on speed. A 32B model in BF16 has 65.5 GB of weights, and an L40S has 48 GB. To serve such a model, or to serve more users, you use several GPUs. The GPUs must then exchange data. The cost of this exchange decides which layout wins.
+
+In this notebook you build the communication patterns of distributed inference on CPU processes, measure their cost, and predict which layout wins on a given network. The 🖥️ lab then runs the same layouts with `vllm serve` on two GPU nodes and measures them.
+
+| # | Exercise | Difficulty | Used again in |
+|---|---|---|---|
+| 1 | Ring all-reduce from point-to-point messages | ⭐⭐⭐ | 15 |
+| 2 | Fit the α-β model to measured times | ⭐ | 15, 18 |
+| 3a | Tensor parallelism of the MLP (Megatron) | ⭐⭐ | 15 |
+| 3b | Tensor parallelism of attention (split the heads) | ⭐⭐ | 15 |
+| 4 | A pipeline schedule and the bubble | ⭐⭐ | 15 |
+| 5 | Ring attention with an online softmax | ⭐⭐⭐ | 08 |
+| 6 | A router that knows the prefix cache | ⭐ | 26 |
+| 7 | Continue the generation from a received KV cache | ⭐⭐ | 26 |
+| 8 | TTFT, TPOT, ITL, and goodput from timestamps | ⭐ | 26 |
+
+### How the notebooks work
+* ✍️ **Exercise cells** contain `# TODO` comments and `raise NotImplementedError`. Replace the `raise` line with your code.
+* ✅ The **check cell** after each exercise tests your code. Most checks run your code in several real processes and compare it with `torch.distributed` or with PyTorch.
+* 💡 The **Hint** dropdowns help when you are stuck. The **Solution** dropdown is the last resort.
+* Each major idea has four parts: 📐 **Notation**, 🧭 **Why this design?**, 🧮 **Deep dive** (collapsed), and 🔬 **Test the claim**.
+
+**How the processes run.** `llmlab.collectives.run_procs(fn, p, payload)` copies the source of `fn` (and of the functions that you list in `deps`) into a script file in `data/20_scratch/`. Then it starts `p` Python processes on that script. The processes connect with `torch.distributed` and the `gloo` backend, which runs on CPU. They find each other through a file (a `FileStore`), and gloo uses only the loopback interface. A GPU cluster runs the same code with the `nccl` backend.
+
+**Main sources.** Thakur, Rabenseifner, and Gropp, 2005 (collectives and the α-β model). Shoeybi et al., 2019 (Megatron-LM). Huang et al., 2019 (GPipe). Narayanan et al., 2021 (Megatron-LM at scale). Liu, Zaharia, and Abbeel, 2023 (Ring Attention). Zhong et al., 2024 (DistServe). Patel et al., 2024 (Splitwise). The vLLM documentation for the flags. The full list is at the end. The CPU part of the notebook runs in about one minute.
+
+%% md
+## 0. Setup
+
+%% code
+import functools
+import math
+import time
+
+import matplotlib.pyplot as plt
+import torch
+import torch.nn.functional as F
+
+import llmlab.collectives as cl
+from llmlab.env import passed, setup
+
+device = setup(seed=0)
+
+%% md
+---
+## 1. The big picture: why more than one GPU, and what it costs
+
+There are two reasons to use more than one GPU:
+
+1. **The model does not fit.** Qwen2.5-32B-Instruct has 32.76 billion parameters (65.5 GB in BF16). One L40S has 48 GB. The model must be split.
+2. **One GPU is not fast enough.** More users, longer prompts, or a lower latency target need more compute and more memory bandwidth.
+
+Each way to split the work moves different data between the GPUs:
+
+| Layout | What each GPU holds | What moves between GPUs, for each forward pass | Section |
+|---|---|---|---|
+| Data-parallel **replicas** | the full model | nothing (only the requests) | 7 |
+| **Tensor parallelism** (TP) | a slice of each weight matrix | 2 all-reduces of the activations in each layer | 3 |
+| **Pipeline parallelism** (PP) | a group of whole layers | the activations, once at each stage boundary | 4 |
+| **Expert parallelism** (EP) | some of the experts of an MoE layer | the token rows, with 2 all-to-alls in each MoE layer | 5 |
+| **Context parallelism** (CP) | a part of the sequence | the key and value blocks, around a ring | 6 |
+| **Disaggregation** (P/D) | a prefill worker or a decode worker | the KV cache of each request, once | 8 |
+
+The GPUs of this series are L40S cards with one GPU on each node. Thus all of this traffic goes over the network between two nodes. The rest of the notebook measures what that costs.
+
+%% md
+---
+## 2. Collectives and the α-β cost model
+
+A **collective** is a communication step in which all ranks of a group take part. A **rank** is one process, usually one GPU.
+
+| Collective | Input on rank $r$ | Output on rank $r$ | Used by |
+|---|---|---|---|
+| all-reduce (sum) | $x_r$ | $\sum_q x_q$ | TP, data-parallel training |
+| reduce-scatter | $x_r$ | part $r$ of $\sum_q x_q$ | the first half of a ring all-reduce |
+| all-gather | part $r$ | all parts | the second half of a ring all-reduce, CP |
+| all-to-all | blocks $x_{r\to q}$ for each $q$ | blocks $x_{q \to r}$ from each $q$ | EP |
+| send / recv | a message | a message | PP, CP, KV transfer |
+
+### 📐 Notation
+
+| Symbol | Meaning | Unit |
+|---|---|---|
+| $p$ | number of ranks in the group | |
+| $n$ | message size | bytes |
+| $\alpha$ | latency: the fixed cost of one message | seconds |
+| $\beta$ | the time to move one byte, $\beta = 1 / \text{bandwidth}$ | s/byte |
+| $\gamma$ | the time to add one byte of data on one rank | s/byte |
+| $T(n) = \alpha + n\beta$ | the time of one message of $n$ bytes | seconds |
+
+Thakur, Rabenseifner, and Gropp (2005, §3) write: "the time taken to send a message between any two nodes can be modeled as α + nβ, where α is the latency (or startup time) per message, independent of message size, β is the transfer time per byte". The model also assumes that a rank can send one message and receive one message at the same time.
+
+### The links of this series
+
+| Link | Bandwidth in one direction | Source |
+|---|---|---|
+| NVLink 4 (H100 SXM) | 450 GB/s | NVIDIA: 900 GB/s bidirectional for each GPU, 18 links |
+| PCIe Gen4 x16 (L40S) | 32 GB/s | L40S data sheet: "PCIe Gen4 x16: 64GB/s bidirectional" |
+| EFA, 100 Gbps (`g6e.12xlarge`) | 12.5 GB/s | `aws ec2 describe-instance-types` |
+| Ethernet, 5 Gbps baseline (`g6e.2xlarge`) | 0.625 GB/s (2.5 GB/s in a burst of 20 Gbps) | `aws ec2 describe-instance-types` |
+
+The L40S has no NVLink. On a `g6e.2xlarge` node, the only GPU talks to the GPU of another node through the CPU, the PCIe bus, and a TCP connection. EFA (Elastic Fabric Adapter) is the AWS network interface for HPC and ML. It uses the Scalable Reliable Datagram (SRD) protocol, and NCCL uses it through libfabric and the `aws-ofi-nccl` plugin. A `g6e.2xlarge` has no EFA.
+
+### The ring all-reduce
+
+A ring all-reduce has two phases on $p$ ranks in a ring. Each rank splits its vector into $p$ chunks:
+
+1. **Reduce-scatter**, $p-1$ steps. In each step, each rank sends one chunk to its right neighbor and adds the chunk from its left neighbor. After $p-1$ steps, rank $r$ holds the full sum of chunk $(r+1) \bmod p$.
+2. **All-gather**, $p-1$ steps. Each rank sends a finished chunk to the right and copies the finished chunk from the left.
+
+```
+p = 3, chunks a, b, c.  Reduce-scatter, step 1: rank r sends chunk r, receives chunk r-1
+rank 0: [a0      b0      c0+c2 ]   (received c2 from rank 2)
+rank 1: [a1+a0   b1      c1    ]   (received a0 from rank 0)
+rank 2: [a2      b2+b1   c2    ]   (received b1 from rank 1)
+step 2: rank r sends chunk r-1, receives chunk r-2. Rank 0 gets b0+b1+b2, rank 1 gets c, rank 2 gets a.
+```
+
+<details><summary>🧮 Deep dive: the cost of the ring, and why its bandwidth term is the best possible</summary>
+
+Each of the $2(p-1)$ steps sends one chunk of $n/p$ bytes from each rank at the same time. With the α-β model:
+$$T_{\text{ring}} = 2(p-1)\,\alpha + 2\frac{p-1}{p}\, n\beta + \frac{p-1}{p}\, n\gamma.$$
+The last term counts the additions of the reduce-scatter phase.
+
+**A lower bound on the bytes.** Each rank must receive information about the $n$ bytes of each other rank. In the reduce-scatter phase, each rank must receive at least $\frac{p-1}{p} n$ bytes: for its own chunk of $n/p$ bytes, it needs data from $p-1$ other ranks. The all-gather phase needs the same amount again. Thus $2\frac{p-1}{p} n$ bytes is the minimum, and the ring reaches it. The bandwidth term does not grow with $p$.
+
+**The latency term grows with $p$.** A tree (a reduce to one rank, then a broadcast) needs only $2\lceil\log_2 p\rceil$ steps, but each step sends the full $n$ bytes: $T_{\text{tree}} = 2\lceil\log_2 p\rceil(\alpha + n\beta)$. For a small $n$ the tree wins, and for a large $n$ the ring wins. MPICH (Thakur et al., 2005, §4) and NCCL select the algorithm by the message size.
+
+**Bus bandwidth.** The `nccl-tests` tool reports `busbw = algbw * 2(p-1)/p`, with `algbw = n / t`. For a ring at full speed, $\text{busbw} = 1/\beta$: the link bandwidth. Thus busbw lets you compare a measurement directly with the data sheet of the link.
+
+</details>
+
+### ✍️ Exercise 1 ⭐⭐⭐ — ring all-reduce from point-to-point messages
+
+Write `ring_all_reduce(x)`. It runs on each rank and returns the sum of `x` over all ranks. Use only `dist.isend` and `dist.recv` (or `dist.send`). Do not call `dist.all_reduce`.
+
+* Work on a flat copy of `x`. Do not change `x`.
+* Split the copy into `p` chunks with `tensor_split` (this works when `p` does not divide the size).
+* In step `s` of the reduce-scatter, rank `r` sends chunk `(r - s) % p` and receives chunk `(r - s - 1) % p`.
+* Start the send with `dist.isend` before you call `dist.recv`. If each rank calls a blocking `send` first, all ranks can wait for each other forever (a deadlock).
+
+%% code
+def ring_all_reduce(x):
+    import torch.distributed as dist
+    rank, p = dist.get_rank(), dist.get_world_size()
+    flat = x.detach().reshape(-1).clone()
+    if p == 1:
+        return flat.view_as(x)
+    chunks = list(flat.tensor_split(p))          # views into flat
+    right, left = (rank + 1) % p, (rank - 1) % p
+    # >>> EXERCISE 1: ring all-reduce
+    # TODO: reduce-scatter: for s in range(p - 1), send chunk (rank - s) % p to `right` with dist.isend,
+    # TODO:   receive chunk (rank - s - 1) % p from `left` into a new buffer, wait for the send, add the buffer.
+    # TODO: all-gather: for s in range(p - 1), send chunk (rank - s + 1) % p, receive chunk (rank - s) % p,
+    # TODO:   and copy the buffer into that chunk.
+    # ---
+    for s in range(p - 1):                        # reduce-scatter
+        send_i, recv_i = (rank - s) % p, (rank - s - 1) % p
+        buf = torch.empty_like(chunks[recv_i])
+        req = dist.isend(chunks[send_i], right)
+        dist.recv(buf, left)
+        req.wait()
+        chunks[recv_i] += buf
+    for s in range(p - 1):                        # all-gather
+        send_i, recv_i = (rank - s + 1) % p, (rank - s) % p
+        buf = torch.empty_like(chunks[recv_i])
+        req = dist.isend(chunks[send_i], right)
+        dist.recv(buf, left)
+        req.wait()
+        chunks[recv_i].copy_(buf)
+    # <<<
+    return flat.view_as(x)
+
+%% hint
+Draw the ring for `p = 3` on paper. After step `s` of the reduce-scatter, chunk `(r - s - 1) % p` on rank `r` holds the sum of `s + 2` ranks. After `p - 1` steps, rank `r` holds the full sum of chunk `(r + 1) % p`, so the all-gather starts with that chunk.
+
+%% hint
+The chunks are views into `flat`. `chunks[i] += buf` and `chunks[i].copy_(buf)` change `flat` in place, so the function can return `flat.view_as(x)` at the end.
+
+%% code
+# ✅ Check Exercise 1: 4 real processes, compared with dist.all_reduce
+t0 = time.time()
+res = cl.run_procs(cl.ring_check_worker, 4, dict(impl="ring_all_reduce", shapes=[(1000,), (3, 7), (2,), (1,)]),
+                   deps=[ring_all_reduce])
+print(f"script file: {cl.write_script(cl.ring_check_worker, [ring_all_reduce])}  ({time.time() - t0:.1f} s)")
+for row in res[0]:
+    print(row)
+for r in res:
+    for row in r:
+        assert row["same_shape"], "the output must have the shape of the input"
+        assert row["err"] < 1e-10, f"wrong sum for shape {row['shape']}: max error {row['err']:.2e}"
+        assert not row["changed_input"], "do not change the input tensor"
+        assert row["sends"] == 2 * (4 - 1), f"a ring sends 2(p-1) = 6 messages, you sent {row['sends']}"
+passed(1)
+
+%% md
+The check counts the sends: $2(p-1) = 6$ messages for each rank, whatever the size. Shape `(1,)` is smaller than $p$: three chunks are empty, and the ring still gives the correct sum.
+
+### ✍️ Exercise 2 ⭐ — fit α and β to measured times
+
+`fit_alpha_beta(sizes, times)` fits $t = \alpha + n\beta$. An ordinary least-squares fit lets the large messages decide everything, because their times are thousands of times larger. Fit the **relative** error instead: divide each equation $\alpha + n_i\beta = t_i$ by $t_i$, and solve $\alpha/t_i + \beta\,n_i/t_i \approx 1$ with `torch.linalg.lstsq`.
+
+%% code
+def fit_alpha_beta(sizes, times):
+    n = torch.as_tensor(sizes, dtype=torch.float64)
+    t = torch.as_tensor(times, dtype=torch.float64)
+    # >>> EXERCISE 2: fit t = alpha + n * beta on the relative error
+    # TODO: build A with the two columns 1/t and n/t, and the target b = ones.
+    # TODO: solve A @ [alpha, beta] = b with torch.linalg.lstsq. Return (alpha, beta) as floats.
+    # ---
+    A = torch.stack([1 / t, n / t], dim=1)
+    sol = torch.linalg.lstsq(A, torch.ones_like(t)).solution
+    return sol[0].item(), sol[1].item()
+    # <<<
+
+%% hint
+`torch.linalg.lstsq(A, b).solution` returns the vector `x` that minimizes `||A x - b||`. With `A` of shape `(k, 2)` and `b` of shape `(k,)`, `x` has shape `(2,)`.
+
+%% code
+# ✅ Check Exercise 2
+_g = torch.Generator().manual_seed(0)
+_n = torch.tensor([2.0 ** k for k in range(4, 26)])
+_t = (30e-6 + _n / 2e9) * (1 + 0.05 * torch.randn(len(_n), generator=_g))   # alpha = 30 us, 2 GB/s, 5% noise
+_a, _b = fit_alpha_beta(_n, _t)
+print(f"alpha = {_a * 1e6:.1f} us (true 30), bandwidth = {1 / _b / 1e9:.2f} GB/s (true 2.00)")
+assert abs(_a - 30e-6) < 3e-6 and abs(1 / _b - 2e9) < 0.15e9, "the fit is too far from the true values"
+assert all(abs(x - y) < 1e-12 for x, y in zip((_a, _b), cl.fit_alpha_beta(_n, _t))), "differs from the reference"
+passed(2)
+
+%% md
+### 🔬 Test the claim: the α-β model describes gloo on this machine
+
+The cell measures three things with 4 processes and 11 message sizes from 16 bytes to 16 MiB:
+
+* **ping-pong:** rank 0 and rank 1 send one message back and forth. The other ranks wait. Half of the round trip is $T(n)$ for one message on an idle "link".
+* **ring step:** all 4 ranks send to the right and receive from the left at the same time. A ring all-reduce repeats this step $2(p-1)$ times.
+* **all-reduce:** your ring, and `dist.all_reduce` of gloo.
+
+Here the "link" is the loopback interface and the memory of one laptop. The cell also measures $\gamma$ with a local addition. The model then predicts the time of the ring all-reduce from $\alpha$, $\beta$, and $\gamma$.
+
+%% code
+sizes = [2 ** k for k in range(4, 25, 2)]
+P = 4
+t0 = time.time()
+bench = cl.run_procs(cl.bench_worker, P, dict(sizes=sizes, impl="ring_all_reduce", reps=7), deps=[ring_all_reduce])[0]
+print(f"benchmark: {time.time() - t0:.1f} s")
+a_pp, b_pp = fit_alpha_beta(sizes, bench["p2p"])
+a_rs, b_rs = fit_alpha_beta(sizes, bench["ring_step"])
+def time_add(n_floats=2 ** 22, reps=7):
+    """The best time of x += y for n_floats float32 values, on this process."""
+    x, y = torch.randn(n_floats), torch.randn(n_floats)
+    best = float("inf")
+    for _ in range(reps):
+        t0 = time.perf_counter(); x += y; best = min(best, time.perf_counter() - t0)
+    return best / x.nbytes
+
+gamma = time_add()
+print(f"ping-pong : alpha = {a_pp * 1e6:6.0f} us, bandwidth = {1 / b_pp / 1e9:5.2f} GB/s")
+print(f"ring step : alpha = {a_rs * 1e6:6.0f} us, bandwidth = {1 / b_rs / 1e9:5.2f} GB/s  (4 ranks send at the same time)")
+print(f"addition  : gamma = {gamma * 1e12:.0f} ps/byte ({1 / gamma / 1e9:.1f} GB/s)\n")
+print(f"{'bytes':>9} {'ping-pong':>10} {'ring step':>10} {'your ring':>10} {'gloo':>10} {'model':>10} {'ring/model':>11}")
+ratios = []
+for n, tp, ts, tr, tg in zip(sizes, bench["p2p"], bench["ring_step"], bench["ring"], bench["all_reduce"]):
+    pred = cl.ring_all_reduce_time(n, P, a_rs, b_rs, gamma)
+    ratios.append(tr / pred)
+    print(f"{n:9d} {tp * 1e6:8.0f}us {ts * 1e6:8.0f}us {tr * 1e6:8.0f}us {tg * 1e6:8.0f}us {pred * 1e6:8.0f}us {tr / pred:11.2f}")
+print(f"\nthe time of a 16-byte ping-pong is {bench['p2p'][0] / bench['p2p'][3]:.2f}x the time of a 1 KiB ping-pong")
+print(f"16 MiB / 4 MiB ping-pong time: {bench['p2p'][-1] / bench['p2p'][-2]:.2f} (the model predicts about 4)")
+print(f"your ring / gloo all_reduce at 16 MiB: {bench['ring'][-1] / bench['all_reduce'][-1]:.2f}")
+print(f"measured / model for the ring: from {min(ratios):.2f} to {max(ratios):.2f}")
+
+fig, ax = plt.subplots(figsize=(6, 3.5))
+ax.loglog(sizes, bench["p2p"], "o", label="ping-pong (measured)")
+ax.loglog(sizes, [a_pp + n * b_pp for n in sizes], "--", label="α + nβ (fit)")
+ax.loglog(sizes, bench["ring"], "s", label="your ring all-reduce, p=4")
+ax.loglog(sizes, [cl.ring_all_reduce_time(n, P, a_rs, b_rs, gamma) for n in sizes], ":", label="ring model")
+ax.set_xlabel("message size (bytes)"); ax.set_ylabel("time (s)"); ax.legend(fontsize=8); plt.tight_layout(); plt.show()
+
+%% md
+**Result.** The α-β model fits the ping-pong well:
+
+* **Small messages cost α.** From 16 bytes to 1 KiB, the time almost does not change. Gloo on loopback has an α of about 0.2 ms, which is very large. NCCL on NVLink has an α of some microseconds.
+* **Large messages cost $n\beta$.** From 4 MiB to 16 MiB, the time grows by a factor of about 4.
+* **The ring step is slower than the ping-pong.** When 4 processes send at the same time, they share the CPU cores and the memory of the laptop. A real network has a separate link for each GPU, so this effect is smaller there.
+* **Your ring is about as fast as gloo** for large messages.
+* **The model of the ring** is close to the measurement (see the last line of the output). On this shared laptop the range changed between runs: in one run a 16 KiB message took 2.7 times the model. The model does not count the copies of the chunks, the scheduling of 4 processes, and the time that a rank waits for the slowest rank.
+
+On the GPU lab (Section 10) you measure the same α and β for NCCL between two nodes. These two numbers then predict the cost of each layout.
+
+### 🔬 Test the claim: the ring wins for large messages, the tree wins for small ones
+
+The cell uses the model only. It compares the ring and the tree for 8 ranks on two links: NVLink ($\alpha$ = 5 µs, an assumption) and Ethernet at 5 Gbps ($\alpha$ = 50 µs, an assumption).
+
+%% code
+for name, alpha, bw in [("NVLink 4", 5e-6, cl.LINKS["NVLink 4 (H100 SXM)"].bw),
+                        ("Ethernet 5 Gbps", 50e-6, cl.LINKS["Ethernet 5 Gbps (g6e.2xlarge)"].bw)]:
+    cross = next(n for n in (2 ** k for k in range(4, 34))
+                 if cl.ring_all_reduce_time(n, 8, alpha, 1 / bw) < cl.tree_all_reduce_time(n, 8, alpha, 1 / bw))
+    print(f"{name:16s}: the ring is faster from {cross / 1024:8.0f} KiB. At 1 GiB: ring "
+          f"{cl.ring_all_reduce_time(2**30, 8, alpha, 1/bw) * 1e3:8.1f} ms, tree {cl.tree_all_reduce_time(2**30, 8, alpha, 1/bw) * 1e3:8.1f} ms")
+
+%% md
+**Result.** For a large message the ring is about $2\log_2 8 / (2 \cdot 7/8) \approx 3.4$ times faster than the tree, because each rank sends only $2\frac{p-1}{p}n$ bytes. For small messages the tree wins, because it has fewer steps. The crossover grows with $\alpha/\beta$, the bytes that the link moves in one latency. NVLink has a smaller $\alpha$, but its bandwidth is 720 times larger, so its crossover is at a much larger message.
+
+---
+## 3. Tensor parallelism in the Megatron style
+
+**Tensor parallelism** splits each weight matrix over $p$ GPUs. Each GPU stores $1/p$ of the weights and does $1/p$ of the FLOPs of each layer. The GPUs must combine their partial results in each layer.
+
+### 📐 Notation
+
+| Symbol | Meaning | Shape |
+|---|---|---|
+| $X$ | the input of the MLP (after LayerNorm) | `(B, T, d)` |
+| $A$ | the first MLP weight, $d \to d_{ff}$ | `(d, d_ff)`. `nn.Linear` stores $A^\top$ with shape `(d_ff, d)`. |
+| $B_W$ | the second MLP weight, $d_{ff} \to d$ | `(d_ff, d)`. `nn.Linear` stores `(d, d_ff)`. |
+| $A_r$ | the columns of $A$ on rank $r$ | `(d, d_ff/p)` |
+| $B_{W,r}$ | the rows of $B_W$ on rank $r$ | `(d_ff/p, d)` |
+
+The MLP is $Y = \operatorname{GELU}(XA)\,B_W$. Megatron splits $A$ by columns and $B_W$ by rows:
+$$Y = \sum_{r=0}^{p-1} \operatorname{GELU}(XA_r)\,B_{W,r}.$$
+Each rank computes one term of the sum without communication. One all-reduce adds the terms.
+
+### 🧭 Why this design? Columns first, rows second
+
+**The problem.** Shoeybi et al. (2019, §3) needed a split of the MLP with few synchronization points.
+
+**The alternative that they rejected.** Split $A$ by rows and $X$ by columns. Then $XA = X_1A_1 + X_2A_2$, and "since GeLU is a nonlinear function, GeLU(X1A1+X2A2) ≠ GeLU(X1A1)+GeLU(X2A2) and this approach will require a synchronization point before the GeLU function."
+
+**The choice.** A column split of $A$ lets each rank apply the GELU to its own part. The output of each rank is directly the input of a row split of $B_W$. The paper: "This approach splits both GEMMs in the MLP block across GPUs and requires only a single all-reduce operation in the forward pass". Attention works in the same way: each rank takes some heads, so the $Q$, $K$, and $V$ weights split by columns, and the output projection splits by rows. One transformer layer needs "only two all-reduces in the forward path".
+
+### ✍️ Exercise 3a ⭐⭐ — the tensor-parallel MLP
+
+The MLP of `llmlab.gpt` has `fc` (weight shape `(d_ff, d)`) and `proj` (weight shape `(d, d_ff)`), with no bias.
+
+* `shard_mlp` returns the part of each weight that rank `rank` keeps.
+* `tp_mlp` computes the output of the MLP on one rank, then calls `dist.all_reduce` once.
+
+### ✍️ Exercise 3b ⭐⭐ — the tensor-parallel attention
+
+`CausalSelfAttention` of `llmlab.gpt` has `qkv` (weight shape `(3C, C)`, the rows of $Q$, then $K$, then $V$) and `proj` (weight shape `(C, C)`).
+
+* `shard_attention` keeps the rows of the local heads in each of $Q$, $K$, and $V$, and the matching columns of `proj`.
+* `tp_attention` runs causal attention on the local heads, projects, and calls `dist.all_reduce` once.
+
+%% code
+def shard_mlp(fc_w, proj_w, rank, world):
+    # >>> EXERCISE 3a: split the MLP weights
+    # TODO: fc_w (d_ff, d): keep the rows of this rank (a column split of A). proj_w (d, d_ff): keep the columns.
+    # TODO: use .chunk(world, dim=...)[rank]. Return (fc_part, proj_part).
+    # ---
+    return fc_w.chunk(world, dim=0)[rank], proj_w.chunk(world, dim=1)[rank]
+    # <<<
+
+def tp_mlp(x, fc_w, proj_w):
+    import torch.distributed as dist
+    # >>> EXERCISE 3a: one rank of the MLP
+    # TODO: y = GELU(x @ fc_w.T) @ proj_w.T, then dist.all_reduce(y). Return y.
+    # ---
+    y = F.gelu(x @ fc_w.T) @ proj_w.T
+    dist.all_reduce(y)
+    return y
+    # <<<
+
+def shard_attention(qkv_w, proj_w, n_head, rank, world):
+    C = proj_w.size(0)
+    # >>> EXERCISE 3b: split the attention weights by heads
+    # TODO: split qkv_w (3C, C) into q, k, v (each (C, C)). Keep chunk `rank` of `world` (dim 0) of each,
+    # TODO: and concatenate them. Keep chunk `rank` of the columns of proj_w. Return (qkv_part, proj_part).
+    # ---
+    q, k, v = qkv_w.split(C, dim=0)
+    take = lambda w: w.chunk(world, dim=0)[rank]
+    return torch.cat([take(q), take(k), take(v)]), proj_w.chunk(world, dim=1)[rank]
+    # <<<
+
+def tp_attention(x, qkv_w, proj_w, n_head_local):
+    import torch.distributed as dist
+    B, T, _ = x.shape
+    c = qkv_w.size(0) // 3                 # the width of the local heads
+    # >>> EXERCISE 3b: one rank of causal self-attention
+    # TODO: q, k, v = (x @ qkv_w.T).split(c, dim=2). Reshape each to (B, n_head_local, T, c // n_head_local).
+    # TODO: F.scaled_dot_product_attention(..., is_causal=True), back to (B, T, c), multiply by proj_w.T,
+    # TODO: then dist.all_reduce. Return the result.
+    # ---
+    q, k, v = (x @ qkv_w.T).split(c, dim=2)
+    q, k, v = (t.view(B, T, n_head_local, c // n_head_local).transpose(1, 2) for t in (q, k, v))
+    y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+    y = y.transpose(1, 2).reshape(B, T, c) @ proj_w.T
+    dist.all_reduce(y)
+    return y
+    # <<<
+
+%% hint
+For the MLP: `nn.Linear` computes `x @ W.T`. A column split of $A$ is a split of the **rows** of `fc.weight` (dim 0). A row split of $B_W$ is a split of the **columns** of `proj.weight` (dim 1).
+
+%% hint
+For attention: the rows of `qkv.weight` are $[W_Q; W_K; W_V]$, and the rows of each part are grouped by head. Thus chunk `rank` of the rows of $W_Q$ holds the heads `rank * h/p` to `(rank + 1) * h/p - 1`. Take the same chunk of $W_K$ and $W_V$.
+
+%% code
+# ✅ Check Exercises 3a and 3b: one block of llmlab.gpt on 2 processes, compared with the full block
+from llmlab.gpt import GPT, GPTConfig, Block
+
+_cfg = dict(vocab_size=65, block_size=64, n_layer=4, n_head=4, n_embd=64)
+_blk = Block(GPTConfig(**_cfg))
+_x = torch.randn(2, 16, 64)
+with torch.no_grad():
+    _ref = _blk(_x)
+_res = cl.run_procs(cl.tp_block_worker, 2, dict(cfg=_cfg, state=_blk.state_dict(), x=_x, shard_mlp="shard_mlp",
+                                                 tp_mlp="tp_mlp", shard_attention="shard_attention",
+                                                 tp_attention="tp_attention"),
+                    deps=[shard_mlp, tp_mlp, shard_attention, tp_attention])
+_full = sum(p.numel() for n, p in _blk.named_parameters() if not n.startswith("ln"))
+for r, out in enumerate(_res):
+    err = (out["y"] - _ref).abs().max().item()
+    print(f"rank {r}: max difference {err:.1e}, all-reduces {out['all_reduces']}, weights {out['params']} of {_full}")
+    assert err < 1e-5, "the tensor-parallel block differs from the full block"
+    assert out["all_reduces"] == 2, "a Megatron block needs exactly 2 all-reduces in the forward pass"
+    assert out["params"] * 2 == _full, "each rank must keep half of the weights"
+passed("3a and 3b")
+
+%% md
+### 🔬 Test the claim: over a slow link, tensor parallelism loses throughput
+
+Each TP layer does 2 all-reduces of $B \cdot T \cdot d$ values. These all-reduces are on the critical path: the next layer cannot start before they finish. Pipeline parallelism sends the same amount of data only once at each stage boundary, and replicas send nothing.
+
+`cl.parallel_forward_time` is a roofline model of one forward pass of Qwen2.5-7B-Instruct on 2 L40S GPUs. It uses the dense BF16 peak and the memory bandwidth of the data sheet, with an assumed 50% of the peak FLOP/s, 80% of the peak bandwidth, and $\alpha$ = 50 µs. It does not overlap compute and communication.
+
+%% code
+llm, gpu = cl.QWEN25_7B, cl.L40S
+print(f"{llm.name}: {llm.params / 1e9:.2f} B parameters, {llm.weight_bytes / 1e9:.1f} GB of weights, "
+      f"{llm.kv_per_token / 1024:.0f} KiB of KV cache per token")
+cases = [("decode, batch 1", 1, 1024), ("decode, batch 64", 64, 64 * 1024), ("prefill, 2048 tokens", 2048, 0)]
+for link_name in ["Ethernet 5 Gbps (g6e.2xlarge)", "EFA 100 Gbps (g6e.12xlarge)", "PCIe Gen4 x16 (L40S)"]:
+    bw = cl.LINKS[link_name].bw
+    print(f"\n{link_name}")
+    for label, nt, kv in cases:
+        row = {m: cl.parallel_forward_time(llm, gpu, m, 2, nt, kv, 50e-6, bw) for m in ("replicas", "tp", "pp")}
+        print(f"  {label:20s} " + "  ".join(f"{m}: {r['latency'] * 1e3:6.1f} ms, {r['throughput']:6.0f} tok/s"
+                                           for m, r in row.items()))
+
+%% md
+**Result.** The model shows two effects:
+
+* **Throughput.** On 5 Gbps Ethernet, TP=2 gives much fewer tokens per second than 2 replicas or PP=2, for a large decode batch and for prefill. The all-reduces take longer than the compute. On PCIe the loss is much smaller.
+* **Latency at batch 1.** TP=2 has a **lower** latency than one GPU for a single decode request, also on Ethernet. The messages are small (7 KiB), so they cost about $\alpha$. Each GPU reads only half of the weights.
+
+Thus TP over a slow network is a choice for latency at small batches. Replicas and PP are the choice for throughput. Narayanan et al. (2021, §3.2) give the rule for training clusters: "tensor model parallelism should generally be used up to degree 𝑔 when using 𝑔-GPU servers, and then pipeline model parallelism can be used to scale up to larger models across servers." The vLLM documentation gives the same layout for serving: TP inside a node, PP across nodes. The lab in Section 10 measures this on the real link, with the real $\alpha$.
+
+---
+## 4. Pipeline parallelism and the bubble
+
+**Pipeline parallelism** gives each GPU a contiguous group of layers, a **stage**. A batch is split into $m$ **microbatches**. While stage 1 works on microbatch $j$, stage 0 can work on microbatch $j+1$.
+
+### 📐 Notation
+
+| Symbol | Meaning |
+|---|---|
+| $p$ | number of stages |
+| $m$ | number of microbatches |
+| $t_s$ | the time of one microbatch on stage $s$ |
+| start$[j][s]$ | the time when microbatch $j$ starts on stage $s$ |
+
+Microbatch $j$ can start on stage $s$ when two things are done: microbatch $j$ on stage $s-1$ (its input), and microbatch $j-1$ on stage $s$ (the stage is free).
+
+### ✍️ Exercise 4 ⭐⭐ — a forward pipeline schedule
+
+Write `pipeline_forward(stage_times, n_micro, comm)`. It returns the makespan (the end time of the last microbatch on the last stage) and the table `start[j][s]`. `comm` is the time to send the activations from one stage to the next.
+
+%% code
+def pipeline_forward(stage_times, n_micro, comm=0.0):
+    p = len(stage_times)
+    end = [[0.0] * p for _ in range(n_micro)]
+    start = [[0.0] * p for _ in range(n_micro)]
+    # >>> EXERCISE 4: the pipeline schedule
+    # TODO: for each microbatch j and stage s: ready = end[j][s-1] + comm (0 for s = 0),
+    # TODO: free = end[j-1][s] (0 for j = 0). start = max(ready, free), end = start + stage_times[s].
+    # ---
+    for j in range(n_micro):
+        for s in range(p):
+            ready = end[j][s - 1] + comm if s > 0 else 0.0
+            free = end[j - 1][s] if j > 0 else 0.0
+            start[j][s] = max(ready, free)
+            end[j][s] = start[j][s] + stage_times[s]
+    # <<<
+    return end[-1][-1], start
+
+%% hint
+Use two loops: microbatches outside, stages inside. Then `end[j][s - 1]` and `end[j - 1][s]` are already known when you compute `start[j][s]`.
+
+%% code
+# ✅ Check Exercise 4
+for p_, m_ in [(4, 1), (4, 8), (2, 16), (8, 32)]:
+    mk, _ = pipeline_forward([1.0] * p_, m_)
+    assert abs(mk - (m_ + p_ - 1)) < 1e-9, f"equal stages: the makespan must be m + p - 1 = {m_ + p_ - 1}, not {mk}"
+_st = [1.0, 3.0, 2.0]
+mk, _s = pipeline_forward(_st, 5)
+assert abs(mk - (sum(_st) + 4 * max(_st))) < 1e-9, "unequal stages: the slowest stage sets the pace"
+import random as _random
+_rng = _random.Random(0)
+for _ in range(20):
+    _st = [_rng.uniform(0.5, 2) for _ in range(_rng.randint(1, 5))]
+    _m, _c = _rng.randint(1, 9), _rng.uniform(0, 0.5)
+    assert abs(pipeline_forward(_st, _m, _c)[0] - cl.pipeline_forward(_st, _m, _c)[0]) < 1e-9
+passed(4)
+
+%% md
+### 🧭 Why this design? The bubble, and microbatches
+
+With $p$ equal stages, a stage is idle for $p-1$ stage times at the start and at the end. This idle time is the **bubble**. The makespan is $(m+p-1)t$, and the useful work is $mt$ on each stage:
+$$\text{bubble fraction} = 1 - \frac{m}{m+p-1} = \frac{p-1}{m+p-1}.$$
+
+Narayanan et al. (2021, §2.2.1) give the same bubble relative to the ideal time, $(p-1)/m$, and conclude: "For the bubble time fraction to be small, we thus need 𝑚 ≫𝑝." GPipe (Huang et al., 2019, §2.3) reports: "we found the bubble overhead to be negligible when M ≥ 4 × K" ($K$ is the number of stages there). For training, more microbatches cost activation memory. For inference there is no backward pass, so this cost is smaller.
+
+### 🔬 Test the claim: the bubble shrinks as $(p-1)/(m+p-1)$
+
+%% code
+fig, axs = plt.subplots(1, 2, figsize=(10, 2.6))
+for ax, m_ in zip(axs, [1, 8]):
+    mk, st = pipeline_forward([1.0] * 4, m_)
+    for j in range(m_):
+        for s in range(4):
+            ax.barh(s, 1.0, left=st[j][s], color=plt.cm.tab10(j % 10), edgecolor="k")
+    ax.set_yticks(range(4)); ax.set_yticklabels([f"stage {s}" for s in range(4)]); ax.invert_yaxis()
+    ax.set_title(f"m = {m_}: bubble = {cl.bubble_fraction([1.0] * 4, m_):.0%}"); ax.set_xlabel("time")
+plt.tight_layout(); plt.show()
+for m_ in [1, 2, 4, 8, 16, 32]:
+    print(f"p = 4, m = {m_:2d}: simulated bubble {cl.bubble_fraction([1.0] * 4, m_):5.1%}, "
+          f"formula (p-1)/(m+p-1) = {3 / (m_ + 3):5.1%}")
+
+%% md
+**Result.** The simulation agrees with the formula. With $m = 16 = 4p$, the bubble is 16% of the time of each stage.
+
+### 🔬 Test the claim: a real pipeline over gloo gives the same logits
+
+The cell splits a 4-layer GPT of `llmlab.gpt` over 2 processes. Rank 0 runs the embeddings and blocks 0 and 1. Rank 1 runs blocks 2 and 3 and the head. The activations of each of the 4 microbatches go from rank 0 to rank 1 with `dist.isend`, so rank 0 can start the next microbatch at once.
+
+%% code
+_model = GPT(GPTConfig(**_cfg)).eval()
+_idx = torch.randint(0, 65, (8, 32))
+with torch.no_grad():
+    _logits, _ = _model(_idx)
+_pp = cl.run_procs(cl.pp_worker, 2, dict(cfg=_cfg, state=_model.state_dict(), idx=_idx, n_micro=4))
+print(f"max difference of the logits: {(_pp[1]['logits'] - _logits).abs().max().item():.1e}")
+print(f"activation bytes sent from stage 0 to stage 1: {_idx.numel() * _cfg['n_embd'] * 4} "
+      f"(B * T * d * 4 bytes), the same for each layer boundary")
+
+%% md
+**Result.** The pipeline gives the same logits as the full model. Only $B \cdot T \cdot d$ values cross the boundary, once. A TP layer all-reduces the same amount twice in **each** layer.
+
+### 🔬 Test the claim: pipeline decoding needs $p$ batches in flight
+
+Decoding is a loop: step $k+1$ of a request needs the token of step $k$. A request leaves the last stage before it can enter the first stage again. Thus a single batch leaves $p-1$ of the $p$ stages idle. vLLM keeps $p$ batches in flight. The property `max_concurrent_batches` sets this number. With pipeline parallelism it returns the pipeline size, with the comment "PP requires PP-size concurrent batches to fill the pipeline." (In v0.17 to v0.20 the property is in `vllm/v1/executor/multiproc_executor.py`. Newer releases moved it to `vllm/config/vllm.py`, where async scheduling adds one more batch.)
+
+%% code
+for p_ in [2, 4]:
+    for nb in [1, p_]:
+        mk, util = cl.pipeline_decode([1.0] * p_, nb, n_steps=50, comm=0.05)
+        print(f"PP = {p_}, {nb} batch(es) in flight: stage utilization {util:5.1%}, "
+              f"time per step and batch {mk / (50 * nb):.2f} stage times")
+
+%% md
+**Result.** With one batch, each stage works for only $1/p$ of the time. With $p$ batches in flight, the utilization is close to 100%. The send time between the stages (here 5% of a stage time) is the only loss. Thus PP increases the throughput of decoding only when there are enough requests to make $p$ batches.
+
+---
+## 5. Expert parallelism and the all-to-all
+
+Notebook 07 built expert parallelism (EP): rank $r$ owns some experts of each MoE layer. Each token goes to the ranks that own its $k$ experts (the **dispatch** all-to-all), and the outputs come back (the **combine** all-to-all). `cl.ep_worker` runs the layer of `llmlab.moe` in this way, started by `run_procs`.
+
+%% code
+from llmlab import moe
+
+torch.manual_seed(0)
+_layer = moe.MoELayer(d=32, n_experts=8, k=2, d_hidden=64, n_shared=1, capacity_factor=None, balance="none")
+_xs = [torch.randn(64, 32) for _ in range(4)]
+with torch.no_grad():
+    _expected = [_layer(x) for x in _xs]
+_ep = cl.run_procs(cl.ep_worker, 4, dict(cfg=moe.layer_config(_layer), state=_layer.state_dict(), xs=_xs))
+_err = max((r["y"] - e).abs().max().item() for r, e in zip(_ep, _expected))
+_traffic = torch.stack([r["send_counts"] for r in _ep])
+_off = (_traffic.sum() - _traffic.diagonal().sum()).item() / _traffic.sum().item()
+print(f"max difference from the plain layer: {_err:.1e}")
+print(f"token rows sent, traffic[src, dst]:\n{_traffic}")
+print(f"rows that leave their rank: {_off:.0%} (uniform routing over 4 ranks predicts 75%)")
+print(f"bytes that rank 0 sends to other ranks (dispatch + combine): {_ep[0]['bytes_off_rank']} "
+      f"= 2 * rows * d * 4 bytes")
+
+%% md
+**Result.** The 4 processes give the same output as the plain layer. Most token rows leave their rank. For each MoE layer, each token sends about $k \cdot \frac{p-1}{p}$ rows of $d$ values in each direction.
+
+### 🧭 Why this design? DeepEP and the two kinds of all-to-all
+
+**The problem.** An all-to-all has $p-1$ messages for each rank. In the α-β model it costs about $(p-1)\alpha + \frac{p-1}{p}n\beta$. For prefill, $n$ is large and the bandwidth term decides. For decode, each rank sends few tokens, and $\alpha$ decides.
+
+**DeepEP** (DeepSeek, open source) provides "high-throughput and low-latency expert-parallel (EP) all-to-all GPU kernels for MoE dispatch and combine, including FP8 dispatch". It uses NVLink inside a node and RDMA between nodes. Its README requires "NVIDIA Hopper or newer GPUs", so it does not run on the L40S (Ada).
+
+**In vLLM.** `--enable-expert-parallel` turns EP on, with EP size = TP size × DP size. `--all2all-backend` selects the kernels. The values in the vLLM docs include `allgather_reducescatter`, `deepep_high_throughput`, `deepep_low_latency`, `mooncake_ep`, and `mori`. The lab in Section 10 uses `allgather_reducescatter`, because the DeepEP backends need Hopper.
+
+---
+## 6. Context parallelism: ring attention
+
+For a very long prompt, the attention of one sequence does not fit on one GPU, or it is too slow. **Context parallelism** splits the sequence into $p$ blocks of $c = T/p$ tokens. Rank $i$ keeps the queries of block $i$. The key and value blocks move around a ring. At step $s$, rank $i$ holds the K and V of block $(i-s) \bmod p$.
+
+### 📐 Notation
+
+| Symbol | Meaning | Shape |
+|---|---|---|
+| $Q_i, K_i, V_i$ | the blocks of rank $i$ | `(..., c, d_k)` |
+| $S = Q_iK_j^\top/\sqrt{d_k}$ | the scores of query block $i$ with key block $j$ | `(..., c, c)` |
+| $m_i$ | the running maximum of the scores of each query | `(..., c)` |
+| $\ell_i$ | the running sum of $e^{S - m_i}$ | `(..., c)` |
+| $O_i$ | the running output, not yet divided by $\ell_i$ | `(..., c, d_k)` |
+
+Each new block updates the three running values (the online softmax of FlashAttention, notebook 12):
+$$m' = \max(m, \operatorname{rowmax} S), \quad \ell' = \ell\,e^{m-m'} + \operatorname{rowsum} e^{S-m'}, \quad O' = O\,e^{m-m'} + e^{S-m'}V_j.$$
+At the end, the output is $O/\ell$. The order of the blocks does not change the result.
+
+### ✍️ Exercise 5 ⭐⭐⭐ — ring attention, simulated
+
+`ring_attention_sim(qs, ks, vs, causal)` takes the $p$ blocks of each tensor and returns the $p$ output blocks. For a causal mask:
+
+* Block $j > i$ is in the future of block $i$: skip it.
+* Block $j = i$ needs the causal mask inside the block.
+* Block $j < i$ needs no mask.
+
+%% code
+def ring_attention_sim(qs, ks, vs, causal=True):
+    p, outs = len(qs), []
+    for i in range(p):
+        q = qs[i]
+        c, d = q.shape[-2], q.shape[-1]
+        m = torch.full(q.shape[:-1], float("-inf"), dtype=q.dtype)
+        l = torch.zeros(q.shape[:-1], dtype=q.dtype)
+        acc = torch.zeros_like(q)
+        for s in range(p):
+            j = (i - s) % p               # the key/value block that rank i holds at step s
+            # >>> EXERCISE 5: one step of the online softmax
+            # TODO: if causal and j > i: continue. Scores sc = q @ ks[j]^T / sqrt(d). If causal and j == i,
+            # TODO: mask the upper triangle (diagonal=1) with -inf. Then update m, l, and acc with the formulas.
+            # ---
+            if causal and j > i:
+                continue
+            sc = q @ ks[j].transpose(-2, -1) / math.sqrt(d)
+            if causal and j == i:
+                sc = sc.masked_fill(torch.ones(c, c, dtype=torch.bool).triu(1), float("-inf"))
+            m_new = torch.maximum(m, sc.amax(-1))
+            scale = torch.exp(m - m_new)
+            pe = torch.exp(sc - m_new[..., None])
+            l = l * scale + pe.sum(-1)
+            acc = acc * scale[..., None] + pe @ vs[j]
+            m = m_new
+            # <<<
+        outs.append(acc / l[..., None])
+    return outs
+
+%% hint
+At the first block, `m` is `-inf`. Then `exp(m - m_new)` is `exp(-inf) = 0`, which is correct: the old (empty) sum gets the weight 0. On the diagonal block, the first query sees one key, so `m_new` is finite for each row.
+
+%% hint
+`sc.amax(-1)` has the shape `(..., c)`. Use `m_new[..., None]` to subtract it from each column of `sc`, and `scale[..., None]` to scale the rows of `acc`.
+
+%% code
+# ✅ Check Exercise 5
+torch.manual_seed(0)
+_q, _k, _v = (torch.randn(2, 3, 48, 16) for _ in range(3))
+for causal in (True, False):
+    _ref = F.scaled_dot_product_attention(_q, _k, _v, is_causal=causal)
+    for p_ in (1, 2, 4):
+        _out = ring_attention_sim(list(_q.chunk(p_, -2)), list(_k.chunk(p_, -2)), list(_v.chunk(p_, -2)), causal)
+        _err = (torch.cat(_out, -2) - _ref).abs().max().item()
+        assert _err < 1e-5, f"causal={causal}, p={p_}: max difference {_err:.1e} from scaled_dot_product_attention"
+print("same as F.scaled_dot_product_attention for p = 1, 2, 4, with and without the causal mask")
+passed(5)
+
+%% md
+### 🔬 Test the claim: the real ring over gloo gives the same output
+
+`cl.ring_attention_worker` runs the same algorithm in 4 processes. At each step, a rank starts to send its current K and V blocks to the right and to receive the next blocks from the left. Then it computes with the current blocks while the transfer runs.
+
+%% code
+_ra = cl.run_procs(cl.ring_attention_worker, 4, dict(q=_q, k=_k, v=_v, causal=True))
+_ref = F.scaled_dot_product_attention(_q, _k, _v, is_causal=True)
+print(f"max difference: {(torch.cat([r['out'] for r in _ra], -2) - _ref).abs().max().item():.1e}")
+print(f"bytes that each rank receives: {_ra[0]['bytes_received']} = (p-1) * 2 * (one K or V block of "
+      f"{_k.numel() // 4 * _k.element_size()} bytes)")
+
+%% md
+### 🧭 Why this design? Overlap, and the minimum block size
+
+Liu, Zaharia, and Abbeel (2023, §3) show when the transfer of the next block hides behind the compute of the current block. One block of attention costs $4dc^2$ FLOPs. The K and V blocks are $4cd$ bytes. The overlap is complete if $4dc^2/F \ge 4cd/B$, where $F$ is the FLOP/s of a host and $B$ is the bandwidth. The paper: "This implies that the block size, denoted as c, should be greater than or equal to F/B." Their Table 2 gives a minimum block of 24.5k tokens for an A100 on InfiniBand (312 TFLOP/s, 12.5 GB/s).
+
+%% code
+for link_name, link in cl.LINKS.items():
+    print(f"L40S on {link_name:30s}: minimum block c = F/B = {cl.L40S.flops / link.bw / 1e3:8.1f}k tokens")
+print(f"A100 on InfiniBand (paper, Table 2): {312e12 / 12.5e9 / 1e3:.1f}k tokens")
+
+%% md
+**Result.** The A100 row agrees with Table 2 of the paper (24.5k). On the 5 Gbps link of a `g6e.2xlarge`, each rank needs more than half a million tokens before the ring hides its communication. Thus ring attention across these nodes is useful only for extreme lengths. Inside a node (PCIe) or on EFA, the minimum is about 11k to 29k tokens.
+
+### 🔬 Test the claim: a causal mask makes the ring unbalanced, and striping fixes it
+
+With a causal mask and contiguous blocks, rank $p-1$ does work at every step, but rank 0 does work only at step 0. Each step waits for the slowest rank. Striped Attention (Brandon et al., 2023) gives rank $i$ the tokens $i, i+p, i+2p, \dots$ instead. Then each rank does almost the same work at each step.
+
+%% code
+T_, p_ = 4096, 4
+contiguous = [list(range(i * T_ // p_, (i + 1) * T_ // p_)) for i in range(p_)]
+striped = [list(range(i, T_, p_)) for i in range(p_)]
+ideal = T_ * (T_ + 1) / 2 / p_
+for name, layout in [("contiguous", contiguous), ("striped", striped)]:
+    w = cl.causal_work(layout)
+    print(f"{name:10s}: ring time {w:9d} (query, key) pairs on the slowest rank = {w / ideal:.2f} x the ideal")
+
+%% md
+**Result.** The contiguous layout takes about 1.75 times the ideal time, because at each step the rank with the most past tokens sets the pace. The striped layout is within 1% of the ideal.
+
+**In vLLM.** The docs describe `--prefill-context-parallel-size` ("Number of GPUs that split long prompts during prefill") and `--decode-context-parallel-size` ("Number of existing GPUs that shard each request's KV cache during decode"). The docs list support mainly for MLA models and limits for GQA models. Check the current page before you use them.
+
+---
+## 7. Data-parallel replicas and routing that knows the prefix cache
+
+The simplest layout runs $p$ full copies of the model, the **replicas**. Nothing moves between the GPUs. A **router** sends each request to one replica. Each replica has its own prefix cache (notebook 16): if a new prompt starts with blocks that the replica has in its cache, the replica does not compute them again.
+
+Thus the router has two goals:
+
+1. **Cache hits:** send a request to a replica that has its prefix.
+2. **Balance:** do not send all requests to one replica.
+
+A round-robin router balances the load, but it spreads each prefix over all replicas. A router that only follows the cache sends all requests with a hot prefix to one replica.
+
+### ✍️ Exercise 6 ⭐ — a router that knows the prefix cache
+
+`prefix_aware_router(hashes, caches, loads, lam)` returns the index of the replica with the highest score
+$$\text{score}_r = \text{matched blocks}_r - \lambda \cdot \text{load}_r.$$
+`caches[r].match(hashes)` returns the number of leading blocks of the request in the cache of replica `r`. `loads[r]` is the number of requests in flight on replica `r`. If two scores are equal, select the lower index.
+
+%% code
+def prefix_aware_router(hashes, caches, loads, lam=1.0):
+    # >>> EXERCISE 6: score = matched blocks - lam * load
+    # TODO: compute the score of each replica and return the index of the best one (lower index on a tie).
+    # ---
+    scores = [caches[r].match(hashes) - lam * loads[r] for r in range(len(caches))]
+    return scores.index(max(scores))
+    # <<<
+
+%% code
+# ✅ Check Exercise 6
+_c = [cl.PrefixCache(100) for _ in range(3)]
+_h = cl.block_hashes(list(range(64)))                    # 4 blocks of 16 tokens
+_c[1].insert(_h[:3])
+assert prefix_aware_router(_h, _c, [0, 0, 0]) == 1, "replica 1 has 3 matching blocks"
+assert prefix_aware_router(_h, _c, [0, 5, 0]) == 0, "3 - 5 < 0: the load must win, and replica 0 wins the tie"
+assert prefix_aware_router(_h, _c, [1, 5, 0]) == 2, "replica 2 has the best score"
+assert prefix_aware_router(_h, _c, [0, 5, 0], lam=0.0) == 1, "with lam = 0 only the cache counts"
+_trace = cl.make_prefix_trace(500, 10, 8, (1, 4))
+assert cl.simulate_routing(prefix_aware_router, _trace, 4, 100) == cl.simulate_routing(cl.prefix_aware_router, _trace, 4, 100)
+passed(6)
+
+%% md
+### 🔬 Test the claim: routing by prefix doubles the cache hits, and the load term keeps the balance
+
+The trace has 4000 requests in 40 groups. The requests of a group share a prefix of 32 blocks (512 tokens), for example a system prompt. The group sizes follow a Zipf law, so some prefixes are hot. Each of the 4 replicas can cache 300 blocks.
+
+%% code
+trace = cl.make_prefix_trace(4000, 40, 32, (1, 8), zipf=1.0)
+routers = {"round robin": cl.round_robin_router(), "least loaded": cl.least_loaded_router,
+           "prefix only (lam = 0)": functools.partial(prefix_aware_router, lam=0.0),
+           "prefix - 1 * load": functools.partial(prefix_aware_router, lam=1.0),
+           "prefix - 4 * load": functools.partial(prefix_aware_router, lam=4.0)}
+print(f"{'router':24s} {'cache hits':>10} {'max/mean load':>14}  requests per replica")
+for name, router in routers.items():
+    r = cl.simulate_routing(router, trace, n_replicas=4, cache_blocks=300)
+    print(f"{name:24s} {r['hit_rate']:10.1%} {r['imbalance']:14.2f}  {r['counts']}")
+
+%% md
+**Result.** Round robin and least-loaded routing find about 40% of the prompt blocks in a cache. The prefix-aware router with a load term finds about 70%, with a moderate imbalance. Without the load term ($\lambda = 0$), the router sends every request to the first replica: the cache hits do not increase, and one replica does all the work. A larger $\lambda$ improves the balance and costs few hits.
+
+**In production.** The llm-d router (Endpoint Picker, EPP) "scores and selects model server pods based on real-time metrics, KV-cache affinity" with a "Filter-Score-Pick pipeline". NVIDIA Dynamo has a KV-aware router. vLLM itself can run data-parallel replicas behind one API server with `--data-parallel-size`. Its internal load balancer uses the running and waiting queues of each engine.
+
+---
+## 8. Disaggregated prefill and decode
+
+### 🧭 Why split them
+
+A request has two phases:
+
+* **Prefill** runs the whole prompt in one pass. It does many FLOPs for each weight that it reads: it is compute-bound.
+* **Decode** makes one token for each request in each step. It reads all the weights for few FLOPs: it is bandwidth-bound.
+
+On one GPU, the two phases slow each other. DistServe (Zhong et al., 2024, §2.3) measures this "prefill-decoding interference": "adding a single prefill job to a batch of decoding requests significantly slows down both processes, leading to a marked increase in TTFT and TPOT." Splitwise (Patel et al., 2024) describes "a compute-intensive prompt computation phase and a memory-intensive token generation phase" and runs the two phases on separate machines.
+
+**Disaggregation** runs prefill on some GPUs and decode on other GPUs. The prefill worker sends the KV cache of each request to a decode worker. Then a long prefill cannot delay the tokens of other requests. The vLLM docs state the trade-off clearly: disaggregation lets you tune "time-to-first-token (TTFT) and inter-token-latency (ITL) separately", but "Disaggregated prefill DOES NOT improve throughput."
+
+### 📐 Notation
+
+| Symbol | Meaning | Unit |
+|---|---|---|
+| $N$ | parameters of the model. A forward pass costs $2N$ FLOPs for each token. | |
+| $P$ | prompt length | tokens |
+| $b_{kv} = 2 L h_{kv} d_k \cdot \text{bytes}$ | the KV cache of one token (notebook 08) | bytes |
+| $F$ | the FLOP/s that prefill gets | FLOP/s |
+| $B$ | the bandwidth of the link between the prefill and the decode worker | bytes/s |
+| TTFT | time to first token | s |
+| TPOT | time per output token after the first | s |
+
+<details><summary>🧮 Deep dive: when does the KV transfer cost more than the prefill?</summary>
+
+The prefill of one request takes $t_P = 2NP/F$. The transfer of its KV cache takes $t_X = \alpha + P b_{kv}/B$. For a long prompt, $\alpha$ is small, and
+$$\frac{t_X}{t_P} \approx \frac{b_{kv}\,F}{2N\,B}.$$
+The prompt length cancels. The ratio depends only on the model ($b_{kv}/N$), the GPU ($F$), and the link ($B$). If the ratio is near 1 or larger, the transfer takes as long as the prefill itself. Then the transfer adds a large part to the TTFT, and the link limits the request rate to $B/(P b_{kv})$.
+
+**The ratio of prefill workers to decode workers.** One prefill GPU finishes $1/t_P$ requests per second. One decode GPU can run a batch of $n$ requests while each step stays within the TPOT target. It finishes $n/(\text{out} \cdot t_{\text{step}}(n))$ requests per second. The number of prefill workers for each decode worker is the ratio of these two rates.
+
+</details>
+
+### 🔬 Test the claim: on 5 Gbps, sending the KV cache takes about as long as computing it
+
+The cell uses the same roofline assumptions as Section 3 (50% of the peak FLOP/s).
+
+%% code
+eng = cl.Engine(llm=cl.QWEN25_7B)
+F_eff = cl.L40S.flops * eng.mfu
+for link_name, link in cl.LINKS.items():
+    ratio = llm.kv_per_token * F_eff / (2 * llm.params * link.bw)
+    print(f"{link_name:30s}: t_transfer / t_prefill = {ratio:6.3f}, link limit for 1024-token prompts "
+          f"= {link.bw / (1024 * llm.kv_per_token):7.1f} requests/s")
+t_p = eng.step_time(1024, 0)
+n_best = max(n for n in range(1, 513) if eng.step_time(n, n * 1088) <= 0.030)
+dec_rate = n_best / (128 * eng.step_time(n_best, n_best * 1088))
+print(f"\nprefill GPU: {1 / t_p:.1f} requests/s (1024-token prompts)")
+print(f"decode GPU with TPOT <= 30 ms: batch {n_best}, {dec_rate:.1f} requests/s (128 output tokens)")
+print(f"prefill workers for each decode worker: {dec_rate * t_p:.2f}")
+
+%% md
+**Result.** For Qwen2.5-7B on an L40S, the KV cache of one token is 56 KiB. On the 5 Gbps link, the transfer takes about as long as the prefill. On EFA at 100 Gbps it takes about 5% of the prefill time. For this workload and a TPOT target of 30 ms, the model asks for about 1.5 prefill GPUs for each decode GPU. Thus a 1P1D setup on two nodes is limited by its prefill worker.
+
+### ✍️ Exercise 7 ⭐⭐ — continue the generation from a received KV cache
+
+`cl.pd_worker` runs two processes. Rank 0 is the prefill worker: it runs the prompt through SmolLM2-135M, takes the first token (greedy), and sends the first token and all K and V tensors to rank 1 with `dist.send`. Rank 1 is the decode worker: it receives the tensors and calls your `decode_from_kv`.
+
+Write `decode_from_kv(model, kv, first_token, n_new)`. It returns a tensor of shape `(1, n_new)`: the first token, then $n_{\text{new}}-1$ greedy tokens. Use the helpers:
+
+* `make_cache(kv, model.config)` builds a Hugging Face cache from a list of `(k, v)` pairs.
+* `hf_forward_cached(model, ids, cache)` runs `ids` with the cache and returns `(logits, cache)`.
+
+%% code
+def decode_from_kv(model, kv, first_token, n_new):
+    cache = make_cache(kv, model.config)
+    tok = first_token.view(1, 1)
+    out = [tok]
+    # >>> EXERCISE 7: greedy decoding from the received cache
+    # TODO: n_new - 1 times: logits, cache = hf_forward_cached(model, tok, cache), tok = the argmax of the
+    # TODO: last logits (keep the shape (1, 1)), append tok. Use torch.no_grad(). Return torch.cat(out, dim=1).
+    # ---
+    with torch.no_grad():
+        for _ in range(n_new - 1):
+            logits, cache = hf_forward_cached(model, tok, cache)
+            tok = logits[:, -1].argmax(-1, keepdim=True)
+            out.append(tok)
+    # <<<
+    return torch.cat(out, dim=1)
+
+%% hint
+The cache already holds the prompt. Thus each call gets only the newest token, with the shape `(1, 1)`. `logits[:, -1]` has the shape `(1, V)`, and `argmax(-1, keepdim=True)` gives `(1, 1)`.
+
+%% code
+# ✅ Check Exercise 7: prefill in one process, decode in another, compared with model.generate
+t0 = time.time()
+pd = cl.run_procs(cl.pd_worker, 2, dict(model="smollm2-135m", prompt="The history of the Roman Empire begins with",
+                                        n_new=20, impl="decode_from_kv"), deps=[decode_from_kv])
+print(f"decode worker : {pd[1]['gen'].tolist()}")
+print(f"model.generate: {pd[0]['ref'].tolist()}   ({time.time() - t0:.1f} s)")
+assert pd[1]["gen"].shape == (1, 20), f"expected shape (1, 20), got {tuple(pd[1]['gen'].shape)}"
+assert torch.equal(pd[1]["gen"], pd[0]["ref"]), "the decode worker must give the same tokens as model.generate"
+passed(7)
+
+%% md
+### 🔬 Test the claim: the bytes on the wire are $2 L h_{kv} d_k \cdot P \cdot$ bytes
+
+%% code
+L_, hkv_, dk_ = pd[0]["n_layer"], pd[0]["kv_shape"][1], pd[0]["kv_shape"][3]
+pred = cl.kv_bytes_per_token(L_, hkv_, dk_, bytes_per_el=4) * pd[0]["prompt_len"]
+print(f"SmolLM2-135M: L = {L_}, h_kv = {hkv_}, d_k = {dk_}, prompt = {pd[0]['prompt_len']} tokens, float32")
+print(f"bytes sent {pd[0]['kv_bytes']}, formula {pred:.0f}")
+print(f"prefill {pd[0]['t_prefill'] * 1e3:.0f} ms, KV transfer over gloo {pd[0]['t_send'] * 1e3:.0f} ms, "
+      f"decode of 19 tokens {pd[1]['t_decode'] * 1e3:.0f} ms")
+
+%% md
+**Result.** The bytes match the formula exactly. The output is the same as normal generation, so the KV cache is all the state that the decode worker needs. Here the transfer is fast, because the prompt is short and the processes share one machine. The cost model of the 🧮 deep dive tells you when the link becomes the limit.
+
+### 🔬 Test the claim: disaggregation wins goodput when the TPOT target is tight
+
+DistServe defines **goodput** as "the maximum request rate that can be served adhering to the SLO attainment goal (say, 90%) for each GPU provisioned". `cl.serve` is a discrete-event simulation of a Poisson trace (1024-token prompts, 128 output tokens) with the roofline step time of `cl.Engine` (Qwen2.5-7B on an L40S, chunked prefill with 2048 tokens per step). It compares:
+
+* **colocated:** one GPU, prefill chunks and decode tokens share each step.
+* **2 replicas:** two colocated GPUs, with random routing.
+* **disaggregated 1P1D:** one prefill GPU and one decode GPU. The KV cache of each request crosses a link of 5 Gbps or of 100 Gbps.
+
+The SLO is TTFT ≤ 1 s, with two TPOT targets: 30 ms (tight) and 60 ms (loose).
+
+%% code
+rates = [x / 2 for x in range(1, 33)]
+configs = [("colocated", {}), ("2 replicas", {}), ("disagg 1P1D", dict(link_bw=5e9 / 8)),
+           ("disagg 1P1D", dict(link_bw=100e9 / 8))]
+labels = ["colocated (1 GPU)", "2 replicas", "1P1D, 5 Gbps", "1P1D, 100 Gbps"]
+t0 = time.time()
+fig, axs = plt.subplots(1, 2, figsize=(10, 3.2), sharey=True)
+for ax, tpot_slo in zip(axs, [0.030, 0.060]):
+    print(f"TTFT <= 1 s, TPOT <= {tpot_slo * 1e3:.0f} ms:")
+    for label, (name, kw) in zip(labels, configs):
+        g, rows = cl.max_goodput(name, rates, eng, ttft_slo=1.0, tpot_slo=tpot_slo, **kw)
+        gpus = 1 if name == "colocated" else 2
+        ax.plot([r / gpus for r, *_ in rows], [a for _, a, *_ in rows], "o-", ms=3, label=label)
+        print(f"  {label:18s} goodput {g:4.1f} requests/s per GPU")
+    ax.axhline(0.9, color="k", ls=":"); ax.set_title(f"TPOT ≤ {tpot_slo * 1e3:.0f} ms")
+    ax.set_xlabel("request rate per GPU (1/s)"); ax.set_xlim(0, 9)
+axs[0].set_ylabel("SLO attainment"); axs[0].legend(fontsize=8); plt.tight_layout(); plt.show()
+print(f"simulation: {time.time() - t0:.1f} s")
+
+%% md
+**Result.** The winner depends on the SLO, as DistServe argues:
+
+* **Tight TPOT (30 ms).** A colocated step that holds the prefill of one 1024-token prompt takes at least 90 ms, so the decode requests in that step miss the target. Disaggregation keeps the decode steps short. It gives about three times the goodput per GPU of the colocated layouts, also over the 5 Gbps link.
+* **Loose TPOT (60 ms).** The interference no longer breaks the SLO. Two replicas then have the highest goodput per GPU, because their two GPUs both do prefill and decode. Even one colocated GPU beats 1P1D per GPU. On 5 Gbps, the extra TTFT of the transfer also costs some goodput.
+
+The numbers come from a model with assumed efficiencies, so they show the trend, not the real values. The lab measures the real values.
+
+### Real systems
+
+| System | What it does |
+|---|---|
+| vLLM KV connectors | `--kv-transfer-config` selects a connector. The docs list `NixlConnector`, `LMCacheConnectorV1`, `MooncakeConnector`, `MultiConnector`, `OffloadingConnector`, and more. |
+| NIXL | "NVIDIA Inference Xfer Library", a point-to-point transfer library with plugins (UCX by default, LIBFABRIC, GDS, Mooncake, and more). `pip install nixl`. |
+| LMCache | A KV cache layer that stores and shares KV caches across vLLM instances (notebook 18). |
+| llm-d | Kubernetes serving on vLLM. P/D disaggregation uses the `NixlConnector`, and the EPP router selects the pods. |
+| NVIDIA Dynamo | "An open source inference framework for serving generative AI". It runs vLLM, SGLang, or TensorRT-LLM, with KV-aware routing and disaggregated serving. It uses NIXL to move the KV cache. |
+| Mooncake | A KV-cache-centric serving platform with its own transfer engine. vLLM has a `MooncakeConnector`. |
+
+---
+## 9. Speed benchmarks: TTFT, ITL, TPOT, and goodput
+
+`vllm bench serve` sends requests to a running server and measures the time of each token on the client. Its metrics:
+
+| Metric | Definition (from `vllm/benchmarks/serve.py`) |
+|---|---|
+| TTFT | the time from the send of the request to the first token |
+| TPOT | (end-to-end latency − TTFT) / (output tokens − 1). It is 0 for a 1-token output. |
+| ITL | the gaps between consecutive tokens, pooled over all requests |
+| E2EL | the end-to-end latency of a request |
+| request goodput | the number of requests that meet each SLO, divided by the duration of the benchmark |
+
+The flags are `--request-rate` (Poisson arrivals, or `inf` for all requests at time 0), `--goodput ttft:1000 tpot:30` (milliseconds, with the keys `ttft`, `tpot`, and `e2el`), `--percentile-metrics`, `--metric-percentiles`, `--save-result`, and `--result-filename`. The result JSON has keys such as `request_throughput`, `request_goodput`, `median_ttft_ms`, and `p99_itl_ms`.
+
+### ✍️ Exercise 8 ⭐ — the benchmark metrics from timestamps
+
+`bench_metrics(starts, token_times, ttft_slo, tpot_slo)` gets the send time of each request and the arrival time of each output token. Return a dict with `ttft_p50`, `ttft_p99`, `tpot_mean`, `itl_p50`, `itl_p99`, `request_throughput`, and `request_goodput`. Use the definitions of the table. A `None` SLO is not tested. The duration runs from the first send to the last token.
+
+%% code
+def bench_metrics(starts, token_times, ttft_slo=None, tpot_slo=None):
+    pct = lambda v, q: float(torch.quantile(torch.tensor(v, dtype=torch.float64), q)) if v else float("nan")
+    # >>> EXERCISE 8: TTFT, TPOT, ITL, throughput, goodput
+    # TODO: ttft[i] = token_times[i][0] - starts[i]. tpot[i] = (last - first) / (n - 1), or 0.0 when n == 1.
+    # TODO: itl = all gaps between consecutive tokens of all requests. dur = last token of all - first start.
+    # TODO: good = requests with ttft <= ttft_slo and tpot <= tpot_slo (skip an SLO that is None).
+    # ---
+    ttft = [t[0] - s for s, t in zip(starts, token_times)]
+    tpot = [(t[-1] - t[0]) / (len(t) - 1) if len(t) > 1 else 0.0 for t in token_times]
+    itl = [b - a for t in token_times for a, b in zip(t[:-1], t[1:])]
+    dur = max(t[-1] for t in token_times) - min(starts)
+    good = sum(1 for a, b in zip(ttft, tpot)
+               if (ttft_slo is None or a <= ttft_slo) and (tpot_slo is None or b <= tpot_slo))
+    # <<<
+    return dict(ttft_p50=pct(ttft, 0.5), ttft_p99=pct(ttft, 0.99), tpot_mean=sum(tpot) / len(tpot),
+                itl_p50=pct(itl, 0.5), itl_p99=pct(itl, 0.99), request_throughput=len(starts) / dur,
+                request_goodput=good / dur)
+
+%% code
+# ✅ Check Exercise 8
+_m = bench_metrics([0.0, 1.0], [[0.5, 0.6, 0.7], [1.2, 1.5]], ttft_slo=0.4, tpot_slo=0.2)
+print(_m)
+assert abs(_m["tpot_mean"] - (0.1 + 0.3) / 2) < 1e-12, "TPOT: (last - first) / (n - 1) for each request"
+assert abs(_m["request_throughput"] - 2 / 1.5) < 1e-12, "the duration runs from the first send to the last token"
+assert abs(_m["request_goodput"] - 0) < 1e-12, "request 0 misses TTFT, request 1 misses TPOT"
+assert abs(bench_metrics([0.0], [[0.1]], 0.2, 0.0)["request_goodput"] - 10) < 1e-9, "TPOT is 0 for one token"
+_rng = _random.Random(1)
+_st = sorted(_rng.uniform(0, 10) for _ in range(50))
+_tt = [sorted(s + _rng.uniform(0.05, 2) for _ in range(_rng.randint(1, 30))) for s in _st]
+_a, _b = bench_metrics(_st, _tt, 0.5, 0.05), cl.bench_metrics(_st, _tt, 0.5, 0.05)
+assert all(abs(_a[k] - _b[k]) < 1e-9 for k in _b), "differs from the reference"
+passed(8)
+
+%% md
+### 🔬 Test the claim: a request-rate sweep shows the knee of the latency
+
+A rate sweep runs the benchmark at increasing rates. The latency stays almost flat while the server keeps up. Past the capacity, the queue grows and the TTFT grows without limit. The cell runs the sweep on the simulated colocated engine.
+
+%% code
+print(f"{'rate (1/s)':>10} {'p50 TTFT (s)':>13} {'p99 TTFT (s)':>13} {'mean TPOT (ms)':>15} {'served (1/s)':>13}")
+for rate in [1, 2, 4, 6, 8, 10, 12, 14]:
+    tr = cl.poisson_trace(rate, 300, 1024, 128, seed=2)
+    ttft, tpot, _ = cl.serve("colocated", tr, eng)
+    starts = [a for a, _, _ in tr]
+    toks = [[a + f + k * tp for k in range(128)] for a, f, tp in zip(starts, ttft, tpot)]   # evenly spaced tokens
+    m = bench_metrics(starts, toks)
+    print(f"{rate:10.1f} {m['ttft_p50']:13.3f} {m['ttft_p99']:13.3f} {m['tpot_mean'] * 1e3:15.1f} {m['request_throughput']:13.2f}")
+
+%% md
+**Result.** At low rates, the served rate follows the offered rate, and the TTFT stays small. The TPOT grows slowly, because the decode batch grows. Past the capacity of the GPU, the TTFT grows fast and the served rate stops growing. A real sweep with `vllm bench serve` has the same shape. The lab in the next section runs it.
+
+---
+## 10. 🖥️ Lab: two nodes with one L40S each
+
+The lab needs two `g6e.2xlarge` nodes (or pods) in the same private network, with one L40S each. Both nodes need the same Python environment with `pip install vllm`, and `pip install nixl` for the disaggregated part. Run the notebook on node 0. The notebook prints the commands for node 1. Copy them into a shell on node 1.
+
+**Set these environment variables on both nodes** before you start Jupyter and the node-1 shell:
+
+| Variable | Value |
+|---|---|
+| `LLMLAB_HEAD_IP` | the private IP of node 0 |
+| `LLMLAB_NODE_IP` | the private IP of this node |
+| `LLMLAB_NODE1_IP` | the private IP of node 1 (node 0 sends requests to it) |
+| `LLMLAB_IFNAME` | the network interface of the private IP (for example `eth0`) |
+| `LLMLAB_API_KEY` | a random key, the same on both nodes. The servers that node 0 calls on node 1 require it. |
+
+**Security.** The vLLM API servers on node 0 listen on `127.0.0.1` only. A server on node 1 must accept calls from node 0, so it listens on the private IP of node 1 (never `0.0.0.0`), and it requires the API key (`--api-key`). The `--api-key` help text says that the key protects only the `/v1`, `/v2`, `/inference`, and `/cohere` paths. NCCL, the `torchrun` and vLLM rendezvous ports (29500, 29501, 13345), and the NIXL side channel (5600) have no authentication. The vLLM docs warn that this traffic "is unencrypted". Thus run the lab only inside a private network (a VPC or a cluster network), and allow these ports only between the two nodes. Do not open them to the internet. The repository must be at the same path on both nodes.
+
+The network type between the nodes is not known in advance. The first cells of the lab measure it.
+
+%% code
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import urllib.request
+
+LAB = dict(head=os.environ.get("LLMLAB_HEAD_IP"), me=os.environ.get("LLMLAB_NODE_IP"),
+           node1=os.environ.get("LLMLAB_NODE1_IP"), ifname=os.environ.get("LLMLAB_IFNAME", "eth0"),
+           key=os.environ.get("LLMLAB_API_KEY"))
+LAB_DIR = cl.repo_root() / "data" / "20_lab"
+
+
+def two_nodes_ready():
+    """True when the variables for the 2-node lab are set. Otherwise print what is missing."""
+    missing = [k for k in ("LLMLAB_HEAD_IP", "LLMLAB_NODE_IP", "LLMLAB_NODE1_IP", "LLMLAB_API_KEY")
+               if not os.environ.get(k)]
+    if missing or shutil.which("vllm") is None:
+        print("2-node lab skipped. Missing:", ", ".join(missing + ([] if shutil.which("vllm") else ["vllm"])))
+        return False
+    LAB_DIR.mkdir(parents=True, exist_ok=True)
+    return True
+
+
+def net_env():
+    """NCCL and gloo use the private interface. Both nodes need the same values."""
+    return dict(NCCL_SOCKET_IFNAME=LAB["ifname"], GLOO_SOCKET_IFNAME=LAB["ifname"], VLLM_HOST_IP=LAB["me"] or "")
+
+
+def node1(cmd, extra_env=None):
+    """Print a command for node 1. It uses $LLMLAB_NODE_IP and $LLMLAB_API_KEY of node 1."""
+    env = {"NCCL_SOCKET_IFNAME": LAB["ifname"], "GLOO_SOCKET_IFNAME": LAB["ifname"],
+           "VLLM_HOST_IP": "$LLMLAB_NODE_IP", **(extra_env or {})}
+    print("── run on node 1 ──\n" + " ".join(f"{k}={v}" for k, v in env.items()) + " \\\n  " + cmd + "\n")
+
+
+def start(cmd, log_name, extra_env=None):
+    """Start a server on this node, with its output in data/20_lab/<log_name>.log."""
+    log = open(LAB_DIR / f"{log_name}.log", "w")
+    return subprocess.Popen(shlex.split(cmd), stdout=log, stderr=subprocess.STDOUT,
+                            env={**os.environ, **net_env(), **(extra_env or {})})
+
+
+def wait_ready(base_url, timeout=1800, key=None):
+    """Wait until GET {base_url}/v1/models answers."""
+    req = urllib.request.Request(f"{base_url}/v1/models", headers={"Authorization": f"Bearer {key}"} if key else {})
+    t_end = time.time() + timeout
+    while time.time() < t_end:
+        try:
+            urllib.request.urlopen(req, timeout=5)
+            return
+        except Exception:
+            time.sleep(5)
+    raise TimeoutError(f"{base_url} did not start in {timeout} s")
+
+
+def bench(base_url, model, rate, name, n=200, inp=1024, out=128, slo="ttft:1000 tpot:30", key=None):
+    """Run vllm bench serve at one request rate. Returns the result JSON as a dict."""
+    fname = f"{name}-rate{rate}.json"
+    cmd = (f"vllm bench serve --backend openai --base-url {base_url} --model {model} --dataset-name random "
+           f"--random-input-len {inp} --random-output-len {out} --ignore-eos --num-prompts {n} "
+           f"--request-rate {rate} --goodput {slo} --percentile-metrics ttft,tpot,itl,e2el "
+           f"--metric-percentiles 50,99 --save-result --result-dir {LAB_DIR} --result-filename {fname}")
+    subprocess.run(shlex.split(cmd), check=True, env={**os.environ, **({"OPENAI_API_KEY": key} if key else {})},
+                   stdout=subprocess.DEVNULL)
+    return json.loads((LAB_DIR / fname).read_text())
+
+
+def show(rows):
+    print(f"{'config':22s} {'rate':>5} {'req/s':>6} {'goodput':>8} {'p50 TTFT':>9} {'p99 TTFT':>9} {'p50 TPOT':>9} {'p99 ITL':>8}")
+    for name, rate, r in rows:
+        print(f"{name:22s} {rate:5} {r['request_throughput']:6.2f} {r['request_goodput'] or 0:8.2f} "
+              f"{r['p50_ttft_ms']:8.0f}ms {r['p99_ttft_ms']:8.0f}ms {r['p50_tpot_ms']:8.1f}ms {r['p99_itl_ms']:7.1f}ms")
+
+%% md
+### Step 1: what network does this node have?
+
+`cl.describe_network()` reads the Linux interfaces, their speeds, the RDMA devices (an EFA device is an RDMA device with the `efa` driver), and the output of `fi_info -p efa`. A VM often reports the speed `-1`, so the next step measures the bandwidth.
+
+%% code gpu
+# Needs: a Linux GPU node. Run it on both nodes and compare. Sends nothing on the network.
+print(json.dumps(cl.describe_network(), indent=1))
+print(subprocess.run(["nvidia-smi", "topo", "-m"], capture_output=True, text=True).stdout)
+
+%% md
+### Step 2: measure α and β of the link with NCCL
+
+`python -m llmlab.collectives` is the same benchmark as Section 2, with NCCL on the GPUs. It measures the ping-pong and the all-reduce from 16 bytes to 1 GiB. Then it runs all-reduces of 256 MiB for 60 seconds, because a `g6e.2xlarge` can burst to 20 Gbps before it drops to its 5 Gbps baseline. With `NCCL_DEBUG=INFO`, the log of NCCL names the transport. A line with `NET/Socket` means TCP sockets.
+
+%% code gpu
+# Needs: 2 nodes with 1 GPU each, torch with CUDA, the LLMLAB_* variables. About 3 minutes.
+if two_nodes_ready():
+    out_json, port = LAB_DIR / "nccl_bench.json", 29500
+    torchrun = (f"torchrun --nnodes 2 --nproc-per-node 1 --node-rank {{r}} --master-addr {LAB['head']} "
+                f"--master-port {port} -m llmlab.collectives {out_json}")
+    dbg = dict(NCCL_DEBUG="INFO", NCCL_DEBUG_SUBSYS="INIT,NET", NCCL_DEBUG_FILE=str(LAB_DIR / "nccl.%h.%p.log"),
+               PYTHONPATH=str(cl.repo_root()), LLMLAB_SUSTAIN_S="60")
+    node1(f"cd {cl.repo_root()} && " + torchrun.format(r=1), dict(PYTHONPATH=str(cl.repo_root())))
+    p0 = start(torchrun.format(r=0), "nccl_bench", dbg)
+    p0.wait()
+    assert p0.returncode == 0, f"the benchmark failed: see {LAB_DIR / 'nccl_bench.log'}"
+    res = json.loads(out_json.read_text())
+    sizes_g = res["sizes"]
+    a_g, b_g = cl.fit_alpha_beta(sizes_g, res["p2p"])
+    print(f"NCCL ping-pong between the nodes: alpha = {a_g * 1e6:.1f} us, bandwidth = {1 / b_g / 1e9:.2f} GB/s "
+          f"({8 / b_g / 1e9:.1f} Gbit/s)")
+    for n, t in list(zip(sizes_g, res["all_reduce"]))[::3]:
+        print(f"  all-reduce {n:>11d} B: {t * 1e3:9.3f} ms, busbw {cl.bus_bandwidth(n, t, 2) / 1e9:6.2f} GB/s")
+    tr = res["sustained"]["trace"]
+    busbw = [cl.bus_bandwidth(res["sustained"]["nbytes"], dt, 2) * 8 / 1e9 for _, dt in tr]
+    k = max(1, len(busbw) // 6)
+    print(f"sustained 256 MiB all-reduce: first {k} calls {sum(busbw[:k]) / k:.1f} Gbit/s, "
+          f"last {k} calls {sum(busbw[-k:]) / k:.1f} Gbit/s over {tr[-1][0] - tr[0][0]:.0f} s")
+    for f in LAB_DIR.glob("nccl.*.log"):
+        lines = {ln.split("NCCL INFO")[-1].strip() for ln in f.read_text().splitlines() if "NET/" in ln}
+        print(f.name, "\n  " + "\n  ".join(sorted(lines)[:6]))
+    LINK = dict(alpha=a_g, bw=1 / b_g)
+
+%% md
+**How to read the result.** Compare the measured bandwidth with the table of Section 2:
+
+* About 0.6 GB/s (5 Gbit/s) sustained: the baseline of a `g6e.2xlarge`. A higher value in the first calls is the burst.
+* About 2.5 GB/s (20 Gbit/s): the burst limit.
+* Much more than 2.5 GB/s, and an EFA device in Step 1: an EFA network.
+
+$\alpha$ and $\beta$ from this cell replace the assumptions of Sections 3 and 8. The next cell uses them.
+
+%% code gpu
+# Needs: the result of the previous cell (LINK). Only the cost model, no GPU work.
+if "LINK" in globals():
+    print(f"cost model with the measured link: alpha = {LINK['alpha'] * 1e6:.0f} us, {LINK['bw'] / 1e9:.2f} GB/s")
+    for label, nt, kv in cases:
+        row = {m: cl.parallel_forward_time(llm, gpu, m, 2, nt, kv, LINK["alpha"], LINK["bw"]) for m in ("replicas", "tp", "pp")}
+        print(f"  {label:20s} " + "  ".join(f"{m}: {r['latency'] * 1e3:6.1f} ms, {r['throughput']:6.0f} tok/s"
+                                           for m, r in row.items()))
+    print(f"KV transfer / prefill for Qwen2.5-7B: {llm.kv_per_token * F_eff / (2 * llm.params * LINK['bw']):.2f}")
+
+%% md
+### Step 3: one node, the baseline
+
+Qwen2.5-7B-Instruct on one L40S, with a rate sweep. This cell needs only one node. Compare the knee of the TTFT with the simulated sweep of Section 9.
+
+%% code gpu
+# Needs: 1 NVIDIA L40S, pip install vllm. About 15 minutes (download 15 GB, then the sweep).
+MODEL = "Qwen/Qwen2.5-7B-Instruct"
+SWEEP = [1, 2, 4, 6, 8]
+if shutil.which("vllm") is None:
+    print("skipped: vllm is not installed (pip install vllm)")
+else:
+    LAB_DIR.mkdir(parents=True, exist_ok=True)
+    srv = start(f"vllm serve {MODEL} --host 127.0.0.1 --port 8000 --max-model-len 4096 "
+                f"--gpu-memory-utilization 0.9", "single")
+    try:
+        wait_ready("http://127.0.0.1:8000")
+        rows_1 = [("1 GPU, TP=1", r, bench("http://127.0.0.1:8000", MODEL, r, "single")) for r in SWEEP]
+        show(rows_1)
+    finally:
+        srv.terminate(); srv.wait()
+
+%% md
+### Step 4: 2 × TP=1 replicas, TP=2, and PP=2 across the nodes
+
+The same model and sweep on three layouts of 2 GPUs:
+
+1. **2 replicas.** One server on each node. Two benchmark clients run at the same time, each with half of the rate.
+2. **TP=2 across the nodes.** One server. vLLM starts the second worker on node 1 with `--nnodes 2 --node-rank 1 --headless`.
+3. **PP=2 across the nodes.** The same, with `--pipeline-parallel-size 2`.
+
+The cost model of Section 3 predicts that TP=2 loses throughput on a slow link, and that the replicas and PP=2 keep it. The vLLM docs tell you to run with `NCCL_DEBUG=TRACE` to see the transport, and note that `[send] via NET/Socket` is "not efficient for cross-node tensor parallelism".
+
+%% code gpu
+# Needs: 2 nodes with 1 L40S each, vllm on both, the LLMLAB_* variables. About 45 minutes.
+from concurrent.futures import ThreadPoolExecutor
+
+if two_nodes_ready():
+    rows_2 = []
+    # 1. Two replicas. The server on node 1 listens on its private IP and requires the API key.
+    node1(f"vllm serve {MODEL} --host $LLMLAB_NODE_IP --port 8001 --api-key $LLMLAB_API_KEY "
+          f"--max-model-len 4096 --gpu-memory-utilization 0.9")
+    srv = start(f"vllm serve {MODEL} --host 127.0.0.1 --port 8000 --max-model-len 4096 --gpu-memory-utilization 0.9",
+                "replica0")
+    n1 = f"http://{LAB['node1']}:8001"
+    try:
+        wait_ready("http://127.0.0.1:8000")
+        wait_ready(n1, key=LAB["key"])
+        for r in SWEEP:
+            with ThreadPoolExecutor(2) as ex:                     # half of the rate to each replica
+                f0 = ex.submit(bench, "http://127.0.0.1:8000", MODEL, r / 2, "rep0")
+                f1 = ex.submit(bench, n1, MODEL, r / 2, "rep1", key=LAB["key"])
+                a, b = f0.result(), f1.result()
+            merged = {k: a[k] + b[k] for k in ("request_throughput",)}
+            merged["request_goodput"] = (a["request_goodput"] or 0) + (b["request_goodput"] or 0)
+            for k in ("p50_ttft_ms", "p99_ttft_ms", "p50_tpot_ms", "p99_itl_ms"):
+                merged[k] = max(a[k], b[k])                       # the worse replica
+            rows_2.append(("2 replicas", r, merged))
+    finally:
+        srv.terminate(); srv.wait()
+    print("Stop the server on node 1 (Ctrl+C) before the next layout.")
+    # 2. and 3. TP=2 and PP=2 across the nodes. The API server runs on node 0 at 127.0.0.1.
+    for name, par in [("TP=2 across nodes", "--tensor-parallel-size 2"), ("PP=2 across nodes", "--pipeline-parallel-size 2")]:
+        common = f"vllm serve {MODEL} {par} --nnodes 2 --master-addr {LAB['head']} --max-model-len 4096 --gpu-memory-utilization 0.9"
+        node1(common + " --node-rank 1 --headless", dict(NCCL_DEBUG="TRACE"))
+        srv = start(common + " --node-rank 0 --host 127.0.0.1 --port 8000", name.split()[0], dict(NCCL_DEBUG="TRACE"))
+        try:
+            wait_ready("http://127.0.0.1:8000")
+            rows_2 += [(name, r, bench("http://127.0.0.1:8000", MODEL, r, name.split()[0])) for r in SWEEP]
+        finally:
+            srv.terminate(); srv.wait()
+        print(f"Stop the worker on node 1 (Ctrl+C) before the next layout.")
+        log = (LAB_DIR / f"{name.split()[0]}.log").read_text()
+        print(sorted({ln.strip()[-80:] for ln in log.splitlines() if "via NET/" in ln})[:3])
+    show(rows_1 + rows_2 if "rows_1" in globals() else rows_2)
+
+%% md
+**What to compare.** At a low rate, look at the TPOT: TP=2 can be faster than one GPU, because each GPU reads half of the weights (Section 3). At a high rate, look at the requests per second and the goodput: the cost model predicts that 2 replicas and PP=2 serve about twice the rate of one GPU, and TP=2 much less on a 5 Gbps link. If the measured link is EFA, TP=2 loses less. Write down where the measurement and the model disagree, and why.
+
+### Step 5: a model that does not fit on one L40S, with PP=2
+
+Qwen2.5-32B-Instruct has 65.5 GB of weights in BF16. The memory plan:
+
+%% code
+big = cl.QWEN25_32B
+for n_gpu in (1, 2):
+    free = cl.L40S.mem * 0.9 - big.weight_bytes / n_gpu
+    print(f"{n_gpu} GPU(s): weights {big.weight_bytes / n_gpu / 1e9:5.1f} GB per GPU, "
+          + (f"free for the KV cache {free / 1e9:4.1f} GB = {free / (big.kv_per_token / n_gpu) / 1e3:.0f}k tokens"
+             if free > 0 else "does not fit"))
+act = 2048 * big.d_model * 2
+print(f"PP=2: activations of a 2048-token step at the boundary = {act / 1e6:.1f} MB "
+      f"= {act / cl.LINKS['Ethernet 5 Gbps (g6e.2xlarge)'].bw * 1e3:.0f} ms on 5 Gbps")
+
+%% md
+**Result.** The model does not fit on one GPU. With PP=2, each GPU holds 32 layers (32.8 GB), and about 10 GB stay free for the KV cache (with 90% of the memory). With PP each GPU holds the KV cache of its own layers only, so each token costs half of the 256 KiB of the full model on each GPU. A 2048-token prefill step sends 21 MB between the stages, which is small compared with its compute time.
+
+%% code gpu
+# Needs: 2 nodes with 1 L40S each, vllm, about 66 GB of disk on each node. About 40 minutes.
+if two_nodes_ready():
+    BIG = "Qwen/Qwen2.5-32B-Instruct"
+    common = (f"vllm serve {BIG} --pipeline-parallel-size 2 --nnodes 2 --master-addr {LAB['head']} "
+              f"--max-model-len 8192 --gpu-memory-utilization 0.92")
+    node1(common + " --node-rank 1 --headless")
+    srv = start(common + " --node-rank 0 --host 127.0.0.1 --port 8000", "pp2_32b")
+    try:
+        wait_ready("http://127.0.0.1:8000", timeout=3600)
+        log = (LAB_DIR / "pp2_32b.log").read_text()
+        print([ln for ln in log.splitlines() if "KV cache" in ln][:4])     # the KV cache size that vLLM reports
+        show([("32B, PP=2", r, bench("http://127.0.0.1:8000", BIG, r, "pp2_32b", n=100, slo="ttft:3000 tpot:100"))
+              for r in (0.5, 1, 2)])
+    finally:
+        srv.terminate(); srv.wait()
+
+%% md
+### Step 6: disaggregated prefill on node 0, decode on node 1
+
+The vLLM `NixlConnector` moves the KV cache from the prefill server to the decode server. A small proxy from the vLLM repository (`toy_proxy_server.py`) sends each request first to the prefill server with `max_tokens = 1`, then to the decode server with the transfer parameters of the prefill answer. The proxy listens on `127.0.0.1:8192` of node 0 and sends the API key (`OPENAI_API_KEY`) to both servers.
+
+`VLLM_NIXL_SIDE_CHANNEL_HOST` is the address where each server tells the other side about its KV blocks. NIXL uses UCX by default. `UCX_NET_DEVICES=all` lets UCX select the interface.
+
+%% code gpu
+# Needs: 2 nodes with 1 L40S each, vllm and nixl (pip install nixl) on both. About 30 minutes.
+if two_nodes_ready():
+    import vllm
+    from llmlab.data import download
+
+    path = "tests/v1/kv_connector/nixl_integration/toy_proxy_server.py"
+    try:                          # the proxy of the installed vLLM release, else the main branch
+        proxy = download(f"https://raw.githubusercontent.com/vllm-project/vllm/v{vllm.__version__}/{path}",
+                         "20_lab/toy_proxy_server.py")
+    except Exception:
+        proxy = download(f"https://raw.githubusercontent.com/vllm-project/vllm/main/{path}", "20_lab/toy_proxy_server.py")
+    kv_cfg = lambda role: shlex.quote(json.dumps({"kv_connector": "NixlConnector", "kv_role": role,
+                                                  "kv_load_failure_policy": "fail"}))
+    nixl = dict(UCX_NET_DEVICES="all", VLLM_NIXL_SIDE_CHANNEL_PORT="5600")
+    node1(f"vllm serve {MODEL} --host $LLMLAB_NODE_IP --port 8200 --api-key $LLMLAB_API_KEY --max-model-len 4096 "
+          f"--kv-transfer-config {kv_cfg('kv_consumer')}", dict(nixl, VLLM_NIXL_SIDE_CHANNEL_HOST="$LLMLAB_NODE_IP"))
+    pre = start(f"vllm serve {MODEL} --host 127.0.0.1 --port 8100 --api-key {LAB['key']} --max-model-len 4096 "
+                f"--kv-transfer-config {kv_cfg('kv_producer')}",
+                "prefill", dict(nixl, VLLM_NIXL_SIDE_CHANNEL_HOST=LAB["me"]))
+    n1 = LAB["node1"]
+    prx = start(f"python {proxy} --host 127.0.0.1 --port 8192 --prefiller-hosts 127.0.0.1 --prefiller-ports 8100 "
+                f"--decoder-hosts {n1} --decoder-ports 8200", "proxy", dict(OPENAI_API_KEY=LAB["key"]))
+    try:
+        wait_ready("http://127.0.0.1:8100", key=LAB["key"]); wait_ready(f"http://{n1}:8200", key=LAB["key"])
+        time.sleep(10)
+        rows_pd = [("1P1D (NIXL)", r, bench("http://127.0.0.1:8192", MODEL, r, "pd", key=LAB["key"])) for r in SWEEP]
+        show(rows_pd + [row for row in rows_2 if row[0] == "2 replicas"] if "rows_2" in globals() else rows_pd)
+    finally:
+        prx.terminate(); pre.terminate(); prx.wait(); pre.wait()
+    print("Stop the decode server on node 1 (Ctrl+C).")
+
+%% md
+**What to compare.** Compare the TPOT and the goodput of 1P1D with 2 replicas, at the tight SLO (`tpot:30`). Section 8 predicts a better TPOT for 1P1D, and a higher TTFT on a slow link, because each 1024-token prompt sends 59 MB of KV cache. Then repeat the sweep with `--goodput ttft:1000 tpot:60`: the replicas then win.
+
+### Optional: an MoE model with expert parallelism, and TP=4 on one `g6e.12xlarge`
+
+**Expert parallelism across the nodes.** Qwen3-30B-A3B (61 GB in BF16, 128 experts, 8 active) does not fit on one L40S. With DP=2 and EP, each node holds half of the experts. The flags come from the vLLM data-parallel and expert-parallel docs. DeepEP needs Hopper, so the cell uses `--all2all-backend allgather_reducescatter`.
+
+**TP=4 inside one node.** A `g6e.12xlarge` has 4 L40S on PCIe. Run the NCCL benchmark with `torchrun --nproc-per-node 4` on that node, and compare TP=4 with 4 replicas.
+
+%% code gpu
+# Needs: 2 nodes with 1 L40S each (EP), or one g6e.12xlarge (TP=4). vllm. About 40 minutes each.
+if two_nodes_ready():
+    MOE = "Qwen/Qwen3-30B-A3B"
+    ep = (f"vllm serve {MOE} --enable-expert-parallel --all2all-backend allgather_reducescatter "
+          f"--data-parallel-size 2 --data-parallel-size-local 1 --data-parallel-address {LAB['head']} "
+          f"--data-parallel-rpc-port 13345 --max-model-len 4096 --gpu-memory-utilization 0.92")
+    node1(ep + " --headless --data-parallel-start-rank 1")
+    srv = start(ep + " --host 127.0.0.1 --port 8000", "ep2")
+    try:
+        wait_ready("http://127.0.0.1:8000", timeout=3600)
+        show([("Qwen3-30B-A3B, DP2+EP", r, bench("http://127.0.0.1:8000", MOE, r, "ep2")) for r in SWEEP])
+    finally:
+        srv.terminate(); srv.wait()
+if shutil.which("nvidia-smi") and torch.cuda.device_count() == 4 and shutil.which("vllm"):     # a g6e.12xlarge
+    LAB_DIR.mkdir(parents=True, exist_ok=True)
+    subprocess.run(shlex.split(f"torchrun --standalone --nproc-per-node 4 -m llmlab.collectives {LAB_DIR / 'nccl_4gpu.json'}"),
+                   check=True, env={**os.environ, "PYTHONPATH": str(cl.repo_root()), "LLMLAB_SUSTAIN_S": "10"})
+    r4 = json.loads((LAB_DIR / "nccl_4gpu.json").read_text())
+    print(f"4 x L40S on PCIe, 1 GiB all-reduce busbw: {cl.bus_bandwidth(r4['sizes'][-1], r4['all_reduce'][-1], 4) / 1e9:.1f} GB/s")
+    srv = start(f"vllm serve {MODEL} --tensor-parallel-size 4 --host 127.0.0.1 --port 8000 --max-model-len 4096", "tp4")
+    try:
+        wait_ready("http://127.0.0.1:8000")
+        show([("TP=4, PCIe", r, bench("http://127.0.0.1:8000", MODEL, r, "tp4")) for r in SWEEP])
+    finally:
+        srv.terminate(); srv.wait()
+
+%% md
+---
+## 🎓 Summary
+
+| Idea | One-line result |
+|---|---|
+| α-β model | One message costs $\alpha + n\beta$. Small messages pay $\alpha$, large messages pay $n\beta$. |
+| Ring all-reduce | $2(p-1)$ steps, $2\frac{p-1}{p}n$ bytes for each rank: the minimum. A tree is better for small messages. |
+| Tensor parallelism | Columns, then rows: 2 all-reduces in each layer. Good for latency, bad for throughput on a slow link. |
+| Pipeline parallelism | One send at each stage boundary. The bubble is $(p-1)/(m+p-1)$. Decode needs $p$ batches in flight. |
+| Expert parallelism | Two all-to-alls in each MoE layer. Most rows leave their rank. DeepEP needs Hopper or newer. |
+| Ring attention | The online softmax merges K/V blocks in any order. Overlap needs a block of at least $F/B$ tokens. Striping balances the causal mask. |
+| Replicas and routing | No traffic between the GPUs. A prefix-aware router with a load term almost doubles the cache hits. |
+| Disaggregation | The KV transfer costs $b_{kv}F/(2NB)$ times the prefill. It wins goodput when the TPOT target is tight. |
+| Benchmarks | TTFT, TPOT, ITL, and goodput under SLOs, measured at increasing request rates. |
+
+**Next:** notebook 21 starts post-training with SFT and LoRA. The capstone (notebook 26) serves its own model with the benchmark of this notebook.
+
+### Sources
+* Thakur, Rabenseifner, and Gropp, 2005, "Optimization of Collective Communication Operations in MPICH". §3 (the cost model), §4 (the algorithms).
+* NVIDIA, `nccl-tests`, `doc/PERFORMANCE.md` (algbw and busbw).
+* Shoeybi et al., 2019, "Megatron-LM: Training Multi-Billion Parameter Language Models Using Model Parallelism". §3.
+* Huang et al., 2019, "GPipe: Efficient Training of Giant Neural Networks using Pipeline Parallelism". §2.3.
+* Narayanan et al., 2021, "Efficient Large-Scale Language Model Training on GPU Clusters Using Megatron-LM". §2.2, §3.2.
+* Liu, Zaharia, and Abbeel, 2023, "Ring Attention with Blockwise Transformers for Near-Infinite Context". §3 and Table 2.
+* Brandon et al., 2023, "Striped Attention: Faster Ring Attention for Causal Transformers".
+* Zhong et al., 2024, "DistServe: Disaggregating Prefill and Decoding for Goodput-optimized Large Language Model Serving". §1, §2.3.
+* Patel et al., 2024, "Splitwise: Efficient Generative LLM Inference Using Phase Splitting".
+* DeepSeek, DeepEP (github.com/deepseek-ai/DeepEP), README.
+* vLLM docs: "Parallelism and Scaling", "Data Parallel Deployment", "Expert Parallel Deployment", "Context Parallel Deployment", "Disaggregated Prefilling", "NixlConnector Usage Guide", `vllm bench serve`, and `vllm/benchmarks/serve.py`.
+* NIXL (github.com/ai-dynamo/nixl), llm-d architecture docs, NVIDIA Dynamo docs.
+* NVIDIA L40S product page and data sheet. NVIDIA HGX H100 blog (NVLink 4). AWS EC2 docs on EFA.

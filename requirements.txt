@@ -35,3 +35,6 @@ peft
 trl
 # Notebook 12: the Triton interpreter (TRITON_INTERPRET=1) for the linux cells. No macOS wheels.
 triton; sys_platform == "linux"
+# Notebooks 15 and 20 (multi-process runs), 21 (QLoRA comparison)
+cloudpickle
+bitsandbytes

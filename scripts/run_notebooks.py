@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import copy
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -35,6 +36,25 @@ def ensure_kernel() -> None:
     )
 
 
+# Words in the first lines of a gpu cell that mean "this cell needs more than one L40S".
+NOT_ONE_GPU = re.compile(r"trn2|Trainium|Neuron SDK|NeuronCore|Cloud TPU|2 nodes|both nodes|g6e\.12xlarge|result of the previous cell|server of the cell before", re.I)
+
+
+def gpu_cell_runs(source: str) -> bool:
+    """With LLMLAB_RUN_GPU=1, run a gpu cell unless its 'Needs:' header asks for other hardware.
+
+    LLMLAB_GPU_ONLY_FAST=1 also skips cells whose header says they take 15 minutes or more.
+    """
+    head = "\n".join(source.splitlines()[:3])
+    if NOT_ONE_GPU.search(head):
+        return False
+    if os.environ.get("LLMLAB_GPU_ONLY_FAST") == "1":
+        m = re.search(r"(\d+)(?: to (\d+))? minutes|(\d+) h\b", head)
+        if m and (m.group(3) or int(m.group(2) or m.group(1)) >= 15):
+            return False
+    return True
+
+
 def run(path: Path, save: bool) -> bool:
     nb = nbformat.read(path, as_version=4)
     run_gpu = os.environ.get("LLMLAB_RUN_GPU") == "1"
@@ -42,8 +62,9 @@ def run(path: Path, save: bool) -> bool:
     skipped = []
     for i, c in enumerate(work.cells):
         tags = c.metadata.get("tags", []) if c.cell_type == "code" else []
-        if "gpu" in tags and not run_gpu:
-            c.source = "print('skipped: needs GPU / Trainium')"
+        if "gpu" in tags and not (run_gpu and gpu_cell_runs(c.source)):
+            c.source = "print('skipped: needs GPU / Trainium')" if not run_gpu else \
+                       "print('skipped: needs other hardware or a long run (see the Needs: line)')"
             skipped.append(i)
         elif "linux" in tags and not sys.platform.startswith("linux"):
             c.source = "print('skipped: needs Linux (run scripts/docker_test.sh)')"

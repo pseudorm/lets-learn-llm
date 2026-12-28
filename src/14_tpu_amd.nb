@@ -1,0 +1,1009 @@
+%% md
+# 14 — TPU and AMD compared
+
+Notebooks 12 and 13 wrote kernels for NVIDIA GPUs and for Trainium. This notebook looks at the two other large families of AI accelerators: Google TPUs and AMD Instinct GPUs. You do not need either one. Each idea comes with a version that runs on a CPU:
+
+* The TPU matrix unit (MXU) becomes a cycle-by-cycle NumPy simulation.
+* JAX Pallas kernels run in **interpret mode** on the CPU. The TPU interpreter also checks TPU rules.
+* XLA sharding runs on 8 simulated CPU devices.
+* Triton compiles a kernel for AMD targets (`gfx942`, `gfx950`) without an AMD GPU. You read the machine code that it makes.
+
+| # | Exercise | Difficulty | Used again in |
+|---|---|---|---|
+| 1 | One clock cycle of a systolic array | ⭐⭐ | 15 (compute cost) |
+| 2 | Shape buckets for `jax.jit` | ⭐ | 16 (CUDA graphs and padding in vLLM) |
+| 3a | A Pallas RMSNorm kernel | ⭐ | 15 |
+| 3b | A Pallas matmul: grid, BlockSpecs, accumulator | ⭐⭐⭐ | 15, 17 |
+| 4 | HBM traffic of a pipelined kernel | ⭐⭐ | 15, 18 |
+| 5a | Shard an MLP over a mesh | ⭐⭐ | 15, 20 |
+| 5b | The same MLP with `shard_map` and `psum` | ⭐⭐ | 15, 20 |
+| 6 | The AMD occupancy formula | ⭐⭐ | — |
+
+### How the notebooks work
+* ✍️ **Exercise cells** contain `# TODO` comments and `raise NotImplementedError`. Replace the `raise` line with your code.
+* ✅ The **check cell** after each exercise tests your code.
+* 💡 The **Hint** dropdowns help when you are stuck. The **Solution** dropdown is the last resort.
+* Each major idea has four parts: 📐 **Notation**, 🧭 **Why this design?**, 🧮 **Deep dive** (collapsed), and 🔬 **Test the claim**.
+* Cells marked 🐧 need Linux (Triton). On macOS, run `scripts/docker_test.sh 14`. Cells marked 🖥️ need real hardware.
+
+The reference code is in `llmlab/pallas_kernels.py` and `llmlab/pallas_kernels_triton.py`. The full notebook runs on a CPU in about one minute.
+
+%% md
+## 0. Setup
+
+JAX makes its devices when you import it. The flag `--xla_force_host_platform_device_count=8` tells XLA to show the CPU as 8 devices. Thus you must set the flag **before** the first `import jax`. Section 4 uses the 8 devices as a small "TPU slice".
+
+%% code
+import math
+import os
+import time
+
+os.environ["XLA_FLAGS"] = os.environ.get("XLA_FLAGS", "") + " --xla_force_host_platform_device_count=8"
+
+import jax
+import jax.numpy as jnp
+import matplotlib.pyplot as plt
+import numpy as np
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
+from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
+
+from llmlab import pallas_kernels as ref
+from llmlab.env import passed, setup
+
+device = setup(seed=0)
+print(f"JAX {jax.__version__} | backend: {jax.default_backend()} | devices: {len(jax.devices())}")
+
+%% md
+---
+## 1. The TPU at a glance
+
+A TPU chip has one or two **TensorCores**. Each TensorCore has three compute units and a fast on-chip memory:
+
+```
+HBM (16 – 192 GiB per chip) ──DMA──► VMEM (on-chip SRAM, tens of MiB)
+                                       │
+                 ┌─────────────────────┼──────────────────────┐
+                 ▼                     ▼                      ▼
+          MXU (systolic array)   VPU (vector unit)      scalar unit
+          matmul, f32 accumulate  shape (8, 128):        control, addresses,
+          128x128 or 256x256      8 sublanes x 128 lanes the loop over the grid
+```
+
+Chips connect directly to their neighbors with the **inter-chip interconnect (ICI)**. The links form a 2D torus (v5e, v6e) or a 3D torus (v5p, TPU7x).
+
+These numbers are from the Google Cloud TPU documentation (pages for v5e, v5p, v6e, and TPU7x, read in December 2026). The values are per chip.
+
+| | v5e | v5p | v6e (Trillium) | TPU7x (Ironwood) |
+|---|---|---|---|---|
+| TensorCores | 1 | 2 | 1 | 2 |
+| MXU size | 128 × 128 | 128 × 128 | 256 × 256 | 256 × 256 |
+| Peak BF16 | 197 TFLOP/s | 459 TFLOP/s | 918 TFLOP/s | 2,307 TFLOP/s |
+| Low-precision peak | 393 TOP/s (INT8) | 459 TFLOP/s (FP8) | 1,836 TOP/s (INT8) | 4,614 TFLOP/s (FP8) |
+| HBM | 16 GiB | 95 GiB (usable) | 32 GB | 192 GiB |
+| HBM bandwidth | 819 GB/s | 2,765 GB/s | 1,638 GB/s | 7,380 GB/s |
+| ICI (bidirectional) | 400 GB/s | 1,200 GB/s | 800 GB/s | 1,200 GB/s |
+| Chips per pod | 256 | 8,960 | 256 | 9,216 |
+| ICI topology | 2D torus | 3D torus | 2D torus | 3D torus |
+
+Google announced the eighth generation in April 2026 as two chips. **TPU 8t** (training) has 216 GB of HBM, 6,528 GB/s, 12.6 PFLOP/s of FP4, and 128 MB of VMEM. **TPU 8i** (inference) has 288 GB, 8,601 GB/s, 10.1 PFLOP/s of FP4, and 384 MB of on-chip SRAM (Google Cloud blog, "TPU 8t and TPU 8i technical deep dive"). This notebook uses the earlier generations because their documentation is complete.
+
+### 📐 Notation
+
+| Symbol | Meaning | Range or shape |
+|---|---|---|
+| $n$ | side of the square systolic array (MXU) | 128 or 256 on real chips, 4 in the small tests |
+| PE $(i, j)$ | the processing element in row $i$ and column $j$ | $0 \le i, j < n$ |
+| $X$ | the input rows (activations), streamed through the array | `(M, n)` |
+| $W$ | the weights, held in the array (one value in each PE) | `(n, n)` |
+| $M$ | the number of input rows, for example tokens in a batch | 1 … many thousands |
+| $t$ | the clock cycle | $0 \dots M + 2n - 3$ |
+| $Y = XW$ | the output | `(M, n)` |
+
+---
+## 2. The MXU is a systolic array
+
+A matmul needs each weight many times. A normal processor reads each value from memory each time. The first TPU paper says: "As reading a large SRAM uses much more power than arithmetic, the matrix unit uses systolic execution to save energy by reducing reads and writes of the Unified Buffer" (Jouppi et al., 2017, §2).
+
+In a **weight-stationary** systolic array, PE $(i, j)$ holds one weight $W_{ij}$. Each cycle, every PE does three things:
+
+1. It takes an input value $x$ from its left neighbor and gives it to its right neighbor on the next cycle.
+2. It takes a partial sum $p$ from its upper neighbor.
+3. It gives $p + x \cdot W_{ij}$ to its lower neighbor.
+
+A value $X_{mi}$ enters row $i$ on the left. It meets the weights $W_{i0}, W_{i1}, \dots$ one cycle after the other. The partial sum of output $Y_{mj}$ moves down column $j$ and collects $X_{mi} W_{ij}$ in each row. After $n$ rows it is complete.
+
+The input row $i$ must start $i$ cycles late (the **skew**), so that $X_{mi}$ and the partial sum of $Y_{mj}$ are in PE $(i, j)$ at the same cycle $t = m + i + j$. The paper says that a multiply-accumulate "moves through the matrix as a diagonal wavefront" (§2).
+
+### ✍️ Exercise 1 ⭐⭐ — one clock cycle of the array
+
+Write `systolic_step`. It gets the registers after cycle $t-1$ and the new left-edge inputs. It returns the registers after cycle $t$:
+* `x_reg[i, j]`: the input value that is in PE $(i, j)$.
+* `p_reg[i, j]`: the partial sum that PE $(i, j)$ gives to the PE below it.
+
+The driver `run_systolic` makes the skew and collects the outputs at the bottom. It is complete.
+
+%% code
+def systolic_step(x_reg, p_reg, W, x_left):
+    """x_reg, p_reg, W: (n, n). x_left: (n,), the values that enter column 0 this cycle."""
+    n = W.shape[0]
+    # >>> EXERCISE 1: one cycle of a weight-stationary systolic array
+    # TODO 1: x_new = x_reg shifted right by one column; column 0 gets x_left
+    # TODO 2: above = p_reg shifted down by one row; row 0 gets zeros (no PE above it)
+    # TODO 3: p_new = above + x_new * W   (each PE adds its own product)
+    # ---
+    x_new = np.concatenate([x_left[:, None], x_reg[:, :-1]], axis=1)
+    above = np.vstack([np.zeros((1, n)), p_reg[:-1]])
+    p_new = above + x_new * W
+    # <<<
+    return x_new, p_new
+
+
+def run_systolic(X, W):
+    """Y = X @ W on the array. Returns Y and the number of cycles."""
+    M, n = X.shape
+    x_reg, p_reg = np.zeros((n, n)), np.zeros((n, n))
+    Y = np.zeros((M, n))
+    rows = np.arange(n)
+    T = ref.systolic_cycles(M, n)                    # M + 2n - 2
+    for t in range(T):
+        m_in = t - rows                              # row i is delayed by i cycles (the skew)
+        ok = (m_in >= 0) & (m_in < M)
+        x_left = np.where(ok, X[np.clip(m_in, 0, M - 1), rows], 0.0)
+        x_reg, p_reg = systolic_step(x_reg, p_reg, W, x_left)
+        m_out = t - (n - 1) - rows                   # output (m, j) leaves column j at t = m + (n-1) + j
+        done = (m_out >= 0) & (m_out < M)
+        Y[m_out[done], rows[done]] = p_reg[n - 1, done]
+    return Y, T
+
+%% hint
+`np.concatenate([x_left[:, None], x_reg[:, :-1]], axis=1)` drops the last column (its values leave the array) and puts the new inputs in column 0.
+
+%% hint
+For the partial sums, the row above row 0 does not exist, so row 0 gets zeros: `np.vstack([np.zeros((1, n)), p_reg[:-1]])`.
+
+%% code
+# ✅ Check Exercise 1
+_rng = np.random.default_rng(0)
+_x, _p, _W = _rng.normal(size=(3, 3)), _rng.normal(size=(3, 3)), _rng.normal(size=(3, 3))
+_xn, _pn = systolic_step(_x, _p, _W, np.array([1.0, 2.0, 3.0]))
+assert np.allclose(_xn[:, 0], [1, 2, 3]) and np.allclose(_xn[:, 1:], _x[:, :-1]), "inputs must move one PE to the right"
+assert np.allclose(_pn[0], _xn[0] * _W[0]), "row 0 has no PE above it"
+assert np.allclose(_pn[1:], _p[:-1] + _xn[1:] * _W[1:]), "a partial sum must come from the PE above"
+for _M, _n in [(1, 4), (10, 4), (7, 5)]:
+    _X, _W = _rng.normal(size=(_M, _n)), _rng.normal(size=(_n, _n))
+    _Y, _T = run_systolic(_X, _W)
+    assert np.allclose(_Y, _X @ _W), f"wrong result for M={_M}, n={_n}"
+    assert np.allclose(_Y, ref.systolic_matmul(_X, _W)[0])
+    assert _T == _M + 2 * _n - 2
+passed(1)
+
+%% md
+### 🔬 Test the claim: the array is full only when $M$ is large
+
+The array needs $M + 2n - 2$ cycles for $M$ input rows. During the first $2n-2$ cycles it fills, and during the last ones it drains. Thus the fraction of busy PEs over the whole run is
+
+$$U(M, n) = \frac{M\,n^2}{n^2\,(M + 2n - 2)} = \frac{M}{M + 2n - 2}.$$
+
+The cell counts the busy PEs in each cycle of the simulation. Then it prints $U$ for real MXU sizes.
+
+%% code
+_, _, busy = ref.systolic_matmul(np.ones((12, 4)), np.ones((4, 4)), return_trace=True)
+plt.figure(figsize=(6, 2.5))
+plt.bar(range(len(busy)), busy)
+plt.xlabel("cycle t"); plt.ylabel("busy PEs (of 16)"); plt.title("M = 12 rows on a 4 x 4 array: fill, full, drain")
+plt.tight_layout(); plt.show()
+print(f"simulated utilization = {sum(busy) / (16 * len(busy)):.3f}   formula M/(M+2n-2) = {12 / (12 + 6):.3f}\n")
+
+print(f"{'M (rows)':>9} {'n = 128':>9} {'n = 256':>9}")
+for M in [8, 64, 256, 1024, 8192]:
+    print(f"{M:9d} {M / (M + 254):9.1%} {M / (M + 510):9.1%}")
+
+%% md
+**Result.** The simulation and the formula agree. When $M$ is 8, a 256 × 256 MXU is busy for less than 2% of the time. This is the systolic form of a fact from notebook 11: decoding with a small batch is limited by memory, not by compute. The real TPU makes the cost smaller: the matrix unit "holds one 64 KiB tile of weights plus one for double-buffering" (§2), so it loads the next weights while the current ones work, and it streams many row blocks through the same weights. The fill and drain still cost time, so a TPU needs large batches.
+
+### 🔬 Test the claim: a larger array is not always faster
+
+A matmul with $K \times N$ weights uses $\lceil K/n \rceil \cdot \lceil N/n \rceil$ weight tiles. A dimension that is not a multiple of $n$ gets padding. The TPU paper gives an example (§7): a 600 × 600 matrix takes "9 steps" on a 256 × 256 unit and "four steps" on a 512 × 512 unit, "but each step takes four times longer". The cell computes the padding cost for each MXU size.
+
+%% code
+print(f"{'MXU n':>6} {'tiles':>6} {'useful fraction':>16} {'relative time':>14}")
+for n in [128, 256, 512]:
+    tiles = math.ceil(600 / n) ** 2
+    print(f"{n:6d} {tiles:6d} {ref.mxu_utilization(4096, 600, 600, n):16.1%} {tiles * (n / 256) ** 2:14.2f}")
+print("TPU paper, 600 x 600: 18 us on 256 x 256, 32 us on 512 x 512 -> ratio", round(32 / 18, 2))
+
+%% md
+**Result.** With 512 × 512, only 34% of the multiply-adds are useful. The time model ($\text{tiles} \times n^2$) gives a ratio of 16/9 = 1.78 between 512 and 256. The paper measured 32 µs against 18 µs, the same ratio. This is one reason why the MXU stayed at 128 × 128 for several generations. v6e and TPU7x moved to 256 × 256, so a weight dimension that is a multiple of 256 is best on them.
+
+### 🧭 Why this design? A systolic array instead of many small cores
+
+**The problem.** A neural network spends most of its time in matmuls. A matmul reuses each value many times. In a GPU, each Tensor Core reads its operands from registers, and the registers get them from shared memory. All of this movement costs energy.
+
+**The TPU choice.** A systolic array moves each value from one PE to the next. A weight is read from SRAM once and then used $M$ times. An input is read once and used $n$ times. The paper says that "the 24 MiB Unified Buffer is almost a third of the die and the Matrix Multiply Unit is a quarter" (§2). Control logic is small, because the array does one thing.
+
+**The cost.** The array is fast only for large, regular matmuls. A small batch leaves it empty (first experiment). Shapes that are not multiples of $n$ waste work (second experiment). Other operations (softmax, normalization) go to the vector unit. Both costs push the software to big, static, padded shapes. The next section explains how XLA uses this.
+
+**GPUs and AMD.** NVIDIA Tensor Cores and AMD Matrix Cores are small matrix engines inside each core (for example the `mma.sync m16n8k16` instruction on Ada and `v_mfma_f32_32x32x8_f16` on CDNA3, which Section 5 shows). The tile per instruction is much smaller than an MXU. Thus a GPU wastes less work on odd shapes, but it moves the data through registers more often.
+
+<details><summary>🧮 Deep dive: why the output leaves column j at cycle m + (n−1) + j</summary>
+
+Fix one output $Y_{mj} = \sum_{i=0}^{n-1} X_{mi} W_{ij}$. Its partial sum must be in PE $(i, j)$ in the same cycle as the input $X_{mi}$.
+
+* **Inputs.** Row $i$ of the input starts $i$ cycles late, so $X_{mi}$ enters column 0 at cycle $m + i$. It moves one column per cycle. Thus it is in PE $(i, j)$ at cycle $m + i + j$.
+* **Partial sums.** Let the partial sum of $Y_{mj}$ be in PE $(0, j)$ at cycle $m + j$. It moves down one row per cycle, so it is in PE $(i, j)$ at cycle $m + j + i$.
+
+The two times are equal for each $i$. Thus each PE adds the correct product. The sum leaves the last row $n-1$ at cycle $m + (n - 1) + j$. The last output ($m = M-1$, $j = n-1$) leaves at cycle $M + 2n - 3$, so the run takes $M + 2n - 2$ cycles.
+
+The weights must be in the array before the first input. The paper says that "the weights are preloaded, and take effect with the advancing wave alongside the first data of a new block" (§2). This model does not count the weight load.
+
+</details>
+
+---
+## 3. Why XLA needs static shapes
+
+JAX does not run your Python function on the TPU. `jax.jit` **traces** the function once with abstract values (a shape and a dtype, no data). XLA then compiles the whole traced program for that shape. At compile time, XLA plans the fusion of operations, the memory layout, the tiling for the MXU, and the size of every buffer. A new input shape needs a new plan, so `jax.jit` traces and compiles again.
+
+Two results follow:
+1. **An output shape must not depend on the data.** `jnp.nonzero(x)` returns as many indices as `x` has nonzero values. Under `jit` this is an error, unless you give a fixed `size`.
+2. **Each new shape costs a compile.** A server that gets requests of every length compiles for every length.
+
+%% code
+try:
+    jax.jit(lambda x: jnp.nonzero(x))(jnp.array([0, 3, 0, 5]))
+except Exception as e:
+    print(type(e).__name__, ":", str(e).splitlines()[0][:110])
+print("with size=4:", jax.jit(lambda x: jnp.nonzero(x, size=4, fill_value=-1))(jnp.array([0, 3, 0, 5]))[0])
+
+%% md
+### 🔬 Test the claim: each new length compiles again
+
+The cell counts the traces of a small attention function. A Python side effect (`traces += 1`) runs only during a trace, not during a cached call.
+
+%% code
+traces = 0
+
+@jax.jit
+def tiny_attention(x, mask):
+    global traces
+    traces += 1
+    s = x @ x.T / math.sqrt(x.shape[-1])
+    s = jnp.where(mask[None, :], s, -1e30)
+    return ((jax.nn.softmax(s, axis=-1) @ x) * mask[:, None]).sum()     # padded rows do not count
+
+_rng = np.random.default_rng(0)
+lengths = _rng.integers(5, 120, size=40)
+t0 = time.perf_counter()
+for L in lengths:
+    tiny_attention(jnp.ones((int(L), 64)), jnp.ones(int(L), bool)).block_until_ready()
+t_exact = time.perf_counter() - t0
+print(f"40 requests, {len(set(lengths.tolist()))} different lengths -> {traces} traces, {t_exact:.2f} s")
+
+%% md
+### ✍️ Exercise 2 ⭐ — shape buckets
+
+The usual fix is **bucketing**: pad each input to the next size from a short list. A mask tells the model which positions are real. Then the number of compiles is at most the number of buckets.
+
+Write `pad_to_bucket(x, buckets)`. `x` is a NumPy array of shape `(L, d)`. Return the padded array of shape `(b, d)`, where `b` is the smallest bucket that is at least `L`, and a boolean mask of shape `(b,)`.
+
+%% code
+def pad_to_bucket(x, buckets=(16, 32, 64, 128)):
+    # >>> EXERCISE 2: pad the first axis to the smallest bucket that is >= L
+    # TODO 1: b = the first bucket with b >= L (raise ValueError if there is none)
+    # TODO 2: pad x with zero rows to shape (b, d) (np.pad), mask = True for the first L positions
+    # ---
+    L = x.shape[0]
+    b = next((b for b in buckets if b >= L), None)
+    if b is None:
+        raise ValueError(f"length {L} is larger than the largest bucket")
+    mask = np.arange(b) < L
+    return np.pad(x, [(0, b - L), (0, 0)]), mask
+    # <<<
+
+%% hint
+`next((b for b in buckets if b >= L), None)` gives the first bucket that is large enough, or `None`.
+
+%% hint
+`np.pad(x, [(0, b - L), (0, 0)])` adds `b - L` zero rows at the end and no columns.
+
+%% code
+# ✅ Check Exercise 2
+_x = np.arange(20 * 3, dtype=float).reshape(20, 3)
+_xp, _m = pad_to_bucket(_x)
+assert _xp.shape == (32, 3) and _m.shape == (32,), f"shape {_xp.shape}: 20 rows go to the bucket 32"
+assert np.array_equal(_xp[:20], _x) and not _xp[20:].any(), "real rows first, then zero rows"
+assert _m[:20].all() and not _m[20:].any(), "the mask must be True only for real rows"
+assert pad_to_bucket(np.ones((16, 2)))[0].shape == (16, 2), "16 fits the bucket 16 exactly"
+try:
+    pad_to_bucket(np.ones((129, 2))); raise AssertionError("129 rows must raise ValueError")
+except ValueError:
+    pass
+
+traces = 0
+t0 = time.perf_counter()
+outs = []
+for L in lengths:
+    xp, m = pad_to_bucket(np.ones((int(L), 64)))
+    outs.append(float(tiny_attention(jnp.asarray(xp), jnp.asarray(m))))
+t_bucket = time.perf_counter() - t0
+_exact = [float(tiny_attention(jnp.ones((int(L), 64)), jnp.ones(int(L), bool))) for L in lengths[:5]]
+assert np.allclose(outs[:5], _exact, rtol=1e-5), "the padded rows must not change the result"
+assert traces <= 4, f"{traces} traces: there are only 4 buckets"
+passed(2)
+print(f"with buckets: {traces} traces, {t_bucket:.2f} s   (exact lengths: {t_exact:.2f} s)")
+
+%% md
+**Result.** The buckets cut the traces from one for each length to at most four, and the total time goes down by a large factor. The padded rows cost compute, but they do not change the result. The mask removes the padded keys from the softmax and the padded queries from the output. The same trade appears on GPUs: vLLM records CUDA graphs only for a list of batch sizes and pads each batch to the next size (notebook 16).
+
+### 🧭 Why this design? Compile the whole program
+
+**The choice.** XLA compiles the whole step (forward, backward, optimizer) as one program. It fuses element-wise operations into the matmuls, plans every buffer before the run, and schedules the DMA transfers between HBM and VMEM. A TPU core is a simple in-order machine with a large vector and matrix unit. It has no hardware that hides a bad schedule at run time. Thus a good compile-time plan matters more than on a GPU.
+
+**The cost.** Shapes must be known when XLA compiles. A dynamic shape (a variable sequence length, a data-dependent number of tokens per expert in an MoE) becomes a padded static shape plus a mask, or one compile for each bucket.
+
+**GPUs.** A CUDA or HIP kernel reads its sizes at launch time, so eager PyTorch has no recompiles. `torch.compile` and CUDA graphs bring the same static-shape trade to GPUs (notebook 11 and notebook 16).
+
+---
+## 4. Pallas: write a TPU kernel in Python
+
+XLA writes most TPU kernels for you. **Pallas** lets you write one yourself, in Python, with JAX operations on blocks. On TPU it compiles through Mosaic. On GPU it has backends for NVIDIA Hopper and Blackwell. With `interpret=True`, the same kernel runs on a CPU.
+
+A `pallas_call` has four parts:
+
+| Part | Meaning |
+|---|---|
+| `grid` | a tuple of loop sizes. The kernel runs `prod(grid)` times. Each run is a "program". |
+| `in_specs`, `out_specs` | one `BlockSpec(block_shape, index_map)` for each array. |
+| `index_map(*grid_indices)` | gives the **block index** of the array for this program. Pallas multiplies it by `block_shape` to get the element offset. |
+| the kernel | gets one `Ref` for each block (`x_ref[...]` reads the block, `o_ref[...] = v` writes it). |
+
+The JAX documentation says that "TPUs are actually highly sequential machines" and that the grid "is generally not processed in parallel, but sequentially, in lexicographic order" (Pallas TPU details). On a TPU, the grid is a loop. Pallas copies the blocks between HBM and VMEM and overlaps the copies with the compute: it "performs pipelined execution when a grid and BlockSpecs are supplied" (Pallas software pipelining). On a GPU, Pallas launches the programs in parallel, as Triton does.
+
+### 📐 Notation
+
+| Symbol | Meaning | Shape |
+|---|---|---|
+| $A$, $B$ | the matmul inputs | `(M, K)`, `(K, N)` |
+| $C = AB$ | the output | `(M, N)` |
+| $b_m, b_n, b_k$ | block sizes | scalars, multiples of 8 and 128 on TPU |
+| $(i, j, k)$ | grid indices: block row of $C$, block column of $C$, step of the sum | $i < M/b_m$, $j < N/b_n$, $k < K/b_k$ |
+| $A_{ik}$ | block $(i, k)$ of $A$, elements `[i*bm:(i+1)*bm, k*bk:(k+1)*bk]` | `(bm, bk)` |
+
+$$C_{ij} = \sum_{k} A_{ik}\, B_{kj}$$
+
+### ✍️ Exercise 3a ⭐ — a Pallas RMSNorm kernel
+
+RMSNorm (notebook 06) normalizes each row: $y = x / \sqrt{\operatorname{mean}(x^2) + \varepsilon} \cdot w$. One program gets `block_rows` full rows. Write the kernel body. The `pallas_call` is complete.
+
+%% code
+import functools
+
+def rmsnorm_kernel(x_ref, w_ref, o_ref, *, eps):
+    # x_ref: (block_rows, d), w_ref: (1, d), o_ref: (block_rows, d)
+    # >>> EXERCISE 3a: the RMSNorm kernel body
+    # TODO: read the blocks with x_ref[...] and w_ref[...], compute in float32,
+    # TODO: and write the result with o_ref[...] = ... (cast to o_ref.dtype)
+    # ---
+    x = x_ref[...].astype(jnp.float32)
+    inv = jax.lax.rsqrt(jnp.mean(x * x, axis=-1, keepdims=True) + eps)
+    o_ref[...] = (x * inv * w_ref[...].astype(jnp.float32)).astype(o_ref.dtype)
+    # <<<
+
+
+def rmsnorm(x, w, eps=1e-6, block_rows=8, interpret=True):
+    R, d = x.shape
+    return pl.pallas_call(
+        functools.partial(rmsnorm_kernel, eps=eps),
+        out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype),
+        grid=(R // block_rows,),
+        in_specs=[pl.BlockSpec((block_rows, d), lambda i: (i, 0)),    # rows i*block_rows ... (i+1)*block_rows - 1
+                  pl.BlockSpec((1, d), lambda i: (0, 0))],            # the same weight block for each program
+        out_specs=pl.BlockSpec((block_rows, d), lambda i: (i, 0)),
+        interpret=interpret,
+    )(x, w)
+
+%% hint
+A `Ref` is like a NumPy view of the block in VMEM. `x_ref[...]` reads the whole block as a JAX array. Inside the kernel, the normal `jnp` functions work.
+
+%% hint
+`jax.lax.rsqrt(v)` is `1 / sqrt(v)`. Use `keepdims=True` in the mean, so that the result of shape `(block_rows, 1)` broadcasts against the block.
+
+%% code
+# ✅ Check Exercise 3a
+_x = jax.random.normal(jax.random.key(0), (64, 256))
+_w = jax.random.normal(jax.random.key(1), (1, 256))
+_ref_out = _x / jnp.sqrt(jnp.mean(_x * _x, axis=-1, keepdims=True) + 1e-6) * _w
+assert jnp.allclose(rmsnorm(_x, _w), _ref_out, atol=1e-5), "wrong values (generic interpreter)"
+assert jnp.allclose(rmsnorm(_x, _w, interpret=pltpu.InterpretParams()), _ref_out, atol=1e-5), "wrong values (TPU interpreter)"
+assert jnp.allclose(rmsnorm(_x, _w, block_rows=32), _ref_out, atol=1e-5), "the result must not depend on block_rows"
+_xb = _x.astype(jnp.bfloat16)
+assert rmsnorm(_xb, _w).dtype == jnp.bfloat16, "the output must have the dtype of x"
+passed("3a")
+
+%% md
+### ✍️ Exercise 3b ⭐⭐⭐ — a tiled matmul with grid, BlockSpecs, and a VMEM accumulator
+
+The grid is `(M // bm, N // bn, K // bk)`. Program $(i, j, k)$ adds $A_{ik} B_{kj}$ to an accumulator for $C_{ij}$. The accumulator is a scratch buffer in VMEM: `pltpu.VMEM((bm, bn), jnp.float32)`. Pallas gives it to the kernel as an extra `Ref` after the outputs.
+
+The kernel has three steps:
+1. When $k = 0$, set the accumulator to zero (`@pl.when(pl.program_id(2) == 0)`).
+2. Add the block product. Use `preferred_element_type=jnp.float32`: the MXU always accumulates in float32.
+3. When $k$ is the last step, write the accumulator to `o_ref`.
+
+Then fill in the three `index_map` functions.
+
+%% code
+def matmul_kernel(a_ref, b_ref, o_ref, acc_ref):
+    # >>> EXERCISE 3b-kernel: zero, accumulate, write
+    # TODO 1: @pl.when(pl.program_id(2) == 0) -> acc_ref[...] = zeros
+    # TODO 2: acc_ref[...] += jnp.dot(a_ref[...], b_ref[...], preferred_element_type=jnp.float32)
+    # TODO 3: @pl.when(pl.program_id(2) == pl.num_programs(2) - 1) -> o_ref[...] = acc (cast to o_ref.dtype)
+    # ---
+    @pl.when(pl.program_id(2) == 0)
+    def _():
+        acc_ref[...] = jnp.zeros_like(acc_ref)
+
+    acc_ref[...] += jnp.dot(a_ref[...], b_ref[...], preferred_element_type=jnp.float32)
+
+    @pl.when(pl.program_id(2) == pl.num_programs(2) - 1)
+    def _():
+        o_ref[...] = acc_ref[...].astype(o_ref.dtype)
+    # <<<
+
+
+def matmul(a, b, bm=128, bn=128, bk=128, interpret=True):
+    M, K = a.shape
+    _, N = b.shape
+    # >>> EXERCISE 3b-specs: the block index of each array for program (i, j, k)
+    # TODO: a_map, b_map, o_map, each a function (i, j, k) -> (block row, block column)
+    # ---
+    a_map = lambda i, j, k: (i, k)
+    b_map = lambda i, j, k: (k, j)
+    o_map = lambda i, j, k: (i, j)
+    # <<<
+    return pl.pallas_call(
+        matmul_kernel,
+        out_shape=jax.ShapeDtypeStruct((M, N), a.dtype),
+        grid=(M // bm, N // bn, K // bk),
+        in_specs=[pl.BlockSpec((bm, bk), a_map), pl.BlockSpec((bk, bn), b_map)],
+        out_specs=pl.BlockSpec((bm, bn), o_map),
+        scratch_shapes=[pltpu.VMEM((bm, bn), jnp.float32)],
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel", "parallel", "arbitrary")),
+        interpret=interpret,
+    )(a, b)
+
+%% hint
+`index_map` returns **block** indices, not element offsets. $A_{ik}$ is block row `i` and block column `k` of `A`, so `a_map` returns `(i, k)`.
+
+%% hint
+`pl.when(cond)` is a decorator: the function under it runs only when `cond` is true. `pl.num_programs(2)` is the size of grid axis 2.
+
+%% code
+# ✅ Check Exercise 3b
+_a = jax.random.normal(jax.random.key(0), (256, 384))
+_b = jax.random.normal(jax.random.key(1), (384, 512))
+_c = _a @ _b
+for _blk in [(128, 128, 128), (64, 256, 128), (256, 128, 384)]:
+    assert jnp.allclose(matmul(_a, _b, *_blk), _c, rtol=1e-4, atol=1e-3), f"wrong result for blocks {_blk}"
+assert jnp.allclose(matmul(_a, _b, interpret=pltpu.InterpretParams()), _c, rtol=1e-4, atol=1e-3), "wrong in the TPU interpreter"
+assert jnp.allclose(matmul(_a, _b), ref.pallas_matmul(_a, _b), rtol=1e-5, atol=1e-4)
+_ab, _bb = _a.astype(jnp.bfloat16), _b.astype(jnp.bfloat16)
+_cb = matmul(_ab, _bb)
+assert _cb.dtype == jnp.bfloat16 and jnp.allclose(_cb.astype(jnp.float32), _c, rtol=2e-2, atol=1.0), "bf16 inputs, f32 accumulation"
+passed("3b")
+
+%% md
+### 🔬 Test the claim: the generic interpreter can hide a TPU bug
+
+The JAX docs say: "The grid axis corresponding to the reduction dimension has to be the last one", and "we do require that all invocations that write to a particular slice are consecutive" (Pallas TPU details). The reason is the pipeline. When the output block index changes, the pipeline writes the old block to HBM and starts a new buffer. It does not read the old block back.
+
+The cell runs a kernel that breaks this rule. The reduction axis is first, and the kernel adds into `o_ref` directly. The generic interpreter keeps every output in one array, so it gives the correct answer. The TPU interpreter (`pltpu.InterpretParams()`) models the TPU pipeline and stops with an error.
+
+%% code
+def bad_kernel(a_ref, b_ref, o_ref):            # grid (k, i, j): the reduction axis is FIRST
+    @pl.when(pl.program_id(0) == 0)
+    def _():
+        o_ref[...] = jnp.zeros_like(o_ref)
+    o_ref[...] += jnp.dot(a_ref[...], b_ref[...], preferred_element_type=jnp.float32)
+
+def bad_matmul(a, b, interpret, blk=128):
+    M, K = a.shape
+    N = b.shape[1]
+    return pl.pallas_call(bad_kernel, out_shape=jax.ShapeDtypeStruct((M, N), jnp.float32), grid=(K // blk, M // blk, N // blk),
+                          in_specs=[pl.BlockSpec((blk, blk), lambda k, i, j: (i, k)), pl.BlockSpec((blk, blk), lambda k, i, j: (k, j))],
+                          out_specs=pl.BlockSpec((blk, blk), lambda k, i, j: (i, j)), interpret=interpret)(a, b)
+
+_a2, _b2 = _a[:, :256], _b[:256, :256]
+print("generic interpreter: max error =", float(jnp.abs(bad_matmul(_a2, _b2, True) - _a2 @ _b2).max()))
+import logging
+logging.getLogger("jax._src.callback").setLevel(logging.CRITICAL)   # hide the long traceback that JAX logs
+try:
+    bad_matmul(_a2, _b2, pltpu.InterpretParams()).block_until_ready()
+    print("TPU interpreter: no error")
+except Exception as e:
+    msg = [line for line in str(e).splitlines() if "Revisited" in line]
+    print("TPU interpreter:", msg[-1].strip() if msg else type(e).__name__)
+    pltpu.reset_tpu_interpret_mode_state()      # the docs require this after an error
+
+%% md
+**Result.** The generic interpreter gives an error of about $4 \times 10^{-5}$ (float32 rounding), so the kernel looks correct. The TPU interpreter finds that output block (0, 0) was visited at grid step (0, 0, 0) and again at step (1, 0, 0). On a real TPU, the second visit starts from a new buffer, and the answer is wrong. Test Pallas TPU kernels with `pltpu.InterpretParams()`, not only with `interpret=True`.
+
+### 🔬 Test the claim: the TPU lowering checks the block shape
+
+The vector unit has 8 sublanes and 128 lanes. A block must fit this tiling. You can lower a kernel for TPU on a CPU (`.lower(lowering_platforms=("tpu",))`): JAX runs the Mosaic checks but does not need a TPU. The cell tries some block shapes for an array of shape `(64, 512)`.
+
+%% code
+def add_one(x_ref, o_ref):
+    o_ref[...] = x_ref[...] + 1
+
+for blk in [(8, 128), (16, 256), (64, 512), (8, 100), (8, 64)]:
+    call = pl.pallas_call(add_one, out_shape=jax.ShapeDtypeStruct((64, 512), jnp.float32),
+                          grid=(pl.cdiv(64, blk[0]), pl.cdiv(512, blk[1])),
+                          in_specs=[pl.BlockSpec(blk, lambda i, j: (i, j))], out_specs=pl.BlockSpec(blk, lambda i, j: (i, j)))
+    try:
+        jax.jit(call).trace(jnp.zeros((64, 512))).lower(lowering_platforms=("tpu",))
+        print(f"block {str(blk):10s} lowers for TPU")
+    except ValueError as e:
+        print(f"block {str(blk):10s} rejected: {str(e)[:130]}...")
+
+%% md
+**Result.** The blocks `(8, 128)`, `(16, 256)`, and the full array lower. The blocks `(8, 100)` and `(8, 64)` are rejected: "the last two dimensions of your block shape [must be] divisible by 8 and 128 respectively, or be equal to the respective dimensions of the overall array". An NVIDIA or AMD GPU accepts these blocks (a Triton block size only must be a power of two). The rule comes from the VPU shape `(8, 128)`.
+
+### ✍️ Exercise 4 ⭐⭐ — HBM traffic of a pipelined kernel
+
+The pipeline copies a block only when its block index changes between two consecutive grid steps: "if the data slices between two consecutive iterations are the same", "the pipeline will not issue a `copy_in`/`copy_out` on that buffer" (Pallas software pipelining). Thus the order of the grid and the block sizes decide the HBM traffic.
+
+Write `hbm_bytes(grid, operands)`. Each operand is `(index_map, block_shape, itemsize)`. Walk the grid in lexicographic order (the last axis is the inner loop). For each step and each operand, add the bytes of one block when its index is different from the index at the step before. Count outputs in the same way as inputs: an output block is written to HBM once each time its index changes.
+
+%% code
+import itertools
+
+def hbm_bytes(grid, operands):
+    # >>> EXERCISE 4: count the bytes that the pipeline moves between HBM and VMEM
+    # TODO 1: last = [None] * len(operands)
+    # TODO 2: for g in itertools.product(*(range(s) for s in grid)): for each operand, idx = tuple(index_map(*g))
+    # TODO 3: if idx != last[o]: add math.prod(block_shape) * itemsize, then set last[o] = idx
+    # ---
+    total, last = 0, [None] * len(operands)
+    for g in itertools.product(*(range(s) for s in grid)):
+        for o, (index_map, block, itemsize) in enumerate(operands):
+            idx = tuple(index_map(*g))
+            if idx != last[o]:
+                total += math.prod(block) * itemsize
+                last[o] = idx
+    return total
+    # <<<
+
+
+def matmul_traffic(M, N, K, bm, bn, bk, itemsize=2):
+    ops = [(lambda i, j, k: (i, k), (bm, bk), itemsize),
+           (lambda i, j, k: (k, j), (bk, bn), itemsize),
+           (lambda i, j, k: (i, j), (bm, bn), itemsize)]
+    return hbm_bytes((M // bm, N // bn, K // bk), ops)
+
+%% hint
+`itertools.product(range(2), range(3))` gives `(0, 0), (0, 1), (0, 2), (1, 0), ...`: the last axis changes fastest, as in the TPU loop.
+
+%% hint
+For the matmul, the block of `A` changes at every step (`k` is the inner loop), so `A` is read `N / bn` times in total. The output block changes only when `j` changes, so `C` is written once.
+
+%% code
+# ✅ Check Exercise 4
+for _M, _N, _K, _bm, _bn, _bk in [(512, 512, 512, 128, 128, 128), (1024, 512, 256, 256, 128, 64), (256, 256, 256, 256, 256, 256)]:
+    _closed = 2 * (_M * _K * (_N // _bn) + _K * _N * (_M // _bm) + _M * _N)
+    assert matmul_traffic(_M, _N, _K, _bm, _bn, _bk) == _closed, f"{matmul_traffic(_M, _N, _K, _bm, _bn, _bk)} != closed form {_closed}"
+_ops = [(lambda i, j: (0, 0), (8, 128), 4)]
+assert hbm_bytes((4, 5), _ops) == 8 * 128 * 4, "a block with a constant index is copied once"
+_ops = [(lambda i, j: (j, 0), (8, 128), 4)]
+assert hbm_bytes((3, 2), _ops) == 6 * 8 * 128 * 4, "j is the inner loop: the index changes at every step"
+assert hbm_bytes((3, 2), [(lambda i, j: (i, 0), (8, 128), 4)]) == 3 * 8 * 128 * 4
+assert matmul_traffic(512, 512, 512, 128, 128, 64) == ref.simulate_hbm_bytes(
+    (4, 4, 8), [(lambda i, j, k: (i, k), (128, 64), 2), (lambda i, j, k: (k, j), (64, 128), 2), (lambda i, j, k: (i, j), (128, 128), 2)])
+passed(4)
+
+%% md
+### 🔬 Test the claim: larger blocks make the matmul compute-bound
+
+The **arithmetic intensity** is FLOPs divided by HBM bytes (notebook 11). The **ridge point** of a chip is its peak FLOP/s divided by its HBM bandwidth. A kernel with an intensity below the ridge point waits for memory.
+
+The cell computes the traffic of a 4096 × 4096 × 4096 bf16 matmul for some block sizes. It also computes the VMEM that one grid step needs: two buffers for each input and output block (the docs say "Pallas on TPU only supports double-buffering"), plus the float32 accumulator. The ridge points come from the table in Section 1.
+
+%% code
+M = N = K = 4096
+flops = 2 * M * N * K
+ridge = {"v5e": 197e12 / 819e9, "v5p": 459e12 / 2765e9, "v6e": 918e12 / 1638e9, "TPU7x": 2307e12 / 7380e9}
+print("ridge points (FLOP/byte):", {k: round(v) for k, v in ridge.items()}, "\n")
+print(f"{'bm=bn':>6} {'bk':>5} {'HBM traffic':>12} {'FLOP/byte':>10} {'VMEM/step':>10}  compute-bound on")
+for b, bk in [(128, 128), (256, 256), (512, 128), (512, 512), (1024, 256), (1024, 512)]:
+    traffic = matmul_traffic(M, N, K, b, b, bk)
+    ai = flops / traffic
+    vmem = ref.matmul_vmem_bytes(b, b, bk)
+    fast = [k for k, v in ridge.items() if ai >= v]
+    print(f"{b:6d} {bk:5d} {traffic / 2**20:9.0f} MiB {ai:10.0f} {vmem / 2**20:7.1f} MiB  {', '.join(fast) or '-'}")
+
+%% md
+**Result.** With square blocks of side $b$, the intensity is about $b/2$ FLOP per byte for bf16 (the deep dive derives it). The size $b_k$ does not change the traffic. It changes only the VMEM. Blocks of 128 give 63 FLOP/byte, which is memory-bound on each TPU in the table. Blocks of 1024 give 455 FLOP/byte in 12 MiB of VMEM. This fits the "16 MiB+ per TensorCore" that the Pallas docs give. It passes the ridge of v5e, v5p, and TPU7x, but not the ridge of v6e (560). v6e has a high peak for its HBM bandwidth, so it needs even larger blocks, or a loop order that keeps a block of $A$ in VMEM for several $j$ (the deep dive).
+
+<details><summary>🧮 Deep dive: the traffic of a tiled matmul</summary>
+
+The loop order is $i$, then $j$, then $k$ (inner). Count the copies of each array:
+
+* $A_{ik}$ changes at every step, because $k$ changes at every step. There are $\frac{M}{b_m}\frac{N}{b_n}\frac{K}{b_k}$ steps, each with $b_m b_k$ elements. Total: $MK \cdot \frac{N}{b_n}$ elements. Thus $A$ is read $N / b_n$ times.
+* $B_{kj}$ also changes at every step. Total: $KN \cdot \frac{M}{b_m}$ elements.
+* $C_{ij}$ changes only when $j$ changes. Total: $MN$ elements, written once.
+
+With $s$ bytes per element and $b_m = b_n = b$:
+$$\text{bytes} = s\left(\frac{2MNK}{b} + MN\right), \qquad \text{intensity} = \frac{2MNK}{\text{bytes}} \approx \frac{b}{s} \text{ for } K \gg b.$$
+For bf16 ($s = 2$) the intensity is about $b/2$. To make it larger, make the output block larger. A deeper $b_k$ only makes each step longer.
+
+A real kernel can do better with a different loop order. For example, if one block row of $A$ fits in VMEM, you can keep it for all $j$. The method is the same: count when the block index changes.
+
+</details>
+
+### 🧭 Why this design? Explicit VMEM instead of a cache
+
+**The problem.** A matmul is fast only if the data that it reuses is in fast memory. A CPU and a GPU use caches (L1, L2) that the hardware fills. The program cannot see the caches, so the hardware guesses what to keep.
+
+**The TPU choice.** VMEM is a scratchpad. The compiler (or you, in Pallas) decides which block goes where, and a DMA engine copies it. The grid and the BlockSpecs describe the copies, and Pallas overlaps them with the compute. There is no cache miss and no guess, so the time of a kernel is easy to predict.
+
+**The cost.** You must plan the blocks. A block that is too large does not fit: blocks that "exceed VMEM capacity will produce a compiler out-of-memory error" (Pallas TPU details). A block that is too small is memory-bound (the last experiment).
+
+**The same idea elsewhere.** NVIDIA shared memory, AMD LDS (Section 5), and Trainium SBUF (notebook 13) are also scratchpads that the program controls. A Triton kernel describes its blocks in almost the same way as a Pallas kernel. The real difference is the loop: on a TPU the grid runs in order on one core, and on a GPU the programs run in parallel on many cores.
+
+---
+## 5. Sharding over a mesh
+
+A TPU slice is a grid of chips with ICI links between neighbors. JAX describes the slice as a **mesh** with named axes, for example `("data", "model")`. A `PartitionSpec` says which array dimension is split over which mesh axis. `P("data", None)` splits dimension 0 over the `data` axis and keeps dimension 1 complete on each device.
+
+You give the shardings of the inputs. XLA (the GSPMD partitioner, Xu et al., 2021) then finds the shardings of all intermediate values and inserts the collectives (all-reduce, all-gather, and more) that the program needs. On the 8 CPU devices of this notebook, the compiled program is the same kind of program that a TPU slice runs.
+
+`jax.make_mesh` also orders the devices for the physical links. Its docstring says, for TPU v3: "It orders the devices into a ring, which yields efficient all-reduces".
+
+%% code
+mesh = jax.make_mesh((2, 4), ("data", "model"), axis_types=(AxisType.Auto, AxisType.Auto))
+print(mesh)
+print(np.array([d.id for d in mesh.devices.flat]).reshape(2, 4))
+
+def mlp(x, w1, w2):
+    return jax.nn.gelu(x @ w1) @ w2
+
+kx, k1, k2 = jax.random.split(jax.random.key(0), 3)
+x = jax.random.normal(kx, (16, 64))
+w1 = jax.random.normal(k1, (64, 256)) / 8
+w2 = jax.random.normal(k2, (256, 64)) / 16
+y_ref = mlp(x, w1, w2)
+
+def compile_sharded(fn, specs, *arrays):
+    """Put each array on the mesh with its spec. Returns (output, compiled HLO text)."""
+    placed = [jax.device_put(a, NamedSharding(mesh, s)) for a, s in zip(arrays, specs)]
+    f = jax.jit(fn)
+    return f(*placed), f.lower(*placed).compile().as_text()
+
+%% md
+### ✍️ Exercise 5a ⭐⭐ — the Megatron layout
+
+Megatron-LM (Shoeybi et al., 2019, §3) splits an MLP over $t$ devices in this way:
+* $W_1$ is split by **columns**. Each device computes its own part of the hidden layer, and GELU works on each part alone, with no communication.
+* $W_2$ is split by **rows**. Each device multiplies its part of the hidden layer with its rows of $W_2$. The result is a partial sum, so one **all-reduce** gives the output.
+
+Give the three `PartitionSpec`s: `x` split by batch over `data`, `w1` by columns over `model`, `w2` by rows over `model`. The compiled program must contain one all-reduce and nothing else.
+
+%% code
+# >>> EXERCISE 5a: Megatron specs for (x, w1, w2)
+# TODO: MEGATRON = (spec of x, spec of w1, spec of w2), each a P(...) with "data", "model", or None
+# ---
+MEGATRON = (P("data", None), P(None, "model"), P("model", None))
+# <<<
+
+%% hint
+`w1` has the shape `(d_in, d_hidden)`. "Split by columns" means that dimension 1 is split: `P(None, "model")`.
+
+%% hint
+`w2` has the shape `(d_hidden, d_out)`. Its rows are dimension 0.
+
+%% code
+# ✅ Check Exercise 5a
+_y, _hlo = compile_sharded(mlp, MEGATRON, x, w1, w2)
+assert jnp.allclose(_y, y_ref, atol=1e-4), "the sharded program must give the same output"
+assert ref.hlo_collectives(_hlo) == ["all-reduce"], f"collectives: {ref.hlo_collectives(_hlo)}"
+assert MEGATRON[0] == P("data", None), "x is split by batch over 'data'"
+passed("5a")
+
+%% md
+### 🔬 Test the claim: the Megatron layout moves the least data
+
+The cell compiles the same MLP with four layouts. It prints the collectives and the size of each collective result on one device.
+
+%% code
+layouts = {
+    "Megatron (column, then row)": MEGATRON,
+    "replicate the weights": (P("data", None), P(), P()),
+    "both by columns": (P("data", None), P(None, "model"), P(None, "model")),
+    "row, then column": (P("data", None), P("model", None), P(None, "model")),
+}
+for name, specs in layouts.items():
+    y, hlo = compile_sharded(mlp, specs, x, w1, w2)
+    assert jnp.allclose(y, y_ref, atol=1e-4)
+    coll = ref.hlo_collective_bytes(hlo)
+    wbytes = sum(np.prod(a.shape) * 4 // np.prod([mesh.shape[ax] for ax in s if ax]) for a, s in zip((w1, w2), specs[1:]))
+    print(f"{name:30s} weights/device = {wbytes / 1024:5.0f} KiB   collectives: {coll or 'none'}")
+
+%% md
+**Result.** All four layouts give the correct output. XLA adds the collectives that each layout needs:
+* **Replicated weights** need no collective, but each device stores all weights (128 KiB here). This is data parallelism. It does not fit a large model.
+* **Both by columns** must all-gather the hidden layer (8 KiB on each device), because $W_2$ needs all of its rows.
+* **Row, then column** must all-reduce the hidden layer (8 KiB).
+* **Megatron** all-reduces only the output (2 KiB), which is $d_{hidden}/d_{out} = 4$ times smaller. Each device stores a quarter of the weights.
+
+### ✍️ Exercise 5b ⭐⭐ — the same layout by hand with `shard_map`
+
+`jax.jit` lets XLA choose the collectives. `shard_map` lets you write the program of **one** device. Inside it, each array is the local block, and you call the collectives yourself. `jax.lax.psum(v, "model")` adds `v` over the devices of the `model` axis (an all-reduce).
+
+Write `local_mlp`. Its inputs are the local blocks of the Megatron layout. Its output must be the complete output for the local batch rows.
+
+%% code
+from jax import shard_map
+
+def local_mlp(x_blk, w1_blk, w2_blk):
+    # x_blk: (16/2, 64), w1_blk: (64, 256/4), w2_blk: (256/4, 64)
+    # >>> EXERCISE 5b: the per-device Megatron MLP
+    # TODO: compute the local partial output, then add it over the "model" axis with jax.lax.psum
+    # ---
+    partial = jax.nn.gelu(x_blk @ w1_blk) @ w2_blk
+    return jax.lax.psum(partial, "model")
+    # <<<
+
+mlp_by_hand = jax.jit(shard_map(local_mlp, mesh=mesh, in_specs=MEGATRON, out_specs=P("data", None)))
+
+%% hint
+`x_blk @ w1_blk` gives 64 of the 256 hidden units for each local row. GELU works on each unit alone, so you can apply it to the local part.
+
+%% hint
+`jax.nn.gelu(h_blk) @ w2_blk` is this device's term of the sum over the hidden units. The other devices have the other terms.
+
+%% code
+# ✅ Check Exercise 5b
+_y = mlp_by_hand(x, w1, w2)
+assert _y.shape == (16, 64), f"wrong shape {_y.shape}"
+assert jnp.allclose(_y, y_ref, atol=1e-4), "missing psum, or psum over the wrong axis"
+_hlo = mlp_by_hand.lower(x, w1, w2).compile().as_text()
+assert ref.hlo_collectives(_hlo) == ["all-reduce"], f"collectives: {ref.hlo_collectives(_hlo)}"
+passed("5b")
+
+%% md
+### 🧭 Why this design? A torus and a compiler that inserts the collectives
+
+**The ICI mesh.** TPU chips connect directly to their neighbors: 4 neighbors in a 2D torus (v5e, v6e), 6 neighbors in a 3D torus (v5p, TPU7x). There is no switch inside a slice. A ring all-reduce along one axis of the torus uses only neighbor links, so it is fast. A full v5e or v6e pod is a 16 × 16 2D torus. TPU7x builds slices from 4 × 4 × 4 cubes, connected by optical circuit switches into a 3D torus (TPU7x docs).
+
+**The consequence for sharding.** A mesh axis must map to a physical ring. Then the collectives on that axis use the short links. This is why `jax.make_mesh` orders the devices.
+
+**GPUs and AMD.** An 8-GPU server connects all GPUs with a switch (NVLink) or with direct links between each pair (AMD Infinity Fabric). The MI355X has "7x16 AMD Infinity Fabric™ Links" and a peak ring bandwidth of 1,008 GB/s for 8 GPUs (AMD CDNA 4 whitepaper, Table 2). Between servers, the traffic goes over the network (notebook 20). The L40S of this series has no NVLink, so all of its traffic goes over PCIe and the network.
+
+**The compiler.** In PyTorch, you call `all_reduce` yourself (notebooks 15 and 20). In JAX, you can write only the input shardings and let GSPMD insert the collectives (Exercise 5a). You can also write them yourself with `shard_map` (Exercise 5b). The math is the same Megatron math.
+
+---
+## 6. AMD Instinct: CDNA, wavefronts, and LDS
+
+AMD Instinct GPUs use the **CDNA** architecture. Their programming model is close to the NVIDIA model:
+
+| NVIDIA (CUDA) | AMD (HIP / ROCm) | Notes |
+|---|---|---|
+| streaming multiprocessor (SM) | compute unit (CU) | a CU "is four SIMD units" (ROCm blog, MI355X occupancy) |
+| warp of **32** threads | wavefront of **64** threads | CDNA uses 64 (ROCm GPU specifications table) |
+| shared memory | Local Data Share (LDS) | the scratchpad of one workgroup |
+| Tensor Core, `mma` | Matrix Core, `MFMA` | matrix instructions |
+| CUDA | HIP | the AMD C++ kernel language. `hipify` converts CUDA source. |
+| `torch.cuda` | `torch.cuda` | "PyTorch for HIP intentionally reuses the existing torch.cuda interfaces" (PyTorch HIP notes) |
+
+These numbers are from the ROCm GPU specifications table and the AMD CDNA 4 whitepaper (Table 1 and Table 2).
+
+| | MI300X | MI355X |
+|---|---|---|
+| Architecture, LLVM target | CDNA 3, `gfx942` | CDNA 4, `gfx950` |
+| Compute units | 304 | 256 |
+| LDS per CU | 64 KiB | 160 KiB |
+| HBM | 192 GB HBM3 | 288 GB HBM3E |
+| HBM bandwidth | 5.3 TB/s | 8.0 TB/s |
+| Matrix FP16 / BF16 (dense) | 1.3 PFLOP/s | 2.5 PFLOP/s |
+| Matrix FP8 (dense) | 2.6 PFLOP/s | 5.0 PFLOP/s |
+| Matrix MXFP4 | not supported | 10 PFLOP/s |
+| Infinity Cache | 256 MiB | 256 MB |
+
+The next generation, the MI455X (CDNA 5), was announced in July 2026. Its datasheet gives 432 GB of HBM4 at 23.3 TB/s and a peak of up to 40 PFLOP/s at four-bit precision.
+
+The CDNA 4 whitepaper explains the larger LDS: "The LDS in the AMD CDNA 4 architecture is 160KB", and it "doubles the read bandwidth to 256 bytes per clock". This is "particularly valuable for matrix multiplication".
+
+### 📐 Notation
+
+| Symbol | Meaning | Values |
+|---|---|---|
+| wave | a wavefront: 64 threads that execute one instruction together | — |
+| SIMD (EU) | an execution unit. A CU has 4. | — |
+| VGPR | a vector register (one 32-bit value for each of the 64 lanes) | 512 per lane on each SIMD |
+| $N$ | VGPRs that one wave of the kernel uses, rounded up to the allocation granule | 16 on CDNA 3, 8 on CDNA 4 |
+| $L$ | LDS bytes that one workgroup uses | — |
+| $n_W$ | waves in one workgroup (`num_warps` in Triton) | 1 … 16 |
+| occupancy | waves that are resident on one SIMD at the same time | at most 8 |
+
+### 🔬 Test the claim: the Triton kernel of notebook 12 compiles for AMD without changes (🐧 Linux)
+
+Triton has a backend for AMD GPUs. `triton.compile` can compile a kernel for a target that is not present: here `gfx942` (MI300X), `gfx950` (MI355X), and `sm_89` (the L40S of this series). The source is the tiled matmul of notebook 12 (a copy is in `llmlab/pallas_kernels_triton.py`). The cell first runs the kernel in the Triton interpreter. Then it compiles the same source for the three targets and reads facts from the output.
+
+%% code linux
+import torch
+from llmlab.pallas_kernels_triton import compile_for, triton_matmul
+
+_A, _B = torch.randn(70, 50), torch.randn(50, 90)
+print("Triton interpreter, max error vs torch:", float((triton_matmul(_A, _B) - _A @ _B).abs().max()))
+
+compiled = {name: compile_for(*target) for name, target in
+            {"MI300X": ("hip", "gfx942", 64), "MI355X": ("hip", "gfx950", 64), "L40S": ("cuda", 89, 32)}.items()}
+print(f"\n{'':7} {'threads/warp':>12} {'warps':>6} {'shared/LDS':>11} {'VGPR':>5}  matrix instruction")
+for name, r in compiled.items():
+    print(f"{name:7} {r['threads_per_warp']:12d} {r['num_warps']:6d} {r['shared_bytes']:9d} B {str(r['vgpr']):>5}  {r['mma_instructions']}")
+
+%% md
+**Result (from a run in the Linux container).** The interpreter gives an error of about $10^{-5}$. The same source compiles for all three targets with no change:
+* With `num_warps=4`, a workgroup has $4 \times 64 = 256$ threads on AMD and $4 \times 32 = 128$ threads on NVIDIA.
+* On AMD, the compiler picks MFMA instructions (`v_mfma_f32_32x32x8_f16` on `gfx942`, `v_mfma_f32_32x32x16_f16` on `gfx950`). On the L40S it picks `mma.sync ... m16n8k16`.
+* The tiles go through LDS on AMD and through shared memory on NVIDIA. For the same source and block sizes, the compiler uses 4 times more LDS on `gfx950` (64 KiB) than on `gfx942` (16 KiB). The 160 KiB LDS of CDNA 4 has space for this.
+
+The kernel is portable. Its **tuning** is not: the block sizes, `num_warps`, and `num_stages` that are best on one target are not best on the other. The ROCm workload guide gives AMD-specific advice: `num_stages=2` "for kernels with a single GEMM", and `num_stages=1` for "Flash Attention, or any other kernel that fuses 2 GEMMs". It also adds AMD-only options, for example `waves_per_eu` and `matrix_instr_nonkdim`. Notebook 12 autotunes these values on the target.
+
+### ✍️ Exercise 6 ⭐⭐ — the occupancy formula of the ROCm guide
+
+A SIMD hides the latency of memory by switching between resident waves. The number of resident waves is limited by the VGPRs and by the LDS. The ROCm workload optimization guide gives this procedure ("Compute the occupancy of a kernel"):
+
+1. Round the VGPR count of the kernel up to the allocation granule. `occ_vgpr` = min(8, floor(512 / rounded VGPRs)). This is the number of waves per SIMD that the registers allow.
+2. `occ_lds` = floor(LDS per CU / $L$). This is the number of workgroups per CU that the LDS allows.
+3. occ = min(floor(occ_vgpr · 4 / $n_W$), occ_lds) · $n_W$ / 4.
+
+The "4" is the number of SIMDs in a CU. Write `occupancy`. The architecture data is in `ref.AMD_ARCH`.
+
+%% code
+def occupancy(vgpr, lds_bytes, num_warps, arch="gfx942"):
+    a = ref.AMD_ARCH[arch]          # vgprs=512, granule, lds (bytes per CU), simds=4, max_waves=8
+    # >>> EXERCISE 6: waves per SIMD
+    # TODO 1: used = vgpr rounded UP to a multiple of a["granule"]; occ_vgpr = min(a["max_waves"], a["vgprs"] // used)
+    # TODO 2: occ_lds = a["lds"] // lds_bytes (no LDS limit if lds_bytes == 0)
+    # TODO 3: workgroups per CU = min(occ_vgpr * a["simds"] // num_warps, occ_lds); return it * num_warps / a["simds"]
+    # ---
+    used = math.ceil(vgpr / a["granule"]) * a["granule"]
+    occ_vgpr = min(a["max_waves"], a["vgprs"] // used)
+    occ_lds = a["lds"] // lds_bytes if lds_bytes > 0 else 10**9
+    return min(occ_vgpr * a["simds"] // num_warps, occ_lds) * num_warps / a["simds"]
+    # <<<
+
+%% hint
+`math.ceil(170 / 16) * 16` is 176. The ROCm guide uses this example: 176 VGPRs give 2 waves per SIMD, because 176 × 3 > 512.
+
+%% hint
+A workgroup with `num_warps` waves is spread over the 4 SIMDs. Thus `occ_vgpr * 4 // num_warps` is the number of workgroups per CU that the registers allow.
+
+%% code
+# ✅ Check Exercise 6
+assert occupancy(170, 0, 4) == 2, "the ROCm example: 170 VGPRs -> 176 -> 2 waves per SIMD"
+assert occupancy(128, 0, 4, "gfx950") == 4, "the ROCm blog example: floor(512 / 128) = 4 waves"
+assert occupancy(100, 0, 4, "gfx950") == 4, "100 VGPRs round up to 104 on CDNA 4 -> floor(512/104) = 4"
+assert occupancy(96, 0, 4, "gfx950") == 5, "floor(512 / 96) = 5"
+assert occupancy(40, 0, 4) == 8, "the hardware limit is 8 waves per SIMD"
+assert occupancy(64, 65536, 4) == 1, "a 64 KiB workgroup fills the LDS of a CDNA 3 CU: 1 workgroup = 1 wave per SIMD"
+assert occupancy(64, 65536, 4, "gfx950") == 2, "160 KiB of LDS holds 2 such workgroups"
+for _args in [(166, 16384, 4, "gfx942"), (223, 65536, 4, "gfx950"), (508, 32768, 8, "gfx942")]:
+    assert occupancy(*_args) == ref.amd_occupancy(*_args)
+passed(6)
+
+%% md
+### 🔬 Test the claim: a large tile costs occupancy (🐧 Linux)
+
+The cell compiles the matmul with two tile sizes for both AMD targets. It reads the VGPR count and the LDS bytes from the compiled code and computes the occupancy with your function.
+
+%% code linux
+print(f"{'target':7} {'tile':>11} {'stages':>6} {'VGPR':>5} {'LDS':>9} {'waves/SIMD':>10}")
+for name, arch in [("MI300X", "gfx942"), ("MI355X", "gfx950")]:
+    for blocks, stages in [((128, 128, 64), 2), ((256, 256, 64), 2), ((128, 128, 64), 3)]:
+        r = compile_for("hip", arch, 64, num_warps=4, num_stages=stages, blocks=blocks)
+        print(f"{name:7} {str(blocks[:2]):>11} {stages:6d} {r['vgpr']:5d} {r['shared_bytes']:7d} B {occupancy(r['vgpr'], r['shared_bytes'], 4, arch):10.2f}")
+
+%% md
+**Result (from a run in the Linux container).** The 128 × 128 tile uses about 170 to 220 VGPRs, so 2 waves fit on each SIMD. The 256 × 256 tile with 4 waves needs about 500 VGPRs, so only 1 wave fits. Then the SIMD has no other wave to run while it waits for memory. On MI355X, a third pipeline stage (`num_stages=3`) raises the LDS of one workgroup to 96 KiB. Only one such workgroup fits in 160 KiB, so the occupancy also drops to 1. On MI300X, the compiler did not add LDS for the third stage in this test. A larger tile has a higher arithmetic intensity (Section 4) but a lower occupancy. The autotuner of notebook 12 finds the balance by measurement. The same trade exists on NVIDIA GPUs, with registers per SM instead of VGPRs per SIMD.
+
+### 🧭 Why this design? 64-wide wavefronts
+
+**The choice.** AMD GCN and CDNA execute one instruction for 64 lanes. Compared with a 32-wide warp, a wider wave needs less control logic for each lane, and each instruction does more work.
+
+**The cost.** A branch that splits the lanes of a wave executes both paths, and a wide wave splits more often. CUDA code that assumes 32 threads in a warp (warp shuffles over 32 lanes, a mask of 32 bits, reductions in steps of 32) is not correct on CDNA without changes. `hipify` converts the names of the CUDA API, but it does not change this assumption in your code.
+
+**Why Triton ports well.** A Triton kernel describes blocks, not threads. The compiler maps the block to waves of 64 or warps of 32 (`threads/warp` in the first 🐧 cell). For this reason the Triton kernels of notebook 12 run on AMD with almost no change. vLLM and PyTorch (`torch.compile` emits Triton) use the same path on ROCm.
+
+### 🖥️ On real hardware
+
+The two cells that follow need real hardware. On the L40S of this series, the first cell runs on CUDA. On an AMD GPU with the ROCm build of PyTorch, the same cell runs on HIP with no change, because the ROCm build reuses `torch.cuda` and the device name `"cuda"`. The second cell needs a Cloud TPU VM with `jax[tpu]`.
+
+%% code gpu
+# Needs: 1 GPU. An NVIDIA GPU (L40S) runs it on CUDA. An AMD Instinct GPU with ROCm PyTorch runs it on HIP.
+import torch
+from llmlab.pallas_kernels_triton import triton_matmul
+
+print("GPU:", torch.cuda.get_device_name(0), "| HIP" if torch.version.hip else "| CUDA", torch.version.hip or torch.version.cuda)
+a = torch.randn(4096, 4096, device="cuda", dtype=torch.float16)
+b = torch.randn(4096, 4096, device="cuda", dtype=torch.float16)
+c = triton_matmul(a, b, BLOCK_M=128, BLOCK_N=128, BLOCK_K=32)
+print("max error vs torch:", float((c - (a @ b).float()).abs().max()))
+for fn, name in [(lambda: triton_matmul(a, b, 128, 128, 32), "Triton (not tuned)"), (lambda: a @ b, "torch (vendor BLAS)")]:
+    fn(); torch.cuda.synchronize()
+    t0 = time.perf_counter()
+    for _ in range(10):
+        fn()
+    torch.cuda.synchronize()
+    dt = (time.perf_counter() - t0) / 10
+    print(f"{name:22s} {dt * 1e3:7.2f} ms  {2 * 4096**3 / dt / 1e12:6.1f} TFLOP/s")
+
+%% code gpu
+# Needs: a Cloud TPU VM with jax[tpu]. On another machine the cell only prints a message.
+try:
+    import jax as _jax
+    on_tpu = _jax.default_backend() == "tpu"
+except ImportError:
+    on_tpu = False
+if not on_tpu:
+    print("no TPU: this cell needs a Cloud TPU VM")
+else:
+    print(pltpu.get_tpu_info())
+    a = jax.random.normal(jax.random.key(0), (4096, 4096), jnp.bfloat16)
+    b = jax.random.normal(jax.random.key(1), (4096, 4096), jnp.bfloat16)
+    for blk in [(128, 128, 128), (512, 512, 512), (1024, 1024, 512)]:
+        f = jax.jit(functools.partial(ref.pallas_matmul, bm=blk[0], bn=blk[1], bk=blk[2], interpret=False))
+        f(a, b).block_until_ready()
+        t0 = time.perf_counter()
+        for _ in range(10):
+            out = f(a, b)
+        out.block_until_ready()
+        dt = (time.perf_counter() - t0) / 10
+        print(f"blocks {blk}: {dt * 1e3:.2f} ms, {2 * 4096**3 / dt / 1e12:.0f} TFLOP/s")
+
+%% md
+---
+## 7. Summary: what is portable and what is vendor-specific
+
+| Idea | TPU | AMD Instinct | NVIDIA | Portable? |
+|---|---|---|---|---|
+| Tile the matmul into blocks that fit fast memory | VMEM blocks (Pallas BlockSpec) | LDS tiles | shared-memory tiles | ✅ The same math (Exercise 4) |
+| Arithmetic intensity and the roofline | ridge 166 – 560 FLOP/byte (BF16) | MI300X ≈ 250, MI355X ≈ 310 (FP16) | notebook 11 | ✅ |
+| Accumulate in float32, inputs in bf16 / FP8 | MXU always gives f32 | MFMA `f32` result | `mma` `f32` result | ✅ |
+| Online softmax, FlashAttention | Pallas kernels | Triton, CK | Triton, CUDA | ✅ The algorithm (notebook 12) |
+| Block-level kernel language | Pallas | Triton | Triton, Pallas | ✅ mostly. The tuning is per target. |
+| Megatron tensor parallelism, data parallelism | GSPMD, `shard_map` | RCCL | NCCL | ✅ The math (Exercise 5) |
+| Shape of the matrix unit | one large systolic array per MXU (128² or 256²) | many small MFMA units | many small Tensor Cores | ❌ |
+| Execution width | VPU (8, 128), one sequential core | wavefront of 64 | warp of 32 | ❌ |
+| Who moves the data to fast memory | the compiler and DMA (explicit) | the threads, through LDS | the threads, TMA on Hopper and later | ❌ |
+| Block shape rules | multiples of (8, 128) | power-of-two Triton blocks | power-of-two Triton blocks | ❌ |
+| Static shapes | needed (XLA compiles the program) | not needed in eager mode | not needed in eager mode | ❌ |
+| Interconnect | ICI torus, no switch, optical switches between cubes | Infinity Fabric inside a node | NVLink switch inside a node | ❌ |
+| Software stack | JAX, XLA, Pallas, Mosaic | ROCm, HIP, RCCL, `torch.cuda` API | CUDA, cuBLAS, NCCL | ❌ |
+
+### 🎓 Summary
+
+| Idea | One-line result |
+|---|---|
+| Systolic array | Weights stay in place, inputs move right, sums move down. $M + 2n - 2$ cycles. Small $M$ leaves it empty. |
+| MXU size | Larger is not always faster: the 600 × 600 example is 1.78 times slower on 512² than on 256². |
+| Static shapes | XLA compiles for each shape. Bucketing cuts the compiles to the number of buckets. |
+| Pallas | A grid of programs, one BlockSpec for each array. On TPU the grid is a pipelined loop. |
+| TPU interpreter | It finds TPU bugs (a revisited output block) that the generic interpreter does not find. |
+| Block size | Intensity ≈ $b/2$ FLOP/byte for bf16. Blocks of 1024 (12 MiB of VMEM) pass the ridge of v5e, v5p, and TPU7x, but not of v6e. |
+| Sharding | Give the input shardings, and XLA adds the collectives. The Megatron layout needs one small all-reduce. |
+| AMD | Wavefronts of 64, LDS of 64 or 160 KiB. A Triton kernel compiles unchanged. Large tiles cost occupancy. |
+
+**Next:** notebook 15 uses the data and tensor parallelism of Section 5 to train on several GPUs, and it derives the scaling laws.
+
+### Sources
+* Jouppi et al., 2017, "In-Datacenter Performance Analysis of a Tensor Processing Unit", §2 (the systolic matrix unit) and §7 (the 600 × 600 example).
+* Google Cloud TPU documentation: "TPU v5e", "TPU v5p", "TPU v6e", "TPU7x", and "TPU architecture" (read in December 2026).
+* Google Cloud blog, April 2026, "TPU 8t and TPU 8i technical deep dive".
+* JAX documentation: "Pallas TPU details", "Grids and BlockSpecs", "Software pipelining", and the `jax.make_mesh` docstring (JAX 0.12.2).
+* Xu et al., 2021, "GSPMD: General and Scalable Parallelization for ML Computation Graphs".
+* Shoeybi et al., 2019, "Megatron-LM: Training Multi-Billion Parameter Language Models Using Model Parallelism", §3.
+* AMD, 2025, "Introducing AMD CDNA 4 Architecture" (white paper), Table 1 and Table 2. AMD Instinct MI455X datasheet.
+* ROCm documentation: "GPU architecture specifications", "Workload optimization" (Triton and occupancy sections). ROCm blog, July 2026, "Occupancy Math on the AMD MI355X GPU (CDNA4)".
+* PyTorch documentation: "HIP (ROCm) semantics".

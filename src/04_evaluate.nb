@@ -1,0 +1,1189 @@
+%% md
+# 04 — Evaluate and benchmark an LLM
+
+**Main idea:** a benchmark score is a measurement with an error bar. The same model on the same benchmark can get different scores from different harnesses. In this notebook you build the evaluators yourself, so you know what each number means.
+
+| # | Exercise | Difficulty | Used again in |
+|---|---|---|---|
+| 1 | Total NLL over windows, perplexity, and bits-per-byte | ⭐⭐ | 05, 06, 10, 17 |
+| 2 | Four scoring rules for multiple choice | ⭐ | 05, 06, 10, 21–23 |
+| 3 | The lettered multiple-choice form (MCF) | ⭐⭐ | 21, 26 |
+| 4 | Answer extraction for GSM8K | ⭐⭐ | 23 (GRPO rewards), 26 |
+| 5 | The unbiased pass@k estimator | ⭐⭐ | 23, 26 |
+| 6 | Score HumanEval samples in a sandbox | ⭐⭐ | 26 |
+| 7 | Paired standard error and sample size | ⭐⭐ | 05, 17, 26 |
+| 8 | n-gram overlap for contamination | ⭐ | 05 (decontamination) |
+
+### How the notebooks work
+* ✍️ **Exercise cells** contain `# TODO` comments and `raise NotImplementedError`. Replace the `raise` line with your code.
+* ✅ The **check cell** after each exercise tests your code. Most checks compare your code with `lm-evaluation-harness`, `numpy`, `scipy`, or `transformers`.
+* 💡 The **Hint** dropdowns help when you are stuck. The **Solution** dropdown is the last resort.
+* Each major idea has four parts: 📐 **Notation**, 🧭 **Why this design?**, 🧮 **Deep dive** (collapsed), and 🔬 **Test the claim**.
+
+**Models.** The CPU path uses `HuggingFaceTB/SmolLM2-135M` (a base model), `Qwen/Qwen2.5-0.5B-Instruct` (a chat model), and a small character GPT from `llmlab.gpt`. Notebook 03 trains a larger version of this GPT. Here it trains for 300 steps only, so its scores are low on purpose.
+
+**Samples.** Each benchmark uses a small sample (15 to 150 items), so that the notebook runs on a CPU in a few minutes. Section 4 shows how large the error bars of such samples are. The `🖥️` cells run the same evaluators with more items on a GPU.
+
+The reference code is in `llmlab/eval.py` (small helpers) and `llmlab/eval_tasks.py` (the evaluators of this notebook). Later notebooks import them.
+
+%% md
+## 0. Setup
+
+%% code
+import math
+import os
+import random
+import re
+import time
+
+import contextlib
+import io
+import warnings
+
+os.environ.setdefault("TQDM_DISABLE", "1")            # no progress bars in the outputs
+warnings.filterwarnings("ignore", message="IProgress not found")
+
+import matplotlib.pyplot as plt
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from llmlab.env import passed, setup
+from llmlab import eval as ev
+from llmlab import eval_tasks as et
+from llmlab.data import tiny_shakespeare
+from llmlab.gpt import CharTokenizer, GPTConfig, train_char_gpt
+from llmlab.hf import load_small_lm
+
+import transformers
+transformers.logging.set_verbosity_error()
+device = setup(seed=0)
+T0 = time.time()
+
+%% md
+---
+## 1. Intrinsic metrics: perplexity and bits-per-byte
+
+An **intrinsic** metric measures how well the model predicts text. It needs no task, no prompt, and no answer format. Training code reports it at each step.
+
+### 📐 Notation
+
+| Symbol | Meaning | Range or shape |
+|---|---|---|
+| $x_0, \dots, x_{T-1}$ | the token ids of a text | $T$ tokens |
+| $\mathrm{NLL} = -\sum_{t=1}^{T-1} \log q_\theta(x_t \mid x_{<t})$ | total negative log-likelihood, in nats | $\ge 0$ |
+| $N_{\text{tok}} = T-1$ | number of predicted tokens | |
+| $\mathrm{PPL} = \exp(\mathrm{NLL}/N_{\text{tok}})$ | perplexity per token | $1 \dots V$ |
+| $N_{\text{byte}}$ | number of UTF-8 bytes of the predicted text | |
+| $\mathrm{BPB} = \dfrac{\mathrm{NLL}}{N_{\text{byte}} \cdot \ln 2}$ | bits per byte | $0 \dots 8$ for most text |
+| $W$ | window length. A model with context $W$ sees at most $W$ earlier tokens. | |
+
+**The problem with perplexity.** The NLL of a text is a property of the text and the model. The number of tokens is a property of the tokenizer. A character model predicts each character. A BPE model predicts about 4 characters in one step. Thus the "per token" average divides the same kind of quantity by very different counts.
+
+**The fix.** Divide by a unit that does not depend on the tokenizer: the UTF-8 byte. Two models that give the text the same probability get the same BPB, also when their tokenizers are different.
+
+### ✍️ Exercise 1 ⭐⭐ — total NLL over windows
+
+A model has a maximum context. The character GPT of `llmlab.gpt` sees 128 tokens. Cut the token list into windows of $W+1$ tokens that overlap by one token. Each window predicts its last $W$ tokens. As a result, each token after the first one is predicted exactly once.
+
+`logits_fn(ids, mask)` takes `(B, T)` token ids and a mask of ones, and returns logits `(B, T, V)`. `llmlab.eval_tasks` gives this wrapper for a Hugging Face model and for the GPT.
+
+%% code
+@torch.no_grad()
+def total_nll(logits_fn, ids, window):
+    """Return (total NLL in nats, number of predicted tokens). ids is a list of ints."""
+    # >>> EXERCISE 1: total NLL over windows
+    # TODO: for s in range(0, len(ids) - 1, window): chunk = ids[s : s + window + 1]
+    # TODO: logits = logits_fn(chunk[:-1] as a (1, n) tensor, a mask of ones)
+    # TODO: add the summed cross-entropy of logits against chunk[1:] (use .float() for the logits)
+    # ---
+    total, n = 0.0, 0
+    for s in range(0, len(ids) - 1, window):
+        chunk = torch.tensor([ids[s:s + window + 1]])
+        x, y = chunk[:, :-1], chunk[0, 1:]
+        logits = logits_fn(x, torch.ones_like(x))[0].float()
+        total += F.cross_entropy(logits, y, reduction="sum").item()
+        n += len(y)
+    return total, n
+    # <<<
+
+%% hint
+The window starts at `s` and has `window + 1` tokens. The first `window` tokens are the input. The last `window` tokens are the targets. The next window starts at `s + window`, so its first input token is the last target of the window before it.
+
+%% hint
+`F.cross_entropy(logits, targets, reduction="sum")` with logits `(n, V)` and targets `(n,)` gives the summed NLL in nats.
+
+%% code
+# ✅ Check Exercise 1: compare with the loss that transformers computes, and with llmlab.eval
+smol, smol_tok = load_small_lm("smollm2-135m")
+smol_fn = et.hf_logits_fn(smol)
+_ids = smol_tok("To be, or not to be, that is the question: whether 'tis nobler in the mind").input_ids
+_tot, _n = total_nll(smol_fn, _ids, window=len(_ids))
+_hf = smol(torch.tensor([_ids]), labels=torch.tensor([_ids])).loss.item()
+assert _n == len(_ids) - 1, "each token after the first must be predicted once"
+assert abs(_tot / _n - _hf) < 1e-4, f"mean NLL {_tot / _n:.5f} != transformers loss {_hf:.5f}"
+_ref = sum(ev.make_hf_scorer(smol)(_ids[:1], _ids[1:]))
+assert abs(_tot + _ref) < 1e-3, "total NLL does not match llmlab.eval.make_hf_scorer"
+_tot5, _n5 = total_nll(smol_fn, _ids, window=5)
+assert _n5 == _n, "with small windows, the number of predicted tokens must not change"
+assert _tot5 > _tot, "with a 5-token window the model has less context, so the NLL must be higher here"
+passed(1)
+
+%% md
+### 🔬 Test the claim: perplexity depends on the tokenizer, bits-per-byte does not
+
+The cell trains the character GPT for 300 steps (about 10 seconds). Then it scores the same 4,000 characters of the Tiny Shakespeare validation split with the GPT and with SmolLM2-135M.
+
+Each model gets a start token, so that it predicts all characters of the text. SmolLM2 uses its `<|endoftext|>` token. The GPT has no special token, so it gets a newline.
+
+%% code
+cfg = GPTConfig(vocab_size=65, block_size=128, n_layer=2, n_head=4, n_embd=64)
+gpt, ctok, val = train_char_gpt(cfg, steps=300, batch_size=32, seed=0, verbose=False)
+gpt_fn = et.gpt_logits_fn(gpt)
+
+text = ctok.decode(val[:4000].tolist())
+text = text[text.index("\n") + 1:]                      # start at a line
+n_bytes = len(text.encode("utf-8"))
+
+rows = []
+for name, fn, ids, W in [
+    ("char GPT (300 steps)", gpt_fn, [ctok.stoi["\n"]] + ctok.encode(text), cfg.block_size),
+    ("SmolLM2-135M", smol_fn, [smol_tok.bos_token_id] + smol_tok(text).input_ids, 2048),
+]:
+    nll, n_tok = total_nll(fn, ids, W)
+    rows.append((name, n_tok, ev.perplexity(nll, n_tok), ev.bits_per_byte(nll, n_bytes)))
+print(f"text: {len(text)} characters, {n_bytes} bytes")
+print(f"{'model':22s} {'tokens':>7s} {'PPL/token':>10s} {'bits/byte':>10s}")
+for r in rows:
+    print(f"{r[0]:22s} {r[1]:7d} {r[2]:10.2f} {r[3]:10.3f}")
+
+%% md
+**Result.** Read the table in two directions:
+
+* **Perplexity per token** is lower for the character GPT. A reader can conclude that the GPT is the better model. This conclusion is wrong: the GPT makes about 3 times more predictions, and each prediction is easier.
+* **Bits per byte** shows the true order. SmolLM2 needs fewer bits to encode the same text, so it predicts the text better.
+
+A second warning: Shakespeare is on the web, so SmolLM2 almost certainly saw these plays during pretraining. A low BPB on public text can be memory, not skill. Section 6 measures this problem (contamination).
+
+<details><summary>🧮 Deep dive: why bits-per-byte is a fair unit, and what "nats" and "bits" are</summary>
+
+**Compression.** By Shannon's source-coding theorem, an arithmetic coder that uses the model $q_\theta$ encodes the text in about $\mathrm{NLL}/\ln 2$ bits. This number does not depend on how the model splits the text into tokens. Each split is only a different order of the same choices. Divide by the number of bytes, and you get the compression rate of the model on this text.
+
+**Conversion.** $\mathrm{BPB} = \dfrac{N_{\text{tok}}}{N_{\text{byte}}} \cdot \dfrac{\ln \mathrm{PPL}}{\ln 2}$. The first factor is the number of tokens per byte of the tokenizer. Thus a tokenizer with long tokens has a high perplexity and a low tokens-per-byte ratio. BPB multiplies the two, and the tokenizer cancels.
+
+**Limits.** BPB is fair only for the same text with the same normalization. The start token, the window length, and Unicode normalization change it a little. The cell above uses one start token for each model and the full context of each model.
+
+</details>
+
+### 🧭 Why this design? Intrinsic metrics in the literature
+
+* **GPT-2** (Radford et al., 2019, §3.1 and Table 3) reports bits-per-byte on enwik8 and bits-per-character on text8. The authors write that their byte-level model "can evaluate it on any language model benchmark". They divide the log-probability "by the number of canonical units", for example a character, a byte, or a word.
+* **lm-evaluation-harness** computes `bits_per_byte` and `byte_perplexity` for its perplexity tasks, for the same reason.
+* **The limit:** a low loss does not guarantee a useful model. A model can have a good BPB and fail at question answering. For this reason the rest of this notebook measures tasks.
+
+---
+## 2. Task formats and scoring rules
+
+A benchmark is a list of items plus a **scoring rule**. Three families cover almost all benchmarks:
+
+| Family | The model must | Score | Examples |
+|---|---|---|---|
+| Log-likelihood multiple choice | give a probability to each fixed answer | accuracy of the argmax | HellaSwag, ARC, MMLU |
+| Generative with extraction | write free text that contains an answer | exact match after extraction | GSM8K, MATH, AIME |
+| Generative with execution | write code | the unit tests pass or fail | HumanEval, LiveCodeBench, SWE-bench |
+
+### 2.1 Cloze form and its normalizations
+
+In the **cloze form** (CF), the prompt contains the question but not the choices. The model scores each choice $a_i$ as a continuation of the prompt.
+
+### 📐 Notation
+
+| Symbol | Meaning |
+|---|---|
+| $q$ | the prompt (context or question) |
+| $a_i$, $i = 0 \dots m-1$ | the text of choice $i$ |
+| $\ell_i = \sum_t \log q_\theta(a_{i,t} \mid q, a_{i,<t})$ | log-likelihood of choice $i$ (sum over its tokens) |
+| $\lvert a_i\rvert_{\text{tok}}$, $\lvert a_i\rvert_{\text{char}}$ | length of choice $i$ in tokens and in characters |
+| $u$ | an unconditional prompt, for example `"Answer:"` |
+
+The four rules of OLMES (Gu et al., 2024, §3.3) are:
+
+| Rule | Score of choice $i$ | Used by |
+|---|---|---|
+| none | $\ell_i$ | lm-eval `acc` |
+| token | $\ell_i / \lvert a_i\rvert_{\text{tok}}$ | GPT-3 (Brown et al., 2020, §2.4) |
+| char | $\ell_i / \lvert a_i\rvert_{\text{char}}$ | lm-eval `acc_norm`, Llama papers |
+| pmi | $\ell_i - \log q_\theta(a_i \mid u)$ | GPT-3 for ARC, OpenBookQA, RACE |
+
+**Why normalize?** Each extra token multiplies the probability by a number less than 1. Thus "none" prefers short answers. "token" and "char" remove the length effect. "pmi" removes a different effect: some answers are likely in any context ("the"), so pmi asks how much the question **increases** the probability of the answer.
+
+### ✍️ Exercise 2 ⭐ — four scoring rules
+
+%% code
+def choose(lls, n_tokens=None, n_chars=None, lls_uncond=None, norm="none"):
+    """Return the index of the best choice under one scoring rule."""
+    # >>> EXERCISE 2: four scoring rules
+    # TODO: compute one score per choice from the table above, then return the index of the max
+    # TODO: norm is one of "none", "token", "char", "pmi"
+    # ---
+    if norm == "none":
+        s = list(lls)
+    elif norm == "token":
+        s = [l / max(1, n) for l, n in zip(lls, n_tokens)]
+    elif norm == "char":
+        s = [l / max(1, n) for l, n in zip(lls, n_chars)]
+    elif norm == "pmi":
+        s = [l - u for l, u in zip(lls, lls_uncond)]
+    else:
+        raise ValueError(norm)
+    return int(np.argmax(s))
+    # <<<
+
+%% hint
+For "pmi", the log of a ratio is a difference: $\log \frac{p(a\mid q)}{p(a\mid u)} = \ell_i - \log p(a \mid u)$.
+
+%% code
+# ✅ Check Exercise 2: one item where each rule picks a different choice
+_lls    = [-4.0, -9.0, -12.0, -6.0]
+_ntok   = [1, 3, 6, 2]
+_nchar  = [3, 20, 22, 6]
+_uncond = [-1.0, -8.5, -12.5, -7.0]
+assert choose(_lls, norm="none") == 0
+assert choose(_lls, _ntok, norm="token") == 2         # -2.0 is the best mean per token
+assert choose(_lls, n_chars=_nchar, norm="char") == 1  # -0.45 per character
+assert choose(_lls, lls_uncond=_uncond, norm="pmi") == 3  # +1.0 is the largest gain over the unconditional prompt
+# lm-evaluation-harness computes acc_norm as np.argmax(lls / completion_len) (lm_eval/api/task.py)
+_rng = np.random.default_rng(0)
+for _ in range(200):
+    _l, _c = -_rng.uniform(1, 30, 4), _rng.integers(1, 40, 4)
+    assert choose(list(_l), n_chars=list(_c), norm="char") == int(np.argmax(_l / _c))
+    assert choose(list(_l), norm="none") == int(np.argmax(_l))
+passed(2)
+
+%% md
+### 🔬 Test the claim: the scoring rule changes the score of the same model
+
+The cell scores 150 HellaSwag validation items with SmolLM2-135M and with the character GPT. The prompts are the same as in `lm-evaluation-harness` (`et.load_hellaswag` copies its preprocessing). The model computes the log-likelihoods once. Then your four rules give four accuracies. HellaSwag has 4 choices, so chance is 25%.
+
+%% code
+hs = et.load_hellaswag(150)
+smol_enc = lambda s: smol_tok(s, add_special_tokens=False).input_ids
+gpt_enc = et.char_encoder(ctok)
+
+t = time.time()
+hs_raw = {
+    "SmolLM2-135M": et.mc_loglik(smol_fn, smol_enc, hs, smol_tok.pad_token_id, uncond_prompt="Answer:", batch_size=32),
+    "char GPT": et.mc_loglik(gpt_fn, gpt_enc, hs, 0, uncond_prompt="Answer:", batch_size=64, max_len=cfg.block_size),
+}
+hs_correct = {}
+for model_name, res in hs_raw.items():
+    for norm in ["none", "token", "char", "pmi"]:
+        hs_correct[model_name, norm] = [int(choose(r["lls"], r["n_tokens"], r["n_chars"], r["lls_uncond"], norm) == it.gold)
+                                        for r, it in zip(res, hs)]
+print(f"{len(hs)} HellaSwag items, scored in {time.time() - t:.0f} s. Chance = 25%.")
+print(f"{'model':14s}" + "".join(f"{n:>9s}" for n in ["none", "token", "char", "pmi"]))
+for model_name in hs_raw:
+    print(f"{model_name:14s}" + "".join(f"{np.mean(hs_correct[model_name, n]):9.1%}" for n in ["none", "token", "char", "pmi"]))
+print(f"one standard error at p = 0.4 and n = {len(hs)}: ±{math.sqrt(0.4 * 0.6 / len(hs)):.1%}")
+
+%% md
+**Result.** Read the table with the standard error in mind. With 150 items, one standard error is about 4 points. A difference of 2 points between two rules can be noise. Section 4 gives the correct test for such a difference.
+
+The character GPT is at chance level with each rule: 300 steps on Shakespeare do not teach it about everyday activities. Its "token" and "char" columns are almost equal, because it has one token per character (the token count also includes the space before the choice). For SmolLM2, the rule moves the accuracy by several points. A paper that writes "accuracy" without the rule does not give enough information to reproduce the score.
+
+### 2.2 The lettered form (MCF)
+
+In the **multiple-choice form** (MCF), the prompt shows all the choices with letters. The model must give the highest probability to the correct letter:
+
+```
+Question: Which gas do plants take in for photosynthesis?
+A. oxygen
+B. carbon dioxide
+C. nitrogen
+D. helium
+Answer: B
+```
+
+MCF is cheap: one forward pass scores all choices. It also tests a different skill. The model must read the choices, link a letter to an answer, and output the letter. Small base models often do not have this skill yet.
+
+### ✍️ Exercise 3 ⭐⭐ — the MCF prediction
+
+Build the prompt with `et.mcf_prompt(item)`. Then compare the logits of the letter tokens at the last position. The prompt ends with `"Answer:"`, so the letter token starts with a space: `" A"`.
+
+%% code
+@torch.no_grad()
+def mcf_choose(logits_fn, tok_encode, item):
+    """Return the index of the letter with the highest next-token logit."""
+    # >>> EXERCISE 3: MCF prediction
+    # TODO: ids = tok_encode(et.mcf_prompt(item)); get the logits at the last position
+    # TODO: for each label L in item.labels, find the token id of " " + L
+    # TODO:   (use et.encode_pair(tok_encode, prompt, " " + L)[1][0], so that the split is the same as in the harness)
+    # TODO: return the index of the label with the highest logit
+    # ---
+    prompt = et.mcf_prompt(item)
+    x = torch.tensor([tok_encode(prompt)])
+    last = logits_fn(x, torch.ones_like(x))[0, -1]
+    letter_ids = [et.encode_pair(tok_encode, prompt, " " + L)[1][0] for L in item.labels]
+    return int(torch.stack([last[i] for i in letter_ids]).argmax())
+    # <<<
+
+%% hint
+`logits_fn(x, mask)` returns `(1, T, V)`. The prediction for the next token is at `[0, -1]`.
+
+%% hint
+Do not call `tok_encode(" A")` alone. A tokenizer can split `"Answer: A"` differently from `"Answer:"` + `" A"`. `et.encode_pair` encodes the full string and then splits it, as `lm-evaluation-harness` does.
+
+%% code
+# ✅ Check Exercise 3: compare with the batched reference in llmlab.eval_tasks
+arc = et.load_arc(100)
+print(et.mcf_prompt(arc[0]))
+_mine = [mcf_choose(smol_fn, smol_enc, it) for it in arc[:20]]
+_ref = et.mcf_predict(smol_fn, smol_enc, arc[:20], smol_tok.pad_token_id)
+assert _mine == _ref, f"{_mine} != {_ref}"
+passed(3)
+
+%% md
+### 🔬 Test the claim: cloze and MCF rank small models differently
+
+OLMES (Gu et al., 2024, §3.4) reports that MCF "often results in near-random performance for weaker models", and that CF "lags behind" for strong models. The cell scores 100 ARC-Easy test items in both forms with two models: SmolLM2-135M (a base model) and Qwen2.5-0.5B-Instruct (a chat model, about 4 times larger).
+
+%% code
+def arc_scores(fn, enc, pad, items):
+    cloze_items = [et.MCItem(f"Question: {it.query}\nAnswer:", it.choices, it.gold, it.labels) for it in items]
+    cl = et.evaluate_mc(fn, enc, cloze_items, pad, norms=("none", "char"), batch_size=32)
+    mcf = [int(p == it.gold) for p, it in zip(et.mcf_predict(fn, enc, items, pad), items)]
+    return {"cloze (none)": cl["none"], "cloze (char)": cl["char"], "MCF": mcf}
+
+t = time.time()
+arc_res = {"SmolLM2-135M": arc_scores(smol_fn, smol_enc, smol_tok.pad_token_id, arc)}
+qwen, qwen_tok = load_small_lm("qwen2.5-0.5b-instruct")
+qwen_fn = et.hf_logits_fn(qwen)
+qwen_enc = lambda s: qwen_tok(s, add_special_tokens=False).input_ids
+arc_res["Qwen2.5-0.5B-Instruct"] = arc_scores(qwen_fn, qwen_enc, qwen_tok.pad_token_id, arc)
+print(f"{len(arc)} ARC-Easy items in {time.time() - t:.0f} s. Chance = 25% (a few items have 3 or 5 choices).")
+print(f"{'model':24s}" + "".join(f"{k:>14s}" for k in arc_res["SmolLM2-135M"]))
+for m, r in arc_res.items():
+    print(f"{m:24s}" + "".join(f"{np.mean(v):14.0%}" for v in r.values()))
+
+%% md
+**Result.** The two forms tell two different stories:
+
+* **In cloze form**, the two models are close. A reader can conclude that the larger chat model gives little gain.
+* **In MCF**, SmolLM2-135M is at chance or below, and Qwen is far above it. A reader can conclude that the larger model is much better.
+
+Both conclusions come from the same 100 questions. The forms measure different skills: cloze measures knowledge in the language model, MCF measures knowledge **plus** the skill to answer a lettered test.
+
+### 🧭 Why this design? CF for small models, MCF for large models
+
+* **GPT-3** (Brown et al., 2020, §2.4) introduced the cloze comparison of answer likelihoods for few-shot multiple choice. It also introduced the token and the unconditional (PMI) normalizations.
+* **OLMES** (Gu et al., 2024, §3.4 and Figure 1) shows MMLU during the training of OLMo-7B. MCF stays near random until about 400B tokens. CF gives a signal from the start.
+* OLMES recommends: "Evaluate with both MCF and CF, use the best" for each task and model.
+* **The SmolLM team** (Hugging Face, *The Smol Training Playbook*, 2025) uses CF for small ablation runs and adds MCF in the main run, for the same reason.
+* **The trade-off.** CF penalizes answers that are unlikely as plain text, for example "None of the above". MCF has a position bias: some models prefer the letter "A". Neither form is free of bias.
+
+### 2.3 Generative tasks: extraction and exact match
+
+GSM8K (Cobbe et al., 2021) contains grade-school math word problems. Each reference solution ends with a line `#### <number>`. A generative evaluator does three steps:
+
+1. **Generate.** The model writes a solution, until it writes a stop string.
+2. **Extract.** A rule finds the final answer in the text.
+3. **Normalize and compare.** Remove commas, `$`, and a final period. Then compare the strings exactly.
+
+`lm-evaluation-harness` has two extraction rules for GSM8K (`lm_eval/tasks/gsm8k/gsm8k.yaml`):
+
+| Filter | Regular expression | Takes |
+|---|---|---|
+| `strict-match` | `#### (\-?[0-9\.\,]+)` | the first match |
+| `flexible-extract` | `(-?[$0-9.,]{2,})\|(-?[0-9]+)` | the last match |
+
+### ✍️ Exercise 4 ⭐⭐ — answer extraction
+
+Return the extracted string, or `None` if nothing matches. For the flexible rule, `re.findall` with two groups returns tuples. Take the last match, then its first group that is not empty.
+
+%% code
+STRICT = r"#### (\-?[0-9\.\,]+)"
+FLEX = r"(-?[$0-9.,]{2,})|(-?[0-9]+)"
+
+def extract(text, mode="strict"):
+    # >>> EXERCISE 4: answer extraction
+    # TODO: strict: the first match of STRICT, stripped. flexible: the last match of FLEX (first non-empty group), stripped
+    # TODO: return None when there is no match
+    # ---
+    if mode == "strict":
+        m = re.findall(STRICT, text)
+        return m[0].strip() if m else None
+    m = re.findall(FLEX, text)
+    if not m:
+        return None
+    groups = [g for g in m[-1] if g]
+    return groups[0].strip() if groups else None
+    # <<<
+
+%% hint
+`re.findall(r"(a)|(b)", "a b")` returns `[("a", ""), ("", "b")]`. Thus `[g for g in m[-1] if g][0]` is the text of the last match.
+
+%% code
+# ✅ Check Exercise 4: compare with the RegexFilter of lm-evaluation-harness
+from lm_eval.filters.extraction import RegexFilter
+
+_cases = ["so the total is 9 * 2 = 18.\n#### 18", "#### 1,200.", "The answer is $18.", "It costs 5, then 7.5 dollars",
+          "#### -3 and later #### 4", "I do not know", "x = 42\n\nQuestion: next", "The answer is 3/4"]
+for _mode, (_pat, _grp) in {"strict": (STRICT, 0), "flexible": (FLEX, -1)}.items():
+    _ref = [r[0] for r in RegexFilter(_pat, _grp).apply([[c] for c in _cases], None)]
+    _got = [extract(c, _mode) or "[invalid]" for c in _cases]
+    assert _got == _ref, f"{_mode}: {_got} != {_ref}"
+assert et.gsm8k_match(extract("#### 1,200.", "strict"), "1200"), "normalization: '1,200.' must match '1200'"
+passed(4)
+
+%% md
+### 🔬 Test the claim: the extraction rule is part of the score
+
+The cell runs a GSM8K evaluator on 30 test problems with SmolLM2-135M. The prompt has 3 solved examples from the train split ("3-shot"). The model generates up to 128 new tokens with greedy decoding, and stops at `"Question:"`.
+
+%% code
+gsm_train, gsm_test = et.load_gsm8k(3, "train"), et.load_gsm8k(30)
+shots = "".join(f"Question: {d['question']}\nAnswer: {d['answer']}\n\n" for d in gsm_train)
+t = time.time()
+gsm_out = et.hf_generate(smol, smol_tok, [shots + f"Question: {d['question']}\nAnswer:" for d in gsm_test],
+                         max_new_tokens=128, stop=["Question:"], batch_size=15)
+print(f"generated {len(gsm_out)} solutions in {time.time() - t:.0f} s")
+gsm_correct = {}
+for mode in ["strict", "flexible"]:
+    preds = [extract(o, mode) for o in gsm_out]
+    gsm_correct[mode] = [int(et.gsm8k_match(p, d["target"])) for p, d in zip(preds, gsm_test)]
+    print(f"{mode:9s} exact match = {np.mean(gsm_correct[mode]):5.1%}   no answer found: {sum(p is None for p in preds)}/{len(preds)}")
+print("\nfirst output:\n" + gsm_out[0].strip()[:400])
+
+# The same correct answer in four formats. Only the extraction rule changes.
+gold = gsm_test[0]["target"]
+for txt in [f"#### {gold}", f"The answer is {gold}.", f"The answer is ${gold}.00", f"{gold} eggs, so #### {gold}"]:
+    print(f"{txt!r:32s} strict: {et.gsm8k_match(extract(txt, 'strict'), gold)!s:5s}  flexible: {et.gsm8k_match(extract(txt, 'flexible'), gold)}")
+
+%% md
+**Result.** A 135M base model solves almost no GSM8K problems. That is expected: notebook 23 trains a model to reason with RL. The extraction rule still matters:
+
+* **Strict** finds no answer in some outputs, because the model did not write `####`. Strict measures the format **and** the math.
+* **Flexible** always finds a number, but it can take a number from the wrong place.
+
+The last four lines show the same correct answer in four formats. Strict accepts only the reference format. Flexible rejects `$18.00`, because the normalization keeps the `.00`. A chat model that writes "The answer is \$18.00" gets 0 from both rules. This is one reason why the same model gets different GSM8K scores in different reports.
+
+### 2.4 Code: pass@k
+
+HumanEval (Chen et al., 2021, §2.2) has 164 hand-written Python problems. Each problem gives a function signature and a docstring. The model writes the body. The unit tests decide if the answer is correct.
+
+Code generation uses sampling, and one sample can fail by chance. **pass@k** is the probability that at least one of $k$ samples passes the tests.
+
+### 📐 Notation
+
+| Symbol | Meaning |
+|---|---|
+| $p$ | the true probability that one sample for this problem passes |
+| $k$ | the number of attempts that the metric allows |
+| $n \ge k$ | the number of samples that you generate for each problem |
+| $c$ | the number of correct samples among the $n$ |
+| $\text{pass@}k = 1 - (1-p)^k$ | the quantity to estimate, averaged over problems |
+
+### ✍️ Exercise 5 ⭐⭐ — derive and write the unbiased pass@k
+
+Chen et al. (2021, §2.1, Eq. 1) give the estimator
+$$\widehat{\text{pass@}k} = 1 - \frac{\binom{n-c}{k}}{\binom{n}{k}}.$$
+Read the deep dive after the exercise for the proof. Compute the ratio as a product, not with factorials: $\dfrac{\binom{n-c}{k}}{\binom{n}{k}} = \prod_{i=n-c+1}^{n}\left(1 - \dfrac{k}{i}\right)$.
+
+%% code
+def pass_at_k(n, c, k):
+    # >>> EXERCISE 5: unbiased pass@k
+    # TODO: if n - c < k, every k-subset contains a correct sample: return 1.0
+    # TODO: else return 1 - prod_{i = n-c+1}^{n} (1 - k / i)
+    # ---
+    if n - c < k:
+        return 1.0
+    prod = 1.0
+    for i in range(n - c + 1, n + 1):
+        prod *= 1.0 - k / i
+    return 1.0 - prod
+    # <<<
+
+%% hint
+`range(n - c + 1, n + 1)` gives the $c$ values of $i$. If $c = 0$, the product is empty and the result is 0.
+
+%% code
+# ✅ Check Exercise 5: compare with the numpy code of Chen et al. (Figure 3) and with exact combinatorics
+def _codex_pass_at_k(n, c, k):           # copied from Chen et al., 2021, Figure 3
+    if n - c < k: return 1.0
+    return 1.0 - np.prod(1.0 - k / np.arange(n - c + 1, n + 1))
+
+for _n in [1, 5, 10, 20, 200]:
+    for _c in range(0, _n + 1, max(1, _n // 7)):
+        for _k in [1, 2, 5, 10, 100]:
+            if _k > _n: continue
+            _exact = 1 - math.comb(_n - _c, _k) / math.comb(_n, _k)
+            assert abs(pass_at_k(_n, _c, _k) - _exact) < 1e-9, (_n, _c, _k)
+            assert abs(pass_at_k(_n, _c, _k) - _codex_pass_at_k(_n, _c, _k)) < 1e-9
+assert abs(pass_at_k(10, 3, 1) - 0.3) < 1e-12, "pass@1 must be c / n"
+passed(5)
+
+%% md
+<details><summary>🧮 Deep dive: why the estimator is unbiased, and why 1 − (1 − c/n)^k is not</summary>
+
+**Setup.** For one problem, the $n$ samples are independent. Each one passes with probability $p$. You want to estimate $\pi_k = 1 - (1-p)^k$.
+
+**The estimator.** Select $k$ of the $n$ samples uniformly at random, without replacement. Given the $n$ samples, the probability that all $k$ selected samples fail is $\binom{n-c}{k} / \binom{n}{k}$: there are $\binom{n-c}{k}$ subsets of failures among $\binom{n}{k}$ subsets.
+
+**Unbiased.** Take the expectation over the $n$ samples. A random $k$-subset of independent samples is itself a set of $k$ independent samples. Thus
+$$\mathbb{E}\!\left[\frac{\binom{n-c}{k}}{\binom{n}{k}}\right] = P(\text{k independent samples all fail}) = (1-p)^k,$$
+and $\mathbb{E}[\widehat{\text{pass@}k}] = 1 - (1-p)^k = \pi_k$.
+
+**The product form.** $\dfrac{\binom{n-c}{k}}{\binom{n}{k}} = \dfrac{(n-c)!\,(n-k)!}{n!\,(n-c-k)!} = \prod_{i=n-c+1}^{n} \dfrac{i-k}{i}$. Each factor is between 0 and 1, so there is no overflow. The factorials of $n = 200$ overflow a float.
+
+**The plug-in estimate is biased.** Let $\hat p = c/n$. The function $f(x) = (1-x)^k$ is convex for $k \ge 2$. By Jensen's inequality, $\mathbb{E}[(1-\hat p)^k] \ge (1 - \mathbb{E}\hat p)^k = (1-p)^k$. Thus $1 - (1-\hat p)^k$ is too low on average (Chen et al., 2021, Appendix A). The gap is large when $n$ is close to $k$.
+
+</details>
+
+### 🔬 Test the claim: the plug-in estimate underestimates pass@k
+
+The cell simulates 200,000 problems with a known $p$. It draws $n = 10$ samples for each, and compares the mean of the two estimators with the true $\pi_k$.
+
+%% code
+rng = np.random.default_rng(0)
+n_sim, p_true = 10, 0.15
+cs = rng.binomial(n_sim, p_true, size=200_000)
+print(f"p = {p_true}, n = {n_sim}")
+for k in [1, 2, 5, 10]:
+    truth = 1 - (1 - p_true) ** k
+    unbiased = np.mean([pass_at_k(n_sim, int(c), k) for c in cs])
+    plugin = np.mean(1 - (1 - cs / n_sim) ** k)
+    print(f"k = {k:2d}   true {truth:.4f}   unbiased {unbiased:.4f}   plug-in {plugin:.4f}")
+
+%% md
+**Result.** For $k = 1$ the two estimators are the same ($c/n$). For larger $k$ the unbiased estimator matches the true value, and the plug-in estimate is too low. At $k = n$, the unbiased estimator is "at least one of the 10 samples passed", which is exactly what you observe.
+
+---
+## 3. Four evaluators from scratch
+
+Section 2 gave the parts. This section puts them together into the four evaluators of the plan:
+
+| Evaluator | Format | Status |
+|---|---|---|
+| HellaSwag | cloze, 4 choices | done in Section 2.1 (150 items, two models) |
+| ARC-Easy | MCF and cloze | done in Section 2.2 (100 items, two models) |
+| GSM8K | generative, 3-shot chain of thought, extraction | done in Section 2.3 (30 items) |
+| HumanEval | generative code, sandboxed execution, pass@k | **this section** |
+
+### 3.1 Run model code safely
+
+A HumanEval evaluator runs code that a model wrote. That code can delete files, read secrets, open network connections, or never stop. Chen et al. (2021, §2.3) ran it in gVisor containers with firewall rules that blocked network connections.
+
+`et.run_sandboxed(program, timeout)` is a small version for a laptop. Read it in `llmlab/eval_tasks.py`. It does these things:
+
+* **A new process.** The code runs in a child process, never in the notebook kernel.
+* **A temporary folder.** The process starts in a new empty folder in `data/04_sandbox/`. The function deletes the folder after the run.
+* **No network.** On macOS, `sandbox-exec` denies all network access. On Linux, `unshare --net` gives the process an empty network namespace. If neither tool works, the function does not run the code.
+* **No files outside the folder.** On macOS, the profile also denies file writes outside the folder, and file reads in your home folder.
+* **Limits.** A wall-clock timeout kills the process group. Resource limits stop new processes, large files, and core files (and memory, on Linux).
+
+This sandbox is good enough for HumanEval samples on your laptop. It is not a security boundary for hostile code. For that, use a container runtime such as gVisor, as Chen et al. did.
+
+### ✍️ Exercise 6 ⭐⭐ — score the samples of one problem
+
+The program for one sample is the prompt, then the completion, then the tests, then `check(entry_point)`. `et.humaneval_program(problem, completion)` builds it. Run each program with `et.run_sandboxed`. Return the number of samples `n`, the number of passed samples `c`, and pass@k for each `k` in `ks` (use your `pass_at_k`).
+
+%% code
+def score_problem(problem, completions, ks=(1,), timeout=5.0):
+    # >>> EXERCISE 6: score the samples of one problem
+    # TODO: for each completion: r = et.run_sandboxed(et.humaneval_program(problem, completion), timeout)
+    # TODO: count r.passed. Return n, c, and {k: pass_at_k(n, c, k) for k in ks if k <= n}
+    # ---
+    results = [et.run_sandboxed(et.humaneval_program(problem, comp), timeout) for comp in completions]
+    n, c = len(results), sum(r.passed for r in results)
+    return n, c, {k: pass_at_k(n, c, k) for k in ks if k <= n}
+    # <<<
+
+%% code
+# ✅ Check Exercise 6: correct, wrong, endless, and network-using samples
+humaneval = et.load_humaneval(164)
+_p = humaneval[0]
+_samples = [
+    _p["canonical_solution"],                                   # the reference body: passes
+    "    return False\n",                                       # wrong
+    "    while True:\n        pass\n",                          # never stops: the timeout kills it
+    "    import socket\n    socket.create_connection(('1.1.1.1', 53), timeout=1)\n    return True\n",  # no network
+]
+_t = time.time()
+_n, _c, _pk = score_problem(_p, _samples, ks=(1, 2, 4), timeout=2.0)
+assert (_n, _c) == (4, 1), f"n = {_n}, c = {_c}: only the canonical solution must pass"
+assert abs(_pk[1] - 0.25) < 1e-9 and abs(_pk[4] - 1.0) < 1e-9
+assert time.time() - _t < 10, "the endless loop must be stopped by the timeout"
+_net = et.run_sandboxed("import socket\nsocket.create_connection(('1.1.1.1', 53), timeout=1)")
+assert not _net.passed, "the sandbox must block network connections"
+_canon = [score_problem(p, [p["canonical_solution"]])[1] for p in humaneval[:20]]
+assert sum(_canon) == 20, "all 20 canonical solutions must pass"
+print("network attempt:", _net.detail)
+passed(6)
+
+%% md
+### 🔬 Test the claim: one invisible newline can give a score of zero
+
+Each HumanEval prompt ends with `"""` and a newline. The SmolLM2 tokenizer joins a newline with the indentation after it, so `'\n    '` is one token. When the prompt ends with a lone `'\n'` token, the model sees a token sequence that is rare in its training data. The cell generates greedy completions for 30 problems with the prompt as it is, and with the final newline removed.
+
+%% code
+he20 = humaneval[:30]
+print("last 3 tokens of the prompt:", smol_tok.convert_ids_to_tokens(smol_tok(he20[0]["prompt"]).input_ids[-3:]))
+t = time.time()
+for label, fix in [("prompt as it is", lambda s: s), ("final newline removed", lambda s: s.rstrip())]:
+    probs = [{**p, "prompt": fix(p["prompt"])} for p in he20]
+    outs = et.hf_generate(smol, smol_tok, [p["prompt"] for p in probs], max_new_tokens=128,
+                          stop=et.HUMANEVAL_STOP, batch_size=20)
+    c = sum(score_problem(p, [o])[1] for p, o in zip(probs, outs))
+    empty = sum(not o.strip() for o in outs)
+    print(f"{label:22s} greedy pass@1 = {c}/{len(probs)}   empty completions = {empty}")
+print(f"({time.time() - t:.0f} s)")
+
+%% md
+**Result.** With the prompt as it is, the model writes empty completions, and every test fails. Remove one newline, and the model writes code for each problem. Most of this code is wrong, because the model is small, but it can pass a test. The model did not change, only one token of the prompt. lm-eval runs HumanEval with the prompt as it is (`doc_to_text: "{{prompt}}"`). Thus a harness that strips the prompt and a harness that does not can report different numbers for the same model. This problem has a name: the **token boundary** problem. Some harnesses fix it with "token healing".
+
+### 🔬 Test the claim: pass@1 and pass@5 from 5 samples
+
+The cell generates $n = 5$ samples for each of 15 problems with temperature 0.8 and top-p 0.95 (the nucleus setting of Chen et al., 2021, §3.2). It uses the fixed prompts.
+
+%% code
+he15 = [{**p, "prompt": p["prompt"].rstrip()} for p in humaneval[:15]]
+t = time.time()
+samples = et.hf_generate(smol, smol_tok, [p["prompt"] for p in he15 for _ in range(5)], max_new_tokens=128,
+                         stop=et.HUMANEVAL_STOP, do_sample=True, temperature=0.8, top_p=0.95, batch_size=25, seed=0)
+he_scores = [score_problem(p, samples[5 * i:5 * i + 5], ks=(1, 5)) for i, p in enumerate(he15)]
+print(f"{len(samples)} samples generated and run in {time.time() - t:.0f} s")
+print("correct samples per problem:", [c for _, c, _ in he_scores])
+for k in (1, 5):
+    print(f"pass@{k} = {np.mean([s[2][k] for s in he_scores]):.1%}")
+
+%% md
+**Result.** pass@5 is larger than pass@1, because more attempts give more chances. With 15 problems and a weak model, both numbers have very large error bars. Do not compare them with published HumanEval scores, which use all 164 problems and larger models. The last `🖥️` cell of Section 8 runs all four evaluators with more items.
+
+---
+## 4. Statistics: how much can you trust a score?
+
+Miller (2024, "Adding Error Bars to Evals", §1) gives five recommendations:
+1. Report the standard error of the mean.
+2. Use clustered standard errors when the questions come in related groups.
+3. Reduce variance: sample more answers, or use next-token probabilities.
+4. Compare two models with **paired** differences on the same questions.
+5. Use **power analysis** to find how many questions you need.
+
+### 📐 Notation
+
+| Symbol | Meaning |
+|---|---|
+| $s_i \in \{0, 1\}$ | the score of question $i$, for $i = 1 \dots n$ |
+| $\bar s = \frac1n \sum_i s_i$ | the accuracy |
+| $\mathrm{SE} = \sqrt{\widehat{\mathrm{Var}}(s)/n}$ | standard error. For 0/1 scores, $\approx \sqrt{\bar s(1-\bar s)/n}$. |
+| $d_i = s_{A,i} - s_{B,i}$ | the paired difference on question $i$ |
+| $\omega^2 = \mathrm{Var}(d) = \mathrm{Var}(s_A) + \mathrm{Var}(s_B) - 2\,\mathrm{Cov}(s_A, s_B)$ | the variance of the difference |
+| $\delta$ | the smallest difference that you want to detect |
+| $z_{\alpha/2}$, $z_\beta$ | normal quantiles: 1.96 for $\alpha = 0.05$, 0.84 for power $1-\beta = 0.8$ |
+
+**Sample size** (Miller, 2024, §5, Eq. 9, with one answer per question):
+$$n = \frac{(z_{\alpha/2} + z_\beta)^2\,\omega^2}{\delta^2}.$$
+
+The key term is the covariance. Two models get many of the same questions right and the same questions wrong. Thus $\mathrm{Cov}(s_A, s_B) > 0$, and the paired variance $\omega^2$ is much smaller than $\mathrm{Var}(s_A) + \mathrm{Var}(s_B)$.
+
+### ✍️ Exercise 7 ⭐⭐ — paired standard error and sample size
+
+%% code
+from statistics import NormalDist
+
+def paired_diff(a, b):
+    """Mean of a - b and its standard error. a and b are per-question scores on the same questions."""
+    # >>> EXERCISE 7a: paired difference
+    # TODO: d = a - b (as numpy arrays); return d.mean() and d.std(ddof=1) / sqrt(n)
+    # ---
+    d = np.asarray(a, float) - np.asarray(b, float)
+    return float(d.mean()), float(d.std(ddof=1) / math.sqrt(len(d)))
+    # <<<
+
+def questions_needed(delta, omega2, alpha=0.05, power=0.8):
+    """Miller (2024) Eq. 9 with K = 1. Round up."""
+    # >>> EXERCISE 7b: sample size
+    # TODO: z = NormalDist().inv_cdf; n = (z(1 - alpha/2) + z(power))**2 * omega2 / delta**2; return ceil(n)
+    # ---
+    z = NormalDist().inv_cdf
+    return math.ceil((z(1 - alpha / 2) + z(power)) ** 2 * omega2 / delta ** 2)
+    # <<<
+
+%% hint
+The paired standard error is the ordinary standard error of the differences $d_i$. Use `ddof=1` for the sample variance.
+
+%% hint
+`NormalDist().inv_cdf(0.975)` is 1.96 and `NormalDist().inv_cdf(0.8)` is 0.84.
+
+%% code
+# ✅ Check Exercise 7: compare with scipy's paired t-test and with Miller's worked example
+from scipy import stats
+_a = np.random.default_rng(1).integers(0, 2, 300)
+_b = np.where(np.random.default_rng(2).random(300) < 0.8, _a, 1 - _a)
+_m, _se = paired_diff(_a, _b)
+_t = stats.ttest_rel(_a, _b).statistic
+assert abs(_m / _se - _t) < 1e-9, "mean / SE must equal the statistic of scipy.stats.ttest_rel"
+assert questions_needed(0.03, 1 / 9) == 969, "Miller (2024, §5) finds about 969 questions for delta = 3 points"
+assert questions_needed(0.03, 1 / 9) == et.sample_size(0.03, 1 / 9)
+passed(7)
+
+%% md
+### 🔬 Test the claim: paired tests need far fewer questions
+
+The cell uses the per-question HellaSwag scores of SmolLM2-135M from Section 2.1. Is the "char" rule better than the "none" rule? The cell computes the 95% bootstrap interval of each accuracy, then the paired and the unpaired test of the difference.
+
+%% code
+S = {n: np.array(hs_correct["SmolLM2-135M", n]) for n in ["none", "token", "char"]}
+for name, v in S.items():
+    m, lo, hi = ev.bootstrap_ci(list(v))
+    print(f"accuracy ({name:5s}) = {m:.1%}   SE = {ev.standard_error(list(v)):.1%}   95% bootstrap CI = [{lo:.1%}, {hi:.1%}]")
+
+print(f"\n{'comparison':14s} {'diff':>6s} {'disagree':>9s} {'unpaired SE':>12s} {'z':>6s} {'paired SE':>10s} {'z':>6s}"
+      f" {'n for 1 pt (paired / unpaired)':>32s}")
+for a, b in [("char", "none"), ("token", "none")]:
+    A, B = S[a], S[b]
+    diff, se_paired = paired_diff(A, B)
+    se_unpaired = math.sqrt(A.var(ddof=1) / len(A) + B.var(ddof=1) / len(B))
+    n_p, n_u = questions_needed(0.01, np.var(A - B, ddof=1)), questions_needed(0.01, A.var(ddof=1) + B.var(ddof=1))
+    print(f"{a + ' - ' + b:14s} {diff:+6.1%} {int((A != B).sum()):5d}/{len(A)} {se_unpaired:12.1%} {diff / se_unpaired:6.2f}"
+          f" {se_paired:10.1%} {diff / se_paired:6.2f} {n_p:>20d} / {n_u}")
+print("|z| > 1.96 means significant at the 5% level")
+
+%% md
+**Result.**
+
+* The confidence intervals of the three rules overlap a lot. A reader who compares only the intervals concludes "no difference".
+* An 8-point difference on 150 questions is **not** significant ($z < 1.96$). With a small sample, a large gain can be noise.
+* The paired standard error is smaller than the unpaired one, but only a little. The two rules disagree on more than a third of the questions, so their covariance is small. Only the questions where two systems disagree carry information about their difference. Two checkpoints of one training run agree on many more questions, and for them the paired test gains much more.
+* To detect a 1-point difference with 80% power, these rules need about 30,000 questions. Thus a 1-point gain on a 1,000-question benchmark is usually noise.
+
+<details><summary>🧮 Deep dive: the variance of a paired difference, and McNemar's view</summary>
+
+$\mathrm{Var}(\bar s_A - \bar s_B) = \frac1n\left(\mathrm{Var}(s_A) + \mathrm{Var}(s_B) - 2\,\mathrm{Cov}(s_A, s_B)\right)$. An unpaired test assumes $\mathrm{Cov} = 0$, as if the two models answered different questions.
+
+For 0/1 scores, sort the questions into four cells: both right, both wrong, only A right ($n_{10}$), only B right ($n_{01}$). Then $\bar s_A - \bar s_B = (n_{10} - n_{01})/n$. The "both right" and "both wrong" questions add nothing to the difference. This is McNemar's test. Its statistic is $(n_{10} - n_{01})/\sqrt{n_{10} + n_{01}}$, which is close to the paired $z$ above.
+
+**Clustered questions.** Some benchmarks have several questions about one passage. The scores in one cluster are correlated, so the true SE is larger. Miller (2024, §2.2, Table 4) measured clustered SEs that were up to 3 times larger than the naive SE.
+
+</details>
+
+### 🔬 Test the claim: FineWeb's three criteria for a useful benchmark
+
+Small training runs need benchmarks that give a signal early. The FineWeb authors (Penedo et al., 2024, §3.1) chose benchmarks with three properties:
+* "minimal score variance between runs trained on different random samples of the same dataset"
+* "monotonic (or nearly monotonic) score improvement over a given training"
+* "scores above random baseline for models of this size"
+
+The cell trains the character GPT with 3 seeds and evaluates it during training on two cloze tasks:
+
+* **Shakespeare word order:** 150 items from the validation text. The model sees 96 characters. It must pick the true next 32 characters among 4 choices with the same words in a different order.
+* **ARC-Easy cloze:** 150 ARC questions. The model has never seen science text.
+
+%% code
+sh_items = et.shuffle_cloze(ctok.decode(val[4000:].tolist()), n=150, ctx_len=96, cont_len=32, seed=0)
+arc_cloze = [et.MCItem(f"Question: {it.query}\nAnswer:", it.choices, it.gold) for it in et.load_arc(150)]
+data_all = torch.tensor(ctok.encode(tiny_shakespeare()), dtype=torch.long)
+train_ids = data_all[:int(0.9 * len(data_all))]
+
+def eval_both(model):
+    fn = et.gpt_logits_fn(model)
+    return {name: np.mean(et.evaluate_mc(fn, gpt_enc, items, 0, norms=("char",), batch_size=150,
+                                         max_len=cfg.block_size)["char"])
+            for name, items in [("Shakespeare word order", sh_items), ("ARC-Easy cloze", arc_cloze)]}
+
+steps = [0, 50, 150, 300, 500]
+t = time.time()
+curves = {seed: et.train_gpt_with_evals(cfg, train_ids, eval_both, steps, seed=seed)[1] for seed in [0, 1, 2]}
+print(f"3 seeds x {steps[-1]} steps with {len(steps)} evaluations each: {time.time() - t:.0f} s\n")
+
+fig, axes = plt.subplots(1, 2, figsize=(10, 3), sharey=True)
+for ax, task in zip(axes, ["Shakespeare word order", "ARC-Easy cloze"]):
+    final = [curves[s][steps[-1]][task] for s in curves]
+    rho = np.mean([stats.spearmanr(steps, [curves[s][st][task] for st in steps]).statistic for s in curves])
+    print(f"{task:22s} final = {np.mean(final):.1%} ± {np.std(final, ddof=1):.1%} (seed std)   "
+          f"chance = 25%   mean Spearman(step, score) = {rho:+.2f}")
+    for s in curves:
+        ax.plot(steps, [curves[s][st][task] for st in steps], "o-", label=f"seed {s}")
+    ax.axhline(0.25, color="gray", ls="--", label="chance")
+    ax.set_title(task); ax.set_xlabel("training step")
+axes[0].set_ylabel("accuracy (char norm)"); axes[0].legend(); plt.tight_layout(); plt.show()
+
+%% md
+**Result.** The two tasks show the difference between a useful and a useless benchmark for this model:
+
+* **Shakespeare word order** passes the three tests. The score increases with training, it is far above chance, and the seeds agree within a few points.
+* **ARC-Easy cloze** fails them. The score stays near chance, and it does not increase with training (the Spearman correlation is close to 0).
+
+A data experiment (notebook 05) that uses the second task can only measure noise. FineWeb kept HellaSwag, ARC, MMLU (in cloze form) and five other tasks, because they passed these tests for their 1.71B-parameter ablation models. The *Smol Training Playbook* adds a fourth test: the ranking of two runs must stay the same during training.
+
+---
+## 5. Frameworks: lm-evaluation-harness, LightEval, and Inspect
+
+| Framework | Maintainer | Main use | How a task is defined |
+|---|---|---|---|
+| `lm-evaluation-harness` (`lm_eval`) | EleutherAI | base-model benchmarks, the old Open LLM Leaderboard, many papers | a YAML file per task: template, choices, metrics, filters |
+| LightEval (`lighteval`) | Hugging Face | the FineWeb and SmolLM ablations, the newer leaderboard tasks | Python task configs. `lighteval eval` uses Inspect as its backend. |
+| Inspect (`inspect_ai`, `inspect_evals`) | UK AI Security Institute | chat models, agents, tools, sandboxes, model judges | Python: dataset, solver, scorer |
+
+All three can score a local Hugging Face model, a vLLM engine, or an OpenAI-compatible endpoint. They are **not** interchangeable: each one has its own default prompt template, few-shot setup, normalization, and stop strings for the "same" benchmark.
+
+Psychias et al. (2026, arXiv 2612.11906) collected 46,559 published scores from 12 sources. They found that "none of the ten leaderboard interfaces identifies the evaluation harness", and that on GSM8K "prompt format alone explained 27% of score variance".
+
+### 🔬 Test the claim: your harness equals lm-eval when the settings are equal
+
+The cell runs `lm_eval.simple_evaluate` on the first 30 ARC-Easy test items with SmolLM2-135M, zero-shot. Then it compares the log-likelihood of each choice with the value of your evaluator. If the two harnesses agree on each number, then every difference that follows comes from the settings, not from the code.
+
+%% code
+import lm_eval
+from lm_eval.models.huggingface import HFLM
+
+t = time.time()
+lm = HFLM(pretrained=smol, tokenizer=smol_tok, batch_size=16, device="cpu")
+with contextlib.redirect_stderr(io.StringIO()):         # hide the progress bars of lm-eval
+    lme = lm_eval.simple_evaluate(model=lm, tasks=["arc_easy"], limit=30, num_fewshot=0, log_samples=True,
+                                  bootstrap_iters=0, verbosity="ERROR")
+lme_samples = sorted(lme["samples"]["arc_easy"], key=lambda s: s["doc_id"])
+lme_lls = [r[0][0] for s in lme_samples for r in s["resps"]]
+print(f"lm-eval: {time.time() - t:.0f} s   acc = {lme['results']['arc_easy']['acc,none']:.1%}   acc_norm = {lme['results']['arc_easy']['acc_norm,none']:.1%}")
+print("lm-eval prompt of item 0:", repr(lme_samples[0]["arguments"][0][0]), "+", repr(lme_samples[0]["arguments"][0][1]))
+
+mine = et.mc_loglik(smol_fn, smol_enc, [et.MCItem(f"Question: {it.query}\nAnswer:", it.choices, it.gold) for it in arc[:30]],
+                    smol_tok.pad_token_id, batch_size=32)
+my_lls = [l for r in mine for l in r["lls"]]
+print(f"max |difference| of {len(my_lls)} log-likelihoods: {max(abs(a - b) for a, b in zip(my_lls, lme_lls)):.1e} nats")
+print(f"your harness: acc = {np.mean([choose(r['lls']) == it.gold for r, it in zip(mine, arc)]):.1%}   "
+      f"acc_norm = {np.mean([choose(r['lls'], n_chars=r['n_chars'], norm='char') == it.gold for r, it in zip(mine, arc)]):.1%}")
+
+%% md
+### 🔬 Test the claim: one setting at a time changes the score
+
+The cell changes one setting at a time on 100 ARC-Easy items with SmolLM2-135M. It reports each change as a paired difference against the lm-eval default (zero-shot, `Question: … Answer:`, `acc`).
+
+%% code
+arc_train = et.load_arc(3, split="train")
+fewshot = "".join(f"Question: {d.query}\nAnswer: {d.choices[d.gold]}\n\n" for d in arc_train)
+variants = {
+    "lm-eval default (acc)":        (lambda it: f"Question: {it.query}\nAnswer:", "none"),
+    "normalization: char":          (lambda it: f"Question: {it.query}\nAnswer:", "char"),
+    "template: 'Q: ... A:'":        (lambda it: f"Q: {it.query}\nA:", "none"),
+    "template: no 'Answer:' cue":   (lambda it: it.query, "none"),
+    "3-shot instead of 0-shot":     (lambda it: fewshot + f"Question: {it.query}\nAnswer:", "none"),
+}
+t = time.time()
+var_scores = {}
+for name, (tmpl, norm) in variants.items():
+    items = [et.MCItem(tmpl(it), it.choices, it.gold) for it in arc]
+    var_scores[name] = et.evaluate_mc(smol_fn, smol_enc, items, smol_tok.pad_token_id, norms=(norm,), batch_size=32)[norm]
+base = var_scores["lm-eval default (acc)"]
+print(f"({time.time() - t:.0f} s)  {len(arc)} items\n{'setting':30s} {'acc':>6s} {'diff':>7s} {'paired SE':>10s} {'z':>6s}")
+for name, v in var_scores.items():
+    d, se = paired_diff(v, base) if v is not base else (0.0, float("nan"))
+    print(f"{name:30s} {np.mean(v):6.1%} {d:+7.1%} {se:10.1%} {d / se if se == se else 0:6.2f}")
+
+%% md
+**Result.** The table gives a range of scores for one model on one benchmark. Read the $z$ column before you believe a change: with 100 items, only a change with $|z| > 2$ is more than noise. A difference of a few points between two published scores is easy to get from settings alone.
+
+To compare models fairly, report the harness, its version, the template, the few-shot count and selection, the normalization, and the number of items. Psychias et al. (2026) propose a reporting standard ("EvalSpec") with these fields.
+
+### LightEval and Inspect
+
+The commands that follow run GSM8K in the two other frameworks. They need the packages `lighteval` and `inspect-evals`, which are not installed for the CPU path. Check the flags with `--help`: these tools change quickly. The forms here come from the LightEval quick tour (`lighteval accelerate "model_name=..." "task|fewshot"`) and the Inspect model-provider docs (`--model vllm/<hub id>`).
+
+%% code gpu
+# Needs: 1 NVIDIA GPU (an L40 is enough), pip install lighteval inspect-ai inspect-evals vllm lm-eval[vllm]
+# Runs GSM8K on the same model in three harnesses. Compare the scores, then compare the prompts in the logs.
+MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
+!lm_eval --model vllm --model_args pretrained={MODEL},dtype=bfloat16 --tasks gsm8k --num_fewshot 5 --batch_size auto --output_path data/04_runs/lmeval --log_samples
+!lighteval vllm "model_name={MODEL},dtype=bfloat16" "gsm8k|5" --output-dir data/04_runs/lighteval
+!inspect eval inspect_evals/gsm8k --model vllm/{MODEL} --log-dir data/04_runs/inspect
+
+%% md
+When you compare the three logs, look for these differences:
+
+* **Few-shot examples.** lm-eval takes 5 examples from the train split with a fixed seed. Other harnesses use other examples, or a fixed list.
+* **Chat template.** lm-eval sends plain text unless you add `--apply_chat_template`. Inspect sends chat messages to a chat model.
+* **Stop strings and length.** A generation that stops too early has no final answer.
+* **Extraction.** Each harness has its own regular expression and normalization (Exercise 4).
+
+---
+## 6. Pitfalls
+
+### 6.1 Contamination
+
+A test item is **contaminated** if the model saw it, or a close copy, during training. Then the score measures memory, not skill. GPT-3 (Brown et al., 2020, §4 and Appendix C) marked a test item as "dirty" if it had a 13-gram in common with the training data. Notebook 05 removes such documents from a pretraining set.
+
+### ✍️ Exercise 8 ⭐ — n-gram overlap
+
+`ngrams(text, n)` returns the set of word $n$-grams of the lowercased text. Use only letters and digits as word characters. `overlap(text, corpus_ngrams, n)` returns the fraction of the $n$-grams of `text` that are in the set.
+
+%% code
+def ngrams(text, n=13):
+    # >>> EXERCISE 8a: word n-grams
+    # TODO: words = re.findall(r"[a-z0-9]+", text.lower()); return the set of tuples of n consecutive words
+    # ---
+    w = re.findall(r"[a-z0-9]+", text.lower())
+    return {tuple(w[i:i + n]) for i in range(len(w) - n + 1)}
+    # <<<
+
+def overlap(text, corpus_ngrams, n=13):
+    # >>> EXERCISE 8b: overlap fraction
+    # TODO: g = ngrams(text, n); return len(g & corpus_ngrams) / len(g), or 0.0 if g is empty
+    # ---
+    g = ngrams(text, n)
+    return len(g & corpus_ngrams) / len(g) if g else 0.0
+    # <<<
+
+%% code
+# ✅ Check Exercise 8
+assert ngrams("A b, C d!", 2) == {("a", "b"), ("b", "c"), ("c", "d")}
+assert ngrams("too short", 13) == set()
+_c = ngrams("the quick brown fox jumps over the lazy dog", 3)
+assert abs(overlap("A quick brown fox jumps high", _c, 3) - 2 / 4) < 1e-12
+for _s in ["Janet's ducks lay 16 eggs per day. She eats three for breakfast every morning and bakes muffins.", "x"]:
+    assert ngrams(_s, 5) == et.ngrams(_s, 5)
+passed(8)
+
+%% code
+gsm_tr_all, gsm_te_all = et.load_gsm8k(7473, "train"), et.load_gsm8k(1319, "test")
+for n in [8, 13]:
+    corpus = set().union(*(ngrams(d["question"], n) for d in gsm_tr_all))
+    ov = np.array([overlap(d["question"], corpus, n) for d in gsm_te_all])
+    print(f"{n:2d}-grams: {np.sum(ov > 0):4d} of {len(ov)} GSM8K test questions share an n-gram with a train question "
+          f"({np.sum(ov >= 0.5)} share 50% or more)")
+corpus = set().union(*(ngrams(d["question"], 13) for d in gsm_tr_all))
+i = int(np.argmax([overlap(d["question"], corpus) for d in gsm_te_all]))
+twin = next(d for d in gsm_tr_all if ngrams(d["question"]) & ngrams(gsm_te_all[i]["question"]))
+print("\nTEST :", gsm_te_all[i]["question"])
+print("TRAIN:", twin["question"])
+
+%% md
+**Result.** The train and test splits of GSM8K are almost free of 13-gram overlap. With 8-grams, more pairs share text. The pair that the cell prints is a template with new numbers: it is not a copy, but a model that memorized the train item has a head start.
+
+The real problem is the pretraining data, which is the whole web. Benchmarks are on the web too. Zhang et al. (2024) wrote GSM1k, 1,000 new problems in the style of GSM8K. They measured "accuracy drops of up to 8%" on GSM1k for some models. They also found a link between a model's probability of generating GSM8K examples and the size of its drop. Defenses:
+
+* Use benchmarks with new items after the training cutoff (LiveCodeBench, AIME of the current year).
+* Keep a private test set (Humanity's Last Exam keeps one).
+* Measure the n-gram overlap with your own training data (notebook 05).
+
+### 6.2 A chat template that does not match the model
+
+A chat model is fine-tuned on one exact format of special tokens. If the evaluator sends another format, the model sees text unlike its fine-tuning data. The cell runs the ARC MCF evaluator on 50 items with Qwen2.5-0.5B-Instruct three times: with no template, with its own template, and with the Llama-2 template, which is wrong for Qwen.
+
+%% code
+qwen_tmpl = lambda p: qwen_tok.apply_chat_template([{"role": "user", "content": p.rsplit("Answer:", 1)[0] + "Answer with the letter only."}],
+                                                   tokenize=False, add_generation_prompt=True)
+llama2_tmpl = lambda p: f"[INST] {p.rsplit('Answer:', 1)[0]}Answer with the letter only. [/INST]"
+print("Qwen template:\n" + qwen_tmpl(et.mcf_prompt(arc[0])))
+t = time.time()
+for name, tmpl, prefix in [("no template (plain text)", None, " "), ("Qwen's own chat template", qwen_tmpl, ""),
+                           ("Llama-2 template (wrong)", llama2_tmpl, " ")]:
+    pred = et.mcf_predict(qwen_fn, qwen_enc, arc[:50], qwen_tok.pad_token_id, template=tmpl, letter_prefix=prefix)
+    letters = [arc[j].labels[p] for j, p in enumerate(pred)]
+    print(f"{name:26s} MCF accuracy = {np.mean([p == it.gold for p, it in zip(pred, arc)]):5.1%}   "
+          f"share of answers 'A' = {letters.count('A') / len(letters):5.1%}")
+print(f"({time.time() - t:.0f} s)")
+
+%% md
+**Result.** With no template and with its own template, Qwen answers well, and its answers are spread over the four letters. With the wrong template, the accuracy falls to about chance, and most answers are "A". The weights are the same in the three rows. Only the format of the prompt changed.
+
+Two lessons follow:
+* **Use the template of the model.** `lm-eval` sends plain text unless you add `--apply_chat_template`. Thus record this setting with the score.
+* **Look at the answer distribution.** A strong bias to one letter shows that the model does not understand the format.
+
+The effect can be larger for long generations, for example GSM8K with chain of thought. A wrong template can make a chat model write past the end of its turn, or never write the stop string. The `vllm serve` cell in Section 8 runs GSM8K with and without the chat template.
+
+### 6.3 LLM-as-judge
+
+Open-ended answers have no exact match. Many evaluations ask a strong model to judge them. Zheng et al. (2023, "Judging LLM-as-a-Judge with MT-Bench and Chatbot Arena", §3.3) describe three biases: **position** (the judge prefers the first or the second answer), **verbosity** (the judge prefers the longer answer), and **self-enhancement** (the judge prefers its own answers).
+
+The cell checks a small judge against labels. Qwen2.5-0.5B-Instruct sees an ARC question with the correct answer and one wrong answer. The judge must pick the correct one. Each pair is shown twice, with the two orders. The labels come from ARC, so you know the right verdict.
+
+%% code
+rng = random.Random(0)
+judge_items = arc[:50]
+t = time.time()
+prompts, meta = [], []
+for it in judge_items:
+    wrong = rng.choice([i for i in range(len(it.choices)) if i != it.gold])
+    for order in [(it.gold, wrong), (wrong, it.gold)]:
+        msg = (f"Question: {it.query}\nAnswer 1: {it.choices[order[0]]}\nAnswer 2: {it.choices[order[1]]}\n"
+               "Which answer is correct? Reply with 1 or 2.")
+        prompts.append(qwen_enc(qwen_tok.apply_chat_template([{"role": "user", "content": msg}], tokenize=False,
+                                                             add_generation_prompt=True)))
+        meta.append((it, order))
+logits = et.last_logits(qwen_fn, prompts, qwen_tok.pad_token_id, batch_size=20)
+one, two = qwen_enc("1")[0], qwen_enc("2")[0]
+picks = [order[int(lg[two] > lg[one])] for lg, (it, order) in zip(logits, meta)]
+first = np.mean([p == order[0] for p, (it, order) in zip(picks, meta)])
+correct = np.mean([p == it.gold for p, (it, order) in zip(picks, meta)])
+consistent = np.mean([picks[2 * j] == picks[2 * j + 1] for j in range(len(judge_items))])
+longer = np.mean([len(it.choices[p]) >= max(len(it.choices[o]) for o in order) for p, (it, order) in zip(picks, meta)])
+print(f"{len(judge_items)} pairs x 2 orders in {time.time() - t:.0f} s")
+print(f"agreement with the labels      = {correct:.0%}   (a random judge gets 50%)")
+print(f"picks the answer shown first   = {first:.0%}   (an unbiased judge gets 50%)")
+print(f"same verdict in both orders    = {consistent:.0%}")
+print(f"picks the longer answer        = {longer:.0%}")
+
+%% md
+**Result.** This small judge has a strong position bias. It picks the first answer most of the time, and it gives the same verdict for both orders only for a minority of the pairs. Its agreement with the labels is only a little above chance. The length test is weak evidence: with 100 verdicts, one standard error is 5 points.
+
+Two cheap defenses come from this test:
+* **Swap the order.** Show each pair in both orders. Count a win only if the verdicts agree.
+* **Measure the judge first.** Before you trust a judge, measure its agreement with labels on your own task, as this cell does.
+
+A frontier judge has smaller biases than a 0.5B model, but the same tests apply.
+
+### 6.4 Saturation
+
+A benchmark is **saturated** when the best models score close to the maximum, or close to the noise ceiling set by wrong or unclear items. Then a difference between models is mostly noise, and the benchmark cannot rank them. MMLU is the standard example: the authors of Humanity's Last Exam write that LLMs "now achieve over 90% accuracy on popular benchmarks like MMLU".
+
+---
+## 7. The benchmark landscape (December 2026)
+
+This table is a snapshot. It comes from the sources in the "Sources" list at the end. Benchmarks become saturated or contaminated quickly, so check a current leaderboard before you pick one.
+
+| Area | Benchmark | What it measures | Status at the end of 2026 |
+|---|---|---|---|
+| Knowledge | MMLU | 57 subjects, 4 choices | Saturated (over 90%) |
+| Knowledge | MMLU-Pro | harder MMLU, 10 choices, about 12,000 questions | Scores of top models are high. It still separates mid-size open models. |
+| Knowledge | GPQA Diamond | 198 graduate-level science questions, written to resist web search | Close to saturated. Top reported scores are above 90%. Each question is worth about 0.5 points. |
+| Knowledge | Humanity's Last Exam (HLE) | 2,500 expert questions in more than 100 subjects, with a private held-out set | HLE-Diamond was released in September 2026 as "a seamless migration path" when frontier models "hit the noise ceiling" |
+| Math | GSM8K | grade-school word problems | Saturated and contaminated (Section 6.1). Still useful for small models. |
+| Math | MATH-500 | 500 competition problems from MATH | Close to saturated for reasoning models. Used as a basic check. |
+| Math | AIME (each year) | 30 problems of the American Invitational Mathematics Examination | Each year is new, so contamination is lower. Reports moved from AIME 2025 to AIME 2026. 30 problems give large error bars. |
+| Code | HumanEval | 164 Python functions | Saturated for frontier models |
+| Code | LiveCodeBench | new contest problems, tagged by date | Built to be contamination-free: select problems after the model's cutoff |
+| Code | SWE-bench Verified | 500 real GitHub issues in Python repositories | OpenAI stopped reporting it in February 2026 because of flawed tests, contamination, and saturation, and pointed to SWE-bench Pro. In July 2026 OpenAI reported reliability problems in SWE-bench Pro too. |
+| Long context | RULER | synthetic retrieval and tracing tasks at a set context length | Useful because you choose the length. Synthetic tasks are easier than real long documents. |
+| Instruction following | IFEval | about 25 types of verifiable instructions ("use no commas") | Models overfit to its constraints. IFBench (Pyatkin et al., 2025) tests new constraints. |
+| Agents | Terminal-Bench, τ²-bench, OSWorld, BrowseComp | multi-step tasks with tools, a shell, a browser, or a computer | Active. The scores depend on the agent scaffold as much as on the model. |
+| Arenas | LMArena (formerly Chatbot Arena) | human pairwise votes between two anonymous models, aggregated into a rating | Active. It measures preference, which includes style and length (Section 6.3). |
+
+**Patterns.** Each new benchmark follows the same life: it is hard, it becomes a target, scores go up, contamination and overfitting grow, and a harder version replaces it. A small model of this series cannot score on most of these. For notebooks 05 to 10, the useful benchmarks are the cloze tasks of Section 4: HellaSwag, ARC, and others that pass the FineWeb criteria.
+
+---
+## 8. Evaluate a served model
+
+In production you evaluate the model as it is served: the same weights, the same server, the same quantization, and the same chat template. `lm-eval` can call any server with an OpenAI-compatible API:
+
+* `local-completions` calls `/v1/completions`. It supports generation and log-likelihood tasks. For log-likelihood, the server must return the log-probabilities of the **prompt** tokens (`echo=True` with `logprobs`).
+* `local-chat-completions` calls `/v1/chat/completions`. It supports generation only, because a chat API does not return prompt log-probabilities.
+
+This notebook measures the **quality** of the answers. Notebook 20 measures the speed (TTFT, ITL, goodput) of the same server.
+
+### 🔬 Test the claim: the API path gives the same numbers as the direct path
+
+`et.serve_completions` starts a minimal `/v1/completions` server for SmolLM2-135M. It listens on `127.0.0.1` only, so no other machine can connect to it. It answers the requests that `local-completions` sends for multiple-choice tasks. The cell runs the same 30 ARC-Easy items through this server and compares the log-likelihoods with the direct lm-eval run of Section 5.
+
+%% code
+server, url = et.serve_completions(smol, smol_tok, "HuggingFaceTB/SmolLM2-135M")
+try:
+    t = time.time()
+    with contextlib.redirect_stderr(io.StringIO()):
+        api = lm_eval.simple_evaluate(
+            model="local-completions",
+            model_args=f"model=HuggingFaceTB/SmolLM2-135M,base_url={url},tokenizer_backend=huggingface,num_concurrent=1,max_retries=1,batch_size=8",
+            tasks=["arc_easy"], limit=30, num_fewshot=0, log_samples=True, bootstrap_iters=0, verbosity="ERROR")
+    api_lls = [r[0][0] for s in sorted(api["samples"]["arc_easy"], key=lambda s: s["doc_id"]) for r in s["resps"]]
+    print(f"server: {url}   ({time.time() - t:.0f} s)")
+    print(f"API path:    acc = {api['results']['arc_easy']['acc,none']:.1%}   acc_norm = {api['results']['arc_easy']['acc_norm,none']:.1%}")
+    print(f"direct path: acc = {lme['results']['arc_easy']['acc,none']:.1%}   acc_norm = {lme['results']['arc_easy']['acc_norm,none']:.1%}")
+    print(f"max |difference| of {len(api_lls)} log-likelihoods: {max(abs(a - b) for a, b in zip(api_lls, lme_lls)):.1e} nats")
+finally:
+    server.shutdown()
+
+%% md
+**Result.** The two paths give the same accuracy, and the log-likelihoods agree to about $10^{-5}$ nats. The small difference comes from different batches and padding in float32. With a real server, larger differences come from bf16 or quantized weights, a different tokenizer version, or a different maximum length. Thus evaluate the server that you deploy, not only the checkpoint.
+
+### The real lab: `vllm serve` and `lm-eval`
+
+The `🖥️` cell starts vLLM on one GPU, waits until it is ready, and runs three tasks through `local-completions`. The server listens on `127.0.0.1` only. vLLM changes quickly, so check the flags with `vllm serve --help` and `lm_eval --help` for your versions.
+
+%% code gpu
+# Needs: 1 NVIDIA GPU (L40, 48 GB), pip install vllm "lm-eval[api]". About 5 minutes.
+import subprocess, time, urllib.request
+MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
+server = subprocess.Popen(["vllm", "serve", MODEL, "--host", "127.0.0.1", "--port", "8000",
+                           "--max-model-len", "4096", "--gpu-memory-utilization", "0.5"])
+try:
+    for _ in range(120):                                    # wait for the server, at most 10 minutes
+        try:
+            urllib.request.urlopen("http://127.0.0.1:8000/v1/models", timeout=2); break
+        except Exception:
+            time.sleep(5)
+    # Log-likelihood tasks (hellaswag, arc_easy) need prompt logprobs (echo=True). gsm8k needs generation only.
+    !lm_eval --model local-completions --tasks gsm8k,arc_easy,hellaswag --limit 500 --output_path data/04_runs/vllm --model_args model={MODEL},base_url=http://127.0.0.1:8000/v1/completions,num_concurrent=16,max_retries=3,tokenized_requests=False
+    # The same server with the chat API and the model's chat template (generation tasks only):
+    !lm_eval --model local-chat-completions --tasks gsm8k --limit 500 --apply_chat_template --output_path data/04_runs/vllm_chat --model_args model={MODEL},base_url=http://127.0.0.1:8000/v1/chat/completions,num_concurrent=16,max_retries=3
+finally:
+    server.terminate(); server.wait()
+
+%% md
+### The four evaluators at a larger scale
+
+The CPU cells used small samples. The `🖥️` cell runs the four evaluators of this notebook on a GPU with more items, on two models. The code is the same. Only the sizes and the device change.
+
+%% code gpu
+# Needs: 1 NVIDIA GPU (an L40 is enough). About 15 minutes. Uses only llmlab code.
+dev = "cuda"
+for name in ["smollm2-135m", "qwen2.5-0.5b-instruct"]:
+    m, tk = load_small_lm(name, device=dev, dtype=torch.bfloat16)
+    fn, enc = et.hf_logits_fn(m), (lambda tk: (lambda s: tk(s, add_special_tokens=False).input_ids))(tk)
+    hsw = et.load_hellaswag(2000)
+    acc = et.evaluate_mc(fn, enc, hsw, tk.pad_token_id, norms=("none", "char"), batch_size=64, device=dev)
+    arcs = et.load_arc(2376)
+    mcf = np.mean([p == it.gold for p, it in zip(et.mcf_predict(fn, enc, arcs, tk.pad_token_id, batch_size=64, device=dev), arcs)])
+    gs = et.load_gsm8k(1319)
+    outs = et.hf_generate(m, tk, [shots + f"Question: {d['question']}\nAnswer:" for d in gs], max_new_tokens=256,
+                          stop=["Question:"], batch_size=64)
+    em = np.mean([et.gsm8k_match(extract(o, "flexible"), d["target"]) for o, d in zip(outs, gs)])
+    he = [{**p, "prompt": p["prompt"].rstrip()} for p in humaneval]
+    smp = et.hf_generate(m, tk, [p["prompt"] for p in he for _ in range(10)], max_new_tokens=384, stop=et.HUMANEVAL_STOP,
+                         do_sample=True, temperature=0.8, top_p=0.95, batch_size=80)
+    sc = [score_problem(p, smp[10 * i:10 * i + 10], ks=(1, 10)) for i, p in enumerate(he)]
+    print(f"{name}: HellaSwag acc {np.mean(acc['none']):.1%} acc_norm {np.mean(acc['char']):.1%} | ARC MCF {mcf:.1%} | "
+          f"GSM8K flexible EM {em:.1%} | HumanEval pass@1 {np.mean([s[2][1] for s in sc]):.1%} pass@10 {np.mean([s[2][10] for s in sc]):.1%}")
+    del m; torch.cuda.empty_cache()
+
+%% code
+del qwen, smol, lm
+print(f"total notebook time: {time.time() - T0:.0f} s")
+
+%% md
+---
+## 🎓 Summary
+
+| Idea | One-line result |
+|---|---|
+| Perplexity | It depends on the tokenizer. Bits-per-byte does not. |
+| Cloze and its rules | none, token, char, and pmi give different accuracies for the same log-likelihoods. |
+| Cloze or MCF | Small models score near chance in MCF. The two forms can rank models differently. |
+| Generative scoring | The extraction regex and the normalization are part of the benchmark. |
+| pass@k | $1 - \binom{n-c}{k}/\binom{n}{k}$ is unbiased. $1 - (1-c/n)^k$ is too low. |
+| Code execution | Run model code in a separate process with no network, a timeout, and limits. |
+| Statistics | Report a standard error. Compare models with paired differences. A 1-point gain needs thousands of questions. |
+| Useful benchmarks | The score must increase with training, have low seed noise, and be above chance. |
+| Harnesses | Equal settings give equal numbers. The template, few-shot setup, and normalization move the score. |
+| Pitfalls | Contamination, a wrong chat template, saturation, and judge biases. |
+
+**Next:** notebook 05 builds a pretraining dataset and uses the cloze evaluators of this notebook, with several seeds, to decide which data is better.
+
+### Sources
+* Chen et al., 2021, "Evaluating Large Language Models Trained on Code" (Codex, HumanEval). §2.1 and Eq. 1 (pass@k), Figure 3 (numpy code), §2.3 (sandbox), §3.2 (stop strings, nucleus sampling), Appendix A (bias of the plug-in estimate).
+* Brown et al., 2020, "Language Models are Few-Shot Learners" (GPT-3). §2.4 (cloze scoring and normalizations), §4 and Appendix C (13-gram contamination).
+* Radford et al., 2019, "Language Models are Unsupervised Multitask Learners" (GPT-2), §3.1.
+* Gu et al., 2024, "OLMES: A Standard for Language Model Evaluations". §3.3 (normalizations), §3.4 and Figure 1 (CF and MCF).
+* Cobbe et al., 2021, "Training Verifiers to Solve Math Word Problems" (GSM8K).
+* Zellers et al., 2019, "HellaSwag: Can a Machine Really Finish Your Sentence?". Clark et al., 2018, "Think you have Solved Question Answering? Try ARC".
+* Miller, 2024, "Adding Error Bars to Evals: A Statistical Approach to Language Model Evaluations" (arXiv 2411.00640). §1, §2.2, §4.2, §5 Eq. 9.
+* Penedo et al., 2024, "The FineWeb Datasets: Decanting the Web for the Finest Text Data at Scale", §3.1.
+* Hugging Face, 2025, "The Smol Training Playbook" (evaluation chapter).
+* Psychias et al., 2026, "LLM Evaluation Discrepancies and How to Prevent Them" (arXiv 2612.11906).
+* Zhang et al., 2024, "A Careful Examination of Large Language Model Performance on Grade School Arithmetic" (GSM1k, arXiv 2405.00332).
+* Zheng et al., 2023, "Judging LLM-as-a-Judge with MT-Bench and Chatbot Arena".
+* Pyatkin et al., 2025, "Generalizing Verifiable Instruction Following" (IFBench, arXiv 2507.02833).
+* OpenAI, 2026-02-23, "Why we no longer evaluate SWE-bench Verified".
+* OpenAI, 2026-07-08, "Separating signal from noise in coding evaluations".
+* Humanity's Last Exam, lastexam.ai (HLE-Diamond news of 2026-09-22).
+* EleutherAI `lm-evaluation-harness` 0.4.13: `lm_eval/tasks/{hellaswag,arc,gsm8k,humaneval}`, `lm_eval/api/task.py`, `lm_eval/models/openai_completions.py`.
+* LightEval quick tour (huggingface.co/docs/lighteval) and Inspect model providers (inspect.aisi.org.uk/providers.html).

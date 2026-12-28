@@ -61,9 +61,49 @@ def seed_everything(seed: int = 0) -> None:
     torch.manual_seed(seed)
 
 
+def quiet_libraries() -> None:
+    """Hide progress bars and notices of Hugging Face and tqdm that carry no information.
+
+    Real warnings (for example a wrong argument) still appear. Set LLMLAB_VERBOSE=1 to keep all output.
+    """
+    if os.environ.get("LLMLAB_VERBOSE") == "1":
+        return
+    import warnings
+
+    os.environ.setdefault("TRANSFORMERS_VERBOSITY", "error")
+    os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+    os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+    warnings.filterwarnings("ignore", message="IProgress not found")
+    warnings.filterwarnings("ignore", message="SOCKS support")
+    try:
+        from huggingface_hub.utils import logging as hub_logging
+
+        hub_logging.set_verbosity_error()     # the "unauthenticated requests" notice: downloads are public
+        from huggingface_hub.utils import disable_progress_bars
+
+        disable_progress_bars()
+    except Exception:
+        pass
+    try:
+        from transformers.utils import logging as hf_logging
+
+        hf_logging.set_verbosity_error()
+        hf_logging.disable_progress_bar()
+    except Exception:
+        pass
+    try:
+        import datasets
+
+        datasets.disable_progress_bars()
+        datasets.logging.set_verbosity_error()
+    except Exception:
+        pass
+
+
 def setup(seed: int = 0, verbose: bool = True):
     """Call this in the first cell of each notebook. Returns the device."""
     data = set_cache_dirs()
+    quiet_libraries()
     seed_everything(seed)
     device = get_device()
     if verbose:

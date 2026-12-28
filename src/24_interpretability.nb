@@ -1,0 +1,1224 @@
+%% md
+# 24 — Interpretability: logit lens, induction heads, probes, SAEs, steering
+
+A trained model is a large set of numbers. This notebook gives you six tools that read those numbers and change them on purpose. Each tool comes with a test that shows what it can find and what it cannot find.
+
+| # | Exercise | Difficulty | Used again in |
+|---|---|---|---|
+| 1 | Collect the residual stream with forward hooks | ⭐⭐ | 25 |
+| 2 | The logit lens and a KL divergence | ⭐ | 25 |
+| 3 | The induction score and the previous-token score | ⭐ | — |
+| 4 | A linear probe | ⭐⭐ | 25 |
+| 5 | Activation patching at one layer and one position | ⭐⭐ | 25 |
+| 6 | The TopK encoder of a sparse autoencoder | ⭐⭐ | — |
+| 7 | A steering hook (activation addition) | ⭐⭐ | 25 |
+
+### How the notebooks work
+* ✍️ **Exercise cells** contain `# TODO` comments and `raise NotImplementedError`. Replace the `raise` line with your code.
+* ✅ The **check cell** after each exercise tests your code. Most checks compare your code with Hugging Face `transformers`, with scikit-learn, or with the reference in `llmlab.interp`.
+* 💡 The **Hint** dropdowns help when you are stuck. The **Solution** dropdown is the last resort.
+* Each major idea has four parts: 📐 **Notation**, 🧭 **Why this design?**, 🧮 **Deep dive** (collapsed), and 🔬 **Test the claim**.
+
+The main model is SmolLM2-135M. Section 3 also trains two tiny `llmlab.gpt.GPT` models. All experiments are small, so each result is a demonstration on one model and not a general law. The text says this again where it matters. The full notebook runs on a CPU in about three minutes with 2 threads.
+
+%% md
+## 0. Setup
+
+%% code
+import math
+import random
+import re
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from llmlab import interp as I
+from llmlab.env import passed, repo_root, setup
+from llmlab.gpt import GPT, GPTConfig
+from llmlab.hf import load_small_lm
+
+device = setup(seed=0)
+
+%% md
+SmolLM2-135M is a Llama-style model: 30 blocks, $d = 576$, 9 query heads and 3 key/value heads of size 64, RMSNorm, and a vocabulary of 49,152 tokens. Its input embedding and its output layer share one matrix. The text for the experiments is WikiText-2 (raw): the train split for fitting, and the test split for evaluation.
+
+%% code
+lm, tok = load_small_lm("smollm2-135m")
+for p in lm.parameters():
+    p.requires_grad_(False)
+L, D = lm.config.num_hidden_layers, lm.config.hidden_size
+T_SEQ = 128
+train_ids = torch.tensor(I.wikitext_ids(tok, "train", n_tokens=96 * T_SEQ)).view(-1, T_SEQ)   # 96 sequences
+test_ids = torch.tensor(I.wikitext_ids(tok, "test", n_tokens=8 * T_SEQ, n_lines=3000)).view(-1, T_SEQ)
+print(f"L = {L} blocks, d = {D}, train {tuple(train_ids.shape)}, test {tuple(test_ids.shape)}")
+print("first tokens:", [tok.decode(i) for i in train_ids[0, :12]])
+
+%% md
+---
+## 1. The residual-stream view
+
+A pre-norm block does not replace its input. It adds two vectors to it:
+
+$$\mathbf{x}^{(\ell+1)} = \mathbf{x}^{(\ell)} + \operatorname{attn}_\ell\big(\operatorname{norm}(\mathbf{x}^{(\ell)})\big) + \operatorname{mlp}_\ell\big(\operatorname{norm}(\ldots)\big).$$
+
+Thus the vector of a position is a running sum. Elhage et al. (2021, "A Mathematical Framework for Transformer Circuits") call this sum the **residual stream**. In their words, the parts of the model "communicate with each other by reading and writing to different subspaces of the residual stream" (Summary of Results). Each attention layer and each MLP reads the stream with a linear map, and writes its result back with a linear map.
+
+### 📐 Notation
+
+| Symbol | Meaning | Range or shape |
+|---|---|---|
+| $\ell$ | the index of a block | $0 \dots L-1$, $L = 30$ |
+| $\mathbf{x}^{(0)}_t$ | the embedding of the token at position $t$ (the input of block 0) | `(d,)` |
+| $\mathbf{x}^{(\ell)}_t$ | the residual stream at position $t$ **after** block $\ell - 1$ | `(d,)` |
+| $\mathbf{a}^{(\ell)}_t$, $\mathbf{m}^{(\ell)}_t$ | what the attention and the MLP of block $\ell$ add | `(d,)` |
+| `R` | all residuals of a batch: `R[i]` $= \mathbf{x}^{(i)}$ | `(L+1, B, T, d)` |
+| $W_U$ | the unembedding (`lm_head.weight`) | `(V, d)` |
+| $\mathbf{g}$ | the weight of the final RMSNorm | `(d,)` |
+
+The index of `R` is the number of blocks that the vector went through. `R[0]` is the embedding and `R[L]` is the input of the final norm. Hugging Face `output_hidden_states` gives the same tensors, except the last one: it is **after** the final norm.
+
+### Forward hooks
+
+A **forward hook** is a function that PyTorch calls after a module runs: `hook(module, inputs, output)`. If the hook returns a value, that value replaces the output. A **forward pre-hook** runs before the module: `hook(module, inputs)`. All tools in this notebook use hooks, so the model code does not change. A hook stays on the module until you call `handle.remove()`. A hook that you forget changes every later forward pass, so the code must remove it in a `finally` block.
+
+### ✍️ Exercise 1 ⭐⭐ — collect the residual stream with hooks
+
+Write `residual_stream(model, ids)`. It returns `R` with the shape `(L+1, B, T, d)`.
+* A forward **pre-hook** on block 0 records `inputs[0]`, the embeddings.
+* A forward hook on each block records its output. A Hugging Face block returns a tensor, but some versions return a tuple. `I._out_tensor(output)` returns the tensor in both cases.
+* Remove all hooks in a `finally` block, also when the forward pass raises an exception.
+
+%% code
+@torch.no_grad()
+def residual_stream(model, ids):
+    """(L+1, B, T, d): index 0 = embeddings, index l = output of block l-1."""
+    layers = I.blocks(model)          # model.model.layers for a Llama-style model
+    store, handles = [], []
+    # >>> EXERCISE 1: record the embeddings and the output of each block
+    # TODO: register a forward pre-hook on layers[0] that appends inputs[0] to store
+    # TODO: register a forward hook on each block that appends I._out_tensor(output) to store
+    # TODO: run model(ids) inside try, and remove every handle in finally
+    # TODO: return torch.stack(store)
+    # ---
+    handles.append(layers[0].register_forward_pre_hook(lambda mod, inputs: store.append(inputs[0])))
+    for blk in layers:
+        handles.append(blk.register_forward_hook(lambda mod, inputs, out: store.append(I._out_tensor(out))))
+    try:
+        model(ids)
+    finally:
+        for h in handles:
+            h.remove()
+    return torch.stack(store)
+    # <<<
+
+%% hint
+`register_forward_pre_hook(fn)` and `register_forward_hook(fn)` both return a handle. Keep the handles in the list `handles`.
+
+%% hint
+A lambda can call `store.append(...)`. It returns `None`, so the hook does not change the output.
+
+%% code
+# ✅ Check Exercise 1: compare with output_hidden_states of transformers
+def n_hooks(model):
+    """The number of hooks on all modules. transformers installs some hooks of its own, so compare counts."""
+    return sum(len(m._forward_hooks) + len(m._forward_pre_hooks) for m in model.modules())
+
+_ids = train_ids[:2, :20]
+with torch.no_grad():
+    _out = lm(_ids, output_hidden_states=True)
+_hs = _out.hidden_states
+_n0 = n_hooks(lm)
+_R = residual_stream(lm, _ids)
+assert _R.shape == (L + 1, 2, 20, D), f"wrong shape {tuple(_R.shape)}"
+assert all(torch.allclose(_R[i], _hs[i], atol=1e-4) for i in range(L)), "R[i] must equal hidden_states[i] for i < L"
+assert torch.allclose(lm.model.norm(_R[L]), _hs[L], atol=1e-4), "R[L] must be the input of the final norm"
+assert n_hooks(lm) == _n0, "remove all hooks"
+_boom = lm.model.layers[5].register_forward_hook(lambda m, i, o: 1 / 0)    # make the forward pass fail
+try:
+    residual_stream(lm, _ids)
+except ZeroDivisionError:
+    pass
+_boom.remove()
+assert n_hooks(lm) == _n0, "remove the hooks in finally"
+assert torch.allclose(I.get_residuals(lm, _ids), _R, atol=1e-5), "different from llmlab.interp.get_residuals"
+passed(1)
+
+%% md
+`I.get_residuals` is the same function, with one extra option: `stop_at=n` stops the forward pass after block $n-1$. The later sections use it to save time.
+
+### 🔬 Test the claim: the logits are a sum of the parts
+
+**Claim.** The input of the final norm is exactly the sum $\mathbf{x}^{(0)} + \sum_\ell \mathbf{a}^{(\ell)} + \sum_\ell \mathbf{m}^{(\ell)}$. If you fix the scale of the final RMSNorm, the logit of one token is also a sum: one term for the embedding and one term for each attention layer and each MLP. This method is **direct logit attribution**.
+
+<details><summary>🧮 Deep dive: why the logit is linear in the parts</summary>
+
+RMSNorm computes $\operatorname{norm}(\mathbf{x}) = \mathbf{g} \odot \mathbf{x} / r$ with $r = \sqrt{\operatorname{mean}(\mathbf{x}^2) + \epsilon}$. The logit of token $v$ is
+$$z_v = \big(\mathbf{g}\odot \mathbf{x}^{(L)}\big)\cdot W_U[v] \,/\, r = \frac{1}{r}\Big(\mathbf{x}^{(0)} + \sum_\ell \mathbf{a}^{(\ell)} + \sum_\ell \mathbf{m}^{(\ell)}\Big)\cdot\big(\mathbf{g}\odot W_U[v]\big).$$
+The scalar $r$ depends on the full sum. Use the $r$ of the real forward pass for all parts. Then each part $\mathbf{c}$ contributes $\mathbf{c}\cdot(\mathbf{g}\odot W_U[v])/r$, and the contributions add up to $z_v$ exactly. The attribution is "direct": it counts only what a part writes straight to the output. It does not count what a part does through later layers.
+
+</details>
+
+%% code
+prompt = "The Eiffel Tower is in the city of"
+p_ids = tok(prompt, return_tensors="pt").input_ids
+paris = tok(" Paris").input_ids[0]
+emb, attn_out, mlp_out = I.get_components(lm, p_ids)     # (B, T, d), (L, B, T, d), (L, B, T, d)
+R_p = I.get_residuals(lm, p_ids)
+total = emb + attn_out.sum(0) + mlp_out.sum(0)
+print(f"max |sum of parts - R[L]| = {(total - R_p[L]).abs().max():.1e}   (max |R[L]| = {R_p[L].abs().max():.0f})")
+
+x_last = R_p[L][0, -1]
+r = (x_last.pow(2).mean() + lm.config.rms_norm_eps).sqrt()
+w = lm.model.norm.weight * lm.lm_head.weight[paris] / r
+parts = torch.cat([(emb[0, -1] @ w)[None], attn_out[:, 0, -1] @ w, mlp_out[:, 0, -1] @ w])
+names = ["embed"] + [f"attn {l}" for l in range(L)] + [f"mlp {l}" for l in range(L)]
+with torch.no_grad():
+    true_logit = lm(p_ids).logits[0, -1, paris].item()
+print(f"logit of ' Paris': model {true_logit:.3f}, sum of the {len(parts)} parts {parts.sum():.3f}")
+print("largest parts:", ", ".join(f"{names[i]} {parts[i]:+.2f}" for i in parts.abs().topk(8).indices))
+
+%% md
+**Result.** The sum of the parts matches the stream up to float32 rounding, and the 61 terms add up to the logit. For this prompt, one attention layer in block 23 writes the largest single term for " Paris". Many MLPs in the last blocks add smaller terms. One prompt cannot tell you what this attention layer does in general. Section 4 uses a causal method for the same prompt.
+
+### 🔬 Test the claim: the stream grows, and the first token is special
+
+The norm of the residual stream grows from block to block. Sun et al. (2024, "Massive Activations in Large Language Models") report a few huge activations at "the starting token" and at some delimiter tokens. They show that these activations act "as fixed but crucial bias terms". The cell measures the norm at position 0 and at the other positions of 32 WikiText sequences.
+
+%% code
+R_tr = I.get_residuals(lm, train_ids[:32])                  # (L+1, 32, T, d)
+norms = R_tr.norm(dim=-1)                                     # (L+1, 32, T)
+print(f"{'index':>5} {'norm at t = 0':>14} {'median norm at t > 0':>21} {'largest |entry| at t = 0':>25}")
+for i in [0, 3, 6, 9, 12, 18, 24, 30]:
+    print(f"{i:5d} {norms[i, :, 0].mean():14.0f} {norms[i, :, 1:].median():21.0f} {R_tr[i, :, 0].abs().max():25.0f}")
+plt.figure(figsize=(6, 3))
+plt.semilogy(norms[:, :, 0].mean(1), label="position 0")
+plt.semilogy(norms[:, :, 1:].median(-1).values.median(-1).values, label="median of positions > 0")
+plt.xlabel("index i of R (blocks passed)"); plt.ylabel("norm of x"); plt.legend(); plt.tight_layout(); plt.show()
+
+%% md
+**Result.** From index 3, the vector at position 0 is about 4 to 9 times longer than the vector at the other positions. From index 12 to index 24, it is more than 50 times longer, and almost all of its length is in one entry (the largest entry is about equal to the norm). The last block makes it short again. All later sections thus leave out position 0: the lenses, the probes, and the SAE do not use it, and the steering hook does not change it. The norm at the other positions also grows with depth. A lens must handle this growth.
+
+### 🧭 Why this design? The residual stream as the object of study
+
+**The problem.** A Transformer has millions of activations. An interpretability method needs a place where information from all layers meets in one format.
+
+**The choice.** Pre-norm blocks (notebook 01) add to one stream and never overwrite it. Thus each block reads the same $d$-dimensional space and writes into it. Elhage et al. use this fact to treat each attention head and each MLP as a separate term in a sum. The logit lens, probes, patching, SAEs, and steering in this notebook all work on this one space.
+
+**The limits.** The stream is linear only in what is written into it. Each read goes through a norm and a nonlinear layer. Direct logit attribution thus misses the indirect effects. Elhage et al. also write that the residual stream has no privileged basis: a rotation of the stream, with the opposite rotation in the weights that read it, gives the same model. Section 5 tests this claim.
+
+---
+## 2. The logit lens and the tuned lens
+
+If each block makes a small change to the stream, then the stream in the middle layers can already contain a guess of the next token. The **logit lens** (nostalgebraist, 2020) reads this guess. It applies the final norm and the unembedding to an intermediate vector, as if the remaining blocks did nothing. Belrose et al. (2023, "Eliciting Latent Predictions from Transformers with the Tuned Lens", §2, Eq. 3) write it as
+$$\operatorname{LogitLens}(\mathbf{h}_\ell) = \operatorname{LayerNorm}[\mathbf{h}_\ell]\,W_U.$$
+
+### ✍️ Exercise 2 ⭐ — the logit lens and the KL divergence
+
+* `logit_lens(model, h)` returns the logits of a residual vector `h` of shape `(..., d)`. Use `model.model.norm` and `model.lm_head`.
+* `kl_nats(p_logits, q_logits)` returns the mean of $D_{KL}(p\,\|\,q) = \sum_v p_v(\log p_v - \log q_v)$ over all rows, in nats. Both inputs are logits of shape `(..., V)`.
+
+%% code
+def logit_lens(model, h):
+    # >>> EXERCISE 2: the logit lens
+    # TODO: apply the final norm, then the unembedding
+    # ---
+    return model.lm_head(model.model.norm(h))
+    # <<<
+
+
+def kl_nats(p_logits, q_logits):
+    # >>> EXERCISE 2: KL(p || q), mean over the rows, in nats
+    # TODO: compute log p and log q with F.log_softmax in float32, then sum p * (log p - log q) over the last dim
+    # ---
+    lp, lq = F.log_softmax(p_logits.float(), -1), F.log_softmax(q_logits.float(), -1)
+    return (lp.exp() * (lp - lq)).sum(-1).mean()
+    # <<<
+
+%% hint
+The logit lens of the last index `R[L]` must give the logits of the model. Use this fact to test your function.
+
+%% hint
+`F.kl_div(input, target, reduction="batchmean", log_target=True)` computes $D_{KL}(\text{target}\,\|\,\text{input})$ when both are log-probabilities. Write your own version, and compare it with this function.
+
+%% code
+# ✅ Check Exercise 2
+with torch.no_grad():
+    _ref_logits = lm(p_ids).logits
+    assert torch.allclose(logit_lens(lm, R_p[L]), _ref_logits, atol=1e-3), "the logit lens of R[L] must equal the model logits"
+    _a, _b = torch.randn(5, 7, 50), torch.randn(5, 7, 50)
+    _ref = F.kl_div(F.log_softmax(_b, -1).reshape(-1, 50), F.log_softmax(_a, -1).reshape(-1, 50),
+                    reduction="batchmean", log_target=True)
+    assert torch.allclose(kl_nats(_a, _b), _ref, atol=1e-5), "kl_nats(p, q) does not match F.kl_div"
+    assert kl_nats(_a, _a).abs() < 1e-6, "KL(p || p) must be 0"
+    assert torch.allclose(logit_lens(lm, R_p[12]), I.logit_lens(lm, R_p[12]), atol=1e-4)
+passed(2)
+
+%% md
+### The logit lens on one prompt
+
+The cell prints the top token of the logit lens at each position, every third layer.
+
+%% code
+toks = [tok.decode(i) for i in p_ids[0]]
+print(f"{'':>6}" + "".join(f"{t!r:>10}" for t in toks))
+with torch.no_grad():
+    for i in range(0, L + 1, 3):
+        top = logit_lens(lm, R_p[i][0]).argmax(-1)
+        print(f"i = {i:2d}" + "".join(f"{tok.decode(t)!r:>10}" for t in top))
+    lens_p = logit_lens(lm, R_p[:, 0, -1])                  # (L+1, V): the last position at each index
+    rank = (lens_p > lens_p[:, paris : paris + 1]).sum(-1)
+print("rank of ' Paris' at the last position, every third index:", rank[::3].tolist())
+
+%% md
+The row `i = 0` is the embedding. SmolLM2 ties the embedding and the unembedding, so the lens of an embedding often gives a token close to the input token. The last column is the position after "of". " Paris" climbs to the top only in the last few blocks. In the middle rows, the top tokens are mostly punctuation and common words.
+
+### 🔬 Test the claim: the logit lens is far from the final prediction in the middle layers
+
+**Claim** (Belrose et al., §2): beyond GPT-2, "the logit lens struggles to elicit predictions" from several models, and for some models "the top 1 prediction of the logit lens is often the input token". The cell measures, on 1,016 test tokens: the KL divergence from the final prediction, the agreement of the top-1 token, and how often the top-1 token is the input token.
+
+%% code
+R_te = I.get_residuals(lm, test_ids)[:, :, 1:]             # leave out position 0
+with torch.no_grad():
+    final = logit_lens(lm, R_te[L])
+    inp = test_ids[:, 1:]
+    rows = []
+    for i in range(0, L + 1, 3):
+        q = logit_lens(lm, R_te[i])
+        rows.append((i, kl_nats(final, q).item(), (q.argmax(-1) == final.argmax(-1)).float().mean().item(),
+                     (q.argmax(-1) == inp).float().mean().item()))
+print(f"{'index i':>7} {'KL(final || lens), nats':>24} {'top-1 = final top-1':>20} {'top-1 = input token':>20}")
+for i, kl, agree, same in rows:
+    print(f"{i:7d} {kl:24.2f} {agree:20.1%} {same:20.1%}")
+
+%% md
+**Result.** In the middle of SmolLM2, the logit lens is more than 10 nats from the final prediction, and its top-1 token agrees with the final top-1 token for only a small fraction of the positions. Agreement grows in the last third. At index 0, the top-1 token is often the input token, which is the effect of the tied embeddings. In the middle layers, this effect is small for SmolLM2. Thus the plain logit lens tells you little about the middle of this model.
+
+### The tuned lens
+
+Belrose et al. (§3) give two reasons for the failure. First, the later blocks add a large mean vector that the logit lens sets to zero. Second, the covariance of the stream drifts from layer to layer ("representation drift"), so a vector of block 6 is in a different basis from a vector of block 30. Their fix is one learned affine map per layer, the **translator**:
+$$\operatorname{TunedLens}_\ell(\mathbf{h}_\ell) = \operatorname{LogitLens}(A_\ell \mathbf{h}_\ell + \mathbf{b}_\ell) \quad\text{(Eq. 8)}.$$
+They train each translator to minimize $D_{KL}(\text{final}\,\|\,\text{tuned lens})$ (Eq. 9), and they "initialized all translators to the identity transform" (§3). The KL loss is a distillation loss: the lens learns what the model predicts, not the true next token. Thus the lens cannot get extra information from the labels.
+
+### 🔬 Test the claim: a learned affine map closes most of the gap
+
+`I.TunedLens` and `I.train_tuned_lens` implement Eq. 8 and Eq. 9. The cell trains translators for 4 layers on 4,064 train tokens, for 40 steps each. Belrose et al. train for 250 steps of $2^{18}$ tokens. Thus this run is very small. The evaluation uses the test tokens.
+
+%% code
+LENS_LAYERS = [6, 12, 18, 24]
+R_lens = I.get_residuals(lm, train_ids[:32])[:, :, 1:].reshape(L + 1, -1, D)
+lens = I.TunedLens(D, LENS_LAYERS)
+t0 = time.time()
+I.train_tuned_lens(lm, lens, {i: R_lens[i] for i in LENS_LAYERS}, R_lens[L], steps=40, batch=256, lr=3e-3)
+print(f"trained in {time.time() - t0:.0f} s")
+with torch.no_grad():
+    fin = final.reshape(-1, final.size(-1))
+    print(f"{'index i':>7} {'logit lens KL':>14} {'tuned lens KL':>14} {'tuned top-1 = final':>20}")
+    for i in LENS_LAYERS:
+        h = R_te[i].reshape(-1, D)
+        tl = lens(lm, h, i)
+        print(f"{i:7d} {kl_nats(fin, logit_lens(lm, h)):14.2f} {kl_nats(fin, tl):14.2f} "
+              f"{(tl.argmax(-1) == fin.argmax(-1)).float().mean():20.1%}")
+del R_lens
+
+%% md
+**Result.** With the same unembedding, an affine map per layer cuts the KL to the final prediction by a factor of about 3 to 5 at each of the four layers. The tuned-lens KL also decreases with depth, as Belrose et al. find. This run is small, so the numbers are an upper bound on what a fully trained translator reaches. The main point: much of the "unreadable" middle of the model becomes readable after a change of basis.
+
+<details><summary>🧮 Deep dive: what the logit lens assumes</summary>
+
+Belrose et al. (Eq. 2) write the output as a function of the stream at layer $\ell$:
+$$\text{logits} = \operatorname{LayerNorm}\Big[\mathbf{h}_\ell + \sum_{\ell' \ge \ell} F_{\ell'}(\mathbf{h}_{\ell'})\Big]\,W_U.$$
+The logit lens sets the residual update $\sum_{\ell'\ge\ell} F_{\ell'}$ to zero. This is a good guess only if the later layers add little, or add a vector that the norm and $W_U$ ignore.
+
+* The **debiased** lens (Eq. 7) replaces the update by a learned constant $\mathbf{b}_\ell$. This removes the mean of the update.
+* The **tuned** lens (Eq. 8) also learns a matrix $A_\ell$. This handles the change of basis between layers.
+
+The translator is still a weak function: one linear map, trained only to copy the final prediction. If the tuned lens at layer $\ell$ predicts well, the information is linearly present at layer $\ell$. It does not mean that the model uses that information in this form.
+
+</details>
+
+### 🧭 Why this design? Logit lens, tuned lens, or a probe
+
+* **Logit lens:** no training, so it adds no information. It works well for GPT-2 and poorly for many other models (Belrose et al., §2).
+* **Tuned lens:** a little training, with the model's own predictions as the target. It measures "how far is layer $\ell$ from the final answer", with a fixed readout.
+* **Probe (Section 4):** training on a label that you choose. It can find any linearly decodable property, but it can also learn the task by itself. Section 4 tests this risk with a control task.
+
+---
+## 3. Induction heads
+
+### The algorithm
+
+Olsson et al. (2022, "In-context Learning and Induction Heads") describe heads that complete the pattern "[A][B] … [A] → [B]". An induction head searches the context for an earlier copy of the current token, attends to the token that came **after** that copy, and copies it. They define an induction head by two properties on a repeated sequence of random tokens:
+
+* **Prefix matching:** "The head attends back to previous tokens that were followed by the current and/or recent tokens."
+* **Copying:** "The head's output increases the logit corresponding to the attended-to token."
+
+A sequence of $n$ random tokens, repeated once, is the standard test. In the second copy, the token at position $t$ is the same as the token at $t-n$. An induction head at query $t$ attends to key $t-n+1$: the token after the earlier copy.
+
+### 📐 Notation
+
+| Symbol | Meaning | Range or shape |
+|---|---|---|
+| $n$ | the length of the random block | 50 here |
+| $T = 2n$ | the length of the test sequence | 100 |
+| $A^{(\ell,h)}_{ts}$ | the attention weight of head $h$ in block $\ell$, from query $t$ to key $s$ | `(..., T, T)` |
+| induction score | $\frac1n\sum_{t=n}^{2n-1} A_{t,\,t-n+1}$ | `(...)` |
+| previous-token score | $\frac{1}{T-1}\sum_{t=1}^{T-1} A_{t,\,t-1}$ | `(...)` |
+
+### ✍️ Exercise 3 ⭐ — the induction score and the previous-token score
+
+Both functions take an attention tensor `attn` of shape `(..., T, T)` and return the mean over the queries, with the shape `(...)`. Use index tensors, not a Python loop over $t$.
+
+%% code
+def induction_score(attn, n):
+    # >>> EXERCISE 3: mean of attn[..., t, t - n + 1] for t = n ... 2n - 1
+    # TODO: build q = torch.arange(n, 2 * n), index attn[..., q, q - n + 1], take the mean over the last dim
+    # ---
+    q = torch.arange(n, 2 * n)
+    return attn[..., q, q - n + 1].mean(-1)
+    # <<<
+
+
+def prev_token_score(attn):
+    # >>> EXERCISE 3: mean of attn[..., t, t - 1] for t = 1 ... T - 1
+    # TODO: the same with q = torch.arange(1, T)
+    # ---
+    q = torch.arange(1, attn.shape[-1])
+    return attn[..., q, q - 1].mean(-1)
+    # <<<
+
+%% hint
+With two index tensors of the same length, `attn[..., q, k]` selects the pairs `(q[0], k[0]), (q[1], k[1]), ...`. It does not select all combinations.
+
+%% hint
+For $n = 3$, the queries are 3, 4, 5 and the keys are 1, 2, 3.
+
+%% code
+# ✅ Check Exercise 3: compare with a plain loop, and with perfect patterns
+_A = torch.rand(2, 3, 12, 12).softmax(-1)
+_loop = torch.stack([_A[..., t, t - 6 + 1] for t in range(6, 12)], -1).mean(-1)
+assert induction_score(_A, 6).shape == (2, 3), "the output shape must be attn.shape[:-2]"
+assert torch.allclose(induction_score(_A, 6), _loop, atol=1e-6), "wrong induction score"
+assert torch.allclose(prev_token_score(_A), torch.stack([_A[..., t, t - 1] for t in range(1, 12)], -1).mean(-1), atol=1e-6)
+_perfect = torch.zeros(12, 12)
+for _t in range(12):
+    _perfect[_t, _t - 6 + 1 if _t >= 6 else 0] = 1
+assert torch.isclose(induction_score(_perfect, 6), torch.tensor(1.0)), "a perfect induction pattern must score 1"
+assert torch.isclose(prev_token_score(torch.eye(12).roll(-1, 1).tril()), torch.tensor(1.0)), "a previous-token pattern must score 1"
+assert torch.allclose(induction_score(_A, 6), I.induction_scores(_A, 6))
+passed(3)
+
+%% md
+### Find the induction heads of SmolLM2
+
+The fused attention kernel does not return the weights, so `I.hf_attention_patterns` runs the model once with eager attention and `output_attentions=True`. The test has 8 sequences of 50 random tokens, each repeated once.
+
+%% code
+N_REP = 50
+rep = I.repeated_tokens(N_REP, batch=8, low=1000, high=20000, seed=0)     # (8, 100)
+patt = I.hf_attention_patterns(lm, rep)                                    # (L, B, h, T, T)
+ind = induction_score(patt, N_REP).mean(1)                                 # (L, h)
+prev = prev_token_score(patt).mean(1)
+n_heads = ind.shape[1]
+top_ind = ind.flatten().topk(5)
+top_prev = prev.flatten().topk(5)
+print("top induction heads (block, head, score):     ", [(i // n_heads, i % n_heads, round(v, 2)) for v, i in zip(top_ind.values.tolist(), top_ind.indices.tolist())])
+print("top previous-token heads (block, head, score):", [(i // n_heads, i % n_heads, round(v, 2)) for v, i in zip(top_prev.values.tolist(), top_prev.indices.tolist())])
+fig, ax = plt.subplots(1, 2, figsize=(10, 3.2))
+for a, s, title in [(ax[0], prev, "previous-token score"), (ax[1], ind, "induction score")]:
+    im = a.imshow(s.T, aspect="auto", cmap="viridis", vmin=0, vmax=1)
+    a.set_xlabel("block"); a.set_ylabel("head"); a.set_title(title); plt.colorbar(im, ax=a)
+plt.tight_layout(); plt.show()
+del patt
+
+%% md
+The two strongest previous-token heads (in blocks 11 and 16) come before the top induction heads (in blocks 17 and 18). The two-head circuit of the deep dive needs this order. Other previous-token heads are in later blocks, and they cannot be part of this circuit.
+
+### 🔬 Test the claim: the induction heads cause the copying
+
+**Claim.** A high attention score is correlation. If these heads copy the sequence, then a model without them must lose most of its ability to predict the second copy. `I.ablate_heads` sets the output of the chosen heads to zero with a pre-hook on `o_proj`. The control removes the same number of random heads.
+
+%% code
+def repeat_losses(model, ids, n):
+    with torch.no_grad():
+        logits = model(ids).logits[:, :-1]
+    nll = F.cross_entropy(logits.reshape(-1, logits.size(-1)), ids[:, 1:].reshape(-1), reduction="none").view(ids.shape[0], -1)
+    return nll[:, : n - 1].mean().item(), nll[:, n:].mean().item()   # first copy, second copy
+
+g = torch.Generator().manual_seed(1)
+first, second = repeat_losses(lm, rep, N_REP)
+print(f"{'removed heads':>26} {'loss, first copy':>17} {'loss, second copy':>18}")
+print(f"{'none':>26} {first:17.2f} {second:18.2f}")
+for k in [1, 3, 5, 10]:
+    top = [(i // n_heads, i % n_heads) for i in ind.flatten().topk(k).indices.tolist()]
+    rnd = [(i // n_heads, i % n_heads) for i in torch.randperm(L * n_heads, generator=g)[:k].tolist()]
+    for label, heads in [(f"top {k} induction", top), (f"{k} random", rnd)]:
+        with I.ablate_heads(lm, heads):
+            f_, s_ = repeat_losses(lm, rep, N_REP)
+        print(f"{label:>26} {f_:17.2f} {s_:18.2f}")
+print(f"(uniform guess over the {lm.config.vocab_size:,} tokens: {math.log(lm.config.vocab_size):.2f})")
+
+%% md
+**Result.** On the first copy, the model cannot predict random tokens, so the loss is near the uniform guess. On the second copy, the loss is below 1 nat: the model copies. If you remove the top 3 induction heads, the loss on the second copy increases from 0.8 to about 3 nats. Without the top 5, it is about 9.5 nats, close to the uniform guess. If you remove the same number of random heads, it increases by at most about 0.3 nats. Thus the heads that the attention score finds also cause almost all of the copying in this test.
+
+<details><summary>🧮 Deep dive: why an induction head needs two layers</summary>
+
+At query position $t$ (token A, second copy), the induction head must attend to the key position $s$ whose **previous** token is A. A single attention layer cannot do this. Its score $\mathbf{q}_t\cdot\mathbf{k}_s$ compares the current token with the token at $s$, and the token at $s$ is B, not A.
+
+The two-head circuit fixes this:
+1. A **previous-token head** in an earlier block writes information about token $s-1$ into the stream at position $s$.
+2. The **induction head** builds its key from that written information. Thus $\mathbf{k}_s$ contains "the token before me was A". The query at $t$ contains "I am A". The two match, and the head attends to $s$. Its value contains B, which it copies to the output.
+
+Elhage et al. call step 2 **K-composition**: the key of a later head reads the output of an earlier head. One layer has no earlier head, so a one-layer attention-only model cannot build this circuit. Olsson et al. say that "these heads occur in 2-layer attention-only models (but not 1-layer models)". The next experiment trains both sizes.
+
+</details>
+
+### 🔬 Test the claim: a two-layer model forms induction heads, a one-layer model does not
+
+The task: each row is a random block of $n$ tokens ($6 \le n \le 24$, 64 possible tokens), repeated to fill 64 positions. Once the first copy is complete, a model that copies can predict each token. The **copy loss** is the loss on these positions. A model that does not copy stays near $\ln 64 = 4.16$. The cell trains `llmlab.gpt.GPT` with 1 block and with 2 blocks ($d = 64$, 4 heads, MLPs included) for 1,200 steps each.
+
+%% code
+V_TOY, T_TOY = 64, 64
+
+def train_toy(n_layer, steps=1200, seed=0):
+    torch.manual_seed(seed)
+    gen = torch.Generator().manual_seed(seed)
+    model = GPT(GPTConfig(vocab_size=V_TOY, block_size=T_TOY, n_layer=n_layer, n_head=4, n_embd=64))
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=0.0)
+    copy_loss = []
+    for _ in range(steps):
+        x, y, mask = I.periodic_batch(32, T_TOY, V_TOY, generator=gen)
+        logits, _ = model(x)
+        nll = F.cross_entropy(logits.reshape(-1, V_TOY), y.reshape(-1), reduction="none").view(32, -1)
+        opt.zero_grad(); nll.mean().backward(); opt.step()
+        copy_loss.append(nll[mask].mean().item())
+    return model.eval(), copy_loss
+
+t0 = time.time()
+toy = {n: train_toy(n) for n in (1, 2)}
+print(f"({time.time() - t0:.0f} s)")
+plt.figure(figsize=(6, 3))
+for n, (_, cl) in toy.items():
+    plt.plot(torch.tensor(cl).unfold(0, 25, 25).mean(1), label=f"{n} block(s)")
+plt.axhline(math.log(V_TOY), ls="--", c="gray", label="ln 64")
+plt.xlabel("step / 25"); plt.ylabel("copy loss (nats)"); plt.legend(); plt.tight_layout(); plt.show()
+
+rep_toy = I.repeated_tokens(20, batch=64, low=0, high=V_TOY, seed=1)
+for n, (model, cl) in toy.items():
+    pt = I.gpt_attention_patterns(model, rep_toy)          # (n_layer, B, h, T, T)
+    print(f"{n} block(s): final copy loss {sum(cl[-50:]) / 50:.2f}")
+    for l in range(n):
+        print(f"   block {l}: induction score per head {[round(v, 2) for v in induction_score(pt[l], 20).mean(0).tolist()]}"
+              f"   previous-token score {[round(v, 2) for v in prev_token_score(pt[l]).mean(0).tolist()]}")
+
+%% md
+**Result.** The two-block model stays on a plateau near $\ln 64$ for a few hundred steps, then its copy loss drops fast and ends far below the plateau. This sudden drop is the "phase change" of Olsson et al., on a toy scale. After the drop, block 0 contains previous-token heads and the heads of block 1 have high induction scores: the two-head circuit of the deep dive. The one-block model improves slowly and ends far above the two-block model. Its induction scores are about 0.1, far below the scores above 0.8 of the two-block model. The one-block model has an MLP, so this result is close to, but not the same as, the attention-only claim. It is one seed.
+
+### Your notebook-03 model
+
+Notebook 03 saves a 4-block GPT to `data/03_gpt_ckpt.pt`, after 400 steps (about 0.4M tokens). Olsson et al. find that induction heads form "in a narrow window early in training (roughly 2.5 to 5 billion tokens)" for their models. The cell tests the checkpoint, if it exists, with the same repeated random tokens.
+
+%% code
+ckpt = repo_root() / "data" / "03_gpt_ckpt.pt"
+if ckpt.exists():
+    sd = torch.load(ckpt, weights_only=False)["model"]
+    g03 = GPT(GPTConfig(vocab_size=sd["wte.weight"].shape[0], block_size=sd["wpe.weight"].shape[0],
+                        n_layer=4, n_head=4, n_embd=sd["wte.weight"].shape[1]))
+    g03.load_state_dict(sd); g03.eval()
+    x03 = I.repeated_tokens(30, batch=64, low=0, high=g03.cfg.vocab_size, seed=1)
+    pt03 = I.gpt_attention_patterns(g03, x03)
+    with torch.no_grad():
+        lg03, _ = g03(x03)
+    nll03 = F.cross_entropy(lg03[:, :-1].reshape(-1, lg03.size(-1)), x03[:, 1:].reshape(-1), reduction="none").view(64, -1)
+    print("largest induction score:", round(induction_score(pt03, 30).max().item(), 3),
+          "| largest previous-token score:", round(prev_token_score(pt03).max().item(), 3))
+    print(f"loss on the first copy {nll03[:, :29].mean():.2f}, on the second copy {nll03[:, 30:].mean():.2f} nats")
+else:
+    print("data/03_gpt_ckpt.pt not found: run notebook 03 first.")
+
+%% md
+**Result.** The notebook-03 model has no induction head: the largest induction score is less than 0.05, close to the uniform value of about $1/45$, and the loss on the second copy is almost the same as on the first. 400 steps on Shakespeare are much too short for the phase change. The toy task of the previous cell forms the circuit fast because each training row rewards copying.
+
+### 🧭 Why this design? A behavioral definition of a mechanism
+
+Olsson et al. say that in large models with MLPs, "eigenvalue analysis are much more complicated", so they "define induction heads by their narrow empirical sequence copying behavior". The test with repeated random tokens removes every other cue: random tokens have no grammar and no meaning, so only copying can predict them. The ablation that you ran adds the causal half of the definition (copying), which the attention score alone does not show.
+
+---
+## 4. Linear probes and activation patching
+
+### Probes
+
+A **linear probe** is a linear classifier trained on frozen activations. If a probe predicts a property well, the property is linearly decodable from the stream. The task here: the sentence "The {noun} was {adjective}." with 40 positive and 40 negative adjectives and 10 nouns (800 sentences). The probe reads the stream at the last token (the period) and predicts the sentiment.
+
+### 📐 Notation
+
+| Symbol | Meaning | Shape |
+|---|---|---|
+| $X$ | the stream at index $i$, at the last token of each sentence | `(N, d)` |
+| $\mu$, $\sigma$ | the mean and the standard deviation of each column of the training rows | `(d,)` |
+| $W$, $\mathbf{b}$ | the weight and the bias of the probe | `(C, d)`, `(C,)` |
+| $\hat y$ | $\arg\max\big(W (X-\mu)/\sigma + \mathbf{b}\big)$ | `(N,)` |
+
+### ✍️ Exercise 4 ⭐⭐ — a linear probe
+
+Write `fit_probe(X, y, n_classes)`. Standardize `X` with the mean and the standard deviation of its columns (add `1e-6` to `sd`). Then train `nn.Linear(d, n_classes)` with Adam (learning rate `lr`, weight decay `wd`) on the cross-entropy loss, full batch, for `steps` steps. Return `(lin, mu, sd)`.
+
+%% code
+def fit_probe(X, y, n_classes, steps=300, lr=1e-2, wd=1e-3):
+    torch.manual_seed(0)
+    # >>> EXERCISE 4: logistic regression on standardized inputs
+    # TODO: mu, sd = the mean and the std of the columns of X (sd + 1e-6)
+    # TODO: lin = nn.Linear(X.shape[1], n_classes), opt = Adam(lin.parameters(), lr=lr, weight_decay=wd)
+    # TODO: for each step: loss = F.cross_entropy(lin((X - mu) / sd), y), then the usual 3 lines of an update
+    # ---
+    mu, sd = X.mean(0), X.std(0) + 1e-6
+    lin = nn.Linear(X.shape[1], n_classes)
+    opt = torch.optim.Adam(lin.parameters(), lr=lr, weight_decay=wd)
+    Xn = (X - mu) / sd
+    for _ in range(steps):
+        loss = F.cross_entropy(lin(Xn), y)
+        opt.zero_grad(); loss.backward(); opt.step()
+    # <<<
+    return lin, mu, sd
+
+
+@torch.no_grad()
+def probe_accuracy(probe, X, y):
+    lin, mu, sd = probe
+    return (lin((X - mu) / sd).argmax(-1) == y).float().mean().item()
+
+%% hint
+`X.mean(0)` and `X.std(0)` give one value for each column. Compute `mu` and `sd` from the training rows only. The test rows use the same `mu` and `sd`.
+
+%% hint
+Without the standardization, the large entries of the stream (Section 1) dominate the gradient, and the probe trains badly.
+
+%% code
+POS = ("good great excellent wonderful amazing fantastic superb brilliant delightful lovely enjoyable pleasant charming "
+       "beautiful perfect outstanding marvelous terrific splendid fabulous impressive remarkable stunning gorgeous "
+       "magnificent fine nice cheerful exciting refreshing satisfying inspiring touching elegant sweet friendly warm "
+       "comfortable clever fun").split()
+NEG = ("bad terrible awful horrible dreadful poor boring dull disappointing unpleasant annoying ugly mediocre weak lousy "
+       "miserable nasty disgusting painful tedious sloppy rude cold dirty broken useless pathetic stupid lame awkward "
+       "depressing frustrating bland gross noisy messy cheap shabby confusing sad").split()
+NOUNS = "movie book meal hotel concert trip game show party class".split()
+sents = [(f"The {n} was {a}.", lab, a, n) for lab, adjs in [(1, POS), (0, NEG)] for a in adjs for n in NOUNS]
+enc = tok([s for s, *_ in sents], return_tensors="pt", padding=True)        # right padding
+last = enc.attention_mask.sum(1) - 1                                         # the position of the period
+R_sent = I.get_residuals(lm, enc.input_ids, stop_at=21)                      # causal: the padding after `last` has no effect
+X_sent = R_sent[:, torch.arange(len(sents)), last]                           # (22, N, d)
+y_sent = torch.tensor([lab for _, lab, _, _ in sents])
+adj_of = [a for _, _, a, _ in sents]
+rng = random.Random(0)
+test_adj = set(rng.sample(POS, 10) + rng.sample(NEG, 10))
+te = torch.tensor([a in test_adj for a in adj_of])
+print(f"{len(sents)} sentences, {int(te.sum())} test sentences with {len(test_adj)} adjectives that the probe never sees")
+
+%% code
+# ✅ Check Exercise 4: compare with scikit-learn's LogisticRegression on the same standardized data
+from sklearn.linear_model import LogisticRegression
+
+_X, _y = X_sent[12], y_sent
+_probe = fit_probe(_X[~te], _y[~te], 2)
+assert isinstance(_probe[0], nn.Linear) and _probe[1].shape == (D,), "return (lin, mu, sd)"
+assert torch.allclose(_probe[1], _X[~te].mean(0)), "mu must be the mean of the training rows"
+_acc = probe_accuracy(_probe, _X[te], _y[te])
+_mu, _sd = _X[~te].mean(0), _X[~te].std(0) + 1e-6
+_sk = LogisticRegression(max_iter=2000).fit(((_X[~te] - _mu) / _sd).numpy(), _y[~te].numpy())
+_sk_pred = torch.tensor(_sk.predict(((_X[te] - _mu) / _sd).numpy()))
+with torch.no_grad():
+    _agree = (_probe[0]((_X[te] - _mu) / _sd).argmax(-1) == _sk_pred).float().mean().item()
+print(f"your probe: test accuracy {_acc:.1%} | scikit-learn: {(_sk_pred == _y[te]).float().mean():.1%} | agreement {_agree:.1%}")
+assert _acc > 0.85, "the probe must reach more than 85% on the held-out adjectives at index 12"
+assert _agree > 0.9, "your probe and scikit-learn must agree on most test sentences"
+passed(4)
+
+%% md
+### 🔬 Test the claim: a probe can learn the task by itself
+
+**Claim.** Hewitt and Liang (2019, "Designing and Interpreting Probes with Control Tasks") warn that a probe with high accuracy can memorize the words instead of reading a property of the representation. They propose a **control task**: give each word type a random label, and train the same probe. "Selectivity is defined as the difference between linguistic task accuracy and control task accuracy."
+
+The cell measures three accuracies at each index $i$:
+* **held-out adjectives:** the real labels, tested on 20 adjectives that the training never saw. The probe cannot memorize these words.
+* **control task:** each adjective gets a random label. The test uses the nouns "party" and "class", which the training never saw, with the same adjectives. A probe that memorizes the adjectives can solve it.
+* **mean difference:** no training. The direction is the mean of the positive rows minus the mean of the negative rows. The threshold is the middle of the two class means.
+
+%% code
+rng_c = random.Random(1)
+ctrl = {a: rng_c.randint(0, 1) for a in POS + NEG}
+y_ctrl = torch.tensor([ctrl[a] for a in adj_of])
+te_noun = torch.tensor([n in ("party", "class") for *_, n in sents])
+print(f"{'index i':>7} {'held-out adjectives':>20} {'control task':>13} {'mean difference':>16}")
+for i in range(0, 21, 2):
+    Xi = X_sent[i]
+    acc = probe_accuracy(fit_probe(Xi[~te], y_sent[~te], 2), Xi[te], y_sent[te])
+    acc_c = probe_accuracy(fit_probe(Xi[~te_noun], y_ctrl[~te_noun], 2), Xi[te_noun], y_ctrl[te_noun])
+    mu_x, sd_x = Xi[~te].mean(0), Xi[~te].std(0) + 1e-6
+    Z = (Xi - mu_x) / sd_x
+    w_md = Z[~te][y_sent[~te] == 1].mean(0) - Z[~te][y_sent[~te] == 0].mean(0)
+    s_md = Z @ w_md
+    thr = (s_md[~te][y_sent[~te] == 1].mean() + s_md[~te][y_sent[~te] == 0].mean()) / 2
+    acc_md = ((s_md[te] > thr).long() == y_sent[te]).float().mean().item()
+    print(f"{i:7d} {acc:20.1%} {acc_c:13.1%} {acc_md:16.1%}")
+
+%% md
+**Result.**
+* At index 0, the vector at the period is the embedding of "." for each sentence, so each probe is at chance (50%). This is a sanity check.
+* After a few blocks, the probe predicts the sentiment of adjectives that it never saw. Thus the model writes a sentiment signal into the period token, and the signal generalizes beyond the training words.
+* The control-task accuracy is also far above chance in many layers. A linear probe on 576 dimensions can memorize 60 adjectives. Thus a high accuracy on a split with known words proves little. The held-out-word split is the stronger test.
+* The mean-difference direction needs no training. It is weak in the early layers and close to the probe from the middle of the model. Section 6 uses this direction to steer, and notebook 25 uses the same method for refusal.
+
+### Activation patching
+
+A probe shows that information is present. It does not show that the model **uses** it. **Activation patching** tests use. You run the model on a **corrupted** prompt, and you replace one activation with its value from a **clean** prompt. If the output moves to the clean answer, that activation carries the information that makes the difference. Heimersheim and Nanda (2024, "How to use and interpret activation patching", §2.3) call this direction **denoising** (clean → corrupt): it finds activations that are sufficient to restore the behavior. The opposite direction, **noising**, finds activations that are necessary.
+
+| Prompt | Answer |
+|---|---|
+| clean: "The Eiffel Tower is in the city of" | " Paris" |
+| corrupt: "The Colosseum is in the city of" | " Rome" |
+
+Both prompts have 9 tokens, so the positions match. The metric is the logit difference $LD = z_{\text{Paris}} - z_{\text{Rome}}$ at the last position, normalized: $(LD_{\text{patched}} - LD_{\text{corrupt}})/(LD_{\text{clean}} - LD_{\text{corrupt}})$. A value of 1 means "fully restored", 0 means "no effect".
+
+### ✍️ Exercise 5 ⭐⭐ — patch one residual vector
+
+Write `run_patched(model, ids, i, pos, value)`. It returns the logits at the last position, `(B, V)`, of a forward pass where `R[i][:, pos]` is replaced by `value`. Use the index of Exercise 1:
+* $i = 0$: a forward **pre-hook** on block 0 that changes `inputs[0]`.
+* $i \ge 1$: a forward hook on block $i-1$ that changes its output.
+
+Clone the tensor before you change it, and return the new value from the hook. Remove the hook in `finally`.
+
+%% code
+@torch.no_grad()
+def run_patched(model, ids, i, pos, value):
+    layers = I.blocks(model)
+    # >>> EXERCISE 5: replace R[i][:, pos] with value, run, return the last logits
+    # TODO: i == 0: pre-hook on layers[0] that returns (x_new, *inputs[1:]) with x_new = inputs[0].clone(), x_new[:, pos] = value
+    # TODO: i >= 1: forward hook on layers[i - 1]: h = I._out_tensor(out).clone(), h[:, pos] = value, return I._replace_out(out, h)
+    # TODO: run model(ids).logits[:, -1] inside try, remove the handle in finally
+    # ---
+    if i == 0:
+        def pre(mod, inputs):
+            x = inputs[0].clone()
+            x[:, pos] = value
+            return (x, *inputs[1:])
+        handle = layers[0].register_forward_pre_hook(pre)
+    else:
+        def fwd(mod, inputs, out):
+            h = I._out_tensor(out).clone()
+            h[:, pos] = value
+            return I._replace_out(out, h)
+        handle = layers[i - 1].register_forward_hook(fwd)
+    try:
+        return model(ids).logits[:, -1]
+    finally:
+        handle.remove()
+    # <<<
+
+%% hint
+A forward hook that returns a value replaces the output of the module. A pre-hook that returns a tuple replaces the inputs.
+
+%% hint
+Clone first: `h = I._out_tensor(out).clone()`. If you change the output in place, PyTorch can raise an error, or other code can see the change.
+
+%% code
+clean = tok("The Eiffel Tower is in the city of", return_tensors="pt").input_ids
+corrupt = tok("The Colosseum is in the city of", return_tensors="pt").input_ids
+rome = tok(" Rome").input_ids[0]
+assert clean.shape == corrupt.shape
+R_clean = I.get_residuals(lm, clean)                       # (L+1, 1, 9, d)
+
+# ✅ Check Exercise 5
+_n0 = n_hooks(lm)
+with torch.no_grad():
+    _clean_logits = lm(clean).logits[:, -1]
+assert torch.allclose(run_patched(lm, corrupt, L, -1, R_clean[L][:, -1]), _clean_logits, atol=1e-3), \
+    "patching R[L] at the last position must give the clean logits"
+for _i, _pos in [(0, 2), (1, 3), (15, 2), (25, 8)]:
+    with torch.no_grad(), I.patch_residual(lm, _i - 1, _pos, R_clean[_i][:, _pos]):
+        _ref = lm(corrupt).logits[:, -1]
+    assert torch.allclose(run_patched(lm, corrupt, _i, _pos, R_clean[_i][:, _pos]), _ref, atol=1e-3), f"wrong at i={_i}, pos={_pos}"
+with torch.no_grad():
+    assert torch.allclose(run_patched(lm, corrupt, 10, 0, R_clean[10][:, 0]), lm(corrupt).logits[:, -1], atol=1e-3), \
+        "position 0 is the same token in both prompts: patching it must change nothing"
+assert n_hooks(lm) == _n0, "remove the hook"
+passed(5)
+
+%% code
+def logit_diff(logits):
+    return (logits[..., paris] - logits[..., rome]).item()
+
+with torch.no_grad():
+    ld_clean, ld_corrupt = logit_diff(lm(clean).logits[0, -1]), logit_diff(lm(corrupt).logits[0, -1])
+print(f"LD clean = {ld_clean:.2f}, LD corrupt = {ld_corrupt:.2f}")
+t0 = time.time()
+grid = torch.zeros(L + 1, clean.shape[1])
+for i in range(L + 1):
+    for pos in range(clean.shape[1]):
+        grid[i, pos] = (logit_diff(run_patched(lm, corrupt, i, pos, R_clean[i][:, pos])[0]) - ld_corrupt) / (ld_clean - ld_corrupt)
+print(f"{grid.numel()} patched runs in {time.time() - t0:.0f} s")
+labels = [f"{a!r}/{b!r}" for a, b in zip([tok.decode(t) for t in clean[0]], [tok.decode(t) for t in corrupt[0]])]
+plt.figure(figsize=(9, 4.5))
+plt.imshow(grid.T, aspect="auto", cmap="RdBu", vmin=-1, vmax=1)
+plt.yticks(range(len(labels)), labels); plt.xlabel("index i of R (blocks passed)"); plt.colorbar(label="restored fraction")
+plt.title("denoising: clean residual patched into the corrupt run"); plt.tight_layout(); plt.show()
+print("restored fraction, every third index (rows) x position (columns):")
+print("\n".join(f"i = {i:2d}  " + " ".join(f"{v:5.2f}" for v in grid[i].tolist()) for i in range(0, L + 1, 3)))
+
+%% md
+**Result.**
+* In the early and middle blocks, only the positions of the subject change the answer. Most of the effect is at the second subject token ("iffel" / "osse"), and a smaller part is at the third one.
+* At some block in the last third, the effect moves to the last position, the position after "of". After this block, a patch at the subject positions does nothing, and a patch at the last position restores the clean answer.
+* The move tells you where and when the model copies the city from the subject to the prediction position. Attention must do this move, because only attention mixes positions. Section 1 found a large direct term from the attention layer of block 23.
+
+Meng et al. (2022, "Locating and Editing Factual Associations in GPT") found in GPT models that the middle layers "are decisive when processing the last token of the subject name". In this prompt, the second subject token carries more than the last one. "E" plus "iffel" already names the tower, so the last token " Tower" adds little. One prompt pair is a demonstration, not a measurement of the model.
+
+### 🧭 Why this design? Patching compared with probing and ablation
+
+* A **probe** shows that information is decodable. It can find information that the model never uses.
+* A **zero ablation** (Section 3) removes a part. It can push the model into states that it never sees in training, so a large effect can come from the broken state, not from the removed information.
+* **Patching** replaces an activation with a value from another real input. The model stays on real activations, and the clean/corrupt pair controls which information changes. The cost: the result depends on the pair that you choose (Heimersheim and Nanda, §2.3 and §3).
+
+---
+## 5. Sparse autoencoders
+
+### Superposition
+
+Section 4 found a sentiment direction. A model knows many more properties than it has dimensions. Elhage et al. (2022, "Toy Models of Superposition") show that "linear representations can represent more features than dimensions" when each feature is rare. Notebook 00 showed why this is possible: random directions in high dimensions are almost orthogonal. The cost is interference: one dimension of the stream then carries many features, so it is hard to read.
+
+A **sparse autoencoder** (SAE) tries to undo the superposition. It learns many more directions than $d$ (an overcomplete dictionary) and explains each activation as a sum of only a few of them.
+
+### 📐 Notation
+
+| Symbol | Meaning | Shape |
+|---|---|---|
+| $\mathbf{x}$ | one residual vector (index $i = 13$ here, after normalization) | `(d,)` |
+| $n$ | the number of latents (features) | 2,304 $= 4d$ here |
+| $W_{\text{enc}}$, $\mathbf{b}_{\text{enc}}$ | the encoder | `(d, n)`, `(n,)` |
+| $W_{\text{dec}}$ | the decoder. Row $j$ is the direction of feature $j$, with norm 1. | `(n, d)` |
+| $\mathbf{b}_{\text{pre}}$ | a bias that is subtracted before the encoder and added after the decoder | `(d,)` |
+| $\mathbf{z}$ | the latent activations, mostly 0 | `(n,)` |
+| $k$ | the number of nonzero latents of a TopK SAE | 32 here |
+| $L_0$ | the mean number of nonzero latents | |
+
+**ReLU SAE** (Bricken et al., 2023, the baseline in Gao et al., 2024, Eq. 1):
+$$\mathbf{z} = \operatorname{ReLU}\big((\mathbf{x}-\mathbf{b}_{\text{pre}})W_{\text{enc}} + \mathbf{b}_{\text{enc}}\big), \qquad \hat{\mathbf{x}} = \mathbf{z}W_{\text{dec}} + \mathbf{b}_{\text{pre}}, \qquad \mathcal{L} = \lVert\mathbf{x}-\hat{\mathbf{x}}\rVert^2 + \lambda\lVert\mathbf{z}\rVert_1.$$
+
+**TopK SAE** (Gao et al., 2024, "Scaling and evaluating sparse autoencoders", §2.3, Eq. 2): keep only the $k$ largest pre-activations,
+$$\mathbf{z} = \operatorname{TopK}\big((\mathbf{x}-\mathbf{b}_{\text{pre}})W_{\text{enc}} + \mathbf{b}_{\text{enc}}\big), \qquad \mathcal{L} = \lVert\mathbf{x}-\hat{\mathbf{x}}\rVert^2.$$
+Gao et al. also apply a ReLU, "to guarantee activations to be non-negative" (footnote 5). The reconstruction quality is the **normalized MSE**: the MSE divided by the MSE of a predictor that always gives the mean activation (§2.1).
+
+### ✍️ Exercise 6 ⭐⭐ — the TopK encoder
+
+Write `topk_relu(pre, k)`. For each row of `pre` (shape `(N, n)`), keep the `k` largest values, apply ReLU to them, and set all other entries to 0. Use `topk` and `scatter`. The gradient must flow to the kept entries.
+
+%% code
+def topk_relu(pre, k):
+    # >>> EXERCISE 6: keep the k largest entries of each row (after ReLU), zero elsewhere
+    # TODO: val, idx = pre.topk(k, dim=-1)
+    # TODO: return a zero tensor like pre, with F.relu(val) scattered into the positions idx along dim -1
+    # ---
+    val, idx = pre.topk(k, dim=-1)
+    return torch.zeros_like(pre).scatter(-1, idx, F.relu(val))
+    # <<<
+
+
+class MyTopKSAE(I.TopKSAE):
+    def encode(self, x):
+        return topk_relu((x - self.b_pre) @ self.W_enc + self.b_enc, self.k)
+
+%% hint
+`torch.zeros_like(pre).scatter(-1, idx, src)` writes `src[r, j]` into column `idx[r, j]` of row `r`. It is not in place, so autograd can follow it.
+
+%% hint
+`scatter_` (with an underscore) changes the tensor in place. The plain `scatter` returns a new tensor, which is what you want here.
+
+%% code
+# ✅ Check Exercise 6
+torch.manual_seed(0)
+_pre = torch.randn(50, 200, requires_grad=True)
+_z = topk_relu(_pre, 8)
+assert _z.shape == _pre.shape, "same shape as pre"
+assert ((_z != 0).sum(-1) <= 8).all(), "at most k nonzero entries per row"
+assert (_z >= 0).all(), "apply ReLU to the kept values"
+_ref_idx = _pre.topk(8, -1).indices
+assert torch.equal(torch.gather(_z, -1, _ref_idx), F.relu(torch.gather(_pre, -1, _ref_idx))), "keep the k LARGEST values"
+_z.sum().backward()
+assert _pre.grad is not None and (_pre.grad.sum(-1) == (torch.gather(_pre, -1, _ref_idx) > 0).sum(-1)).all(), \
+    "the gradient must be 1 at each kept positive entry and 0 elsewhere"
+_ref_sae, _my_sae = I.TopKSAE(16, 64, 4), MyTopKSAE(16, 64, 4)
+_my_sae.load_state_dict(_ref_sae.state_dict())
+_x = torch.randn(30, 16)
+assert torch.allclose(_my_sae(_x)[0], _ref_sae(_x)[0], atol=1e-6), "different from llmlab.interp.TopKSAE"
+passed(6)
+
+%% md
+### Train the SAE
+
+The data: the stream at index 13 (the output of block 12, the middle of the model) for 96 WikiText sequences, without position 0: 12,192 vectors. Gao et al. normalize the inputs to unit norm (§2.1). This cell scales all vectors by one constant, so that the mean norm is $\sqrt d$. Then a learning rate of $10^{-3}$ works. 90% of the vectors train the SAE, and 10% test it. The encoder starts as the transpose of the decoder, as Gao et al. recommend against dead latents (§2.4). Each run is 600 steps of 1,024 vectors, about 50 passes over the data. Real SAEs train on billions of tokens, so these features are rough.
+
+%% code
+SAE_I = 13
+R_sae = torch.cat([I.get_residuals(lm, c, stop_at=SAE_I)[SAE_I] for c in train_ids.split(16)])   # (96, T, d)
+X_all = R_sae[:, 1:].reshape(-1, D)
+tok_all = train_ids[:, 1:].reshape(-1)
+scale = X_all.norm(dim=-1).mean() / math.sqrt(D)
+X_all = X_all / scale
+n_tr = int(0.9 * len(X_all))
+X_tr, X_te = X_all[:n_tr], X_all[n_tr:]
+print(f"{len(X_all):,} vectors, scaled by 1/{scale:.1f}")
+
+t0 = time.time()
+sae = MyTopKSAE(D, 4 * D, k=32)
+losses = I.train_sae(sae, X_tr, steps=600, batch=1024, lr=1e-3)
+with torch.no_grad():
+    x_hat, z_te = sae(X_te)
+    Z_all = sae.encode(X_all)
+alive = (Z_all > 0).sum(0)
+print(f"TopK SAE: {time.time() - t0:.0f} s | test normalized MSE {I.normalized_mse(X_te, x_hat):.3f} | L0 {(z_te > 0).sum(-1).float().mean():.0f}"
+      f" | dead latents (never active) {(alive == 0).float().mean():.1%}")
+plt.figure(figsize=(5, 2.6)); plt.semilogy(losses); plt.xlabel("step"); plt.ylabel("training MSE"); plt.tight_layout(); plt.show()
+
+%% md
+### 🔬 Test the claim: TopK gives a better trade-off than an L1 penalty
+
+**Claim** (Gao et al., §2.3): TopK "empirically outperforms baseline ReLU autoencoders on the sparsity-reconstruction frontier". The L1 penalty also "introduces a bias of shrinking all positive activations toward zero". The cell trains ReLU SAEs with two values of $\lambda$, and TopK SAEs with two values of $k$, all with the same data, size, and steps. Compare the normalized MSE at a similar $L_0$.
+
+%% code
+print(f"{'SAE':>16} {'L0':>6} {'normalized MSE':>15}")
+results = [("TopK k = 32", 32.0, I.normalized_mse(X_te, x_hat).item())]
+for name, model_sae in [("TopK k = 16", MyTopKSAE(D, 4 * D, k=16)), ("ReLU lambda = 2", I.ReLUSAE(D, 4 * D, l1=2.0)),
+                        ("ReLU lambda = 4", I.ReLUSAE(D, 4 * D, l1=4.0))]:
+    I.train_sae(model_sae, X_tr, steps=600, batch=1024, lr=1e-3)
+    with torch.no_grad():
+        xh, zz = model_sae(X_te)
+    results.append((name, (zz > 0).sum(-1).float().mean().item(), I.normalized_mse(X_te, xh).item()))
+for name, l0, nmse in results:
+    print(f"{name:>16} {l0:6.1f} {nmse:15.3f}")
+plt.figure(figsize=(5, 3))
+for name, l0, nmse in results:
+    plt.scatter(l0, nmse, label=name, marker="o" if "TopK" in name else "s")
+plt.xscale("log"); plt.xlabel("L0 (active latents)"); plt.ylabel("normalized MSE"); plt.legend(); plt.tight_layout(); plt.show()
+
+%% md
+**Result.** The TopK SAE with $k = 16$ has a lower normalized MSE than the ReLU SAE with $\lambda = 2$, which uses almost 3 times as many active latents. The ReLU SAE with a similar $L_0$ ($\lambda = 4$) has a much higher error. Thus the TopK points are below and to the left of the ReLU points, which is the claim of Gao et al. on a small scale. The ReLU result depends on $\lambda$ and on the training length, and this cell tries only two values.
+
+<details><summary>🧮 Deep dive: why L1 shrinks the activations</summary>
+
+Take one active feature with the true activation $c > 0$ and a unit decoder row $\mathbf{w}$, so $\mathbf{x} = c\,\mathbf{w}$. With only this latent, the loss is
+$$\mathcal{L}(z) = \lVert c\,\mathbf{w} - z\,\mathbf{w}\rVert^2 + \lambda z = (c - z)^2 + \lambda z, \qquad z \ge 0.$$
+The derivative is $-2(c-z) + \lambda = 0$, so $z^\star = c - \lambda/2$. Each active latent is too small by $\lambda/2$, and a feature with $c < \lambda/2$ is not found at all. The reconstruction is thus biased toward zero. A stronger penalty gives more sparsity and more bias.
+
+TopK has no penalty in the loss. The sparsity comes from the selection of $k$ latents. The kept latents are fitted only for the reconstruction, so they have no shrinkage. The cost: $k$ is the same for each token, even for a token that needs fewer or more features.
+
+</details>
+
+### Inspect the features
+
+The cell shows 8 random active features. For each feature: how often it is active, and the 3 contexts where it is the largest. The bracket marks the token at the position of the activation.
+
+%% code
+def context(n, width=5):
+    row, col = divmod(n, T_SEQ - 1)
+    toks_row = train_ids[row, 1:]
+    left = tok.decode(toks_row[max(0, col - width):col])
+    return repr(left + "[" + tok.decode(toks_row[col:col + 1]) + "]")[1:-1]
+
+freq = (Z_all > 0).float().mean(0)
+g_feat = torch.Generator().manual_seed(0)
+alive_idx = torch.nonzero(alive >= 20).squeeze(1)
+for j in alive_idx[torch.randperm(len(alive_idx), generator=g_feat)[:8]].tolist():
+    top = Z_all[:, j].topk(3).indices.tolist()
+    print(f"feature {j:4d} (active on {freq[j]:5.1%} of tokens): " + " | ".join(context(n) for n in top))
+
+%% md
+Some features have a clear theme in their top contexts: one word, a group of related words, or a part of a long word. Other features have no clear theme. Another seed can give different features. A reading of the top examples is the usual first look, but it is a weak test: it shows only the largest activations.
+
+### 🔬 Test the claim: SAE features are more specific than the basis directions of the stream
+
+**Claim.** Bricken et al. and Templeton et al. report that SAE features are more "monosemantic" than the neurons of the model. A full test needs human or automated labels. The cell uses a simple proxy, **token purity**: for each direction, take its 20 largest activations, and measure the fraction that has the most common token of the 20. The cell compares the SAE features with three other sets of directions on the same vectors:
+* **Basis directions:** each coordinate of the stream, in both signs.
+* **Random directions:** 2,304 random unit vectors.
+* **PCA directions:** the 576 principal components, in both signs.
+
+The claim of Elhage et al. that the stream has no privileged basis predicts that the basis directions are no better than random directions.
+
+%% code
+def token_purity(acts):
+    top = acts.topk(20, dim=0).indices                     # (20, n_directions)
+    t = tok_all[top]
+    return (t == torch.mode(t, dim=0).values).float().mean(0)
+
+Xc = X_all - X_all.mean(0)
+U, S, Vh = torch.linalg.svd(Xc[:20000], full_matrices=False)
+rand_dirs = F.normalize(torch.randn(D, 4 * D, generator=torch.Generator().manual_seed(0)), dim=0)
+purity = {
+    "SAE features (alive)": token_purity(Z_all[:, alive >= 20]),
+    "basis directions": torch.cat([token_purity(Xc), token_purity(-Xc)]),
+    "random directions": token_purity(Xc @ rand_dirs),
+    "PCA directions": torch.cat([token_purity(Xc @ Vh.T), token_purity(-Xc @ Vh.T)]),
+}
+for name, p in purity.items():
+    print(f"{name:>22}: mean token purity {p.mean():.2f}   (fraction with purity >= 0.9: {(p >= 0.9).float().mean():.1%})")
+del R_sae, U, S
+
+%% md
+**Result.** The SAE features have the highest token purity. The basis directions and the random directions are almost equal, as the "no privileged basis" claim predicts. The PCA directions are the least specific: they capture the largest variance, which is spread over many tokens. Token purity is a crude proxy. A feature for a concept (for example "a number in a date") is useful even with a low purity, so this test measures only one kind of specificity.
+
+### 🧭 Why this design? Dictionary learning on the residual stream
+
+* **The problem.** Neurons and stream coordinates are polysemantic. Bricken et al. (2023, "Towards Monosemanticity") trained an SAE with an L1 penalty on the MLP activations of a one-layer transformer to find features that one neuron cannot show.
+* **The scale-up.** Templeton et al. (2024, "Scaling Monosemanticity") trained SAEs with up to 34 million features on the residual stream of a middle layer of Claude 3 Sonnet. Gao et al. note that this 34-million-latent SAE had "only 12 million alive latents".
+* **The TopK fix.** Gao et al. replace L1 by TopK. This sets $L_0$ directly, removes the shrinkage, and, with their initialization and an auxiliary loss, gives few dead latents.
+* **The open questions.** A low reconstruction error does not prove that the features are the features of the model. Newer work (transcoders, crosscoders, attribution graphs) changes what the dictionary reconstructs. These methods are outside this notebook.
+
+---
+## 6. Steering vectors
+
+If a property is a direction in the stream, then adding that direction during the forward pass must change the behavior. This method is **activation addition** (Turner et al., 2023, "Steering Language Models with Activation Engineering", ActAdd). Their Algorithm 1 runs a contrast pair of prompts $(p_+, p_-)$, takes the difference of the activations at layer $\ell$, multiplies it by an "injection coefficient" $c$, and adds it to the stream of the user prompt. Rimsky et al. (2024, "Steering Llama 2 via Contrastive Activation Addition") average the difference over many pairs, and add it "at all token positions after the user's prompt".
+
+### 📐 Notation
+
+| Symbol | Meaning | Shape |
+|---|---|---|
+| $\ell$ | the block whose output is changed | $0 \dots L-1$ |
+| $\mathbf{v}$ | the steering vector: mean of $\mathbf{x}^{(\ell+1)}$ on the positive prompts minus the mean on the negative prompts | `(d,)` |
+| $c$ | the coefficient | scalar |
+| steered stream | $\mathbf{x}^{(\ell+1)}_t + c\,\mathbf{v}$ for each $t \ge 1$ | `(B, T, d)` |
+
+### ✍️ Exercise 7 ⭐⭐ — a steering hook
+
+Write the context manager `steering(model, layer, vector, coeff, start=1)`. Inside the `with` block, each forward pass adds `coeff * vector` to the output of block `layer`, at each position `>= start`. Use `@contextmanager` and `try` / `finally`.
+
+One detail: `model.generate` uses a KV cache. After the prompt, each forward pass has only **one** new position, at index 0 of the tensor. If the tensor has one position, add the vector to it. Thus every generated token is steered.
+
+%% code
+@contextmanager
+def steering(model, layer, vector, coeff, start=1):
+    # >>> EXERCISE 7: add coeff * vector to the output of block `layer`, then remove the hook
+    # TODO: define hook(mod, inputs, out): h = I._out_tensor(out).clone(), s = start if h.shape[1] > 1 else 0,
+    # TODO:   h[:, s:] += coeff * vector, return I._replace_out(out, h)
+    # TODO: register it on I.blocks(model)[layer], yield inside try, remove the handle in finally
+    # ---
+    def hook(mod, inputs, out):
+        h = I._out_tensor(out).clone()
+        s = start if h.shape[1] > 1 else 0
+        h[:, s:] += coeff * vector.to(h.dtype)
+        return I._replace_out(out, h)
+
+    handle = I.blocks(model)[layer].register_forward_hook(hook)
+    try:
+        yield
+    finally:
+        handle.remove()
+    # <<<
+
+%% hint
+A function with `@contextmanager` runs up to `yield` when the `with` block starts, and runs the rest when it ends. Put the `yield` inside `try`, and `handle.remove()` inside `finally`.
+
+%% hint
+Return the new output from the hook. If you only change `h`, the model still uses the old output.
+
+%% code
+# ✅ Check Exercise 7
+_v = torch.randn(D)
+with torch.no_grad():
+    _base = lm(p_ids).logits
+    with steering(lm, 10, _v, 4.0):
+        _mine = lm(p_ids).logits
+        _R_mine = I.get_residuals(lm, p_ids, stop_at=11)
+    with I.add_steering(lm, 10, _v, 4.0):
+        _ref = lm(p_ids).logits
+assert torch.allclose(_mine, _ref, atol=1e-4), "different from llmlab.interp.add_steering"
+assert not torch.allclose(_mine, _base, atol=1e-2), "the steering must change the logits"
+assert torch.allclose(_R_mine[11][0, 1:] - R_p[11][0, 1:], 4.0 * _v.expand(p_ids.shape[1] - 1, D), atol=1e-3), "add coeff * vector at t >= 1"
+assert torch.allclose(_R_mine[11][0, 0], R_p[11][0, 0], atol=1e-4), "position 0 must not change"
+with torch.no_grad():
+    assert torch.allclose(lm(p_ids).logits, _base, atol=1e-5), "the hook must be removed after the with block"
+torch.manual_seed(0)
+with steering(lm, 10, _v, 4.0):
+    _g1 = lm.generate(p_ids, max_new_tokens=5, do_sample=False, pad_token_id=tok.eos_token_id)
+with I.add_steering(lm, 10, _v, 4.0):
+    _g2 = lm.generate(p_ids, max_new_tokens=5, do_sample=False, pad_token_id=tok.eos_token_id)
+assert torch.equal(_g1, _g2), "steer the generated tokens too (the one-position case)"
+passed(7)
+
+%% md
+### A wedding vector
+
+Turner et al. use a "wedding" topic as their running example. The cell builds $\mathbf{v}$ from 6 sentences about weddings and 6 matched sentences about other topics. Each vector is the mean of the stream over the positions $t \ge 1$ of the sentence. The test: 12 neutral prompts, 30 sampled tokens each. A completion is a "hit" if it contains a wedding word (wedding, bride, groom, marri…, ceremony, honeymoon, vows).
+
+%% code
+WED_POS = ["I talk about weddings constantly", "The bride and groom said their vows", "We planned the wedding ceremony for June",
+           "She wore a white dress at her wedding", "The wedding guests danced all night", "He proposed and they got married"]
+WED_NEG = ["I talk about the weather constantly", "The cat and dog slept on the sofa", "We planned the software release for June",
+           "She wore a blue coat at the station", "The football fans sang all night", "He called and they got lunch"]
+NEUTRAL = ["I went up to my friend and said", "The weather today is", "My favourite food is", "Yesterday I read a book about",
+           "The best way to learn programming is", "Last summer we travelled to", "The meeting at work was about",
+           "She opened the letter and", "The news this morning", "Our new neighbour is", "On the train I noticed",
+           "The teacher asked the class to"]
+WED = re.compile(r"wedding|bride|groom|marri|ceremony|honeymoon|vows", re.I)
+
+def mean_stream(texts, layer):
+    return torch.stack([I.get_residuals(lm, tok(t, return_tensors="pt").input_ids, stop_at=layer + 1)[layer + 1][0, 1:].mean(0)
+                        for t in texts]).mean(0)
+
+def hit_rate(layer, v, c, n_tokens=30):
+    hits, outs = 0, []
+    for k, prompt_k in enumerate(NEUTRAL):
+        ids_k = tok(prompt_k, return_tensors="pt").input_ids
+        torch.manual_seed(k)
+        with steering(lm, layer, v, c):
+            out = lm.generate(ids_k, max_new_tokens=n_tokens, do_sample=True, top_p=0.9, temperature=0.8,
+                              pad_token_id=tok.eos_token_id)
+        text = tok.decode(out[0, ids_k.shape[1]:])
+        hits += bool(WED.search(text)); outs.append(text)
+    return hits / len(NEUTRAL), outs
+
+def steer_kl(layer, v, c):
+    with torch.no_grad():
+        base_logits = lm(test_ids[:4]).logits[:, 1:]
+        with steering(lm, layer, v, c):
+            new_logits = lm(test_ids[:4]).logits[:, 1:]
+    return kl_nats(base_logits, new_logits).item()
+
+%% md
+### 🔬 Test the claim: the vector steers the topic, and a strong vector breaks the text
+
+**Claims.** Turner et al.: "intervening at the middle layers is most effective". A larger coefficient gives a stronger effect, but also changes the text that the model writes on other topics. The cell measures the hit rate and the KL divergence from the unsteered model on WikiText (a measure of the side effects) for 3 blocks and 2 coefficients.
+
+%% code
+t0 = time.time()
+base_rate, base_outs = hit_rate(12, torch.zeros(D), 0.0)
+print(f"no steering: hit rate {base_rate:.0%}")
+steer_rows = []
+for layer in [4, 12, 20]:
+    v = mean_stream(WED_POS, layer) - mean_stream(WED_NEG, layer)
+    res_norm = R_tr[layer + 1][:, 1:].norm(dim=-1).median().item()
+    for c in [2.0, 4.0]:
+        rate, outs = hit_rate(layer, v, c)
+        steer_rows.append((layer, c, c * v.norm().item() / res_norm, rate, steer_kl(layer, v, c), outs[1]))
+print(f"({time.time() - t0:.0f} s)")
+print(f"{'block':>5} {'c':>4} {'|c v| / |x|':>11} {'hit rate':>9} {'KL on WikiText':>15}   completion of {NEUTRAL[1]!r}")
+for layer, c, ratio, rate, kl, out in steer_rows:
+    print(f"{layer:5d} {c:4.0f} {ratio:11.2f} {rate:9.0%} {kl:15.2f}   {out[:70]!r}")
+print(f"{'none':>5} {0:4d} {0:11.2f} {base_rate:9.0%} {0:15.2f}   {base_outs[1][:70]!r}")
+
+%% md
+**Result.**
+* Without steering, no completion of the neutral prompts mentions a wedding.
+* With the vector, the hit rate increases at each block for at least one coefficient. The middle block gives the highest hit rate with readable text. The early block needs a vector that is large relative to the stream, and the text breaks before the topic changes.
+* A larger coefficient increases the KL on WikiText at each block. It does not always increase the hit rate, because the broken text contains fewer wedding words. Thus the vector also changes the predictions on text that has nothing to do with weddings. The completions show the same trade-off: at a strong setting, the text loses its grammar.
+* 12 prompts give a coarse hit rate: one completion is about 8 percentage points. Treat a difference of one or two completions as noise.
+
+### 🔬 Test the claim: the probe direction of Section 4 is a steering direction
+
+The sentiment direction of Section 4 is the mean difference at the period of positive and negative sentences. If the model uses it, then adding it must make positive adjectives more likely after "The {noun} was". The metric: $\log\sum_{a\in\text{POS}} p(a) - \log\sum_{a\in\text{NEG}} p(a)$ for the first token of each adjective, averaged over the 10 nouns. The cell adds $c\,\mathbf{v}/\lVert\mathbf{v}\rVert \cdot \lVert\mathbf{x}\rVert$ at block 12, so $c$ is a fraction of the median norm of the stream.
+
+%% code
+SENT_I = 13                                                   # R index 13 = output of block 12
+v_sent = X_sent[SENT_I][y_sent == 1].mean(0) - X_sent[SENT_I][y_sent == 0].mean(0)
+v_unit = v_sent / v_sent.norm() * R_tr[SENT_I][:, 1:].norm(dim=-1).median()
+pos_set, neg_set = {tok(" " + a).input_ids[0] for a in POS}, {tok(" " + a).input_ids[0] for a in NEG}
+pos_first, neg_first = torch.tensor(sorted(pos_set - neg_set)), torch.tensor(sorted(neg_set - pos_set))   # no shared first tokens
+stem_enc = tok([f"The {n} was" for n in NOUNS], return_tensors="pt", padding=True)
+stems, stem_last = stem_enc.input_ids, stem_enc.attention_mask.sum(1) - 1
+print(f"{len(pos_first)} positive and {len(neg_first)} negative first tokens")
+print(f"{'c':>6} {'log P(positive) - log P(negative)':>34}")
+for c in [-1.0, -0.5, -0.25, 0.0, 0.25, 0.5, 1.0]:
+    with torch.no_grad(), steering(lm, SENT_I - 1, v_unit, c):
+        lp = F.log_softmax(lm(stems).logits[torch.arange(len(NOUNS)), stem_last], -1)
+    score = (lp[:, pos_first].logsumexp(-1) - lp[:, neg_first].logsumexp(-1)).mean().item()
+    print(f"{c:6.2f} {score:34.2f}")
+
+%% md
+**Result.** Between $c = -0.5$ and $c = 0.5$, the score increases with $c$: the positive adjectives become more likely when you add the direction, and less likely when you subtract it. At $|c| = 1$ the effect is a little smaller than at $|c| = 0.5$, so a larger vector does not give a larger effect. Thus the useful range of $c$ is small. The direction comes from the period token of complete sentences, and here it acts at the positions before the adjective. Thus the direction is not only a feature of one position. This is the method of notebook 25: Arditi et al. (2024) find a "refusal direction" as a difference of means, add it to make a model refuse, and remove it to stop refusals.
+
+<details><summary>🧮 Deep dive: why a difference of means is a good steering direction</summary>
+
+Assume that the stream is a sum of feature directions, $\mathbf{x} = \sum_j f_j\,\mathbf{d}_j + \text{noise}$, and that the positive and negative prompts differ only in the value of one feature $f_s$. Then the difference of the class means is
+$$\mathbb{E}[\mathbf{x}\mid +] - \mathbb{E}[\mathbf{x}\mid -] = \big(\mathbb{E}[f_s\mid +] - \mathbb{E}[f_s\mid -]\big)\,\mathbf{d}_s + \text{(differences of the other features)}.$$
+The other features cancel if they have the same mean in both sets. This is the reason for matched pairs ("I talk about weddings constantly" and "I talk about the weather constantly"). More pairs make the cancellation better. This is why Rimsky et al. average over many pairs.
+
+A logistic-regression probe finds a direction that **separates** the classes. It is not the same as the direction that **changes** the feature: the probe direction also uses directions with low noise, which the model does not need to read. The difference of means does not have this problem, which is one reason that steering work uses it.
+
+</details>
+
+### 🧭 Why this design? Steering without training
+
+* **ActAdd** needs one forward pass per prompt and no gradient. It uses the model's own representation, so it works when you have no labeled data.
+* **Fine-tuning** changes the weights and the behavior in many places at once. A steering vector changes one direction at one layer, so you can turn it on and off, and measure its cost (the KL above).
+* **SAE features as steering vectors.** Templeton et al. steer with single SAE features. That method needs a trained SAE. The difference of means needs only two sets of prompts.
+* **The limits.** The coefficient and the layer need a search. A strong vector breaks the text, as the table shows. Turner et al. list this need for tuning as a limitation.
+
+---
+## 7. 🖥️ A larger SAE on a GPU
+
+The CPU SAE has 2,304 latents and trains on 11k vectors. The cell trains a TopK SAE with 16,384 latents on about 1M residual vectors of SmolLM2-135M from the full WikiText-2 train split, and prints the same purity test. It uses the same `llmlab.interp` functions on CUDA.
+
+%% code gpu
+# Needs: 1 NVIDIA GPU (L40S, 48 GB). About 3 minutes. Memory: about 3 GB for the vectors, under 10 GB in total.
+gpu = torch.device("cuda")
+lm_gpu = lm.to(gpu)
+ids_big = torch.tensor(I.wikitext_ids(tok, "train", n_tokens=8192 * T_SEQ, n_lines=40000)).view(-1, T_SEQ)
+with torch.no_grad():
+    X_big = torch.cat([I.get_residuals(lm_gpu, c.to(gpu), stop_at=SAE_I)[SAE_I][:, 1:].reshape(-1, D) for c in ids_big.split(64)])
+tok_big = ids_big[:, 1:].reshape(-1).to(gpu)
+X_big = X_big / (X_big.norm(dim=-1).mean() / math.sqrt(D))
+n_big = int(0.95 * len(X_big))
+big_sae = I.TopKSAE(D, 16384, k=32).to(gpu)
+t0 = time.time()
+I.train_sae(big_sae, X_big[:n_big], steps=4000, batch=4096, lr=5e-4)
+with torch.no_grad():
+    xh, zz = big_sae(X_big[n_big:])
+    counts = torch.zeros(16384, device=gpu)
+    best_v = torch.full((20, 16384), -1.0, device=gpu)
+    best_i = torch.zeros((20, 16384), dtype=torch.long, device=gpu)
+    for start in range(0, len(X_big), 65536):           # the full Z is 1M x 16384: too large, so keep a running top 20
+        z = big_sae.encode(X_big[start:start + 65536])
+        counts += (z > 0).sum(0)
+        v, i = torch.cat([best_v, z]).topk(20, dim=0)
+        best_i = torch.cat([best_i, torch.arange(start, start + len(z), device=gpu)[:, None].expand_as(z)]).gather(0, i)
+        best_v = v
+print(f"{len(X_big):,} vectors | {time.time() - t0:.0f} s | normalized MSE {I.normalized_mse(X_big[n_big:], xh):.3f} | "
+      f"dead {(counts == 0).float().mean():.1%}")
+t = tok_big[best_i[:, counts >= 20]]
+print(f"mean token purity of the alive features: {(t == torch.mode(t, dim=0).values).float().mean(0).mean():.2f}")
+lm.to("cpu")
+
+%% md
+---
+## 🎓 Summary
+
+| Tool | What it shows | What it does not show |
+|---|---|---|
+| Residual stream + direct logit attribution | The logit is an exact sum of the parts, for a fixed norm scale | Indirect effects through later layers |
+| Logit lens | Early guesses of the next token, for free | Much of the middle of SmolLM2 (KL > 10 nats) |
+| Tuned lens | One affine map per layer makes the middle readable | That the model uses the information in that form |
+| Induction heads | Prefix matching + copying, causal by ablation, a two-layer circuit | The general in-context learning of large models (Olsson et al. give only correlational evidence there) |
+| Linear probe | Linearly decodable properties, with held-out words as the test | Use by the model. A control task shows how much a probe can memorize. |
+| Activation patching | Where and when information moves (subject tokens → last position) | General results from one prompt pair |
+| Sparse autoencoder | Features that are more specific than stream coordinates. TopK beats L1 here. | That the features are the "true" features of the model |
+| Steering vector | A difference of means changes the behavior. Its cost is measurable. | A safe setting without a search over the layer and the coefficient |
+
+**Next:** notebook 25 uses the difference of means, hooks, and steering of this notebook to find the refusal direction of a chat model, to remove it with hooks, and to remove it from the weights.
+
+### Sources
+* Elhage et al., 2021, "A Mathematical Framework for Transformer Circuits" (Transformer Circuits Thread). Summary of Results, and the section "Virtual Weights and the Residual Stream as a Communication Channel".
+* nostalgebraist, 2020, "interpreting GPT: the logit lens" (LessWrong).
+* Belrose et al., 2023, "Eliciting Latent Predictions from Transformers with the Tuned Lens". §2 (Eq. 2, 3), §3 (Eq. 7, 8, 9, implementation details).
+* Olsson et al., 2022, "In-context Learning and Induction Heads" (Transformer Circuits Thread). The definition of induction heads, and Argument 1 (the phase change).
+* Hewitt and Liang, 2019, "Designing and Interpreting Probes with Control Tasks". Figure 2 (selectivity).
+* Heimersheim and Nanda, 2024, "How to use and interpret activation patching". §2.3 (noising and denoising).
+* Meng et al., 2022, "Locating and Editing Factual Associations in GPT" (ROME). §1.
+* Elhage et al., 2022, "Toy Models of Superposition".
+* Bricken et al., 2023, "Towards Monosemanticity: Decomposing Language Models With Dictionary Learning".
+* Templeton et al., 2024, "Scaling Monosemanticity: Extracting Interpretable Features from Claude 3 Sonnet".
+* Gao et al., 2024, "Scaling and evaluating sparse autoencoders". §2.1 to §2.4 (Eq. 1, 2, normalized MSE, dead latents).
+* Sun et al., 2024, "Massive Activations in Large Language Models".
+* Turner et al., 2023, "Steering Language Models with Activation Engineering" (ActAdd). §3, Algorithm 1, §4.1.
+* Rimsky (Panickssery) et al., 2024, "Steering Llama 2 via Contrastive Activation Addition".
+* Arditi et al., 2024, "Refusal in Language Models Is Mediated by a Single Direction" (notebook 25).

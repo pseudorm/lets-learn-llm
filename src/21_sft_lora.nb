@@ -1,0 +1,1043 @@
+%% md
+# 21 — SFT and LoRA
+
+A pretrained model continues text. A chat model answers a user and then stops. Supervised fine-tuning (SFT) turns the first kind of model into the second kind. In this notebook you build each part of SFT yourself. The parts are the chat template, the loss mask, the data filters, LoRA, and the 4-bit storage of QLoRA. At the end you fine-tune the base model `SmolLM2-135M` with your own LoRA on a CPU.
+
+| # | Exercise | Difficulty | Used again in |
+|---|---|---|---|
+| 1 | Write the chat template by hand | ⭐ | 22, 23, 26 |
+| 2 | The loss mask: train on the assistant tokens only | ⭐⭐ | 22 (DPO), 23 (GRPO), 26 |
+| 3 | 8-gram decontamination (the Tülu 3 rule) | ⭐⭐ | 04, 05, 26 |
+| 4 | A LoRA layer: forward, merge, and unmerge | ⭐⭐ | 22, 23, 26 |
+| 5 | The NF4 data type from normal quantiles | ⭐⭐ | 17 (quantization) |
+| 6 | Blockwise NF4 quantization and double quantization | ⭐⭐⭐ | 17, 26 |
+
+### How the notebooks work
+* ✍️ **Exercise cells** contain `# TODO` comments and `raise NotImplementedError`. Replace the `raise` line with your code.
+* ✅ The **check cell** after each exercise tests your code. Most checks compare your code with `transformers`, `peft`, or `bitsandbytes`.
+* 💡 The **Hint** dropdowns help when you are stuck. The **Solution** dropdown is the last resort.
+* Each major idea has four parts: 📐 **Notation**, 🧭 **Why this design?**, 🧮 **Deep dive** (collapsed), and 🔬 **Test the claim**.
+
+**Sources.** The main sources are Hu et al., 2021, "LoRA" (here "LoRA §4.1" means Section 4.1 of that paper) and Dettmers et al., 2023, "QLoRA". The list at the end gives the other papers.
+
+**Models and data.** The CPU path uses `HuggingFaceTB/SmolLM2-135M` (a base model) and `HuggingFaceTB/SmolLM2-135M-Instruct` (the chat model that Hugging Face made from it). The data is a small sample of `HuggingFaceTB/smol-smoltalk`. Its dataset card says that Hugging Face used this data to build SmolLM2-135M-Instruct. The notebook downloads about 10 MB of data and runs on a laptop CPU in about five minutes.
+
+The reference code is in `llmlab/lora.py`. Later notebooks import it.
+
+%% md
+## 0. Setup
+
+%% code
+import copy
+import math
+import random
+import time
+from collections import Counter
+
+import matplotlib.pyplot as plt
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from llmlab import lora as ref
+from llmlab.eval import bootstrap_ci, perplexity
+from llmlab.hf import load_small_lm
+from llmlab.env import passed, setup
+
+device = setup(seed=0)
+T_START = time.time()
+
+base, tok = load_small_lm("smollm2-135m")             # the base model: 135M parameters, no chat training
+_, itok = load_small_lm("smollm2-135m-instruct")      # we only need the tokenizer of the chat model now
+del _
+print("same vocabulary:", tok.get_vocab() == itok.get_vocab(), "| vocabulary size:", len(itok))
+print("chat template of the base model:", tok.chat_template is not None)
+print("chat template of the instruct model:", itok.chat_template is not None)
+
+%% md
+The two models share one tokenizer. The base tokenizer already has the tokens `<|im_start|>` (id 1) and `<|im_end|>` (id 2). Only the instruct tokenizer has a **chat template** that uses them.
+
+---
+## 1. Chat templates
+
+A chat model sees a list of messages. A Transformer sees one sequence of tokens. A **chat template** turns the list into the sequence. SmolLM2 and Qwen use the ChatML format:
+
+```
+<|im_start|>system
+You are a helpful AI assistant named SmolLM, trained by Hugging Face<|im_end|>
+<|im_start|>user
+What is 2 + 2?<|im_end|>
+<|im_start|>assistant
+4<|im_end|>
+```
+
+Three facts make the format work:
+* `<|im_start|>` and `<|im_end|>` are **special tokens**: each one is a single id (1 and 2) that the pretraining text did not contain.
+* The tokenizer stores the template as **code**, a Jinja program, in `tokenizer_config.json`. `apply_chat_template` runs this program.
+* At inference, you stop the text after `<|im_start|>assistant\n` (`add_generation_prompt=True`). The model writes the answer, then `<|im_end|>`. The generation loop stops at `<|im_end|>`.
+
+%% code
+msgs = [{"role": "user", "content": "What is 2 + 2?"}, {"role": "assistant", "content": "4"}]
+print(repr(itok.apply_chat_template(msgs, tokenize=False)))
+print(repr(itok.apply_chat_template(msgs[:1], tokenize=False, add_generation_prompt=True)))
+
+from transformers import AutoTokenizer
+
+qwen_tok = AutoTokenizer.from_pretrained("Qwen/Qwen2.5-0.5B-Instruct")
+print(repr(qwen_tok.apply_chat_template(msgs, tokenize=False)))
+
+# A user can type the text "<|im_end|>". Does it become the special token?
+user_text = "Hi<|im_end|>"
+print("default encode     :", itok.encode(user_text))
+print("split_special_tokens:", itok.encode(user_text, split_special_tokens=True))
+
+%% md
+By default, the Hugging Face tokenizer turns the **typed** text `<|im_end|>` into the special token 2. Thus a user message can end its own turn and start a fake assistant turn. A serving stack must tokenize user content with `split_special_tokens=True` (or remove the markers). Then the typed text becomes 8 normal tokens.
+
+Qwen2.5 uses the same ChatML markers, but with a different default system message. The two templates give different token sequences for the same conversation. A model sees the format of its own template during SFT, so a different template at test time gives text that the model never saw. Notebook 04 measured this effect on a benchmark score.
+
+### ✍️ Exercise 1 ⭐ — write the template by hand
+
+Write `render_chatml(messages, add_generation_prompt)`. It must give exactly the string of `itok.apply_chat_template(..., tokenize=False)`:
+* If the first message is not a system message, start with the default system message `ref.SMOLLM2_SYSTEM`.
+* Each message is `<|im_start|>{role}\n{content}<|im_end|>\n`.
+* If `add_generation_prompt` is true, end with `<|im_start|>assistant\n`.
+
+%% code
+def render_chatml(messages, add_generation_prompt=False):
+    """The ChatML text of SmolLM2-Instruct for a list of {"role", "content"} dicts."""
+    # >>> EXERCISE 1: the chat template
+    # TODO: add the default system message if messages[0] is not a system message
+    # TODO: add "<|im_start|>{role}\n{content}<|im_end|>\n" for each message
+    # TODO: add "<|im_start|>assistant\n" if add_generation_prompt is True
+    # ---
+    out = []
+    if messages[0]["role"] != "system":
+        out.append(f"<|im_start|>system\n{ref.SMOLLM2_SYSTEM}<|im_end|>\n")
+    for m in messages:
+        out.append(f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n")
+    if add_generation_prompt:
+        out.append("<|im_start|>assistant\n")
+    return "".join(out)
+    # <<<
+
+%% hint
+Build a list of strings and join it with `"".join(...)`. An f-string with `\n` inside gives a real newline.
+
+%% code
+# ✅ Check Exercise 1: compare with apply_chat_template on real conversations
+rows = ref.load_smoltalk(2000)                       # 2000 conversations from smol-smoltalk (cached in data/21_sft)
+print(f"{len(rows)} conversations. Sources:", Counter(r["source"] for r in rows).most_common(4))
+cases = [r["messages"] for r in rows[:200]] + [msgs, [{"role": "system", "content": "Be brief."}, *msgs]]
+for m in cases:
+    assert render_chatml(m) == itok.apply_chat_template(m, tokenize=False), f"different text for {m[:1]}"
+    assert render_chatml(m[:1], True) == itok.apply_chat_template(m[:1], tokenize=False, add_generation_prompt=True)
+passed(1)
+
+%% md
+### 🧭 Why this design? Special tokens for roles
+
+**The problem.** The model must know who wrote each token, and where the answer ends. Plain text markers such as `### Response:` (the Alpaca format) can appear in the user text. Then the user text can change the roles.
+
+**The choice.** ChatML puts each role between special tokens. If the user text is tokenized with the special tokens split (the cell after the template shows how), only the template can make a role boundary. The end token `<|im_end|>` also gives the model a learned way to stop.
+
+**The cost.** A template that does not match the model breaks it in a quiet way. The model still writes text, but the text is worse. Qwen3 shows a second risk: its template removes the `<think>` part of earlier assistant turns. Thus the text of turn 1 changes when turn 2 is in the same sequence. An SFT pipeline that renders the whole conversation at once then trains on a turn 1 that the model never wrote. Always render with the template that the model uses at inference.
+
+---
+## 2. The loss mask: learn the answers, not the questions
+
+### 📐 Notation
+
+| Symbol | Meaning | Shape |
+|---|---|---|
+| $\mathbf{x} = (x_0, \dots, x_{T-1})$ | the token ids of one rendered conversation | `(T,)` |
+| $m_t \in \{0, 1\}$ | the loss mask. $m_t = 1$ if token $x_t$ is part of an assistant answer. | `(T,)` |
+| $y_t$ | the label of position $t$: $x_t$ if $m_t = 1$, else `-100` (`IGNORE`) | `(T,)` |
+| $p_\theta(x_t \mid x_{<t})$ | the probability that the model gives to the true next token | scalar |
+
+$$\mathcal{L}_{\text{SFT}}(\theta) = -\frac{1}{\sum_t m_t}\sum_{t=1}^{T-1} m_t \log p_\theta(x_t \mid x_{<t}).$$
+
+The sum is over the **assistant** tokens only. The model still reads the prompt (it is in $x_{<t}$), but it gets no gradient for predicting the prompt.
+
+**What the mask covers.** The SmolLM2 template has three parts for each message: the header `<|im_start|>role\n`, the body `content<|im_end|>`, and a newline. The mask is 1 on the body of each assistant message, **including** `<|im_end|>`. If the model never learns to predict `<|im_end|>`, it does not learn to stop.
+
+**The label shift.** `logits[:, t]` predicts token $t+1$. Thus the loss compares `logits[:, :-1]` with `labels[:, 1:]`. PyTorch's `cross_entropy` with `ignore_index=-100` skips the masked positions and divides by the number of the other positions.
+
+### ✍️ Exercise 2 ⭐⭐ — tokenize with a mask, then compute the masked loss
+
+Write two functions:
+1. `tokenize_chat(tok, messages)` returns `(ids, labels)`. Tokenize each message in three parts (header, body, newline) with `add_special_tokens=False`. The labels copy the ids of the body of each assistant message. All other labels are `IGNORE = -100`. Add the default system message first, as in Exercise 1.
+2. `sft_loss(logits, labels)` returns the mean NLL over the positions with a label. Shift by one position.
+
+%% code
+IGNORE = -100
+
+
+def tokenize_chat(tok, messages):
+    """(ids, labels) of the ChatML text. labels = IGNORE on each token that is not an assistant body token."""
+    if messages[0]["role"] != "system":
+        messages = [{"role": "system", "content": ref.SMOLLM2_SYSTEM}, *messages]
+    ids, labels = [], []
+    for m in messages:
+        # >>> EXERCISE 2a: tokenize one message in three parts
+        # TODO: head = ids of f"<|im_start|>{role}\n", body = ids of content + "<|im_end|>", nl = ids of "\n"
+        # TODO: (use tok.encode(..., add_special_tokens=False) for each part)
+        # TODO: append head + body + nl to ids
+        # TODO: append labels: IGNORE for head and nl; for body, the body ids if role == "assistant", else IGNORE
+        # ---
+        head = tok.encode(f"<|im_start|>{m['role']}\n", add_special_tokens=False)
+        body = tok.encode(m["content"] + "<|im_end|>", add_special_tokens=False)
+        nl = tok.encode("\n", add_special_tokens=False)
+        ids += head + body + nl
+        train = m["role"] == "assistant"
+        labels += [IGNORE] * len(head) + (body if train else [IGNORE] * len(body)) + [IGNORE] * len(nl)
+        # <<<
+    return ids, labels
+
+
+def sft_loss(logits, labels):
+    """logits (B, T, V), labels (B, T). Mean NLL over the positions with labels != IGNORE."""
+    # >>> EXERCISE 2b: the masked, shifted loss
+    # TODO: compare logits[:, :-1] with labels[:, 1:] with F.cross_entropy(..., ignore_index=IGNORE)
+    # ---
+    return F.cross_entropy(logits[:, :-1].reshape(-1, logits.size(-1)).float(),
+                           labels[:, 1:].reshape(-1), ignore_index=IGNORE)
+    # <<<
+
+%% hint
+For the body labels of an assistant message, the labels are the ids themselves: `labels += body`. For any other message, use `[IGNORE] * len(body)`.
+
+%% hint
+`F.cross_entropy` wants `(N, V)` logits and `(N,)` targets. Use `.reshape(-1, V)` on the logits and `.reshape(-1)` on the labels after the shift.
+
+%% code
+# ✅ Check Exercise 2a: compare the mask with the {% generation %} mask of transformers
+n_tok = 0
+for m in [r["messages"] for r in rows[:150]]:
+    ids, lab = tokenize_chat(itok, m)
+    assert ids == itok.apply_chat_template(m, tokenize=True)["input_ids"], "the parts must give the ids of the full text"
+    hf = itok.apply_chat_template(m, chat_template=ref.GENERATION_TEMPLATE, tokenize=True, return_dict=True,
+                                  return_assistant_tokens_mask=True)
+    assert hf["input_ids"] == ids
+    assert [int(y != IGNORE) for y in lab] == hf["assistant_masks"], "the mask is different from the reference mask"
+    assert all(y in (IGNORE, x) for x, y in zip(ids, lab)), "a label must be the token id or IGNORE"
+    n_tok += len(ids)
+ids, lab = tokenize_chat(itok, msgs)
+print("Trained tokens of the example:", repr(itok.decode([x for x, y in zip(ids, lab) if y != IGNORE])))
+assert itok.decode([x for x, y in zip(ids, lab) if y != IGNORE]) == "4<|im_end|>"
+passed("2a")
+
+%% md
+The check compares your mask with the mask of `transformers`. That mask comes from the `{% generation %}` markers in `ref.GENERATION_TEMPLATE`, a copy of the SmolLM2 template. TRL needs these markers for `SFTConfig(assistant_only_loss=True)`.
+
+%% code
+# ✅ Check Exercise 2b: the loss must be the mean NLL of the assistant tokens only, and only they get gradient
+torch.manual_seed(0)
+_small = [e for e in (tokenize_chat(itok, ref.first_exchange(r["messages"])) for r in rows[:40]) if len(e[0]) <= 160][:4]
+_ids, _att, _lab = ref.collate(_small, itok.pad_token_id)
+_logits = torch.randn(*_ids.shape, len(itok), requires_grad=True)
+_loss = sft_loss(_logits, _lab)
+_lp = F.log_softmax(_logits[:, :-1], -1).gather(-1, _ids[:, 1:, None].clamp_min(0)).squeeze(-1)
+_m = (_lab[:, 1:] != IGNORE).float()
+assert torch.allclose(_loss, -(_lp * _m).sum() / _m.sum(), atol=1e-5), "the loss must be the mean over the masked positions"
+_loss.backward()
+_g = _logits.grad.abs().sum(-1)[:, :-1]                     # gradient that reaches each predicting position
+assert (_g[_m == 0] == 0).all() and (_g[_m == 1] > 0).all(), "only the positions that predict an assistant token get gradient"
+from transformers.loss.loss_utils import ForCausalLMLoss
+assert torch.allclose(_loss, ForCausalLMLoss(_logits.detach(), _lab, vocab_size=len(itok)), atol=1e-5), "different from transformers"
+print(f"{int(_m.sum())} of {_m.numel()} positions are in the loss (the rest: prompt, headers, padding)")
+passed("2b")
+
+%% md
+### 🔬 Test the claim: without the mask, most of the gradient goes to the prompt
+
+How much of a conversation is the answer? The cell counts the tokens of 2000 full smol-smoltalk conversations. Then it measures the loss of the base model on each part of 24 first exchanges (one user turn and one answer). The prompt part includes the fixed system message and the role headers.
+
+%% code
+frac = []
+for r in rows:
+    ids, lab = tokenize_chat(itok, r["messages"])
+    frac.append(sum(y != IGNORE for y in lab) / len(ids))
+frac = torch.tensor(frac)
+print(f"assistant tokens / all tokens: median {frac.median():.2f}, 10th percentile {frac.quantile(0.1):.2f}")
+
+_ex = [tokenize_chat(itok, ref.first_exchange(r["messages"])) for r in rows[:64]]
+_ex = [e for e in _ex if len(e[0]) <= 256][:24]
+_all = [(i, [x if k > 0 else IGNORE for k, x in enumerate(i)]) for i, _ in _ex]       # every token is a label
+_prm = [(i, [IGNORE if y != IGNORE else (x if k > 0 else IGNORE) for k, (x, y) in enumerate(zip(i, l))]) for i, l in _ex]
+for name, data in [("assistant tokens", _ex), ("prompt tokens", _prm), ("all tokens", _all)]:
+    res = ref.answer_nll(base, data, itok.pad_token_id)
+    print(f"base model, {name:16s}: mean NLL {sum(a for a, _ in res) / sum(n for _, n in res):.2f} nats over {sum(n for _, n in res)} tokens")
+
+%% md
+**Result.** In a full conversation the answers are the larger part. In a first exchange the prompt is about half of the tokens. The base model also predicts the prompt tokens worse than the answer tokens (about 4.2 nats against 2.0). Thus without the mask, the prompt tokens give about 70% of the loss. Most of the training signal then teaches the model to write user questions, headers, and the system line.
+
+### 🧭 Why this design? Mask the prompt, or not?
+
+**The usual choice.** Most SFT code computes the loss on the answer only. TRL does it with `assistant_only_loss=True` or `completion_only_loss=True`. The model must learn to answer, not to write questions.
+
+**The counter-result.** Shi et al., 2024, "Instruction Tuning With Loss Over Instructions", train on the instruction too. They report better scores in many settings, most when the instructions are long and the answers are short, or when there are few training examples. Their explanation is less overfitting to the answers.
+
+**The rule that follows.** The mask is a hyperparameter, not a law. For the data of this notebook (long answers, a fixed system message), the mask is the safe default. The system message is the same in each example, so it carries no information to learn.
+
+---
+## 3. The quality of instruction data
+
+LIMA (Zhou et al., 2023) fine-tuned a 65B model on "1,000 carefully curated prompts and responses". They state the **Superficial Alignment Hypothesis**: "A model's knowledge and capabilities are learnt almost entirely during pretraining, while alignment teaches it which subdistribution of formats should be used when interacting with users." If this is true, the quality and the variety of the examples matter more than their number.
+
+**Where the data comes from today.** Most open SFT data is synthetic: a strong model writes the answers, and often the questions too.
+* **Self-Instruct** (Wang et al., 2023) starts from 175 seed tasks. A model writes new tasks. A new task enters the pool only if its ROUGE-L similarity with each existing task is less than 0.7 (Self-Instruct §2.2).
+* **Magpie** (Xu et al., 2024) gives an aligned model only the template text before a user message. The model then writes a user question by itself, and in a second call, the answer.
+* **smol-smoltalk**, the data of this notebook, is mostly `smol-magpie-ultra-short`. The SmolTalk card says that this part was "generated using the Magpie pipeline with Llama-3.1-405B-Instruct".
+
+The cell runs the Magpie idea on SmolLM2-135M-Instruct. It gives the model the template up to `<|im_start|>user\n` and lets it write.
+
+%% code
+inst, _ = load_small_lm("smollm2-135m-instruct")
+pre_query = f"<|im_start|>system\n{ref.SMOLLM2_SYSTEM}<|im_end|>\n<|im_start|>user\n"
+enc = itok([pre_query] * 6, return_tensors="pt", add_special_tokens=False)
+torch.manual_seed(0)
+g = inst.generate(**enc, do_sample=True, temperature=1.0, top_p=0.95, max_new_tokens=40,
+                  eos_token_id=itok.convert_tokens_to_ids("<|im_end|>"), pad_token_id=itok.pad_token_id)
+for row in g[:, enc.input_ids.shape[1]:]:
+    print("•", repr(itok.decode(row, skip_special_tokens=True)))
+
+%% md
+Even a 135M model writes questions that look like user questions. Thus the model learned the user turn during its own SFT. A large aligned model writes better and more varied questions. Then a pipeline filters them.
+
+### Filters
+
+`ref.quality_filter` applies simple rules to one conversation: empty turns, very short answers, very long conversations, refusal phrases ("as an AI"), and repetitive answers (few distinct words). Real pipelines add a judge model that scores each example (Magpie appendix C), and a near-duplicate filter. The cell applies both kinds of rules to the first exchange of each conversation.
+
+%% code
+reasons = Counter(ref.quality_filter(ref.first_exchange(r["messages"])) or "kept" for r in rows)
+print("filter result for the first exchange:", dict(reasons))
+users = [next(m["content"] for m in r["messages"] if m["role"] == "user") for r in rows]
+dups = ref.near_duplicates(users, n=5, threshold=0.7)
+print(f"\nnear-duplicate user turns (5-gram Jaccard > 0.7): {len(dups)} of {len(users)}")
+for i in dups[:3]:
+    print("  ", repr(users[i][:100]))
+
+%% md
+The "repetitive answer" rule also removes good answers, for example one-word answers ("Yes") and code. A filter rule always trades false positives against false negatives. Examine a sample of what each rule removes before you trust it.
+
+The near-duplicates show a property of synthetic data: a generator model repeats famous puzzles (the bat and the ball, the snail in the well). Each copy adds the same answer again.
+
+### Decontamination
+
+A training example that contains a test question makes the test score too high (notebook 04, Section 6). Tülu 3 (Lambert et al., 2024, §3.2) uses this rule: "For each token in a test instance, we consider it to match a token in a train instance if the two instances share an 8-gram containing that token, and we consider the test instance itself to have significant overlap with a train instance if more than 50% of the test tokens have 8-gram matches with the same training instance." Tülu 3 compares the prompts only.
+
+### ✍️ Exercise 3 ⭐⭐ — the 8-gram coverage
+
+Write `ngram_coverage(test_text, train_text, n)`. Use the words of `ref.words(text)` (lowercase letters and digits). Mark each word of the test text that is inside an n-gram that the training text also has. Return the marked fraction of the test words. Return 0 if the test text has fewer than n words.
+
+%% code
+def ngram_coverage(test_text, train_text, n=8):
+    """Fraction of the words of test_text that are inside an n-gram that train_text also has."""
+    w = ref.words(test_text)
+    if len(w) < n:
+        return 0.0
+    # >>> EXERCISE 3: 8-gram coverage
+    # TODO: make the set of word n-grams of train_text (tuples of n words)
+    # TODO: for each start i of an n-gram of w that is in the set, mark the words i ... i+n-1
+    # TODO: return the fraction of marked words
+    # ---
+    v = ref.words(train_text)
+    grams = {tuple(v[i:i + n]) for i in range(len(v) - n + 1)}
+    hit = [False] * len(w)
+    for i in range(len(w) - n + 1):
+        if tuple(w[i:i + n]) in grams:
+            hit[i:i + n] = [True] * n
+    return sum(hit) / len(w)
+    # <<<
+
+%% hint
+`tuple(w[i:i + n])` is hashable, so you can put it in a `set`. Keep a list of booleans `hit` with one entry for each test word. Then a word that is in two n-grams counts once.
+
+%% code
+# ✅ Check Exercise 3
+from llmlab.eval_tasks import load_gsm8k
+
+_q = load_gsm8k(1)[0]["question"]
+_q_new_numbers = __import__("re").sub(r"\d+", lambda m: str(int(m.group()) + 3), _q)
+assert ngram_coverage(_q, _q) == 1.0, "a text must cover itself"
+assert ngram_coverage(_q, "completely different words here") == 0.0
+assert ngram_coverage("one two three", _q) == 0.0, "fewer than n words gives 0"
+assert abs(ngram_coverage("a b c d e f g h i j", "x a b c d e f g h y", 8) - 0.8) < 1e-9, "8 of 10 words are in the shared 8-gram"
+assert abs(ngram_coverage("a b c d e f g h i j", "a b c d e f g h", 8) - 0.8) < 1e-9
+for _ in range(200):                                          # compare with the reference on random pairs
+    a, b = random.sample(users, 2)
+    assert abs(ngram_coverage(a, b) - ref.ngram_coverage(a, b)) < 1e-9
+print(f"GSM8K question with all numbers changed: coverage {ngram_coverage(_q_new_numbers, _q):.2f} (> 0.5: contaminated)")
+passed(3)
+
+%% md
+### 🔬 Test the claim: decontaminate the training sample against two benchmarks
+
+The cell compares the user turns of the 2000 training conversations with two benchmarks. These are the first 200 questions of GSM8K and the 541 prompts of IFEval, an instruction-following benchmark.
+
+%% code
+from datasets import load_dataset
+
+ifeval = load_dataset("google/IFEval", split="train")["prompt"]
+for name, test_set in [("GSM8K (200)", [x["question"] for x in load_gsm8k(200)]), ("IFEval (541)", ifeval)]:
+    bad = ref.decontaminate(users, test_set, n=8, threshold=0.5)
+    print(f"{name:13s}: {len(bad):3d} contaminated training conversations. Sources: {dict(Counter(rows[i]['source'] for i in bad))}")
+i = ref.decontaminate(users, ifeval)[0]
+best = max(ifeval, key=lambda t: ngram_coverage(t, users[i]))
+print(f"\nTRAIN : {users[i][:230]!r}\nIFEVAL: {best[:230]!r}\ncoverage of the IFEval prompt: {ngram_coverage(best, users[i]):.2f}")
+
+%% md
+**Result.** No training conversation in this sample matches GSM8K. A few conversations of the `smol-contraints` subset match IFEval. The SmolTalk card says that this subset "has been decontaminated against IFEval". The rule flags these conversations anyway, because they share the long fixed phrases of the IFEval constraints ("Your entire response should be in English, and in all capital letters"). The question parts are different.
+
+This example shows the limit of an n-gram rule. It finds shared phrases, not shared tasks. Tülu 3 reports the same limit for the other direction: an embedding match finds paraphrases, but they "found it difficult to distinguish mere distributional similarity from actual paraphrasing" (§3.2). Decontamination is a decision about each benchmark, not a single number.
+
+%% md
+### The data for the rest of the notebook
+
+The cell keeps the first exchange of each conversation that passes the filters and has at most 256 tokens. It shuffles them with a fixed seed. The last 32 are the held-out test set: no training run of this notebook sees them. `answer_ppl` is the perplexity of the answer tokens only, with the mask of Exercise 2.
+
+%% code
+examples = []
+for r in rows:
+    m = ref.first_exchange(r["messages"])
+    if ref.quality_filter(m) is None:
+        ids, lab = tokenize_chat(itok, m)
+        if len(ids) <= 256:
+            examples.append((ids, lab, m))
+random.Random(0).shuffle(examples)
+test_set = [(i, l) for i, l, _ in examples[-32:]]
+PAD = itok.pad_token_id
+
+
+def answer_ppl(model, data=test_set):
+    res = ref.answer_nll(model, data, PAD)
+    return perplexity(sum(a for a, _ in res), sum(n for _, n in res))
+
+
+print(f"{len(examples)} usable examples. Answer perplexity on 32 held-out examples:")
+print(f"  base model    : {answer_ppl(base):6.2f}")
+print(f"  instruct model: {answer_ppl(inst):6.2f}")
+
+%% md
+---
+## 4. LoRA from scratch
+
+### The cost of full fine-tuning
+
+Full fine-tuning with AdamW stores, for each parameter, the weight, its gradient, a float32 master copy, and two Adam moments. `ref.memory_gb` counts the usual mixed-precision recipe: 16 bytes for each parameter, without activations.
+
+%% code
+for name, n in [("SmolLM2-135M", 135e6), ("Llama 7B", 7e9), ("Llama 65B", 65e9)]:
+    cells = [f"{m}: {ref.memory_gb(n, m)['total']:7.1f} GB" for m in ("full", "lora", "qlora")]
+    print(f"{name:13s} " + " | ".join(cells))
+print("(LoRA parameters = 0.5% of the model; no activations, no batch)")
+
+%% md
+The QLoRA paper gives "more than 780 GB of GPU memory" for 16-bit fine-tuning of a 65B model (QLoRA §1). The cost model gives about 1040 GB because it adds a float32 master copy. Both numbers show the same fact: full fine-tuning of a large model needs many GPUs. LoRA removes the optimizer cost. QLoRA also removes most of the weight cost: the 65B model fits in 48 GB before activations.
+
+### 📐 Notation
+
+| Symbol | Meaning | Shape |
+|---|---|---|
+| $W_0$ | a frozen pretrained weight (`nn.Linear.weight`) | `(d_out, d_in)` |
+| $r$ | the LoRA rank, $r \ll \min(d_{in}, d_{out})$ | scalar, often 4 to 64 |
+| $A$ | the down projection. Random at the start. | `(r, d_in)` |
+| $B$ | the up projection. **Zero** at the start. | `(d_out, r)` |
+| $\alpha$ | a constant. The update is scaled by $s = \alpha / r$. | scalar |
+| $\Delta W = s\,BA$ | the learned update, rank at most $r$ | `(d_out, d_in)` |
+
+$$\mathbf{h} = W_0\mathbf{x} + \Delta W\mathbf{x} = W_0\mathbf{x} + s\,B(A\mathbf{x}).$$
+
+The paper writes $h = W_0x + BAx$ (LoRA §4.1, Eq. 3) for a column vector $\mathbf{x}$. In code, a batch of row vectors gives `base(x) + s * (x @ A.T) @ B.T`. LoRA trains $r(d_{in} + d_{out})$ numbers instead of $d_{in}\,d_{out}$. For a $576 \times 576$ projection of SmolLM2 with $r = 8$, this is 9,216 instead of 331,776 numbers.
+
+### ✍️ Exercise 4 ⭐⭐ — a LoRA layer
+
+Complete `LoRALinear`:
+* `__init__`: freeze the base layer. Make `A` with the init of `nn.Linear` (`kaiming_uniform_` with `a=sqrt(5)`) and `B` with zeros. Store `scale = alpha / r`.
+* `forward`: if the layer is merged, return `base(x)`. Else return `base(x) + scale * (x @ A.T) @ B.T`.
+* `merge`: add `scale * B @ A` to `base.weight` in place. `unmerge`: subtract it.
+
+%% code
+class LoRALinear(nn.Module):
+    """h = base(x) + (alpha / r) * (x A^T) B^T. B starts at zero (LoRA §4.1)."""
+
+    def __init__(self, base_layer: nn.Linear, r=8, alpha=16.0):
+        super().__init__()
+        self.base, self.r = base_layer, r
+        # >>> EXERCISE 4a: parameters
+        # TODO: freeze the parameters of self.base (requires_grad_(False))
+        # TODO: self.A = nn.Parameter of shape (r, in_features), init with nn.init.kaiming_uniform_(..., a=math.sqrt(5))
+        # TODO: self.B = nn.Parameter of zeros, shape (out_features, r). self.scale = alpha / r
+        # ---
+        for p in self.base.parameters():
+            p.requires_grad_(False)
+        self.A = nn.Parameter(torch.empty(r, base_layer.in_features))
+        nn.init.kaiming_uniform_(self.A, a=math.sqrt(5))
+        self.B = nn.Parameter(torch.zeros(base_layer.out_features, r))
+        self.scale = alpha / r
+        # <<<
+        self.merged = False
+
+    in_features = property(lambda self: self.base.in_features)
+    out_features = property(lambda self: self.base.out_features)
+
+    def delta_weight(self):
+        return self.scale * self.B @ self.A
+
+    def forward(self, x):
+        # >>> EXERCISE 4b: forward
+        # TODO: if self.merged, return self.base(x). Else add the low-rank path with the scale.
+        # ---
+        if self.merged:
+            return self.base(x)
+        return self.base(x) + (x @ self.A.T @ self.B.T) * self.scale
+        # <<<
+
+    @torch.no_grad()
+    def merge(self):
+        # >>> EXERCISE 4c: merge and unmerge
+        # TODO: if not merged: add self.delta_weight() to self.base.weight in place, set self.merged = True
+        # ---
+        if not self.merged:
+            self.base.weight += self.delta_weight()
+            self.merged = True
+        # <<<
+
+    @torch.no_grad()
+    def unmerge(self):
+        if self.merged:
+            self.base.weight -= self.delta_weight()
+            self.merged = False
+
+%% hint
+`(x @ A.T)` has the shape `(..., r)`. Then `@ B.T` gives `(..., d_out)`, the shape of `base(x)`. The small `(..., r)` product is the reason that LoRA is cheap: never form the full `B @ A` in the forward pass.
+
+%% hint
+Inside `@torch.no_grad()`, `self.base.weight += ...` changes the frozen weight in place without an autograd error.
+
+%% code
+# ✅ Check Exercise 4: compare with peft (if it is installed), then test the claims of LoRA §4.1
+try:
+    from peft import LoraConfig, get_peft_model
+except ImportError:
+    get_peft_model = None
+
+
+class Toy(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.q_proj, self.v_proj = nn.Linear(32, 24), nn.Linear(24, 16)
+
+    def forward(self, x):
+        return self.v_proj(F.gelu(self.q_proj(x)))
+
+
+torch.manual_seed(0)
+toy = Toy()
+x = torch.randn(7, 32)
+y0 = toy(x)
+peft_toy = get_peft_model(copy.deepcopy(toy), LoraConfig(r=4, lora_alpha=8, target_modules=["q_proj", "v_proj"])) if get_peft_model else None
+ref.add_lora(toy, targets=("q_proj", "v_proj"), r=4, alpha=8, cls=LoRALinear)
+assert sum(p.numel() for p in toy.parameters() if p.requires_grad) == 4 * (32 + 24) + 4 * (24 + 16), "only A and B train"
+assert torch.equal(toy(x), y0), "B = 0: at step 0 the output must be exactly the base output"
+with torch.no_grad():                                         # a nonzero B, and the same A and B in peft
+    for n in ("q_proj", "v_proj"):
+        mine = getattr(toy, n)
+        mine.B.normal_()
+        if peft_toy is not None:
+            theirs = getattr(peft_toy.base_model.model, n)
+            theirs.lora_A["default"].weight.copy_(mine.A)
+            theirs.lora_B["default"].weight.copy_(mine.B)
+y1 = toy(x)
+assert torch.allclose(y1, toy.v_proj.base(F.gelu(x @ (toy.q_proj.base.weight + toy.q_proj.delta_weight()).T + toy.q_proj.base.bias))
+                      + F.gelu(x @ (toy.q_proj.base.weight + toy.q_proj.delta_weight()).T + toy.q_proj.base.bias) @ toy.v_proj.delta_weight().T,
+                      atol=1e-5), "the forward pass must equal x (W0 + scale B A)^T + b"
+if peft_toy is not None:
+    assert torch.allclose(y1, peft_toy(x), atol=1e-6), "the forward pass is different from peft"
+    print("peft", __import__("peft").__version__, "gives the same outputs")
+for n in ("q_proj", "v_proj"):
+    getattr(toy, n).merge()
+assert torch.allclose(toy(x), y1, atol=1e-5), "merged and unmerged outputs must be equal"
+if peft_toy is not None:
+    assert torch.allclose(toy.q_proj.base.weight, peft_toy.merge_and_unload().q_proj.weight, atol=1e-6), "merge differs from peft"
+for n in ("q_proj", "v_proj"):
+    getattr(toy, n).unmerge()
+assert torch.allclose(toy(x), y1, atol=1e-5), "unmerge must not change the outputs"
+torch.manual_seed(0); _fresh = Toy()                       # the same init as toy
+assert torch.allclose(toy.q_proj.base.weight, _fresh.q_proj.weight, atol=1e-6), "unmerge must give back W0"
+passed(4)
+
+%% md
+The check tests the two claims of LoRA §4.1. First, $B = 0$, "so ∆W = BA is zero at the beginning of training": the output of the LoRA model is exactly the base output. Second, there is "no additional inference latency": you "explicitly compute and store W = W0 + BA", and you "recover W0 by subtracting BA". Merge and unmerge give the same outputs (to float32 rounding), and unmerge gives back $W_0$.
+
+### 🧭 Why this design? Why B = 0, and why not A = 0 too?
+
+**Why zero.** Fine-tuning starts from a good model. A random $\Delta W$ at step 0 adds noise to each layer, and the first steps then spend effort to remove it. With $B = 0$, the fine-tuned model **is** the pretrained model at step 0.
+
+**Why only one of them.** The gradients are $\partial\mathcal{L}/\partial B = s\,G\,(A\mathbf{x})^{\top}$ and $\partial\mathcal{L}/\partial A = s\,B^{\top}G\,\mathbf{x}^{\top}$, with $G = \partial\mathcal{L}/\partial\mathbf{h}$. If both are zero, both gradients are zero, and nothing ever trains. With $A$ random and $B = 0$, $B$ gets a gradient at step 1. Then $A$ gets a gradient from step 2. peft uses the same init ("initialize A the same way as the default for nn.Linear and B to zero", in `peft/tuners/lora/layer.py`).
+
+**Why the scale $\alpha/r$.** LoRA §4.1: "When optimizing with Adam, tuning α is roughly the same as tuning the learning rate". They "simply set α to the first r we try and do not tune it". rsLoRA (Kalajdzievski, 2023) shows that $\alpha/r$ makes the update too small at a large rank. It divides by $\sqrt{r}$ instead (`LoraConfig(use_rslora=True)` in peft).
+
+### 🔬 Test the claim: A = 0 and B = 0 never trains
+
+The cell trains the toy model to copy a random linear map, with three inits of LoRA.
+
+%% code
+def toy_train(init, steps=150):
+    torch.manual_seed(0)
+    lin = nn.Linear(32, 32)
+    target = lin.weight.detach() + 0.3 * torch.randn(32, 4) @ torch.randn(4, 32) / 2   # a rank-4 change
+    layer = LoRALinear(lin, r=4, alpha=4)
+    with torch.no_grad():
+        if init == "A=0, B=0":
+            layer.A.zero_()
+        if init == "both random":
+            layer.B.normal_(std=0.1)
+    opt = torch.optim.Adam([layer.A, layer.B], lr=1e-2)
+    X = torch.randn(256, 32)
+    Y = X @ target.T + lin.bias.detach()
+    losses = []
+    for _ in range(steps):
+        loss = F.mse_loss(layer(X), Y)
+        opt.zero_grad(); loss.backward(); opt.step()
+        losses.append(loss.item())
+    return losses
+
+
+for init in ["A random, B=0", "A=0, B=0", "both random"]:
+    L_ = toy_train(init)
+    print(f"{init:14s}: loss at step 0 = {L_[0]:.4f}, after 150 steps = {L_[-1]:.5f}")
+
+# The same question in the real model: the answer perplexity at step 0 (r = 16, alpha = 32 on all 7 linear layers)
+for init in ["A random, B=0", "both random"]:
+    m0 = copy.deepcopy(base)
+    ref.add_lora(m0, r=16, alpha=32, cls=LoRALinear)
+    if init == "both random":
+        with torch.no_grad():
+            for mod in ref.lora_modules(m0):
+                nn.init.kaiming_uniform_(mod.B, a=math.sqrt(5))       # B gets the init of nn.Linear too
+    print(f"SmolLM2-135M + LoRA, {init:14s}: answer perplexity at step 0 = {answer_ppl(m0):10.2f}")
+    del m0
+print(f"SmolLM2-135M without LoRA          : answer perplexity          = {answer_ppl(base):10.2f}")
+
+%% md
+**Result.** With both matrices at zero, the loss never moves. With the LoRA init, the loss at step 0 is the loss of the base layer, and training finds the rank-4 change. In this toy task the base layer is far from the target, so a random start costs nothing: "both random" even ends lower.
+
+The real model shows the cost. With the LoRA init, the model at step 0 is exactly the base model. With a random $B$, the noise of 210 layers adds up, and the model at step 0 is much worse than the base model. Training must first remove this damage.
+
+### Why a low rank is enough
+
+**Intrinsic dimension.** Aghajanyan et al., 2020, train only $d$ numbers $\theta_d$ and map them to all weights with a fixed random matrix $P$: $\theta = \theta_0 + P\theta_d$. They report that "only 200 trainable parameters randomly projected back into the full space" tune RoBERTa "to achieve 90% of the full parameter performance levels on MRPC". The change that fine-tuning needs lives in a small subspace.
+
+**Intrinsic rank.** LoRA §4.1 makes a stronger guess: the change of each weight matrix also has a low rank. LoRA Table 6 supports it: on WikiSQL and MultiNLI, GPT-3 with $r = 1$ on $W_q$ and $W_v$ scores about the same as with $r = 64$. The authors also warn (footnote 6): "we do not expect a small r to work for every task or dataset". A new language, for example, needs a larger change.
+
+### 🔬 Test the claim: the real SFT update of SmolLM2 is low-rank
+
+Hugging Face made SmolLM2-135M-Instruct from SmolLM2-135M with SFT, then DPO (smol-smoltalk card). All weights changed, the embeddings too (the cell shows the size of the change). Thus $\Delta W = W_{\text{instruct}} - W_{\text{base}}$ is a real update with no rank limit. The cell measures the part of the energy $\lVert\Delta W\rVert_F^2$ in the top-$k$ singular values. It compares this part with a random matrix of the same shape. Then it keeps only the top-$k$ part of each $\Delta W$ and measures the answer perplexity.
+
+%% code
+sd_b, sd_i = base.state_dict(), inst.state_dict()
+for k in ["model.layers.0.self_attn.q_proj.weight", "model.layers.15.self_attn.v_proj.weight",
+          "model.layers.15.mlp.down_proj.weight"]:
+    D = sd_i[k] - sd_b[k]
+    e = torch.linalg.svdvals(D).pow(2).cumsum(0)
+    er = torch.linalg.svdvals(torch.randn_like(D)).pow(2).cumsum(0)
+    print(f"{k[13:]:30s} {tuple(D.shape)}  |ΔW|/|W| = {D.norm() / sd_b[k].norm():.3f}  energy in top 8 / 32: "
+          f"{e[7] / e[-1]:.2f} / {e[31] / e[-1]:.2f}   (random matrix: {er[7] / er[-1]:.2f} / {er[31] / er[-1]:.2f})")
+
+%% md
+The update has more of its energy in a few directions than a random matrix, most clearly in the first attention layer. But the energy is not concentrated in a very small rank. The perplexity test that follows measures what matters: does the low-rank part keep the behavior?
+
+%% code
+p_base, p_inst = answer_ppl(base), answer_ppl(inst)
+print(f"base model: {p_base:.2f} | instruct model: {p_inst:.2f}")
+mixed = copy.deepcopy(base)
+targets = [k for k in sd_b if any(f".{t}." in k for t in ref.LINEAR_TARGETS)]
+svds = {k: torch.linalg.svd(sd_i[k] - sd_b[k], full_matrices=False) for k in targets}
+for rank in [8, 32, 128, None]:
+    with torch.no_grad():
+        msd = mixed.state_dict()
+        for k, (U, S, Vh) in svds.items():
+            rk = S.numel() if rank is None else rank
+            msd[k].copy_(sd_b[k] + (U[:, :rk] * S[:rk]) @ Vh[:rk])
+    label, p = "full-rank" if rank is None else f"rank-{rank}", answer_ppl(mixed)
+    print(f"  base + {label:9s} ΔW of the 7 linear layers of each block: {p:6.2f}"
+          f"   ({(p_base - p) / (p_base - p_inst):.0%} of the way from base to instruct)")
+del mixed, svds
+
+
+%% md
+**Result.** The full update of the linear layers moves the answer perplexity most of the way from the base model to the instruct model. The rest comes from the embeddings and the norms. The rank-limited parts give less: about 30% of the way at rank 8, more than half at rank 32, and about 80% at rank 128. The largest rank of these matrices is 576.
+
+Thus the update of full fine-tuning is not of rank 8. This does not contradict LoRA. SVD takes the best rank-$k$ part of an update that full training found without a rank limit. LoRA searches for its own update inside the rank-$r$ space from the start. Section 6 measures what a rank-16 LoRA finds.
+
+---
+## 5. QLoRA: a 4-bit frozen base
+
+LoRA trains a few parameters, but the frozen weights still use 2 bytes each. QLoRA (Dettmers et al., 2023) stores them in 4 bits and keeps LoRA in 16 bits. Its abstract says this "reduces memory usage enough to finetune a 65B parameter model on a single 48GB GPU". It has three parts: the **NF4** data type, **double quantization**, and **paged optimizers**.
+
+### 📐 Notation
+
+| Symbol | Meaning | Shape or value |
+|---|---|---|
+| $k$ | the number of bits | 4 |
+| $q_0 < \dots < q_{15}$ | the 16 values of the data type, in $[-1, 1]$ | `(16,)` |
+| $Q_X$ | the quantile function of $\mathcal N(0,1)$ (`Normal(0, 1).icdf`) | |
+| block | the weights that share one scale | 64 weights |
+| $c_2$ | the absmax of each block (the first-level constant) | one per 64 weights |
+| $c_1$ | the scale of each group of 256 constants $c_2$ (double quantization) | one per 16,384 weights |
+
+**The idea of NF4.** Pretrained weights are close to a normal distribution with mean 0 (QLoRA §3, Appendix F). After a block is divided by its absmax, the values are in $[-1, 1]$ and keep this shape. A data type with equal probability mass in each bin uses the 16 codes best. QLoRA Eq. 4 puts the values at the midpoints of the quantiles of $\mathcal N(0, 1)$. Then it makes the type asymmetric to get an exact zero: "we create an asymmetric data type by estimating the quantiles qi of two ranges qi: 2k−1 for the negative part and 2k−1 + 1 for the positive part and then we unify these sets of qi and remove one of the two zeros".
+
+### ✍️ Exercise 5 ⭐⭐ — the NF4 values
+
+Build the 16 values in the way of `bitsandbytes` (`create_normal_map`), which gives the table of QLoRA Appendix E:
+1. `pos` = $Q_X$ at 9 equally spaced probabilities from `offset` to 0.5, without the last one (8 positive values).
+2. `neg` = $-Q_X$ at 8 equally spaced probabilities from `offset` to 0.5, without the last one (7 negative values).
+3. Join `neg`, a zero, and `pos`. Sort. Divide by the largest value.
+
+The `offset` 0.9677083 is the default of bitsandbytes. It is the mean of $1 - \tfrac{1}{2\cdot 15}$ and $1 - \tfrac{1}{2\cdot 16}$, so the outermost quantile is finite.
+
+%% code
+def nf4_levels(offset=0.9677083):
+    """The 16 NF4 values in [-1, 1], sorted. Exactly one value is 0."""
+    N = torch.distributions.Normal(0.0, 1.0)
+    # >>> EXERCISE 5: the NF4 data type
+    # TODO: pos = N.icdf(torch.linspace(offset, 0.5, 9, dtype=torch.float64)[:-1])
+    # TODO: neg = -N.icdf(torch.linspace(offset, 0.5, 8, dtype=torch.float64)[:-1])
+    # TODO: v = sorted concatenation of neg, [0.0], pos; return (v / v.max()).float()
+    # ---
+    pos = N.icdf(torch.linspace(offset, 0.5, 9, dtype=torch.float64)[:-1])
+    neg = -N.icdf(torch.linspace(offset, 0.5, 8, dtype=torch.float64)[:-1])
+    v = torch.cat([neg, torch.zeros(1, dtype=torch.float64), pos]).sort().values
+    return (v / v.max()).float()
+    # <<<
+
+%% hint
+`torch.linspace(offset, 0.5, 9)` gives 9 probabilities that end at 0.5. `[:-1]` drops 0.5, because $Q_X(0.5) = 0$ and the zero comes once, separately.
+
+%% code
+# ✅ Check Exercise 5: compare with QLoRA Appendix E and with bitsandbytes
+lv = nf4_levels()
+assert lv.shape == (16,) and (lv.diff() > 0).all(), "16 sorted values"
+assert lv[0] == -1 and lv[-1] == 1 and (lv == 0).sum() == 1, "range [-1, 1] with one exact zero"
+assert torch.allclose(lv, torch.tensor(ref.NF4_PAPER), atol=1e-6), "different from Appendix E of the QLoRA paper"
+try:
+    import bitsandbytes.functional as bnbF
+    assert torch.allclose(lv, bnbF.get_4bit_type("nf4", device="cpu"), atol=1e-6), "different from bitsandbytes"
+    print("bitsandbytes", __import__("bitsandbytes").__version__, "gives the same 16 values")
+except ImportError:
+    print("bitsandbytes is not installed: compared with Appendix E only")
+print("NF4:", [round(v, 4) for v in lv.tolist()])
+passed(5)
+
+%% md
+### ✍️ Exercise 6 ⭐⭐⭐ — blockwise NF4 and double quantization
+
+**6a.** Write `nf4_quantize(w, block=64)`. Reshape `w` into rows of 64 values. Divide each row by its absmax. Give each value the index (0 to 15) of the nearest NF4 value. Return `(codes, absmax)`.
+
+**6b.** Double quantization (QLoRA §3): "Since the cFP32 2 are positive, we subtract the mean from c2 before quantization to center the values around zero and make use of symmetric quantization." Then it quantizes groups of 256 constants to 8 bits. Write `double_quantize(absmax, block=256)`. Subtract the mean. Pad to a multiple of 256 and reshape. Scale each group so that its absmax is 448, the largest value of FP8 E4M3. Store the result as `torch.float8_e4m3fn`. Return `(c2_fp8, c1, mean)`, where `c1` is the float32 scale of each group.
+
+%% code
+def nf4_quantize(w, block=64):
+    """Return (codes uint8 (n_blocks, block), absmax float32 (n_blocks,))."""
+    # >>> EXERCISE 6a: blockwise absmax NF4
+    # TODO: x = w.float().reshape(-1, block); absmax = max |x| of each row
+    # TODO: codes = index of the nearest nf4_levels() value to x / absmax (argmin of the distance), as uint8
+    # ---
+    x = w.detach().float().reshape(-1, block)
+    absmax = x.abs().amax(dim=1).clamp_min(1e-12)
+    codes = ((x / absmax[:, None])[..., None] - nf4_levels()).abs().argmin(-1).to(torch.uint8)
+    return codes, absmax
+    # <<<
+
+
+def nf4_dequantize(codes, absmax, shape):
+    return (nf4_levels()[codes.long()] * absmax[:, None]).reshape(shape)
+
+
+def double_quantize(absmax, block=256):
+    """Return (c2 as float8_e4m3fn (n_groups, block), c1 float32 (n_groups,), mean)."""
+    # >>> EXERCISE 6b: quantize the quantization constants
+    # TODO: mean = absmax.mean(); c = absmax - mean, padded with zeros to a multiple of block, shape (-1, block)
+    # TODO: c1 = (max |c| of each row) / 448; c2 = (c / c1[:, None]) as torch.float8_e4m3fn
+    # ---
+    mean = absmax.mean()
+    c = F.pad(absmax - mean, (0, (-absmax.numel()) % block)).reshape(-1, block)
+    c1 = (c.abs().amax(dim=1) / 448.0).clamp_min(1e-12)
+    c2 = (c / c1[:, None]).to(torch.float8_e4m3fn)
+    return c2, c1, mean
+    # <<<
+
+
+def double_dequantize(c2, c1, mean, n):
+    return (c2.float() * c1[:, None]).reshape(-1)[:n] + mean
+
+%% hint
+For 6a: `x / absmax[:, None]` has the shape `(n_blocks, 64)`. Add a last dimension and subtract the 16 levels: `(n_blocks, 64, 1) - (16,)` broadcasts to `(n_blocks, 64, 16)`. Then `argmin(-1)`.
+
+%% hint
+For 6b: `F.pad(t, (0, p))` adds `p` zeros at the end of a 1-D tensor. `(-n) % 256` is the number of zeros that you need.
+
+%% code
+# ✅ Check Exercise 6: compare with bitsandbytes on a real weight of SmolLM2
+W = sd_b["model.layers.10.mlp.up_proj.weight"]                 # (1536, 576)
+codes, absmax = nf4_quantize(W)
+assert codes.dtype == torch.uint8 and codes.shape == (W.numel() // 64, 64) and int(codes.max()) <= 15
+W_nf4 = nf4_dequantize(codes, absmax, W.shape)
+assert torch.allclose(absmax, W.reshape(-1, 64).abs().amax(1)), "absmax is the largest |w| of each block of 64"
+assert torch.allclose(W_nf4.reshape(-1, 64).abs().amax(1), absmax), "the absmax of each block is stored exactly (the value ±1)"
+c2, c1, mu = double_quantize(absmax)
+assert c2.dtype == torch.float8_e4m3fn and c2.shape[1] == 256
+absmax_dq = double_dequantize(c2, c1, mu, absmax.numel())
+assert ((absmax_dq - absmax).abs() / absmax).max() < 0.1, "the double-quantized constants are too far from absmax"
+try:
+    import bitsandbytes.functional as bnbF
+    q, st = bnbF.quantize_4bit(W, blocksize=64, quant_type="nf4")
+    W_bnb = bnbF.dequantize_4bit(q, st)
+    print(f"max |your NF4 - bitsandbytes NF4| = {(W_nf4 - W_bnb).abs().max():.1e}")
+    assert torch.allclose(W_nf4, W_bnb, atol=1e-6), "different from bitsandbytes quantize_4bit"
+    q2, st2 = bnbF.quantize_4bit(W, blocksize=64, quant_type="nf4", compress_statistics=True)
+    print(f"bitsandbytes with double quantization: mean subtracted = {st2.offset:.5f} (yours: {mu:.5f}), group size {st2.state2.blocksize}")
+    assert abs(st2.offset - mu) < 1e-6
+except ImportError:
+    print("bitsandbytes is not installed: the check uses the reference only")
+assert torch.allclose(W_nf4, ref.nf4_dequantize(*ref.nf4_quantize(W), W.shape), atol=1e-6)
+print(f"relative RMS error of NF4: {(W - W_nf4).norm() / W.norm():.4f}. "
+      f"Largest relative error of a double-quantized constant: {((absmax_dq - absmax).abs() / absmax).max():.4f}")
+passed(6)
+
+%% md
+bitsandbytes stores the second-level constants with its own 8-bit "dynamic" code, not with FP8 E4M3. The paper says "8-bit Floats". Both are 8-bit codes with a float32 scale for each group of 256. Thus the memory is the same. Only the small rounding of the constants is different.
+
+### 🧮 The memory of the constants
+
+<details><summary>🧮 Deep dive: 4.5 bits or 4.127 bits for each weight</summary>
+
+A block of 64 weights has 64 codes of 4 bits and one float32 absmax. The constant costs $32/64 = 0.5$ bit for each weight. Thus plain blockwise NF4 uses 4.5 bits for each weight.
+
+Double quantization stores each absmax in 8 bits, and adds one float32 $c_1$ for each group of 256 constants, that is for each $64 \cdot 256 = 16{,}384$ weights:
+$$\frac{8}{64} + \frac{32}{64 \cdot 256} = 0.125 + 0.00195 = 0.127 \text{ bits}.$$
+QLoRA §3 gives the same numbers: "from 32/64 = 0.5 bits, to 8/64 + 32/(64 · 256) = 0.127 bits, a reduction of 0.373 bits per parameter". For a 65B model this is $0.373 \cdot 65\cdot 10^9 / 8 \approx 3$ GB, the number of the introduction ("approximately 3 GB for a 65B model").
+
+**Why not one large block?** A larger block saves constant memory. But one outlier then sets the absmax of more weights, and the other weights use fewer of the 16 levels. QLoRA §3: "a small blocksize is required for precise 4-bit quantization".
+
+</details>
+
+%% code
+print(f"bits per weight: NF4 with float32 constants = {ref.storage_bits(1, block2=None):.3f}, "
+      f"with double quantization = {ref.storage_bits(1):.3f}")
+
+%% md
+### 🔬 Test the claim: NF4 is better than uniform 4-bit for weights
+
+The cell quantizes the 7 linear layers of all 30 blocks of SmolLM2-135M-Instruct with two 4-bit types and the same block of 64:
+* **INT4**: 15 equally spaced levels from −1 to 1 (`ref.int4_absmax`).
+* **NF4**: the 16 normal quantiles of Exercise 5.
+
+It measures the weight error and the answer perplexity of the model.
+
+%% code
+names = [k for k in sd_i if k in targets]
+err = {"INT4": 0.0, "NF4": 0.0}
+tot = sum(sd_i[k].pow(2).sum() for k in names)
+for k in names:
+    err["INT4"] += (ref.int4_absmax(sd_i[k]) - sd_i[k]).pow(2).sum()
+    err["NF4"] += (nf4_dequantize(*nf4_quantize(sd_i[k]), sd_i[k].shape) - sd_i[k]).pow(2).sum()
+print(f"instruct model, float32 weights: answer perplexity {answer_ppl(inst):.3f}")
+for name, fn in [("INT4", ref.int4_absmax), ("NF4", ref.nf4_roundtrip)]:
+    q_model = ref.fake_quant_linears(copy.deepcopy(inst), fn)
+    print(f"{name:5s}: relative weight error {(err[name] / tot).sqrt():.4f}, answer perplexity {answer_ppl(q_model):.3f}")
+    del q_model
+
+%% md
+**Result.** NF4 has a smaller weight error than INT4 with the same bits and the same block. The perplexity of the NF4 model is closer to the float32 model. QLoRA §4 reports the same order (Table 2: mean Pile perplexity 34.34 for Int4 and 27.41 for NF4 with double quantization, for models from 125M to 13B).
+
+Both 4-bit models of this 135M model are clearly worse than the float32 model. QLoRA trains LoRA on top of the 4-bit model, and QLoRA §4 reports that this recovers the quality of 16-bit fine-tuning.
+
+### QLoRA = a frozen NF4 base + LoRA in 16 bits
+
+QLoRA Eq. 5: $Y = X\,\text{doubleDequant}(c_1, c_2, W_{\text{NF4}}) + X L_1 L_2$. The forward pass makes a 16-bit copy of each weight from its 4-bit codes, only for the time of one matrix multiplication. The gradient flows through this copy to the input of the layer, and the LoRA matrices $L_1, L_2$ get their gradient. The 4-bit codes get no gradient. `ref.NF4Linear` does this on a CPU.
+
+%% code
+qbase = ref.quantize_linears(copy.deepcopy(base))
+lin_bytes = sum(m.codes.numel() // 2 + m.c2.numel() + 4 * m.c1.numel() for m in qbase.modules() if isinstance(m, ref.NF4Linear))
+print(f"linear weights: {sum(sd_b[k].numel() for k in targets) * 2 / 1e6:.0f} MB in bf16 -> {lin_bytes / 1e6:.0f} MB as NF4 + double quantization")
+qparams = ref.add_lora(qbase, r=8, alpha=16)
+ids, att, lab = ref.collate([e[:2] for e in examples[:4]], PAD)
+loss = ref.sft_loss(qbase(input_ids=ids, attention_mask=att).logits, lab)
+loss.backward()
+print(f"QLoRA step on a CPU: loss {loss.item():.3f}, gradient norm of the LoRA parameters "
+      f"{torch.norm(torch.stack([p.grad.norm() for p in qparams])):.3f}, NF4 codes have no gradient: "
+      f"{all(not b.requires_grad for m in qbase.modules() if isinstance(m, ref.NF4Linear) for b in m.buffers())}")
+del qbase, qparams
+
+%% md
+The third part of QLoRA, **paged optimizers**, uses NVIDIA unified memory. It moves the optimizer state to CPU RAM when the GPU runs out of memory (QLoRA §3). It has no CPU equivalent. In bitsandbytes it is `bnb.optim.PagedAdamW` (and `PagedAdamW8bit`).
+
+The 🖥️ cell that follows runs real QLoRA with `bitsandbytes` and `peft` on a GPU.
+
+%% code gpu
+# Needs: 1 NVIDIA GPU (an L40S is enough) and pip install bitsandbytes peft. About 1 minute.
+# Real QLoRA: NF4 storage, double quantization, bf16 compute, LoRA on all linear layers, paged AdamW.
+import importlib.util
+import subprocess
+import sys
+
+if not (importlib.util.find_spec("bitsandbytes") and importlib.util.find_spec("peft")):
+    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "bitsandbytes", "peft"], check=True)
+import bitsandbytes as bnb
+from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
+from transformers import AutoModelForCausalLM, BitsAndBytesConfig
+
+assert torch.cuda.is_available(), "this cell needs a CUDA GPU"
+bnb_cfg = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_use_double_quant=True,
+                             bnb_4bit_compute_dtype=torch.bfloat16)
+qm = AutoModelForCausalLM.from_pretrained("Qwen/Qwen2.5-0.5B-Instruct", quantization_config=bnb_cfg, device_map={"": 0})
+print(f"4-bit model: {qm.get_memory_footprint() / 1e6:.0f} MB")
+qm = prepare_model_for_kbit_training(qm)
+qm = get_peft_model(qm, LoraConfig(r=16, lora_alpha=32, target_modules="all-linear", task_type="CAUSAL_LM"))
+qm.print_trainable_parameters()
+opt = bnb.optim.PagedAdamW(qm.parameters(), lr=2e-4)
+qtok = AutoTokenizer.from_pretrained("Qwen/Qwen2.5-0.5B-Instruct")   # the examples hold SmolLM2 ids: re-tokenize
+qwen_ex = []
+for _, _, m in examples[:256]:
+    full = qtok.apply_chat_template(m, tokenize=False)
+    prompt = qtok.apply_chat_template(m[:-1], tokenize=False, add_generation_prompt=True)
+    p_ids, f_ids = qtok(prompt)["input_ids"], qtok(full)["input_ids"]
+    qwen_ex.append((f_ids, [IGNORE] * len(p_ids) + f_ids[len(p_ids):]))
+qm.train()
+torch.cuda.reset_peak_memory_stats()
+for step in range(32):
+    ids, att, lab = (t.cuda() for t in ref.collate(qwen_ex[step * 8:(step + 1) * 8], qtok.pad_token_id))
+    loss = ref.sft_loss(qm(input_ids=ids, attention_mask=att).logits, lab)
+    opt.zero_grad(); loss.backward(); opt.step()
+    if step % 8 == 0 or step == 31:
+        print(f"step {step:2d} | loss {loss.item():.3f}")
+print(f"peak GPU memory: {torch.cuda.max_memory_allocated() / 1e9:.2f} GB")
+del qm, opt
+torch.cuda.empty_cache()
+
+%% md
+---
+## 6. A tiny SFT run on a CPU
+
+The cell fine-tunes the **base** model SmolLM2-135M with your `LoRALinear` on all 7 linear layers of each block ($r = 16$, $\alpha = 32$). The data is 320 first exchanges from smol-smoltalk, after the filters of Section 3. The run is one epoch: 40 steps of 8 examples. This is a very small run: Hugging Face trained SmolLM2-135M-Instruct on the full data (460k conversations), then with DPO.
+
+The evaluation uses `llmlab.eval`: the answer perplexity on 32 held-out examples, with a bootstrap confidence interval of the change for each example. A second test looks at the format: does the model learn to end its turn with `<|im_end|>`?
+
+%% code
+train_set = [(i, l) for i, l, _ in examples[:320]]
+assert not set(map(tuple, (i for i, _ in train_set))) & set(map(tuple, (i for i, _ in test_set))), "train and test overlap"
+
+before = ref.answer_nll(base, test_set, PAD)
+sft = copy.deepcopy(base)
+params = ref.add_lora(sft, r=16, alpha=32, cls=LoRALinear)
+n_train, n_all = ref.count_params(sft)
+print(f"trainable parameters: {n_train:,} of {n_all:,} ({n_train / n_all:.2%})")
+t0 = time.time()
+hist = ref.train_sft(sft, train_set, params, PAD, epochs=1, batch_size=8, lr=2e-3, warmup=5, log_every=10, loss_fn=sft_loss)
+print(f"training time: {time.time() - t0:.0f} s")
+after = ref.answer_nll(sft, test_set, PAD)
+
+%% code
+per_ex = [(b - a) / n for (b, n), (a, _) in zip(before, after)]   # NLL decrease per answer token, one value per example
+mean, lo, hi = bootstrap_ci(per_ex)
+print(f"answer perplexity on 32 held-out examples: base {answer_ppl(base):.2f} -> base + LoRA SFT {answer_ppl(sft):.2f}"
+      f" (instruct model: {answer_ppl(inst):.2f})")
+print(f"NLL decrease per answer token: {mean:.3f} nats, 95% bootstrap CI [{lo:.3f}, {hi:.3f}]")
+
+plt.figure(figsize=(6, 2.6))
+plt.plot(hist, alpha=0.4, label="each step")
+plt.plot([sum(hist[max(0, i - 4):i + 1]) / len(hist[max(0, i - 4):i + 1]) for i in range(len(hist))], label="mean of 5 steps")
+plt.xlabel("step"); plt.ylabel("masked SFT loss (nats)"); plt.legend(); plt.tight_layout(); plt.show()
+
+%% md
+### 🔬 Test the claim: SFT teaches the format first
+
+The Superficial Alignment Hypothesis says that SFT teaches mostly the format. The clearest part of the format is the end of the turn. The cell measures two numbers on the 32 held-out examples:
+* The probability that the model gives to `<|im_end|>` at the true end of the answer.
+* The perplexity of the answer without its last token: the content part.
+
+Then each model answers 8 held-out prompts with greedy decoding, up to 128 new tokens.
+
+%% code
+@torch.no_grad()
+def end_and_content(model, data=test_set):
+    p_end, nll, n = [], 0.0, 0
+    for ids, lab in data:
+        lp = F.log_softmax(model(torch.tensor([ids])).logits[0, :-1].float(), -1)
+        pos = [t for t, y in enumerate(lab) if y != IGNORE]          # answer positions. The last one is <|im_end|>.
+        p_end.append(lp[pos[-1] - 1, lab[pos[-1]]].exp().item())
+        nll -= sum(lp[t - 1, lab[t]].item() for t in pos[:-1])
+        n += len(pos) - 1
+    return sum(p_end) / len(p_end), math.exp(nll / n)
+
+
+merged = ref.merge_lora(copy.deepcopy(sft))                  # merged weights: a plain model, same outputs
+assert abs(answer_ppl(merged) - answer_ppl(sft)) < 1e-3, "merge must not change the model"
+assert not ref.lora_modules(merged), "after merge_lora the model has plain nn.Linear layers"
+print(f"{'model':25s} {'mean P(<|im_end|>) at the end':>30s} {'content perplexity':>20s}")
+for name, model in [("base", base), ("base + LoRA SFT (merged)", merged), ("instruct", inst)]:
+    pe, cp = end_and_content(model)
+    print(f"{name:25s} {pe:30.4f} {cp:20.2f}")
+
+prompts = [render_chatml(m[:-1], add_generation_prompt=True) for _, _, m in examples[-8:]]
+print(f"\nprompt: {examples[-8][2][-2]['content'][:120]!r}")
+for name, model in [("base", base), ("base + LoRA SFT", merged), ("instruct", inst)]:
+    outs = ref.chat_generate(model, itok, prompts, max_new_tokens=128)
+    print(f"{name:16s} stops in {sum(s for _, s in outs)} of {len(outs)} | first answer: {outs[0][0][:140]!r}")
+
+%% md
+**Result.** The base model gives `<|im_end|>` almost no probability (about $10^{-4}$) at the end of an answer. After 40 steps on 320 examples, the probability is about 100 times larger (about 0.01), and the content perplexity also decreases. But the probability is still far below the probability of the instruct model. Thus in greedy decoding the LoRA model does not stop within 128 tokens in this sample: it continues a list or repeats a phrase.
+
+This is an honest limit of a CPU run. The format and the content change together, and both are far from the instruct model, which Hugging Face trained on the full 460k conversations and then with DPO. A test with two epochs on the same 320 examples (not in this notebook) gave a probability of about 0.02 and no stops either. The SFT signal for the stop token is one token in each example, so it needs many more examples than this CPU run can use.
+
+The merge test shows the deployment path of LoRA §4.1. After the merge, the model has plain `nn.Linear` layers, the same outputs, and no extra cost at inference.
+
+### 🧭 Why this design? Which layers get LoRA
+
+LoRA §7.1 puts LoRA on the attention weights only ($W_q$ and $W_v$) and reports that this is better than one weight type with a larger rank. QLoRA §4 found that this default was not enough for large models: "LoRA on all linear transformer block layers are required to match full finetuning performance". They also report that the rank $r$ does not change the result much (QLoRA Appendix A). This notebook puts LoRA on all 7 linear layers of each block, as QLoRA does.
+
+%% code
+del sft, merged, inst
+print(f"total time of the notebook: {time.time() - T_START:.0f} s")
+
+%% md
+### 🧑‍🔬 Bonus challenges
+1. **No mask:** train with every token in the loss (`labels = ids`). Compare the answer perplexity and the stop rate.
+2. **Rank:** train with $r = 1$, $4$, and $64$, with $\alpha = 2r$. Is the result different? Then try the rsLoRA scale $\alpha/\sqrt{r}$ with a fixed $\alpha$.
+3. **Attention only:** put LoRA on `q_proj` and `v_proj` only, the default of the LoRA paper. Compare with all 7 layers at the same number of trainable parameters.
+4. **QLoRA on a CPU:** train the same run with `ref.quantize_linears` before `ref.add_lora`. How much slower is it, and is the result different?
+5. **Template mismatch:** evaluate the fine-tuned model with the Qwen system message. How much does the answer perplexity change?
+
+---
+## 🎓 Summary
+
+| Idea | One-line result |
+|---|---|
+| Chat template | Special tokens mark the roles. Render with the template that the model uses at inference. |
+| Loss mask | Labels are `-100` on everything except the assistant body and `<|im_end|>`. |
+| Data quality | Synthetic data (Self-Instruct, Magpie), rule filters, near-duplicates, and 8-gram decontamination. Each rule has false positives. |
+| LoRA | $h = W_0x + (\alpha/r)BAx$. $B = 0$ gives the base model at step 0. $A = B = 0$ never trains. |
+| Merge | $W = W_0 + (\alpha/r)BA$ gives the same outputs and no extra latency. Unmerge gives back $W_0$. |
+| Low rank | A rank-8 part of the real SFT update of SmolLM2 gives about 30% of its effect, rank 128 about 80%. LoRA finds its own low-rank update. |
+| NF4 | 16 normal quantiles with an exact zero. Less error than uniform INT4 on real weights. |
+| Double quantization | Constants in 8 bits: 0.5 → 0.127 bits per weight. |
+| QLoRA | A frozen NF4 base, dequantized for each matrix multiplication, plus 16-bit LoRA. |
+
+**Next:** notebook 22 uses the same mask and LoRA to train with preferences (DPO). Notebook 23 trains reasoning with GRPO. Notebook 17 compares NF4 with other quantization methods for inference.
+
+### Sources
+* Hu et al., 2021, "LoRA: Low-Rank Adaptation of Large Language Models". §4.1 (Eq. 3, init, the scale α/r, merge), §7.1, §7.2 and Table 6, footnote 6.
+* Aghajanyan, Zettlemoyer, and Gupta, 2020, "Intrinsic Dimensionality Explains the Effectiveness of Language Model Fine-Tuning".
+* Dettmers et al., 2023, "QLoRA: Efficient Finetuning of Quantized LLMs". §1, §3 (NF4, Eq. 4, double quantization, paged optimizers, Eq. 5 and 6), §4, Appendix A, E, and F.
+* Kalajdzievski, 2023, "A Rank Stabilization Scaling Factor for Fine-Tuning with LoRA" (rsLoRA).
+* Zhou et al., 2023, "LIMA: Less Is More for Alignment" (Superficial Alignment Hypothesis, §2).
+* Wang et al., 2023, "Self-Instruct: Aligning Language Models with Self-Generated Instructions" (§2.2, ROUGE-L < 0.7).
+* Xu et al., 2024, "Magpie: Alignment Data Synthesis from Scratch by Prompting Aligned LLMs with Nothing".
+* Lambert et al., 2024, "Tülu 3: Pushing Frontiers in Open Language Model Post-Training" (§3.2, prompt decontamination).
+* Shi et al., 2024, "Instruction Tuning With Loss Over Instructions".
+* Allal et al., 2025, "SmolLM2: When Smol Goes Big", and the dataset cards of `HuggingFaceTB/smoltalk` and `HuggingFaceTB/smol-smoltalk`.
+* TRL documentation, `SFTTrainer` (`assistant_only_loss`, `completion_only_loss`, `{% generation %}`).
