@@ -44,7 +44,12 @@ This repository is a series of 27 hands-on Jupyter notebooks. The series starts 
 | **H** | **Capstone** | | | | |
 | 26 | [Capstone: pretrain → evaluate → SFT → GRPO → quantize → serve → evaluate again](notebooks/26_capstone.ipynb) | 6 | 1 | – | ✅ |
 
-The 🖥️ cells of the ✅ notebooks are written for an NVIDIA L40S or a `trn2.48xlarge`. They have not run on that hardware yet.
+The 🖥️ cells are written for an NVIDIA L40S (`g6e`) or a `trn2.48xlarge`. Status of the hardware runs on 2026-12-28:
+
+* The 🖥️ cells of notebooks 03 and 06 ran and passed on one L40S. In notebook 15, the single-GPU training benchmark ran (DDP 59 ms/step, FSDP 50 ms/step, FSDP with CPU offload 326 ms/step on an 85M-parameter GPT).
+* The vLLM cells of notebooks 04 and 05 failed to start the vLLM engine on the L40S. The cause is not found yet. vLLM 0.36 itself works in the same pod.
+* The other 🖥️ cells are written but have not run on hardware. To run them, use `scripts/k8s_test.py up gpu` and `run gpu NN` (see below).
+* The HumanEval sandbox of notebook 04 needs `sandbox-exec` (macOS) or `unshare` (Linux). The EKS pods do not permit `unshare`, so notebook 04 runs on macOS.
 
 ## Each notebook
 
