@@ -17,7 +17,7 @@ Usage (the defaults are for the <CLUSTER> cluster, namespace <NAMESPACE>):
 
 "up" creates the volume and the pod, then installs the packages. "run" copies
 the current repository, runs the notebooks, and copies solutions/NN_*.ipynb back
-into solutions/ (only for notebooks that passed). "down" deletes what "up" made.
+into solutions/ (only for notebooks that passed; gpu runs go to .cache/gpu-solutions/). "down" deletes what "up" made.
 Every kubectl call names --kubeconfig, --context, and --namespace, so nothing
 else is touched. The kube config stays in .cache/ of this repository.
 
@@ -100,10 +100,10 @@ def up(k: Kube, kind: str, nodepool: str | None) -> None:
     k("cp", str(ROOT / req), f"llmlab-{kind}:/work/{req}")
     k.sh(f"llmlab-{kind}", f"""set -e
 mkdir -p /work/home /work/repo
-if [ ! -x /work/venv/bin/python ]; then python -m venv {'--system-site-packages' if kind == 'gpu' else ''} /work/venv; fi
+if [ ! -f /work/venv/bin/activate ]; then rm -rf /work/venv; python -m venv {'--system-site-packages --without-pip' if kind == 'gpu' else ''} /work/venv; fi
 . /work/venv/bin/activate
 {torch_cmd}
-pip install -r /work/{req}
+python -m pip install -r /work/{req}   # the gpu image has no ensurepip: its own pip installs into the venv
 {'nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv' if kind == 'gpu' else 'true'}
 python -c "import torch; print('torch', torch.__version__, 'cuda', torch.cuda.is_available()); assert torch.cuda.is_available() or '{kind}' == 'cpu', 'CUDA is not available: the node driver can be too old for CUDA 13.2'"
 """)
@@ -152,8 +152,11 @@ cat {rdir}/run.log | grep -E '^(✅|❌|built )' || true
 """, check=False)
     log = k("exec", pod, "--", "cat", f"{rdir}/run.log", capture=True, check=False).stdout or ""
     passed = [line.split()[1] for line in log.splitlines() if line.startswith("✅")]
+    # The CPU run is the source of the committed outputs. GPU runs go to .cache/gpu-solutions/.
+    dest = ROOT / "solutions" if kind == "cpu" else ROOT / ".cache" / "gpu-solutions"
+    dest.mkdir(parents=True, exist_ok=True)
     for name in passed:
-        k("cp", f"{pod}:{rdir}/solutions/{name}", str(ROOT / "solutions" / name))
+        k("cp", f"{pod}:{rdir}/solutions/{name}", str(dest / name))
     failed = [line for line in log.splitlines() if line.startswith("❌")]
     (ROOT / ".cache" / f"k8s-{kind}-{run_id}.log").write_text(log)
     print(f"\npassed: {len(passed)}  failed: {len(failed)}  full log: .cache/k8s-{kind}-{run_id}.log")

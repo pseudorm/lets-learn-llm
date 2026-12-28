@@ -61,7 +61,7 @@ The laptop is overloaded. When the cluster runner is ready (the lead creates it)
 - If you see a lot of `+ kubectl ...` lines, that is normal. Do not run `up` or `down`: the lead owns the pods.
 - If the command fails with a kubectl or AWS error (not a notebook error), fall back to the laptop: `OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 scripts/run_all.sh NN`.
 - Quick experiments while you write (small scripts in `data/NN_scratch/`) can still run on the laptop, but keep them short and use 2 threads.
-- GPU: `scripts/k8s_test.py run gpu NN --jobs 1` runs your `%% code gpu` cells on a real L40S (g6e.2xlarge: 1 GPU with 48 GB, 8 vCPU, 64 GB RAM). Use it once, near the end, to make sure that your GPU cells run. The GPU runner is shared, so do not run it more than twice.
+- GPU: `.venv/bin/python scripts/k8s_test.py run gpu NN --jobs 1` runs your `%% code gpu` cells on a real L40S. The executed notebook goes to `.cache/gpu-solutions/` (read its outputs there) (g6e.2xlarge: 1 GPU with 48 GB, 8 vCPU, 64 GB RAM). Use it once, near the end, to make sure that your GPU cells run. The GPU runner is shared, so do not run it more than twice.
 
 ## Hardware facts (from the cluster, verified)
 The GPU nodes in the cluster are g6e.2xlarge with NVIDIA L40S (Ada, sm_89, 48 GB GDDR6, PCIe). PLAN.md now says "L40S". Use "L40S". The L40S has FP8 Tensor Cores and no NVLink. Network (aws ec2 describe-instance-types): g6e.2xlarge has a 5 Gbps baseline, bursts to 20 Gbps, no EFA. g6e.12xlarge has 4 L40S, 100 Gbps, EFA.
