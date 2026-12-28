@@ -47,7 +47,9 @@ def gpu_cell_runs(source: str) -> bool:
 
     LLMLAB_GPU_ONLY_FAST=1 also skips cells whose header says they take 15 minutes or more.
     """
-    head = "\n".join(source.splitlines()[:3])
+    # Read only the "Needs:" line that the author wrote. The banner line that the build adds
+    # ("Needs GPU / Trainium") names Trainium for every gpu cell.
+    head = "\n".join(l for l in source.splitlines()[:4] if "Needs GPU / Trainium" not in l)
     if NOT_ONE_GPU.search(head):
         return False
     if os.environ.get("LLMLAB_GPU_ONLY_FAST") == "1":

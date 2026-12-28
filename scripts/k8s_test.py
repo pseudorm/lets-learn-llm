@@ -46,7 +46,8 @@ KINDS = {
     # Fits a c-family 8xlarge (32 vCPU, 64 GiB). The runner runs several notebooks at once.
     "cpu": dict(IMAGE="python:3.12-slim", CPU="28", MEMORY="52Gi", STORAGE="60Gi"),
     # Fits a g6e.2xlarge (1 L40S, 8 vCPU, 64 GiB; about 7.9 vCPU and 61 GiB allocatable).
-    "gpu": dict(IMAGE="pytorch/pytorch:2.16.0-cuda13.2-cudnn9-runtime", CPU="6", MEMORY="48Gi", STORAGE="150Gi"),
+    # The devel image has g++ and nvcc (torch.compile and the CUDA kernel of notebook 12 need them).
+    "gpu": dict(IMAGE="pytorch/pytorch:2.16.0-cuda13.2-cudnn9-devel", CPU="6", MEMORY="48Gi", STORAGE="150Gi"),
 }
 # Defaults for the <CLUSTER> cluster. Override them with the command-line options.
 DEFAULTS = dict(context="<CLUSTER>", namespace="<NAMESPACE>", cpu_nodepool="<CPU_NODEPOOL>",
@@ -148,7 +149,11 @@ def run(k: Kube, kind: str, notebooks: list[str], jobs: int) -> int:
     archive.parent.rmdir()
     # TRITON_INTERPRET must be set before triton is imported (the same as scripts/docker_test.sh).
     # On the GPU runner, skip gpu cells that need other hardware or 15+ minutes (see run_notebooks.py).
-    gpu = "export LLMLAB_RUN_GPU=1 LLMLAB_GPU_ONLY_FAST=1" if kind == "gpu" else "export LLMLAB_DEVICE=cpu TRITON_INTERPRET=1"
+    # The CPU cells are written for device = cpu, so they run on the CPU on both runners
+    # (LLMLAB_DEVICE=cpu). The 🖥️ cells pick "cuda" themselves. TRITON_INTERPRET must stay off
+    # on the GPU runner, so that the Triton kernels of the 🖥️ cells compile for the L40S.
+    gpu = ("export LLMLAB_DEVICE=cpu LLMLAB_RUN_GPU=1 LLMLAB_GPU_ONLY_FAST=1" if kind == "gpu"
+           else "export LLMLAB_DEVICE=cpu TRITON_INTERPRET=1")
     nbs = notebooks or [p.name[:2] for p in sorted((ROOT / "src").glob("*.nb"))]
     threads = max(1, int(KINDS[kind]["CPU"]) // max(1, min(jobs, len(nbs))))
     res = k.sh(pod, f"""set -o pipefail
