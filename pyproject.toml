@@ -2,7 +2,7 @@
 name = "llmlab"
 version = "0.1.0"
 description = "Reference implementations for the learn-llm-notebooks series"
-requires-python = ">=3.10"
+requires-python = ">=3.10,<3.13"  # fasttext-wheel has no wheel for 3.13
 
 [build-system]
 requires = ["setuptools>=64"]

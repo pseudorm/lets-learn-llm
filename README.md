@@ -122,14 +122,16 @@ The options of the script:
 | `--name NAME` | Use another name for the environment and the kernel (default: `llmlab`). |
 | `--prefix PATH` | Create the environment in `PATH`. Use it if the server erases your home folder when it restarts. |
 | `--torch cpu`, `--torch cuda` | Select the build of `torch`. The default, `auto`, selects `cuda` if `nvidia-smi` finds a GPU. |
-| `--python VERSION` | Use another Python version (default: 3.12). |
+| `--python VERSION` | Use Python 3.10, 3.11, or 3.12 (default: 3.12). Python 3.13 and later do not work (see the next list). |
 | `--kernel-prefix PATH` | Install the kernel into `PATH/share/jupyter/kernels`. |
+| `--recreate` | Remove the environment, then create it again. |
 | `--uninstall` | Remove the kernel and the environment. Give the same `--name`, `--prefix`, and `--kernel-prefix` as for the install. |
 
-You can run the script again. It uses the environment that exists and updates the packages.
+You can run the script again. It uses the environment that exists and updates the packages. The script and the kernel ignore the packages in `~/.local`, so that a package there does not hide the package of the environment.
 
-**If the kernel does not show in JupyterLab:**
+**If the installation or the kernel does not work:**
 
+* `Failed building wheel for fasttext-wheel`, with `'uint64_t' was not declared in this scope`: the environment has Python 3.13 or later. `fasttext-wheel` (notebook 05) has wheels only for Python 3.12 and earlier. Its source code does not compile with a new GCC. Create the environment again with Python 3.12: `scripts/setup_conda_kernel.sh --recreate`. If you made the environment yourself, run `conda create -n <name> python=3.12`.
 * The server can look for kernels in other folders, for example on JupyterHub in a container. Run `jupyter --paths` in the terminal, and look at the folders under `data:`. Then run the script again with `--kernel-prefix` and one of these folders without its `share/jupyter` part.
 * If the server has `nb_conda_kernels`, it shows each conda environment that has `ipykernel` as "Python [conda env:llmlab]". You can select that kernel.
 * If the kernel uses CUDA and `torch.cuda.is_available()` is `False`, the driver of the server can be too old for the default `torch` build. Run `nvidia-smi` to see the CUDA version of the driver. Then install a `torch` build from the matching `https://download.pytorch.org/whl/cuXXX` index into the environment.

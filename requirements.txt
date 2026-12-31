@@ -27,7 +27,7 @@ trafilatura
 resiliparse
 warcio
 xxhash
-fasttext-wheel
+fasttext-wheel        # wheels only for Python <= 3.12: the source does not compile with GCC 13+
 # Notebook 14 (TPU and AMD): JAX on CPU, for Pallas interpret mode
 jax[cpu]
 # Notebooks 21-23 (post-training)

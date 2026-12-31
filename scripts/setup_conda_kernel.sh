@@ -8,20 +8,26 @@
 #   scripts/setup_conda_kernel.sh --name myenv     # another environment and kernel name
 #   scripts/setup_conda_kernel.sh --prefix /data/envs/llmlab   # the environment in a folder that persists
 #   scripts/setup_conda_kernel.sh --torch cpu      # the CPU build of torch (cpu, cuda, or auto)
+#   scripts/setup_conda_kernel.sh --recreate       # remove the environment, then create it again
 #   scripts/setup_conda_kernel.sh --uninstall      # remove the kernel and the environment
 #
 # Options:
 #   --name NAME          The environment name and the kernel name (default: llmlab).
 #   --prefix PATH        Create the environment in PATH, not in the envs/ folder of conda.
-#   --python VERSION     The Python version (default: 3.12).
+#   --python VERSION     The Python version: 3.10, 3.11, or 3.12 (default: 3.12). Python 3.13 and
+#                        later do not work: fasttext-wheel (notebook 05) has no wheel for them, and
+#                        its source does not compile with a new GCC.
 #   --torch MODE         auto (default): the CUDA build if nvidia-smi finds a GPU, else the CPU build.
 #                        cpu: the CPU build. cuda: the default build of PyPI, with CUDA.
 #   --kernel-prefix PATH Install the kernel spec into PATH/share/jupyter/kernels, not into
 #                        ~/.local/share/jupyter. Use it if `jupyter --paths` does not list ~/.local.
+#   --recreate           Remove the environment if it exists, then create it again. Use it if
+#                        the environment has a Python version that does not work.
 #   --uninstall          Remove the kernel spec and the environment.
 #
 # If conda is not installed, the script installs Miniforge into ~/miniforge3 (no root access).
 # You can run the script again: it uses the environment that exists and updates the packages.
+# It stops if the Python of that environment is not 3.10, 3.11, or 3.12.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -31,6 +37,8 @@ PYTHON_VERSION="3.12"
 TORCH_MODE="auto"
 KERNEL_PREFIX=""
 UNINSTALL=0
+RECREATE=0
+SUPPORTED_PYTHONS="3.10 3.11 3.12"
 
 usage() {
     sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'
@@ -45,6 +53,7 @@ while [[ $# -gt 0 ]]; do
         --torch) TORCH_MODE="$2"; shift 2 ;;
         --kernel-prefix) KERNEL_PREFIX="$2"; shift 2 ;;
         --uninstall) UNINSTALL=1; shift ;;
+        --recreate) RECREATE=1; shift ;;
         -h | --help) usage 0 ;;
         *) echo "error: unknown option $1" >&2; usage 1 ;;
     esac
@@ -55,6 +64,19 @@ case "$TORCH_MODE" in
 esac
 
 step() { printf '\n==> %s\n' "$*"; }
+
+is_supported_python() { [[ " $SUPPORTED_PYTHONS " == *" $1 "* ]]; }
+
+if ! is_supported_python "$PYTHON_VERSION"; then
+    echo "error: --python $PYTHON_VERSION does not work. Use one of: $SUPPORTED_PYTHONS." >&2
+    echo "fasttext-wheel (notebook 05) has wheels only up to Python 3.12." >&2
+    exit 1
+fi
+
+# Packages in ~/.local or on PYTHONPATH must not hide the packages of the environment:
+# pip skips a package that it can see there, and the kernel then imports the wrong copy.
+export PYTHONNOUSERSITE=1
+unset PYTHONPATH
 
 # --- 1. Find conda, or install Miniforge -------------------------------------------
 find_conda() {
@@ -113,8 +135,23 @@ if [[ "$UNINSTALL" == 1 ]]; then
 fi
 
 # --- 2. Create the environment -----------------------------------------------------
+if [[ "$RECREATE" == 1 && -d "$ENV_PATH" ]]; then
+    step "Removing the environment $ENV_PATH (--recreate)"
+    "$CONDA" env remove -y "${ENV_ARGS[@]}"
+fi
 if [[ -x "$ENV_PYTHON" ]]; then
-    step "The environment $ENV_PATH exists. Its packages are updated"
+    EXISTING_VERSION="$("$ENV_PYTHON" -c 'import sys; print("%d.%d" % sys.version_info[:2])')"
+    if ! is_supported_python "$EXISTING_VERSION"; then
+        RERUN_ARGS=""
+        if [[ "$NAME" != "llmlab" ]]; then RERUN_ARGS+=" --name $NAME"; fi
+        if [[ -n "$PREFIX" ]]; then RERUN_ARGS+=" --prefix $PREFIX"; fi
+        echo "error: the environment $ENV_PATH has Python $EXISTING_VERSION." >&2
+        echo "The notebooks need Python $SUPPORTED_PYTHONS: fasttext-wheel has no wheel for $EXISTING_VERSION." >&2
+        echo "To remove this environment and create it again with Python $PYTHON_VERSION, run:" >&2
+        echo "  scripts/setup_conda_kernel.sh --recreate$RERUN_ARGS" >&2
+        exit 1
+    fi
+    step "The environment $ENV_PATH exists (Python $EXISTING_VERSION). Its packages are updated"
 else
     step "Creating the environment $ENV_PATH with Python $PYTHON_VERSION"
     "$CONDA" create -y "${ENV_ARGS[@]}" "python=$PYTHON_VERSION" pip
@@ -152,6 +189,25 @@ else
     KERNEL_ARGS+=(--user)
 fi
 "$ENV_PYTHON" -m ipykernel install "${KERNEL_ARGS[@]}"
+# The kernel runs with the same isolation as this script: no packages from ~/.local.
+"$ENV_PYTHON" - "$NAME" "$KERNEL_PREFIX" << 'EOF'
+import json
+import sys
+from pathlib import Path
+
+from jupyter_client.kernelspec import KernelSpecManager
+
+name, prefix = sys.argv[1], sys.argv[2]
+if prefix:
+    kernel_dir = Path(prefix) / "share" / "jupyter" / "kernels" / name
+else:
+    kernel_dir = Path(KernelSpecManager().user_kernel_dir) / name
+path = kernel_dir / "kernel.json"
+spec = json.loads(path.read_text())
+spec.setdefault("env", {})["PYTHONNOUSERSITE"] = "1"
+path.write_text(json.dumps(spec, indent=1))
+print(f"kernel spec: {path}")
+EOF
 
 # --- 5. Check the result -----------------------------------------------------------
 step "Checking the environment"
@@ -173,6 +229,9 @@ print(f"python: {sys.executable}")
 print(f"torch {torch.__version__}, CUDA available: {torch.cuda.is_available()}")
 print(f"llmlab found in {root}")
 EOF
+    if ! "$ENV_PYTHON" -m pip check; then
+        echo "WARNING: pip check found the conflicts above in the environment." >&2
+    fi
 )
 
 # The kernel must be visible to the Jupyter server. The server can use another Python,
