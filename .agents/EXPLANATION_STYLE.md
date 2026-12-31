@@ -1,88 +1,84 @@
-# Style guide for explanations and diagrams
+# Style guide for explanations, figures, and the teaching voice
 
-This guide adds to `.agents/EXERCISE_STYLE.md` and `.agents/CONTRACT.md`. It sets how a notebook must explain a difficult concept.
+This guide sets how the notebooks explain ideas. It replaces the "Writing style" rule of `.agents/CONTRACT.md` for the markdown and hint cells of the notebooks. (The README and the docstrings of `scripts/` keep the plain technical style.)
 
-## 1. The problem that this guide fixes
+## 1. The problem
 
-Many sections give a formula, a quote from a paper, and a claim, and then move on. The learner must accept the claim. A learner who reads such a section can repeat the formula, but cannot say why the design works, or draw it.
+Many sections give a formula, a quote from a paper, and a claim, and then move on. The learner has to accept it. A first fix added ASCII diagrams and short, strict sentences ("The query of a head says what this head looks for. The keys say what each token offers."). The user read it and asked: "can an actual person understand what you say? It feels so mechanical and gibberish."
 
-The fix: each important concept must have a **picture** and a **reason**, before the formula and before the exercise.
+Two things were wrong:
+1. **The voice.** One-fact sentences in a row, with no connecting thought, read like a parts list. A person learns from an argument: this is the problem, here is the idea, here is why it works, here is what it costs.
+2. **No real pictures.** Matrix operations are complicated by nature. A reader understands `Q @ Kᵀ` from a picture of the blocks, their shapes, and which row meets which column, not from a sentence.
 
-## 2. What each important concept needs
+## 2. The teaching voice
 
-Find the concepts that a learner finds difficult: a new data layout, a new algorithm, a reason for a design, a cost argument, a non-obvious equivalence. For each one, the section must have:
+Write like a good teacher explaining to one smart student at a whiteboard.
 
-1. **The problem first.** One short paragraph: what goes wrong without this idea. Use numbers if the notebook has them.
-2. **A diagram.** A text diagram in a fenced code block (` ``` `, no language). It shows the shapes, the data flow, the layout in memory, the steps of the algorithm, or a comparison of two designs. See section 3.
-3. **The intuition in plain words.** Why the idea works, in two to five sentences. Say what stays the same and what changes.
-4. **A worked example with small numbers** where the concept is a computation: 2 to 4 tokens, a 2x2 or 3x3 matrix, a sequence of 5 items. The learner can follow it by hand. Give each intermediate value.
-5. **What the idea does NOT do.** A short list or table of what it does not change or does not fix. This prevents the most common misunderstanding.
+* **Carry an argument.** Each paragraph moves the reader from one idea to the next: "so", "but", "this is why", "the catch is". If you delete a sentence and nothing breaks, delete it.
+* **Make it concrete first, then general.** Start with a small example (6 tokens, 2 heads, a 2x2 matrix), then say what it means in general.
+* **Use analogies when they are honest.** Questions and labels for queries and keys, clock hands for RoPE. Say where the analogy stops working.
+* **Say what kind of claim it is.** A proof ("this follows from"), a measurement ("the cell below measures"), a design bet ("GQA bets that"), or a paper's report ("Ainslie et al. report"). Never present a bet or a quote as a law.
+* **Say what it costs and what it does not do.** Every design gives something up. The reader needs to know what.
+* Use "you" for the reader and "we" for the notebook. Vary the sentence length. Contractions are fine ("doesn't", "it's"). Use "should", "might", and "would" when they are the right words.
+* Keep the precision: the symbols of the 📐 Notation table, the exact shapes, the exact numbers. Friendly is not vague.
+* Keep paragraphs short (2 to 5 sentences). Use lists for parallel items, not for an argument.
 
-Then the existing 📐 Notation, the formula, the exercise, the 🧭 Why, and the 🔬 Test the claim follow.
+**Before (mechanical):**
+> The query of a head says what this head looks for. Different heads look for different things. The keys say what each token offers to be found. The queries are where the heads differ. The keys and the values describe the tokens. Thus a model can share keys and values between heads.
 
-Not each concept needs all five parts. A short, easy idea needs only 1 and 3. A hard idea needs all five. Use judgment: the goal is that a learner can explain the idea to another person.
+**After (a person explaining):**
+> Think about what one attention head does. Each token asks a question (its **query**), and every earlier token holds up a label (its **key**). The head compares the question with each label, and the tokens whose labels match best hand over their content (their **value**).
+>
+> GQA bets that heads don't need private labels. A key is a vector of 128 numbers, which is a fairly rich description of a token. One head's query can pick out the "noun-ness" part of that description, while another picks out the "position" part. So the heads keep their own queries and share keys and values in groups.
+>
+> The bet isn't free: a shared key has to serve every head in its group, so it can't specialise for any one of them. The experiment below measures what that costs.
 
-## 3. Diagrams
+## 3. Figures
 
-The notebooks are Markdown in Jupyter. Use text diagrams in fenced code blocks, with box-drawing characters (`─ │ ┌ ┐ └ ┘ ├ ┤ ┬ ┴ ┼ ► ◄ ▲ ▼`) or plain ASCII. They render in each viewer and in git.
+Each important concept gets a real figure, drawn with matplotlib and saved as a PNG. ASCII diagrams are fine for tiny things (a 1-line data flow, a mask of 4x4 dots), but a matrix operation, a memory layout, a data flow with shapes, an algorithm trace, or a comparison of designs needs a figure.
 
-Good kinds of diagrams:
+### How it works
 
-* **Data flow:** the order of operations, with the shape after each step.
-  ```
-  x (B, T, d) ──► W_q ──► (B, T, h·d_k) ──view──► (B, T, h, d_k) ──transpose──► (B, h, T, d_k)
-  ```
-* **Layout in memory:** which index goes where. Show a small case (for example 2 heads of 3 numbers).
-  ```
-  last dim of x:  [ q0 q1 q2 | q3 q4 q5 ]
-                    head 0     head 1
-  ```
-* **Side-by-side comparison:** the old design and the new design, with the same layout.
-* **A step-by-step trace** of an algorithm on a small input: one row for each step, with the state after it.
-* **A grid** for masks and attention patterns: `■` for allowed, `·` for blocked, with the row and column labels.
-  ```
-            key 0 1 2 3
-  query 0     ■ · · ·
-  query 1     ■ ■ · ·
-  ```
-* **A timeline** for pipelines, schedules, and overlap: one row for each device or stream, time going right.
-* **A tree** for search, speculative decoding, and prefix caches.
+* `figures/draw.py` has helpers: `matrix(ax, xy, rows, cols, values=..., color=..., label=..., shape=...)` draws a matrix as a grid of cells with its shape below; `symbol` draws `@`, `=`, `+`, `⊙`; `arrow`, `box`, `text`, `brace`; and the role colors `QUERY` (blue), `KEY` (orange), `VALUE` (green), `OUTPUT` (purple), `WEIGHT` (brown), `MASKED` (gray), `HIGHLIGHT` (red), and `HEAD_COLORS`. Use the same color for the same role in every figure.
+* `figures/fig_NN.py` draws all the figures of notebook NN. Each figure is one function that ends with `save(fig, "NN", "name")`, which writes `figures/NN/name.png`. The `__main__` block calls them all. See `figures/fig_06.py` for many examples: matrices with values (`grouped_matmul`), memory layouts (`repeat_kv_layout`, `rope_layout`), who-reads-whom diagrams (`gqa_sharing`), traces (`sinkhorn_trace`), data flows with shapes (`mhc_flow`, `block_overview`), and plots of a function or a measurement (`swiglu_gate`, `qk_norm_logits`).
+* In the markdown of `src/NN_name.nb`, show a figure with `![a short description](figures/NN/name.png)` on its own line. The build embeds the PNG in the notebook as a cell attachment, so it shows in Jupyter, VS Code, and GitHub, with no code cell.
+* Run the script from the repository root: `.venv/bin/python figures/fig_NN.py`. Run `scripts/lint.sh` too: `figures/` is formatted with black and checked with ruff.
 
-Rules for diagrams:
+### What makes a good figure
 
-* Label each axis, each box, and each arrow. Give the shapes in the same symbols as the 📐 Notation table.
-* Use the same names as the code and the text.
-* Keep each line at 100 characters or less, so it fits a notebook without a scroll bar.
-* Make sure that the diagram is correct: check the shapes and the indices against the code of the notebook. A wrong diagram is worse than none.
-* Put one or two sentences after the diagram that say what to look at.
+* **One idea per figure.** The title says the idea in one line ("Same keys, different questions: each head reads the part of the key its query points at").
+* **Small, real numbers.** Draw a 4x6 matrix with its values, not an abstract block. When the notebook prints a result, plot that result (copy the numbers from `solutions/NN_*.ipynb`, and say in the code where they come from).
+* **Shapes on every matrix**, in the symbols of the 📐 Notation table.
+* **Compare.** The right way next to the wrong way, the old design next to the new one, before next to after.
+* **Check it.** Compute the numbers that the figure shows (the figure script can compute them). Compare the indices and shapes with the code of the notebook. Then LOOK at the PNG (read the image file) and fix overlapping labels, cut-off text, and clutter. A wrong or cluttered figure is worse than none.
+* After the figure, one or two sentences tell the reader what to look at.
 
-A plot from a code cell is also a diagram, but this task does not add code (section 5). If a plot that already exists shows the concept, refer to it from the text.
+## 4. What each important concept needs
 
-## 4. Worked examples
+For each concept that a learner finds hard (a new layout, an algorithm, a design reason, a cost argument, an equivalence):
 
-* Use numbers that the learner can compute in the head: 0, 1, 2, 0.5, small integers.
-* Show each step, and the value after each step.
-* At the end, say what the example shows: "Thus row 2 gets the weight 0 for key 3."
-* If the notebook later computes the same thing in code, say so, so that the learner can compare.
+1. **The problem first**, in a sentence or two: what goes wrong without this idea.
+2. **A figure** (section 3).
+3. **The intuition** in the teaching voice (section 2): why the idea works.
+4. **A worked example with small numbers** when the concept is a computation. The learner can follow it by hand. A figure can be the worked example.
+5. **What it costs, and what it does not do.**
+
+Then the existing 📐 Notation, formula, exercise, 🧭 Why, and 🔬 Test follow. An easy idea needs only 1 and 3. Do not pad.
 
 ## 5. What you must NOT change
 
-This task changes **text only**:
+* No code cell (`%% code`, `%% code gpu`, `%% code linux`) changes: not a comment, not a blank line, not their order. No exercise region or check cell changes. You add and edit `%% md` and `%% hint` cells, and you write `figures/fig_NN.py`.
+* Do not change the facts, the numbers, or the paper references. A number that you add must come from an output of the notebook, from a paper that you verified, or from a computation that you show.
+* Hints still do not give the solution code (`.agents/EXERCISE_STYLE.md` section 3).
 
-* Do NOT add, remove, or edit code cells (`%% code`, `%% code gpu`, `%% code linux`), exercise regions, or check cells. Not even a comment or a blank line in a code cell.
-* You can add and edit `%% md` cells and `%% hint` cells. You can add new `%% md` cells between existing cells.
-* Do not change the facts, the numbers, or the paper references that are already in the text. A number that you add must come from an output of the notebook (read `solutions/NN_*.ipynb`), from a paper that you verified, or from a computation that you show.
-* Keep the Simplified Technical English rules of `CONTRACT.md`: sentences of 25 words or less, active voice, no should/may/might/could/would, no semicolons in prose, no contractions, no e.g./i.e./etc.
-* `<details><summary>🧮 Deep dive: ...</summary>` blocks are for long derivations. A diagram that the learner must see goes outside them.
-
-## 6. How to make the notebooks after the edit
+## 6. How to build after the edit
 
 The code does not change, so the notebooks do not run again:
 
 ```bash
+.venv/bin/python figures/fig_NN.py
 .venv/bin/python scripts/keep_outputs.py NN
+scripts/lint.sh
 ```
 
-It builds `notebooks/NN_*.ipynb` and `solutions/NN_*.ipynb`, then copies the outputs of each code cell from the committed solution notebook. It stops if a code cell changed. If it stops, you changed code by mistake: undo the change in the code cell.
-
-Then run `scripts/lint.sh` (it must pass).
+`keep_outputs.py` builds `notebooks/` and `solutions/`, embeds the figures, and copies the outputs of each code cell from the committed solution notebook. It stops if a code cell changed. If it stops, undo the change to the code cell.

@@ -11,6 +11,9 @@ A file is a list of cells. A line that starts with ``%%`` starts a new cell:
                    simulator). Skipped on macOS. Runs in scripts/docker_test.sh.
     %% hint        a hint for the exercise cell before it (one hint per cell)
 
+A markdown cell can show a figure with ``![alt](figures/NN/name.png)``. The
+build embeds the PNG as a cell attachment. figures/fig_NN.py makes the PNGs.
+
 The build puts PATH_CELL at the top of the first code cell. It adds the
 repository root to sys.path, so ``import llmlab`` works without an install.
 
@@ -36,6 +39,7 @@ Usage:
 from __future__ import annotations
 
 import ast
+import base64
 import re
 import sys
 from dataclasses import dataclass, field
@@ -132,6 +136,33 @@ def split_exercise(code: str) -> tuple[str, str, list[str]]:
     return "\n".join(sol), "\n".join(exe), ids
 
 
+FIGURE = re.compile(r"!\[([^\]]*)\]\((figures/[^)\s]+\.png)\)")
+
+
+def embed_figures(text: str, source_path: Path) -> tuple[str, dict]:
+    """Replace each ![alt](figures/NN/name.png) with a cell attachment.
+
+    The PNG files are made by figures/fig_NN.py. An attachment keeps the image
+    inside the notebook, so the notebook shows it in each viewer, with no
+    extra file and no code cell.
+    """
+    attachments = {}
+
+    def to_attachment(match: re.Match) -> str:
+        alt, relative = match.groups()
+        image = ROOT / relative
+        if not image.exists():
+            raise FileNotFoundError(
+                f"{source_path.name}: {relative} does not exist. "
+                f"Run: python figures/fig_{source_path.stem[:2]}.py"
+            )
+        name = image.name
+        attachments[name] = {"image/png": base64.b64encode(image.read_bytes()).decode()}
+        return f"![{alt}](attachment:{name})"
+
+    return FIGURE.sub(to_attachment, text), attachments
+
+
 def hint_cell(hints: list[str], solution: str | None) -> str:
     parts = [
         f"<details><summary>💡 Hint {i}</summary>\n\n{h}\n\n</details>"
@@ -168,8 +199,12 @@ def build(path: Path) -> None:
                 f"{path.name}: a hint cell must follow a code cell with an exercise"
             )
         if c.kind == "md":
+            source, attachments = embed_figures(c.text, path)
             for nb in (sol_nb, exe_nb):
-                nb.cells.append(nbformat.v4.new_markdown_cell(c.text))
+                cell = nbformat.v4.new_markdown_cell(source)
+                if attachments:
+                    cell.attachments = attachments
+                nb.cells.append(cell)
             i += 1
             continue
 

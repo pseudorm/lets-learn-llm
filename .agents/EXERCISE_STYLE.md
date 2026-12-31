@@ -46,7 +46,7 @@ Rules:
 * 2 or 3 hints for each exercise. One hint is enough for a 1-line exercise.
 * A hint can contain a short code fragment (one expression) only to show an API, never a full line of the solution.
 * Each hint has at least one sentence with "because", "so that", "if ... then", or a similar reason.
-* The hints are markdown, so the writing rules of `CONTRACT.md` apply (Simplified Technical English).
+* The hints are markdown, so they use the teaching voice of `.agents/EXPLANATION_STYLE.md`.
 
 ## 3b. A full worked example (notebook 01, Exercise 3b)
 

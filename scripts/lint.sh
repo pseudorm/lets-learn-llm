@@ -14,13 +14,13 @@ PY="${PYTHON:-$ROOT/.venv/bin/python}"
 BIN="$(dirname "$PY")"
 
 if [[ "${1:-}" == "--fix" ]]; then
-    "$BIN/black" -q llmlab scripts
+    "$BIN/black" -q llmlab scripts figures
     "$PY" scripts/format_sources.py
     "$PY" scripts/build_notebooks.py > /dev/null
-    "$BIN/ruff" check --fix llmlab scripts
+    "$BIN/ruff" check --fix llmlab scripts figures
     exit 0
 fi
 
-"$BIN/black" --check -q llmlab scripts
+"$BIN/black" --check -q llmlab scripts figures
 "$PY" scripts/format_sources.py --check
-"$BIN/ruff" check llmlab scripts solutions
+"$BIN/ruff" check llmlab scripts figures solutions

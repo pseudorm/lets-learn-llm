@@ -1,48 +1,21 @@
 %% md
 # 06 — The modern block (Llama-style and later)
 
-Notebook 01 built the Transformer block of 2017. Notebook 03 trained a GPT-2-style model with it. This notebook replaces each part of that block with the part that Llama, Qwen, and DeepSeek use today. For each change you learn the problem that it solves, and you measure the effect.
+Notebook 01 built the Transformer block of 2017, and notebook 03 trained a GPT-2-style model with it. That design worked, but the models people actually run today (Llama, Qwen, DeepSeek) have quietly swapped out almost every part of it. This notebook walks through those swaps one by one. For each, we ask what went wrong with the old part, why the new part fixes it, and then we measure whether the fix is real.
 
-```
-GPT-2 / notebook 03                       Modern block (Llama 2023 → Qwen3 2025 → DeepSeek-V4 2026)
-x + learned position embedding     ──►    x            (positions go into the attention: RoPE)
-LayerNorm (with or without bias)   ──►    RMSNorm      (no mean, no bias)
-multi-head attention (MHA)         ──►    grouped-query attention (GQA) + QK-norm, no bias
-GELU MLP, d_ff = 4d                ──►    SwiGLU MLP, three matrices, d_ff ≈ (2/3)·4d
-x + sublayer(x)                    ──►    x + sublayer(x), or n residual streams (mHC, DeepSeek-V4)
-```
+The good news: the overall shape didn't change. It's still the pre-norm block from notebook 01, a norm, then a sublayer, then a residual add, twice. What changed is what's *inside* each box:
 
-Where each part sits in one block. The numbers are the sections of this notebook:
+![One modern block, with the section of this notebook that covers each part](figures/06/block_overview.png)
 
-```
- x (B, T, d)  the residual stream
- │
- ├──────────────────────────────────────────┐
- ▼                                          │
- RMSNorm (1)                                │
- ▼                                          │
- q_proj, k_proj, v_proj   no bias (5)       │
- ▼                                          │
- QK-norm (5) on q and k, then RoPE (2)      │  residual
- ▼                                          │  (or n streams: mHC, 7)
- attention with GQA (4)                     │
- ▼                                          │
- o_proj                                     │
- ▼                                          │
- (+) ◄──────────────────────────────────────┘
- │
- ├──────────────────────────────────────────┐
- ▼                                          │
- RMSNorm (1)                                │  residual
- ▼                                          │
- SwiGLU MLP (3)                             │
- ▼                                          │
- (+) ◄──────────────────────────────────────┘
- ▼
- x to the next block
-```
-
-The skeleton is the pre-norm block of notebook 01: two sublayers, each with a norm before it and a residual around it. Each modern change replaces a part inside this skeleton. None of them changes the skeleton, except mHC.
+| Old part (GPT-2, notebook 03) | Modern part | What it fixes |
+|---|---|---|
+| learned position embedding, added to $\mathbf{x}$ | RoPE, applied to $\mathbf{q}$ and $\mathbf{k}$ (Section 2) | positions get mixed into the token vector |
+| LayerNorm | RMSNorm (Section 1) | it does work that turns out not to matter |
+| multi-head attention | grouped-query attention (Section 4) | the KV cache is huge at generation time |
+| no norm on $\mathbf{q}$ and $\mathbf{k}$ | QK-norm (Section 5) | attention logits can blow up during training |
+| biases in the linear layers | no biases (Section 5) | some biases do nothing, and large models train less stably with them |
+| GELU MLP, two matrices | SwiGLU MLP, three matrices (Section 3) | one hidden unit can only look along one direction |
+| one residual stream | $n$ streams with mHC (Section 7, DeepSeek-V4) | the residual path is fixed and can't be learned |
 
 | # | Exercise | Difficulty | Used again in |
 |---|---|---|---|
@@ -63,7 +36,7 @@ The skeleton is the pre-norm block of notebook 01: two sublayers, each with a no
 * 💡 The **Hint** dropdowns help when you are stuck. The **Solution** dropdown is the last resort.
 * Each major idea has four parts: 📐 **Notation**, 🧭 **Why this design?**, 🧮 **Deep dive** (collapsed), and 🔬 **Test the claim**.
 
-The module `llmlab.modern` contains the reference version of each part, and the full model `ModernGPT`. It has the same call signature as `llmlab.gpt.GPT`: `model(idx, targets) -> (logits, loss)`. It also takes an optional KV cache. Notebooks 08, 16, 19, and 26 import it. The symbols are the same as in `NOTATION.md`. The full notebook runs on a laptop CPU in about six minutes.
+The module `llmlab.modern` has a reference version of each part and the full model `ModernGPT`. It has the same interface as `llmlab.gpt.GPT` (`model(idx, targets) -> (logits, loss)`), plus an optional KV cache. Notebooks 08, 16, 19, and 26 import it, so what you build here gets reused. The symbols follow `NOTATION.md`. The whole notebook runs on a laptop CPU in about six minutes.
 
 %% md
 ## 0. Setup
@@ -88,7 +61,7 @@ device = setup(seed=0)
 ---
 ## 1. RMSNorm
 
-LayerNorm (notebook 01) does two things to each vector: it subtracts the mean (re-centering), and it divides by the standard deviation (re-scaling). RMSNorm keeps only the second step.
+Every block normalizes its input twice, so normalization runs $2L$ times per token. Notebook 01 used LayerNorm, which does two things to each vector: it **shifts** the vector so its entries average to zero, then it **scales** it so they have unit variance. RMSNorm asks a simple question: do we actually need the shift? It keeps only the scaling.
 
 ### 📐 Notation
 
@@ -100,28 +73,24 @@ LayerNorm (notebook 01) does two things to each vector: it subtracts the mean (r
 
 $$\operatorname{RMSNorm}(\mathbf{x}) = \frac{\mathbf{x}}{\operatorname{RMS}(\mathbf{x})} \odot \mathbf{g}, \qquad \operatorname{LayerNorm}(\mathbf{x}) = \frac{\mathbf{x} - \mu}{\sigma} \odot \mathbf{g} + \mathbf{b}.$$
 
-If the mean $\mu$ of $\mathbf{x}$ is 0, the two are equal (Zhang and Sennrich, 2019, §4). After RMSNorm, the vector has length $\sqrt{d}$ before the gain.
+### What the two norms do to one vector
 
-### A worked example: one vector, both norms
+Take $\mathbf{x} = (1, 2, 3, 6)$ and run both norms on it by hand (with $\epsilon = 0$ and the gain at 1):
 
-Take $\mathbf{x} = (1, 2, 3, 6)$, so $d = 4$, with $\epsilon = 0$ and the gain 1.
+* **LayerNorm** first finds the mean, $\mu = 3$, and subtracts it: $(-2, -1, 0, 3)$. Then it divides by the standard deviation, $\sigma = \sqrt{3.5} \approx 1.87$, giving $(-1.07, -0.53, 0, 1.60)$.
+* **RMSNorm** skips the subtraction. It divides the original vector by its root mean square, $\sqrt{(1 + 4 + 9 + 36)/4} = \sqrt{12.5} \approx 3.54$, giving $(0.28, 0.57, 0.85, 1.70)$.
 
-```
-                      LayerNorm                          RMSNorm
-step 1     mean  μ = (1+2+3+6)/4 = 3                     (no step 1)
-step 2     x - μ = (-2, -1, 0, 3)                        x = (1, 2, 3, 6)
-step 3     σ² = (4+1+0+9)/4 = 3.5, σ = 1.871             RMS² = (1+4+9+36)/4 = 12.5, RMS = 3.536
-step 4     (x - μ)/σ = (-1.069, -0.535, 0, 1.604)        x/RMS = (0.283, 0.566, 0.849, 1.697)
-result     mean 0, mean square 1                         mean square 1, mean NOT 0
-```
+![LayerNorm and RMSNorm applied to x = (1, 2, 3, 6)](figures/06/rms_vs_layer.png)
 
-Both results have a mean square of 1, so both fix the **scale** of the vector. Only LayerNorm also moves the vector so that its mean is 0. RMSNorm keeps the direction of $\mathbf{x}$ exactly: its output is $\mathbf{x}$ times one positive number. LayerNorm changes the direction, because it subtracts the same number from each entry.
+Compare the shapes of the bars. RMSNorm's output is exactly the input, shrunk by one number: same direction, smaller length. LayerNorm's output points somewhere else, because subtracting 3 from every entry flipped the first two negative. Both outputs end up on the same scale (their mean square is 1), and that's the part that stops activations from growing or shrinking from layer to layer.
 
-**What RMSNorm does not do.** It does not center the vector, and it has no bias $\mathbf{b}$. The claim of Zhang and Sennrich is that the centering is not the part that matters (the 🧭 section). It does not change the shape or the dtype, and it does not mix the positions: each vector of the sequence is normalized alone.
+So the real question behind RMSNorm is whether the shift was doing anything useful. If the mean of $\mathbf{x}$ is already near zero, the two norms give the same answer anyway (Zhang and Sennrich, 2019, §4). The 🧭 section below gives their argument that the shift doesn't matter, and Section 8 tests it on a real model.
+
+**What RMSNorm doesn't do:** it doesn't center the vector, it has no bias $\mathbf{b}$, and, like LayerNorm, it never mixes positions. Each token's vector is normalized on its own.
 
 ### ✍️ Exercise 1 ⭐ — RMSNorm
 
-Compute the norm in float32, then convert the result back to the input dtype. Llama and Qwen do the same, because a mean of squares in bfloat16 loses precision.
+Compute the norm in float32 and convert back to the input dtype at the end. Llama and Qwen do the same: a mean of squares computed in bfloat16 loses enough precision to matter.
 
 %% code
 class RMSNorm(nn.Module):
@@ -178,17 +147,17 @@ passed(1)
 %% md
 ### 🧭 Why this design? RMSNorm
 
-**The problem.** A normalization layer runs twice in each block. Zhang and Sennrich (2019, §1) note that LayerNorm "raises computational overhead". They test the reason that LayerNorm works.
+**The problem.** Normalization runs twice in every block, so its cost adds up. Zhang and Sennrich (2019, §1) note that LayerNorm "raises computational overhead", and they set out to find which half of LayerNorm actually earns its keep.
 
-**The hypothesis.** LayerNorm gives two invariances: to a shift of the inputs (re-centering) and to a scale of the inputs (re-scaling). The authors "hypothesize that the re-scaling invariance is the reason for success of LayerNorm, rather than re-centering invariance" (§4). Thus they remove the mean.
+**The hypothesis.** LayerNorm makes the network insensitive to two things: a shift of its input (re-centering) and a rescaling of its input (re-scaling). The authors "hypothesize that the re-scaling invariance is the reason for success of LayerNorm, rather than re-centering invariance" (§4). If that's right, you can drop the mean and lose nothing.
 
-**The result.** In their experiments, RMSNorm gives "comparable performance against LayerNorm but reduces the running time by 7%∼64% on different models" (abstract). LLaMA (Touvron et al., 2023, §2.2) uses pre-norm with RMSNorm. Most open models since then do the same.
+**The result.** RMSNorm gives "comparable performance against LayerNorm but reduces the running time by 7%∼64% on different models" (abstract). LLaMA (Touvron et al., 2023, §2.2) adopted it, and nearly every open model since has followed.
 
-**The honest part.** The speed gain depends on the kernel. A fused LayerNorm kernel reads the data once, just like a fused RMSNorm kernel. The next cell measures both cases on this CPU.
+**The honest part.** That speed-up depends on the implementation. A well-fused LayerNorm kernel also reads the data only once, so the gap can be small. The next cell measures both on this CPU.
 
 ### 🔬 Test the claim: RMSNorm does less work
 
-The cell times a plain PyTorch version of each norm (several kernels each), and then the fused built-ins `F.layer_norm` and `F.rms_norm`.
+The cell times a plain-PyTorch version of each norm (several separate operations each), and then the fused built-ins `F.layer_norm` and `F.rms_norm`.
 
 %% code
 def layer_norm_eager(x, eps=1e-6):
@@ -221,14 +190,16 @@ for name, function in [
     print(f"{name}  {time_ms(function):6.2f} ms for a (4096, 1024) tensor")
 
 %% md
-**Result.** In plain PyTorch, RMSNorm is faster, because it skips the mean and the subtraction. The fused built-ins can show a different order, and on this CPU build `F.layer_norm` is the fastest. The speed of a fused kernel depends on how well it is optimized, not only on the math. On a GPU, frameworks fuse the norm with the next operation, so the norm costs little in both cases. The ablation in Section 8 shows that the choice of norm has almost no effect on the loss of a small model. RMSNorm won because it does less arithmetic and gives the same quality.
+**Result.** Written out in plain PyTorch, RMSNorm is much faster. It skips the mean and the subtraction, which here means skipping whole extra passes over a 16 MB tensor. The fused built-ins tell a different story: on this CPU build `F.layer_norm` is about as fast as `F.rms_norm`, because a well-optimized kernel does the extra arithmetic almost for free while the data is already in cache. On a GPU, frameworks usually fuse the norm into the next operation anyway, so neither costs much.
+
+So raw speed isn't the whole reason RMSNorm won. The other half is that it does less work *and* gives the same quality: the ablation in Section 8 finds that swapping it back to LayerNorm barely changes the loss.
 
 ---
 ## 2. RoPE: rotary position embedding
 
-Notebook 01 (Exercise 1b) proved a fact about the sinusoidal encoding: a shift of $k$ positions is a **rotation** of each pair of dimensions, and the rotation does not depend on the start position. It also showed the weak point: the encoding is **added** to the token vector, so the attention score mixes token and position terms.
+Attention, on its own, has no idea where tokens are: shuffle the input, and each token gets the same output, just shuffled (notebook 01, Section 3). So we have to tell it about positions somehow. Notebook 01 did that by **adding** a position vector to each token embedding. It works, but it has a cost: from the first layer on, every vector is a blend of "what the token is" and "where it is", and attention has to untangle the two.
 
-RoPE (Su et al., 2021) uses the same rotations, but in a different place. It rotates the **query and the key of each head**, after $W_Q$ and $W_K$. Nothing is added to the residual stream.
+RoPE (Su et al., 2021) takes a cleverer route. It leaves the token vectors alone and instead **rotates the queries and keys** of each attention head by an angle that depends on the position. Nothing gets added to the residual stream.
 
 ```
 notebook 01 (added):  x + PE[m] ──► W_Q ──► q         the position is mixed into x
@@ -237,33 +208,23 @@ RoPE (rotation):      x ──► W_Q ──► q ──► turn by m ──► 
                       x ──► W_V ──► v                          v is not turned
 ```
 
-### The idea: a clock for each pair of dimensions
+### The idea: angles, not addresses
 
-Think of each pair of dimensions of a query as the hand of a clock. RoPE turns the hand of the query at position $m$ by the angle $m\theta$, and the hand of the key at position $n$ by $n\theta$. A dot product of two 2-D vectors depends only on their lengths and on the **angle between them**. The angle between the two hands is $(m - n)\theta$ plus the angle that they had before. Thus the score sees the distance $m - n$, and not $m$ or $n$ alone.
+Picture each pair of dimensions of a query as the hand of a clock. RoPE turns the query's hand by $m\theta$ when the query is at position $m$, and turns the key's hand by $n\theta$ when the key is at position $n$.
 
-A worked example with one pair, $\theta = 0.5$ radian per position, and $\mathbf{q} = \mathbf{k} = (1, 0)$. A turn by $\alpha$ moves $(1, 0)$ to $(\cos\alpha, \sin\alpha)$.
+Now the key fact: the dot product of two 2-D vectors depends only on their lengths and the **angle between them**. Turning both hands by the same amount doesn't change that angle. So if you slide the query and the key forward together, the score stays put. All the score can "see" is how far apart they are, $m - n$.
 
-```
- query at m   key at n   q turned by 0.5·m     k turned by 0.5·n     q · k      m - n
-     2           1       (0.540,  0.841)       (0.878, 0.479)        0.878        1
-     5           4       (-0.801, 0.598)       (-0.416, 0.909)       0.878        1
-     3           1       (0.071,  0.997)       (0.878, 0.479)        0.540        2
-```
+![RoPE turns q and k by their positions; the score depends only on the angle between them](figures/06/rope_clock.png)
 
-The first two rows have different positions but the same distance, so they have the same score: $\cos(0.5) = 0.878$. The third row has the distance 2, so its score is $\cos(1.0) = 0.540$.
+The figure uses one pair, $\theta = 0.5$ radians per position, and $\mathbf{q} = \mathbf{k} = (1, 0)$ before rotation. In the first two panels the query and key sit at completely different positions (2 and 1, then 5 and 4). But both pairs are one step apart, so the angle between them is the same 29°, and so is the score: $\cos(0.5) = 0.878$. In the third panel they're two steps apart, the angle doubles, and the score drops to $\cos(1.0) = 0.540$.
 
-### The idea: many clocks at different speeds
+### Why one clock isn't enough
 
-One clock is not enough: a hand that turns by 0.5 per position is at the same angle again after $2\pi/0.5 \approx 12.6$ positions. Thus RoPE uses $d_k/2$ pairs, and each pair turns at its own speed $\theta_i$. With $d_k = 8$ and the base $10^4$:
+A single hand turning 0.5 radians per step comes back around every $2\pi/0.5 \approx 12.6$ positions. After that, distance 0 and distance 13 look identical. So RoPE gives each of the $d_k/2$ pairs its own speed, from very fast to very slow:
 
-```
-pair i        0        1        2        3
-θ_i         1.0      0.1     0.01    0.001       radian per position
-wavelength  6.3     62.8    628.3   6283.2       positions for one full turn
-             fast ◄──────────────────────► slow
-```
+![cos(m·θ_i) for four pairs of dimensions, from fast to slow](figures/06/rope_frequencies.png)
 
-The fast pairs tell apart near positions, as the seconds hand of a clock. The slow pairs tell apart far positions, as the hours hand. These are the same frequencies as the sinusoidal encoding of notebook 01.
+The fast pairs, like a clock's second hand, tell neighbors apart well but repeat quickly. The slow pairs, like the hour hand, barely move between neighbors but can separate positions thousands of tokens apart. Together, they give every distance its own pattern. If these frequencies look familiar, they're exactly the ones the sinusoidal encoding of notebook 01 used.
 
 ### 📐 Notation
 
@@ -276,26 +237,23 @@ The fast pairs tell apart near positions, as the seconds hand of a clock. The sl
 | $G(\alpha) = \begin{pmatrix}\cos\alpha & \sin\alpha\\ -\sin\alpha & \cos\alpha\end{pmatrix}$ | the rotation by $\alpha$ of a row vector $(u, w) \mapsto (u, w)\,G(\alpha)$ | `(2, 2)` |
 | $\operatorname{RoPE}(\mathbf{q}, m)$ | $\mathbf{q}$ with pair $i$ rotated by the angle $m\theta_i$ | `(d_k,)` |
 
-**Which dimensions form a pair?** RoFormer (§3.2.2, Eq. 15) pairs the adjacent dimensions $(2i, 2i+1)$. The Llama and Qwen code of Hugging Face pairs dimension $i$ with dimension $i + d_k/2$ (the "half-split" layout). The two layouts give the same model up to a fixed reordering of the columns of $W_Q$ and $W_K$. This notebook uses the half-split layout, so that you can compare with `transformers`.
+**Which dimensions form a pair?** The RoFormer paper (§3.2.2, Eq. 15) pairs neighbors: dimensions $2i$ and $2i+1$. The Llama and Qwen code in Hugging Face does something different. It pairs dimension $i$ with dimension $i + d_k/2$, the "half-split" layout. These sound different, but they give the same model, because one becomes the other by reordering the columns of $W_Q$ and $W_K$, and the model learns those weights anyway. We use half-split so you can check your code against `transformers`.
 
 In the half-split layout, with $\mathbf{x} = (\mathbf{x}_1, \mathbf{x}_2)$ as two halves:
 $$\operatorname{RoPE}(\mathbf{x}, m) = \mathbf{x}\odot\cos(m\boldsymbol\theta) + \operatorname{rotate\_half}(\mathbf{x})\odot\sin(m\boldsymbol\theta), \qquad \operatorname{rotate\_half}(\mathbf{x}_1, \mathbf{x}_2) = (-\mathbf{x}_2,\ \mathbf{x}_1),$$
 where $\cos(m\boldsymbol\theta)$ is the row `cos[m]` of length $d_k$: the $d_k/2$ angles, written two times.
 
-The two layouts, for $d_k = 8$. The numbers are the index of the pair that each dimension belongs to:
+In the figure, each color is one pair: the two dimensions that turn together.
 
-```
-dimension      0   1   2   3   4   5   6   7
-RoFormer       0   0   1   1   2   2   3   3      adjacent pairs (2i, 2i+1)
-half-split     0   1   2   3   0   1   2   3      pairs (i, i + d_k/2)
+![Which dimensions form a pair in the two layouts, and what rotate_half does](figures/06/rope_layout.png)
 
-half-split table:  cos[m] = [ c0 c1 c2 c3 | c0 c1 c2 c3 ]     with c_i = cos(m θ_i)
-                               first half    the same again
-```
+So in the half-split layout, the `cos` row for position $m$ is just the $d_k/2$ angles written out twice, once for each half. And `rotate_half` is the trick that lines each dimension up with its partner: it swaps the two halves and negates one of them. With those two pieces, `x * cos + rotate_half(x) * sin` turns every pair at once, in one line of elementwise code.
 
-`rotate_half` moves the second half to the front with a minus sign: $(x_0, x_1, x_2, x_3, x_4, x_5, x_6, x_7) \mapsto (-x_4, -x_5, -x_6, -x_7, x_0, x_1, x_2, x_3)$. Thus dimension $i$ meets its partner $i + d_k/2$, and the formula rotates each pair.
-
-**What RoPE does not do.** It adds no parameters. It does not change the values $\mathbf{v}$, so the output of attention has no position in it. It does not change the length of $\mathbf{q}$ or $\mathbf{k}$, because a rotation keeps the length. And it does not extrapolate on its own past the training length (notebook 08).
+**What RoPE doesn't do:**
+* It adds no parameters.
+* It never touches the values $\mathbf{v}$, so the output of attention carries no position signal of its own.
+* It doesn't change the length of $\mathbf{q}$ or $\mathbf{k}$, because a rotation keeps the length.
+* It doesn't, by itself, let a model work on sequences longer than it was trained on. Notebook 08 shows the extra tricks that do.
 
 ### ✍️ Exercise 2a ⭐ — the cos and sin tables
 
@@ -425,20 +383,20 @@ passed("2b")
 Take one pair $i$ of the query and of the key, as row vectors $\mathbf{q}_i = (u, w)$ and $\mathbf{k}_i = (u', w')$. RoPE rotates them by $m\theta_i$ and $n\theta_i$:
 $$\mathbf{q}_i \mapsto \mathbf{q}_i\, G(m\theta_i), \qquad \mathbf{k}_i \mapsto \mathbf{k}_i\, G(n\theta_i).$$
 
-Notebook 01 proved the two facts that you need. A rotation is orthogonal, so $G(\alpha)^{\top} = G(-\alpha)$. Rotations add their angles, so $G(\alpha)\,G(\beta) = G(\alpha + \beta)$. Thus the contribution of pair $i$ to the score is
+You need two facts that notebook 01 proved. A rotation is orthogonal, so $G(\alpha)^{\top} = G(-\alpha)$: undoing a turn is turning back. And rotations add their angles, $G(\alpha)\,G(\beta) = G(\alpha + \beta)$. With those, the contribution of pair $i$ to the score is
 $$\big(\mathbf{q}_i G(m\theta_i)\big)\cdot\big(\mathbf{k}_i G(n\theta_i)\big) = \mathbf{q}_i\, G(m\theta_i)\, G(n\theta_i)^{\top}\, \mathbf{k}_i^{\top} = \mathbf{q}_i\, G\big((m-n)\theta_i\big)\, \mathbf{k}_i^{\top}.$$
 
-Sum over the pairs. The full score is $\sum_i \mathbf{q}_i\, G((m-n)\theta_i)\,\mathbf{k}_i^{\top}$. It contains the positions only as the distance $m - n$. This is RoFormer Eq. (16): $\mathbf{q}_m^{\top}\mathbf{k}_n = \mathbf{x}^{\top} W_q R_{\Theta, n-m} W_k \mathbf{x}_n$. The sign of the index differs because RoFormer uses column vectors.
+Sum over the pairs, and the full score is $\sum_i \mathbf{q}_i\, G((m-n)\theta_i)\,\mathbf{k}_i^{\top}$. The two positions only ever appear as their difference $m - n$, which is exactly the clock picture: the two individual turns collapse into one turn by the gap. This is RoFormer Eq. (16), $\mathbf{q}_m^{\top}\mathbf{k}_n = \mathbf{x}^{\top} W_q R_{\Theta, n-m} W_k \mathbf{x}_n$ (the index has the other sign because RoFormer uses column vectors).
 
-**The link to the sinusoidal encoding.** Take $\mathbf{q} = \mathbf{k} = (1, \dots, 1)$. Then each pair contributes $(1,1)\,G(\Delta\theta_i)\,(1,1)^{\top} = 2\cos(\Delta\theta_i)$, with $\Delta = m - n$. The score is $2\sum_i\cos(\Delta\theta_i)$. This is the formula $PE(pos)\cdot PE(pos+k) = \sum_i \cos(k\,\omega_i)$ of notebook 01, two times. RoFormer §3.4.3 proves an upper bound that decreases with $|m - n|$ ("long-term decay").
+**The link to the sinusoidal encoding.** Set $\mathbf{q} = \mathbf{k} = (1, \dots, 1)$. Then each pair contributes $(1,1)\,G(\Delta\theta_i)\,(1,1)^{\top} = 2\cos(\Delta\theta_i)$, with $\Delta = m - n$, and the score is $2\sum_i\cos(\Delta\theta_i)$. That's twice the formula $PE(pos)\cdot PE(pos+k) = \sum_i \cos(k\,\omega_i)$ from notebook 01. RoFormer §3.4.3 proves an upper bound on this sum that shrinks as $|m - n|$ grows ("long-term decay"): far-apart tokens can't line up as strongly by accident.
 
-**What RoPE does not do.** The score is not a function of $m - n$ alone. It is a function of the content $\mathbf{q}, \mathbf{k}$ and of $m - n$. Thus the model can still learn which tokens match, at each distance.
+**A common misreading.** The score isn't a function of $m - n$ *alone*. It depends on the content of $\mathbf{q}$ and $\mathbf{k}$ *and* on $m - n$. So the model can still learn "a noun two tokens back", not just "anything two tokens back".
 
 </details>
 
 ### 🔬 Test the claim: the score depends only on the distance, and RoPE never touches the residual stream
 
-The cell measures the score of one fixed query and key at many absolute positions with the same distance. Then it plots $2\sum_i\cos(\Delta\theta_i)$, the case $\mathbf{q} = \mathbf{k} = \mathbf{1}$.
+If the score really depends only on the distance, then a fixed query and key should give the same score no matter where in the sequence you put them, as long as the gap is the same. The cell checks that over hundreds of absolute positions. Then it plots $2\sum_i\cos(\Delta\theta_i)$, the $\mathbf{q} = \mathbf{k} = \mathbf{1}$ case from the deep dive.
 
 %% code
 head_dim = 64
@@ -482,22 +440,22 @@ plt.tight_layout()
 plt.show()
 
 %% md
-**Result.** For each distance, the spread over 286 absolute positions is less than $3\cdot10^{-4}$. This is the float32 rounding of the angles $m\theta_i$ at positions up to 2,200. The score of a fixed query and key depends only on $m - n$. The curve has its maximum at distance 0 and becomes smaller, with oscillations, at long distances.
+**Result.** For each distance, the score varies by less than $3\cdot10^{-4}$ across 286 different absolute positions. That's not exactly zero only because the angles $m\theta_i$ get large at positions up to 2,200, and float32 rounds them. So the score of a fixed query and key really depends only on $m - n$. The curve peaks at distance 0 and wobbles downward as the distance grows, which is the long-term decay the deep dive described.
 
 ### 🧭 Why this design? RoPE
 
-**The problem.** Absolute positions (sinusoidal or learned) are **added** to the token vector. Then the score $(\mathbf{x}_m + \mathbf{p}_m)W_QW_K^{\top}(\mathbf{x}_n + \mathbf{p}_n)^{\top}$ has four terms, and only one of them is token-token. Relative-position methods (Shaw et al., 2018, T5) add terms to the score instead. Su et al. (2021, §2.3) review them.
+**The problem.** When positions are **added** to the token vectors, the score $(\mathbf{x}_m + \mathbf{p}_m)W_QW_K^{\top}(\mathbf{x}_n + \mathbf{p}_n)^{\top}$ expands into four terms: token-token, token-position, position-token, and position-position. Only the first one is "does this token match that token". The other three are noise the model has to learn around. Relative-position methods such as Shaw et al. (2018) and T5 instead add a learned bias to the score for each distance. Su et al. (2021, §2.3) review them.
 
-**The RoPE idea.** RoFormer §3.1 asks for a function $f$ with $\langle f(\mathbf{q}, m), f(\mathbf{k}, n)\rangle = g(\mathbf{q}, \mathbf{k}, m - n)$. §3.2 shows that a rotation by $m\theta_i$ of each pair is a solution. The authors set $\theta_i = 10000^{-2(i-1)/d}$ "following Vaswani et al. [2017]" (§3.3). Thus RoPE reuses the frequencies of notebook 01.
+**The RoPE idea.** RoFormer §3.1 starts from what we want: a way $f$ to put the position into $\mathbf{q}$ and $\mathbf{k}$ such that $\langle f(\mathbf{q}, m), f(\mathbf{k}, n)\rangle$ depends only on the content and on $m - n$. §3.2 shows that rotating each pair by $m\theta_i$ does it. For the frequencies, they set $\theta_i = 10000^{-2(i-1)/d}$ "following Vaswani et al. [2017]" (§3.3), the same ones as notebook 01.
 
-**Why it won.** RoPE adds no parameters. It is multiplicative, so the score keeps the clean token-token term. It applies to each head in each layer. LLaMA (§2.2) removes "the absolute positional embeddings" and adds RoPE "at each layer of the network". The base $\theta$ is easy to change, and notebook 08 uses this to extend the context (NTK scaling, YaRN).
+**Why it won.** RoPE costs no parameters. Because it rotates rather than adds, the score keeps a clean token-token term. It acts in every head of every layer, rather than once at the input. LLaMA (§2.2) dropped "the absolute positional embeddings" and added RoPE "at each layer of the network", and almost everyone followed. A bonus that turned out to matter a lot: the base $\theta$ is a single knob, and turning it is how notebook 08 stretches a model to longer contexts (NTK scaling, YaRN).
 
-**The honest part.** RoPE does not extrapolate well past the training length without such a method. Notebook 08 measures this.
+**The honest part.** On its own, RoPE doesn't extrapolate well past the training length: the slow pairs reach angles the model never saw. Notebook 08 measures this and fixes it.
 
 ---
 ## 3. SwiGLU
 
-The MLP of notebook 01 and GPT-2 is $\operatorname{GELU}(\mathbf{x}W_1)W_2$. Shazeer (2020) replaces the first matrix and the activation with a **gated linear unit** (Dauphin et al., 2017).
+The MLP of notebook 01 and GPT-2 is $\operatorname{GELU}(\mathbf{x}W_1)W_2$: project up, apply a nonlinearity, project back down. Each hidden unit looks at the input along one direction (one column of $W_1$) and fires more or less depending on how much the input points that way. Shazeer (2020) swapped the first half for a **gated linear unit** (Dauphin et al., 2017), and the result, SwiGLU, is now the standard MLP.
 
 ### 📐 Notation
 
@@ -519,27 +477,19 @@ x (d) ──► W_1 ──► GELU ──► W_2 ──► (d)        x (d) ─�
                                                         d → d_ff              d_ff → d
 ```
 
-### The idea: a gate that opens and closes each hidden unit
+### The idea: one direction decides, another direction carries
 
-Each hidden unit $j$ of SwiGLU computes two numbers from the same input: a **gate** $\operatorname{SiLU}(\mathbf{x}\cdot\mathbf{a}_j)$ and a **value** $\mathbf{x}\cdot\mathbf{b}_j$. It outputs their product. SiLU is close to 0 for a negative input and close to its input for a large positive input:
+Each SwiGLU hidden unit $j$ computes *two* numbers from the input: a **gate**, $\operatorname{SiLU}(\mathbf{x}\cdot\mathbf{a}_j)$, and a **value**, $\mathbf{x}\cdot\mathbf{b}_j$. It outputs their product. SiLU is close to zero for negative inputs and close to the identity for large positive inputs (SiLU(−4) = −0.07, SiLU(4) = 3.93). So the gate acts like a soft switch: one direction of the input decides whether this unit is on, and a *different* direction decides what it outputs.
 
-```
-z            -4       -1       0       1       4
-SiLU(z)    -0.072   -0.269    0     0.731    3.928
-```
+The difference is easiest to see by plotting what one hidden unit computes, as a function of two directions of the input:
 
-Thus the gate decides how much of the value passes. A worked example for one unit:
+![The output of one GELU unit and one SwiGLU unit over two input directions](figures/06/swiglu_gate.png)
 
-```
-gate input x·a_j   value x·b_j   unit output SiLU(x·a_j)·(x·b_j)   product (x·a_j)(x·b_j)
-        3                2                   5.715                          6
-        3               -2                  -5.715                         -6
-       -3                2                  -0.285                         -6
-```
+The GELU unit on the left only changes as you move along $\mathbf{x}\cdot\mathbf{a}$. It's blind to everything else. The SwiGLU unit on the right is a saddle. In the left half the gate is closed and the output is near zero, whatever $\mathbf{x}\cdot\mathbf{b}$ is. In the right half the gate is open, and the output behaves like the product $(\mathbf{x}\cdot\mathbf{a})(\mathbf{x}\cdot\mathbf{b})$: positive in one corner, negative in the other.
 
-When the gate is open (the first two rows), the unit output is almost the product of two different directions of $\mathbf{x}$. When the gate is closed (the third row), the unit is almost off, whatever the value is. A GELU unit cannot do this with one unit: its output depends on only one direction, $\mathbf{x}\cdot\mathbf{w}_j$.
+That product is the point. A single SwiGLU unit can express "feature A *and* feature B", an interaction between two directions. A GELU unit can't. To approximate a product it needs several units working together. The 🔬 test below checks whether this makes a measurable difference.
 
-SwiGLU has three matrices instead of two. To keep the parameter count, the paper reduces $d_{ff}$ "by a factor of 2/3" (§2). LLaMA uses "a dimension of $\frac{2}{3}4d$ instead of $4d$" (§2.2). Real models round this value: SmolLM2-135M has $d = 576$ and $d_{ff} = 1536 = \frac{2}{3}\cdot 4 \cdot 576$.
+**The price** is a third matrix. To keep the parameter count the same as a GELU MLP, the paper shrinks $d_{ff}$ "by a factor of 2/3" (§2), and LLaMA uses "a dimension of $\frac{2}{3}4d$ instead of $4d$" (§2.2). So a SwiGLU MLP has fewer, smarter hidden units. Real models round the number: SmolLM2-135M has $d = 576$ and $d_{ff} = 1536 = \frac{2}{3}\cdot 4 \cdot 576$.
 
 ### ✍️ Exercise 3 ⭐ — the SwiGLU MLP
 
@@ -582,15 +532,15 @@ passed(3)
 %% md
 ### 🧭 Why this design? Gating
 
-**The result in the paper.** Shazeer (2020, Table 1) trains T5-base models that are "matched for parameters and computation". After 65,536 steps, the held-out log-perplexity is 1.997 for ReLU, 1.983 for GELU, and 1.944 for SwiGLU. The GLU variants are the best. PaLM (Chowdhery et al., 2022, §2) uses SwiGLU because it gives a quality gain "in compute-equivalent experiments".
+**The result in the paper.** Shazeer (2020, Table 1) trains T5-base models "matched for parameters and computation", so any difference comes from the design, not from size. After 65,536 steps, the held-out log-perplexity is 1.997 for ReLU, 1.983 for GELU, and 1.944 for SwiGLU. That's a small gap, but a consistent one, and PaLM (Chowdhery et al., 2022, §2) chose SwiGLU because the gain held up "in compute-equivalent experiments".
 
-**The reason in the paper.** There is none. The paper says: "We offer no explanation as to why these architectures seem to work; we attribute their success, as all else, to divine benevolence" (§4).
+**The reason in the paper.** There isn't one, and the author says so cheerfully: "We offer no explanation as to why these architectures seem to work; we attribute their success, as all else, to divine benevolence" (§4). This is worth noticing. A lot of what's in modern models was found by trying things, and the explanations came later, or not at all.
 
-**A mechanism that you can test.** A plain MLP is a sum of terms $\phi(\mathbf{x}\cdot\mathbf{w}_j)\,\mathbf{v}_j$: each hidden unit reads **one** direction of the input. A gated unit computes $\operatorname{SiLU}(\mathbf{x}\cdot\mathbf{a}_j)\,(\mathbf{x}\cdot\mathbf{b}_j)$. When the gate is open, this is almost a **product** of two different directions of the input. Thus one unit can compute a multiplicative interaction, "feature A AND feature B". A plain unit needs many hidden units to approximate a product. This is one argument, not a full explanation.
+**A mechanism you can test.** The figure above suggests one: a GELU unit reads one direction of the input, while a gated unit computes something close to a *product* of two directions. So one gated unit can represent "feature A and feature B", which a plain MLP can only approximate with many units. That's a plausible story, not a proof that it's why SwiGLU helps language models. But it makes a prediction we can check: on a target made of products, a gated MLP should win easily at the same size.
 
 ### 🔬 Test the claim: a gated MLP learns products of features with the same parameter count
 
-The target is a sum of four products $\sum_{j}(\mathbf{x}\cdot\mathbf{a}_j)(\mathbf{x}\cdot\mathbf{b}_j)$. A GELU MLP and a SwiGLU MLP get the same number of parameters (GELU: $d_{ff} = 48$, two matrices. SwiGLU: $d_{ff} = 32$, three matrices). The cell reports the test error divided by the variance of the target, for three seeds.
+The target is a sum of four products, $\sum_{j}(\mathbf{x}\cdot\mathbf{a}_j)(\mathbf{x}\cdot\mathbf{b}_j)$. Both MLPs get exactly the same parameter budget: GELU with $d_{ff} = 48$ and two matrices, SwiGLU with $d_{ff} = 32$ and three. The cell reports the test error divided by the variance of the target (0 is perfect, 1 is as bad as predicting the mean), for three seeds.
 
 %% code
 d_toy = 32
@@ -639,47 +589,44 @@ for name, make_mlp in [
     )
 
 %% md
-**Result.** With the same parameter count, the SwiGLU error is about 50 times smaller than the GELU error, for each seed. Products of input features are easy for a gated unit. Language contains many interactions of this type ("this token AND that context"). This supports the gating argument, but it does not prove it for language. Section 8 measures the effect on a real language model.
+**Result.** At the same size, SwiGLU's error is about 50 times smaller than GELU's, on every seed. So the prediction holds: products of features are easy for gated units and hard for plain ones. Whether that's *why* SwiGLU helps on language is a separate question. Language is full of interactions ("this word, in this context"), so it's plausible, but this toy doesn't prove it. Section 8 measures the effect on an actual language model.
 
 ---
 ## 4. Grouped-query attention and the KV cache
 
-### The problem: generation reads the whole cache for each new token
+### The problem: every new token re-reads the whole cache
 
-A model generates text one token at a time. To make token $t$, attention needs the keys and the values of all the tokens before it. These keys and values do not change, so the model computes them once and keeps them in memory: the **KV cache**. Notebook 16 builds a full one.
+A model generates text one token at a time. To produce the next token, every attention layer needs the keys and values of *all* the tokens before it. Those don't change once computed, so the model stores them: the **KV cache** (notebook 16 builds one).
 
-The cache solves one problem and makes a new one. Each decode step must read the **whole** cache from memory, for each layer, to make **one** token. The cache grows with the context length and with the batch size. For a long context, the cache is larger than the weights of the model, and the time of a decode step is mostly the time to read the cache.
+The cache saves compute, but it creates a memory problem. Each decode step has to stream the **entire** cache in from memory, for every layer, just to produce **one** token. The cache grows with the context length and the batch size. For long contexts it gets bigger than the model's weights, and the time per token becomes mostly "time spent reading the cache". The arithmetic is cheap; moving the bytes is what's slow.
 
-Thus the question of this section: can a model keep fewer keys and values, and still attend as well?
+So the question of this section: could a model store *less* in the cache and still attend just as well?
 
-### The idea: queries search, keys and values are what is searched
+### The idea: share the labels, keep the questions
 
-Look at what each of the three projections does in one head (notebook 01, Section 3):
-* The **query** of a head says what this head looks for. Different heads look for different things: one head finds the previous token, another finds the subject of the sentence.
-* The **keys** say what each token offers to be found. The **values** are what a token gives when a head selects it.
+Think about what one attention head does. Each token asks a question (its **query**), and every earlier token holds up a label (its **key**). The head compares the question against each label, and the tokens whose labels match best hand over their content (their **value**).
 
-The queries are where the heads differ. The keys and the values describe the tokens. Many heads can search the same keys for different things. Thus a model can share keys and values between heads, and keep a separate query for each head.
+In ordinary multi-head attention (MHA), every head has its own questions *and* its own labels. That's flexible, but every token has to store a separate key and value for every head, and all of them sit in the KV cache.
 
-```
-            query heads                     key/value heads          cache per token
-MHA         Q0 Q1 Q2 Q3 Q4 Q5 Q6 Q7    K/V: 0  1  2  3  4  5  6  7        8 heads
-            |  |  |  |  |  |  |  |
-            0  1  2  3  4  5  6  7
+Grouped-query attention bets that heads don't need private labels. A key is a vector of, say, 64 or 128 numbers, which is a pretty rich description of a token. Several heads can read that same description and still ask different questions of it, because a query only responds to the parts of the key that it points along. So GQA keeps a separate query for every head, but makes groups of heads share one key and one value:
 
-GQA         Q0 Q1 Q2 Q3 Q4 Q5 Q6 Q7    K/V: 0           1                 2 heads
-            \_____ ____/ \____ ____/
-                  0           1
+![Who reads whom in MHA, GQA, and MQA: query heads on top, cached key/value heads below](figures/06/gqa_sharing.png)
 
-MQA         Q0 Q1 Q2 Q3 Q4 Q5 Q6 Q7    K/V: 0                             1 head
-            \__________ __________/
-                       0
-```
+* **MHA** (left), the notebook 01 design: 8 query heads, 8 key/value heads, one each.
+* **GQA** (middle): the 8 query heads split into $g = 4$-head groups, and each group shares one key/value head. The cache holds 2 heads instead of 8.
+* **MQA** (right; multi-query attention, Shazeer, 2019): all 8 query heads share a single key/value head. The cache is as small as it gets.
 
-* **Multi-head attention (MHA)**, the design of notebook 01: each query head has its own key head and value head.
-* **Multi-query attention (MQA**, Shazeer, 2019): all query heads share **one** key head and one value head.
-* **Grouped-query attention (GQA**, Ainslie et al., 2023, §2.2) is the general case. It "divides query heads into G groups, each of which shares a single key head and value head." MHA and MQA are its two extremes.
+Ainslie et al. (2023, §2.2) describe GQA as the general case: it "divides query heads into G groups, each of which shares a single key head and value head." MHA and MQA are its two extremes.
 
-Each head still computes its own attention pattern, because each head has its own query. In the GQA picture, heads 0 to 3 can attend to four different tokens. They only read the same set of keys and values.
+### Why sharing doesn't force heads to attend to the same thing
+
+This is the part that's easy to get wrong. Sharing keys doesn't mean the heads in a group see the same thing. Each head still has its own query, so each head still computes its own attention pattern over the same keys. Here's a small made-up example with one shared key head and six cached tokens. The first two numbers of each key happen to encode "is this a noun?", and the last two encode "is this the previous token?":
+
+![Two query heads read the same keys and attend to different tokens](figures/06/shared_key_different_questions.png)
+
+Head A's query points at the noun part of the keys, so it puts 75% of its attention on "cat". Head B's query points at the position part, so it puts 75% on "mat". Same keys, same cache, completely different behaviour. That's why GQA can share keys at all.
+
+**What it costs.** A shared key has to serve every head in its group, so it can't specialise for any one of them. If two heads in a group want keys that emphasise conflicting features, a shared key has to compromise. Whether that hurts in practice is an empirical question. The 🔬 test later in this section measures it on a small model, and Ainslie et al. measured it on a large one.
 
 ### 📐 Notation
 
@@ -691,13 +638,13 @@ Each head still computes its own attention pattern, because each head has its ow
 | $L, d_k, T, B$ | layers, head dimension, cached tokens, batch size | |
 | $b$ | bytes per number: 2 for bf16, 1 for fp8 | |
 
-Query head $j$ uses key/value head $\lfloor j / g \rfloor$. With $h = 8$ and $h_{kv} = 2$, the group size is $g = 4$: query heads 0 to 3 use key/value head 0, and query heads 4 to 7 use key/value head 1.
+Query head $j$ reads key/value head $\lfloor j / g \rfloor$. With $h = 8$ and $h_{kv} = 2$, the group size is $g = 4$: query heads 0 to 3 read key/value head 0, and 4 to 7 read key/value head 1, as in the middle panel of the figure above.
 
-The cache keeps only the key/value heads. Each layer keeps one key and one value of width $d_k$ for each key/value head and each token:
+Only key/value heads go in the cache (a query is used once, by its own token, and thrown away). Each layer stores one key and one value of width $d_k$ per key/value head per token:
 $$\text{KV cache bytes} = \underbrace{2}_{K \text{ and } V} \cdot\ L \cdot h_{kv} \cdot d_k \cdot T \cdot B \cdot b.$$
-The cache is proportional to $h_{kv}$, not to $h$. Thus GQA makes it $g$ times smaller than MHA.
+The cache scales with $h_{kv}$, not $h$, so GQA makes it $g$ times smaller than MHA.
 
-### What GQA changes, and what it does not change
+### What GQA changes, and what it doesn't
 
 | | MHA | GQA | Changes by |
 |---|---|---|---|
@@ -707,11 +654,11 @@ The cache is proportional to $h_{kv}$, not to $h$. Thus GQA makes it $g$ times s
 | Parameters of $W_Q$ and $W_O$ | | | none |
 | The number of attention patterns | $h$ | $h$ | none |
 
-GQA saves memory and bandwidth. It does not save attention compute: each of the $h$ query heads still scores each key. This difference is the reason that GQA makes decoding faster, and the 🧮 deep dive shows why.
+Notice the third row. GQA saves memory and bandwidth, but **not** compute: each of the $h$ query heads still scores every key. You might expect that to mean GQA can't speed anything up. In fact it's exactly why it speeds up decoding, and the 🧮 deep dive below explains why.
 
 ### ✍️ Exercise 4a ⭐⭐ — share the key/value heads
 
-A normal attention kernel expects one key head for each query head. The simplest way to run GQA with such a kernel is to make copies: `repeat_kv` turns `(B, h_kv, S, d_k)` into `(B, h_kv * g, S, d_k)`, so that query head `j` gets a copy of key/value head `j // g`. Use no Python loop over the heads.
+A standard attention kernel expects one key head per query head. The simplest way to run GQA on such a kernel is to make copies: `repeat_kv` turns `(B, h_kv, S, d_k)` into `(B, h_kv * g, S, d_k)`, so that query head `j` gets a copy of key/value head `j // g`. Use no Python loop over the heads.
 
 %% code
 def repeat_kv(x, g):
@@ -761,20 +708,21 @@ passed("4a")
 %% md
 ### The cost of the copy
 
-`repeat_kv` gives the correct result, but look at what it does to memory. The cache stores $h_{kv}$ heads. Then, at each decode step, `repeat_kv` makes $h$ heads from them: it writes $g$ copies of each key and each value into new memory, and the attention kernel reads all the copies. The cache is small, but the decode step still moves as many bytes as MHA, plus the copy.
+`repeat_kv` gives the right answer, but look at what it does to memory. Here's the cache, the copy it builds, and the copy you get if you use `.repeat` instead (the trap from the hints):
 
-A better kernel never makes the copies. It uses one more observation: the $g$ query heads of a group read the **same** keys. Thus you can stack the $g$ queries of a group as the rows of one matrix, and do one matrix product with the key head of the group:
+![repeat_kv turns 2 cached heads into 8, and the wrong order that .repeat gives](figures/06/repeat_kv_layout.png)
 
-```
-repeat_kv:  for each of h query heads:     (T, d_k) @ copy of its key head (d_k, S)   reads h heads
-grouped:    for each of h_kv groups:  (g * T, d_k) @ the key head (d_k, S)          reads h_kv heads
-```
+The ordering problem is easy to fix. The real problem is the size. The cache holds 2 heads, but the copy holds 8 again, the same as MHA. Every decode step writes those copies to memory and then reads them back. So the cache is small, but the kernel still moves as many bytes as MHA, plus the copy. We've paid for GQA's smaller cache without getting its speed.
 
-The FLOPs are the same: $g \cdot T$ rows times $S$ keys, in both versions. Only the number of bytes changes. FlashAttention and `F.scaled_dot_product_attention(..., enable_gqa=True)` use this idea.
+The fix uses one more observation: the 4 query heads of a group all read the **same** key head. So instead of four separate products, each with its own copy of the keys, stack the 4 queries as the rows of one matrix and do a single product:
+
+![Four separate products with copies of K0, against one product with the four queries stacked as rows](figures/06/grouped_matmul.png)
+
+Both versions compute exactly the same 4 × S scores, so the FLOPs are identical. The difference is that the grouped version reads K0 from memory once instead of four times. FlashAttention and `F.scaled_dot_product_attention(..., enable_gqa=True)` both use this idea.
 
 ### ✍️ Exercise 4c ⭐⭐ — GQA with no copy of the keys and values
 
-Write `grouped_query_attention(q, k, v)` for one decode step or one block of tokens with no mask. `q` has the shape `(B, h, T, d_k)`, and `k` and `v` have the shape `(B, h_kv, S, d_k)`. Query head `j` uses key/value head `j // g`. The result must be the same as attention with `repeat_kv`. Do not make copies of `k` or `v`, and use no Python loop over the heads or the groups.
+Now build the grouped version from the figure. Write `grouped_query_attention(q, k, v)` for one decode step, or a block of tokens with no mask. `q` has shape `(B, h, T, d_k)`, and `k` and `v` have shape `(B, h_kv, S, d_k)`. Query head `j` reads key/value head `j // g`. The result must match attention with `repeat_kv`, but without making copies of `k` or `v`, and without a Python loop over heads or groups.
 
 %% code
 def grouped_query_attention(q, k, v):
@@ -828,29 +776,36 @@ assert torch.allclose(
 passed("4c")
 
 %% md
-<details><summary>🧮 Deep dive: why a smaller cache makes decoding faster, and why the compute does not change</summary>
+### Why fewer bytes means faster, even with the same FLOPs
 
-Take one decode step of one layer: one new query token for each of the $B$ sequences, against $S$ cached tokens. Count the FLOPs and the bytes of the attention part.
+It seems odd that GQA can speed up decoding without reducing the arithmetic. The answer is that during decoding the arithmetic was never the bottleneck.
 
-**FLOPs.** Each of the $h$ query heads computes $S$ scores of $d_k$ multiply-adds, then a weighted sum of $S$ values of width $d_k$. That is $2 \cdot 2\,h\,S\,d_k$ FLOPs for each sequence. The number $h_{kv}$ does not appear: the compute is the same for MHA, GQA, and MQA.
+Count what one decode step of one layer does, for one new token against $S$ cached tokens:
+* **FLOPs:** each of the $h$ query heads scores $S$ keys ($d_k$ multiply-adds each) and then sums $S$ values. That's about $4\,h\,S\,d_k$ FLOPs, and $h_{kv}$ doesn't appear in it.
+* **Bytes:** the kernel has to read the layer's cache, $2\,h_{kv}\,S\,d_k\,b$ bytes.
 
-**Bytes.** The kernel must read the cache of the layer: $2\,h_{kv}\,S\,d_k\,b$ bytes for each sequence. The queries and the outputs are small, because $T = 1$.
-
-**Arithmetic intensity** (notebook 11, Section 2) is FLOPs per byte:
+Divide the two and you get the **arithmetic intensity**, FLOPs per byte read (notebook 11, Section 2):
 $$I = \frac{4\,h\,S\,d_k}{2\,h_{kv}\,S\,d_k\,b} = \frac{2g}{b}.$$
-For MHA in bf16 ($g = 1$, $b = 2$), $I = 1$ FLOP per byte. The ridge point of an L40S in bf16 is about 210 FLOP per byte (notebook 11). Thus MHA decoding is far below the ridge: the chip waits for memory almost all the time, and the time of a step is the time to read the cache. GQA with $g = 8$ gives $I = 8$. The FLOPs did not change, the bytes are 8 times fewer, so the step can be up to 8 times faster. It is still far below the ridge, so the limit is still the memory, and a smaller cache still helps.
 
-This is also the reason that `repeat_kv` loses most of the gain. The copies have $h$ heads, so the kernel reads $2\,h\,S\,d_k\,b$ bytes again, as in MHA, and it also writes them first.
+A GPU only runs at full speed if it does enough arithmetic per byte to keep its compute units busy while the next bytes arrive. For an L40S in bf16 that threshold, the *ridge point*, is about 210 FLOPs per byte. Here's where decoding sits:
 
-**Prefill is different.** In prefill, the model processes the $T$ tokens of the prompt at once. Each key is used by $T$ queries of each head, so $I$ grows with $T$, and prefill is compute-bound for long prompts. GQA does not make prefill faster, because the compute does not change. GQA helps decode, where the bytes are the limit.
+![Arithmetic intensity of a decode step for each group size, against the L40S ridge](figures/06/decode_intensity.png)
 
-**Why larger models use larger groups.** Ainslie et al. (§2.2) give a second argument: "larger models suffer relatively less from memory bandwidth overhead from attention, as the KV-cache scales with model dimension while model FLOPs and parameters scale with the square of model dimension". They also note that a model that is split over several chips must copy one shared MQA head to each chip, and "GQA removes the waste from such partitioning".
+MHA does 1 FLOP per byte, more than 200 times below the ridge. The compute units spend almost all their time waiting for memory, so the time per step is simply the time to read the cache. With $g = 8$, GQA reads 8 times fewer bytes for the same FLOPs. The step can be up to 8 times faster, and it's *still* far below the ridge, so still memory-bound, so a smaller cache still helps.
+
+This also explains why `repeat_kv` throws the gain away: the copies have $h$ heads again, so the kernel reads MHA's worth of bytes.
+
+<details><summary>🧮 Deep dive: prefill is different, and why big models use bigger groups</summary>
+
+**Prefill.** When the model processes a prompt of $T$ tokens at once, every key gets used by $T$ queries per head, not one. The intensity grows with $T$, and for long prompts prefill becomes compute-bound. GQA doesn't make prefill faster, because it doesn't reduce compute. It helps decoding, where bytes are the limit.
+
+**Bigger models, bigger groups.** Ainslie et al. (§2.2) point out that "larger models suffer relatively less from memory bandwidth overhead from attention, as the KV-cache scales with model dimension while model FLOPs and parameters scale with the square of model dimension". They also note a practical issue with MQA: when a model is split across several chips, the single shared head has to be copied to every chip, and "GQA removes the waste from such partitioning".
 
 </details>
 
 ### 🔬 Test the claim: a decode step costs bytes, not FLOPs
 
-The cell times one decode step of the attention, with $B = 4$, $h = 32$ query heads, $d_k = 128$, and $S = 4096$ cached tokens in float32. This is the shape of Llama-3-8B. The FLOPs are the same in each row. Only $h_{kv}$ changes. Each row runs two kernels: `repeat_kv` with PyTorch attention, and your `grouped_query_attention`.
+If decoding really is limited by bytes, then cutting $h_{kv}$ should cut the time, even though the FLOPs stay the same. The cell times one attention decode step in the shape of Llama-3-8B ($h = 32$ query heads, $d_k = 128$), with a batch of 4 and $S = 4096$ cached tokens in float32. Only $h_{kv}$ changes from row to row. Each row runs two kernels: `repeat_kv` followed by PyTorch attention, and your `grouped_query_attention`.
 
 %% code
 from functools import partial
@@ -896,9 +851,9 @@ for n_kv_head in [32, 8, 2, 1]:
     )
 
 %% md
-**Result.** The FLOPs are the same in each row, but the time of the grouped kernel falls with $h_{kv}$, about in proportion to the cache size: from about 8 ms for MHA to below 1 ms for MQA. The time follows the bytes, not the FLOPs, as the deep dive predicts. The exact times depend on the CPU.
+**Result.** Every row does the same FLOPs, yet the grouped kernel's time falls roughly in step with the cache size, from about 8 ms for MHA to under 1 ms for MQA. The time tracks the bytes, not the arithmetic, just as the intensity argument predicted. (Exact times vary from CPU to CPU.)
 
-The `repeat_kv` version gets no such gain. For $h_{kv} = 8$ and $h_{kv} = 2$, it is **slower** than MHA (two to seven times on the CPUs that we tested): it reads a small cache, then it writes $g$ copies and reads them again. (With $h_{kv} = 1$ it is fast on this CPU, because PyTorch can use a cheaper path for the copies of one head. Do not depend on this.) Thus GQA makes decoding faster only with a kernel that reads each key/value head once. In the first row, $h_{kv} = h$, the two versions do the same work.
+The `repeat_kv` version gets none of that. For $h_{kv} = 8$ and $h_{kv} = 2$ it's actually **slower** than plain MHA, two to seven times slower on the CPUs we tried, because it reads the small cache and then writes and re-reads $g$ copies of it. (At $h_{kv} = 1$ it happens to be fast here, because PyTorch takes a cheaper path when copying a single head. Don't count on that.) The lesson: GQA only speeds up decoding if the kernel reads each key/value head once. In the first row, $h_{kv} = h$, there's nothing to copy, and the two kernels do the same work.
 
 ### ✍️ Exercise 4b ⭐ — the size of the KV cache
 
@@ -955,7 +910,7 @@ del _hf_model, _cache
 %% md
 ### 🔬 Test the claim: how much memory GQA saves in real models
 
-The table uses the values from the `config.json` file of each model on the Hugging Face Hub. It gives the cache for one sequence of 32,768 tokens in bf16, with GQA and with MHA ($h_{kv} = h$).
+How big is the saving in models people actually use? The table plugs each model's `config.json` values (from the Hugging Face Hub) into your formula, for one sequence of 32,768 tokens in bf16, and compares it with what the same model would need with MHA ($h_{kv} = h$).
 
 %% code
 # name: (layers, query heads, kv heads, head_dim), from config.json on the Hub
@@ -980,21 +935,21 @@ for name, (n_layer, h, h_kv, d_k) in models.items():
     )
 
 %% md
-**Result.** For Llama-3-8B, one 32k-token sequence needs 4 GiB of cache with GQA. With MHA it needs 16 GiB, which is about the size of its bf16 weights. Qwen2.5-0.5B saves a factor of 7. The saving is exactly $g = h/h_{kv}$. A smaller cache has two effects: each decode step reads $g$ times fewer bytes, and the same GPU memory holds $g$ times more sequences of the batch (notebook 16).
+**Result.** With GQA, one 32k-token Llama-3-8B sequence needs 4 GiB of cache. With MHA it would need 16 GiB, about as much as the model's bf16 weights, for a *single* sequence. Qwen2.5-0.5B is even more aggressive and saves a factor of 7. In every case the saving is exactly $g = h/h_{kv}$, and it pays off twice: each decode step reads $g$ times fewer bytes, and the same GPU memory fits $g$ times more sequences in a batch (notebook 16).
 
 ### 🧭 Why this design? GQA, between MHA and MQA
 
-**The problem.** Ainslie et al. (2023, §1) explain that decoder inference is limited by "memory bandwidth overhead from loading decoder weights and all attention keys and values at every decoding step". MQA (Shazeer, 2019) keeps one key/value head. It is fast, but it "can lead to quality degradation and training instability" (§1).
+**The problem.** Ainslie et al. (2023, §1) put it directly: decoding is limited by "memory bandwidth overhead from loading decoder weights and all attention keys and values at every decoding step". MQA (Shazeer, 2019) had already shown the extreme fix, a single key/value head. It's fast, but it "can lead to quality degradation and training instability" (§1): one shared key for every head turned out to be too much sharing.
 
-**The compromise.** GQA keeps an intermediate number of key/value heads. The paper reports that GQA "achieves quality close to multi-head attention with comparable speed to MQA" (abstract). In their Table 1, a T5-XXL model with 8 key/value groups has an average score of 47.1, against 47.2 for MHA and 46.6 for MQA. Its inference time is 0.28 s, against 1.51 s for MHA and 0.24 s for MQA. The authors "selected 8 groups as a favorable middle ground" (§3.3). Llama 3 8B also has $h_{kv} = 8$.
+**The compromise.** GQA sits in between, and gets most of both: it "achieves quality close to multi-head attention with comparable speed to MQA" (abstract). The numbers in their Table 1 make the trade-off concrete. A T5-XXL model with 8 key/value groups scores 47.1 on average, against 47.2 for MHA and 46.6 for MQA, and its inference time is 0.28 s, against 1.51 s for MHA and 0.24 s for MQA. That's nearly all of MHA's quality at nearly MQA's speed. The authors "selected 8 groups as a favorable middle ground" (§3.3), and Llama 3 8B uses $h_{kv} = 8$ too.
 
-**Why the quality cost is small.** The queries keep all the variety of the heads, because each head still has its own query and its own attention pattern. Only the keys and values are shared. They describe the tokens, and the heads can share one description. This argument is not a proof. The next experiment measures the cost in a small model.
+**Why the quality cost is small.** The shared-keys figure above is the intuition: the heads keep their own questions, and only the description of each token is shared. A rich enough description can serve several different questions. That's an argument, not a proof, so the next experiment measures the cost directly.
 
-**What came later.** DeepSeek-V2 introduced Multi-head Latent Attention (MLA), which caches a compressed latent vector. DeepSeek-V4 uses one shared key-value head plus compression of the sequence (CSA and HCA). Notebook 08 covers these methods.
+**What came later.** GQA shrinks the cache by sharing heads. Later designs go further. DeepSeek-V2's Multi-head Latent Attention (MLA) caches one small compressed vector per token and rebuilds the keys and values from it. DeepSeek-V4 combines a single shared key-value head with compression along the sequence (CSA and HCA). Notebook 08 covers both.
 
 ### 🔬 Test the claim: GQA costs little quality, MQA costs more
 
-The cell trains four character models that differ only in $h_{kv}$: 8 (MHA), 4, 2, and 1 (MQA), with $h = 8$ query heads of $d_k = 16$. Each model trains for 400 steps with two seeds. The parameter count changes a little, because $W_K$ and $W_V$ shrink with $h_{kv}$. 400 steps is short: this is a quick CPU version.
+The cell trains four character models that are identical except for $h_{kv}$: 8 (MHA), 4, 2, and 1 (MQA), all with $h = 8$ query heads of width $d_k = 16$. Each one trains for 400 steps, twice, with different seeds, so we can see how much of any difference is just noise. The parameter count drops slightly as $h_{kv}$ drops, because $W_K$ and $W_V$ shrink. 400 steps is a quick CPU run, not a full training.
 
 %% code
 def gqa_config(n_kv_head):
@@ -1019,19 +974,25 @@ for n_kv_head in [8, 4, 2, 1]:
     )
 
 %% md
-**Result.** MHA, $h_{kv} = 4$, and $h_{kv} = 2$ reach about the same validation loss, near 1.85. The differences between them are about as large as the difference between two seeds of one model. $h_{kv} = 2$ keeps only a quarter of the cache. MQA ($h_{kv} = 1$) has the highest mean loss of the four, but by about 0.01, which is close to the noise of the seeds. Ainslie et al. see a clearer gap at a much larger scale: 46.6 for MQA against 47.1 for GQA-8 (their Table 1). Two seeds and 400 steps cannot resolve a difference of 0.01. Thus the result shows that the cost of GQA is small at this size, not that it is zero.
+**Result.**
+
+![Validation loss against cache size, two seeds per model](figures/06/gqa_quality_vs_cache.png)
+
+MHA, $h_{kv} = 4$, and $h_{kv} = 2$ all land near 1.85, and the gaps between them are no bigger than the gap between two seeds of the same model. So in this model, keeping a quarter of the cache ($h_{kv} = 2$) costs nothing we can measure. MQA has the highest mean loss of the four, but only by about 0.01, which is about the size of the seed noise. Ainslie et al. see a clearer MQA penalty at much larger scale (46.6 for MQA against 47.1 for GQA-8 in their Table 1). Be careful not to over-read a small run: two seeds and 400 steps can't resolve a difference of 0.01. What this shows is that GQA's cost is small here, not that it's zero.
 
 ### Convert an MHA model to GQA
 
-Many models were trained with MHA. Ainslie et al. (§2.1) show that you do not have to train a GQA model from the start. They "uptrain" the MHA checkpoint:
-1. Make each key/value head of a group the **mean** of the key/value heads of the group, in $W_K$ and $W_V$. The query heads and all the other weights do not change.
-2. Train the converted model for a small fraction $\alpha$ of the original training steps. The paper uses $\alpha = 0.05$.
+Lots of good models were trained with MHA. Do you have to retrain them from scratch to get GQA's smaller cache? Ainslie et al. (§2.1) say no: you can **uptrain** the existing checkpoint in two steps.
+1. Shrink each group of key/value heads to one, by taking the **mean** of the group's heads in $W_K$ and $W_V$. The query heads and every other weight stay as they are.
+2. Train the converted model for a small fraction $\alpha$ of the original training. The paper uses $\alpha = 0.05$, 5%.
 
-The paper compares three ways to start: mean-pool the heads, take the first head of each group, or initialize new heads randomly. "Mean pooling appears to work best, followed by selecting a single head and then random initialization" (§3.3, Figure 4). The authors explain the order: "results are ordered by the degree to which information is preserved from the pre-trained model."
+Why would the mean be a sensible starting point? A projection is linear, so averaging the weights of $g$ heads gives exactly the average of their keys, for every input. The new shared key starts out as the "consensus" of the keys it replaces, and the short training lets the model adjust from there.
+
+The paper tried three starting points: the mean of each group, the first head of each group, and freshly random heads. "Mean pooling appears to work best, followed by selecting a single head and then random initialization" (§3.3, Figure 4), and they explain the order: "results are ordered by the degree to which information is preserved from the pre-trained model."
 
 ### ✍️ Exercise 4d ⭐⭐ — mean-pool the key/value heads
 
-`weight` is the weight of `k_proj` or `v_proj` of an MHA model, of shape `(n_head * d_k, d)`. The rows of head $j$ are rows $j\,d_k \dots (j+1)\,d_k - 1$ (the same layout as `split_heads` in notebook 01). Return the weight of the GQA model, of shape `(n_kv_head * d_k, d)`. New head $i$ must be the mean of the old heads $i\,g \dots (i+1)\,g - 1$. Use no Python loop.
+`weight` is the `k_proj` or `v_proj` weight of an MHA model, shape `(n_head * d_k, d)`. Head $j$ owns rows $j\,d_k \dots (j+1)\,d_k - 1$ (the same layout as `split_heads` in notebook 01). Return the GQA weight, shape `(n_kv_head * d_k, d)`, where new head $i$ is the mean of old heads $i\,g \dots (i+1)\,g - 1$. Use no Python loop.
 
 %% code
 def mean_pool_kv_heads(weight, n_head, n_kv_head):
@@ -1083,7 +1044,7 @@ passed("4d")
 %% md
 ### 🔬 Test the claim: a converted model learns much faster than a new GQA model
 
-The cell trains an MHA model ($h = 8$) for 400 steps. Then it converts it to GQA with $h_{kv} = 2$ in the three ways of the paper, and trains each converted model for 20 more steps: 5% of the original training, the $\alpha = 0.05$ of the paper. For comparison, a GQA model trains from a random initialization for the same 20 steps.
+The cell trains an MHA model ($h = 8$) for 400 steps, converts it to GQA with $h_{kv} = 2$ in each of the paper's three ways, and gives each converted model 20 more training steps, 5% of the original 400 (the paper's $\alpha = 0.05$). As a baseline, a brand-new GQA model trains for the same 20 steps from scratch.
 
 %% code
 from llmlab.gpt import estimate_loss
@@ -1136,13 +1097,17 @@ run = modern.train_char_lm(from_scratch, steps=UPTRAIN_STEPS, seed=7, verbose=Fa
 print(f"  a new GQA model          {'':12s}   {run['val']:12.3f}")
 
 %% md
-**Result.** The three conversions start much better than a new model, and after 20 steps all three are far ahead of the new GQA model. Thus a conversion keeps most of what the MHA model learned. Random key/value heads are the worst of the three conversions, as in the paper.
+**Result.**
 
-The order of "mean" and "first" is **not** the order of the paper here: in this small model, the first head is a little better than the mean, right after the conversion and after 20 steps. A likely reason is that the key heads of this small model point in very different directions. The mean of 4 such keys is a shorter vector than each key, so the scores of the pooled head are smaller. The paper converts T5 models with much more training. The result at this scale does not test their claim. It shows that the best starting point depends on how similar the heads of a group are. In both cases, the conversion is a small fraction of the cost of new training.
+![Validation loss right after conversion and after 20 steps, for each starting point](figures/06/gqa_conversion.png)
+
+Every conversion starts far better than a fresh model (2.5 to 2.9, against 4.3 at initialization) and stays far ahead after 20 steps. So the conversion keeps most of what the MHA model learned, and you get a GQA model for a small fraction of the training cost. Random key/value heads are the worst of the three conversions, as in the paper.
+
+One result does **not** match the paper: here, keeping the first head of each group beats the mean, both right after conversion and after 20 steps. A likely reason is that the key heads of this small model point in quite different directions (it was trained briefly, and nothing pushed the heads of a group to agree). The average of four vectors that point different ways is a much shorter vector, so the pooled head's scores come out too small, and its softmax is too flat. The paper converted large, well-trained T5 models, where that may not happen. Our run doesn't overturn their result. It shows that the best starting point depends on how similar the heads in a group already are.
 
 ### 🔬 Test the claim: the KV cache gives the same logits, faster
 
-`ModernGPT` accepts a `KVCache`. The cell checks that a prompt in three chunks (12 + 3 + 1 tokens) through the cache gives the same logits as one full pass. Then it times greedy decoding of 300 tokens with and without the cache.
+Finally, a sanity check of the cache itself. `ModernGPT` accepts a `KVCache`. The cell feeds a prompt through the cache in three chunks (12, then 3, then 1 token) and checks that the logits match one full pass over the whole prompt. Then it times greedy decoding of 300 tokens with and without the cache.
 
 %% code
 torch.manual_seed(0)
@@ -1176,49 +1141,47 @@ for use_cache in [False, True]:
     )
 
 %% md
-**Result.** The cached logits match the full pass to float32 rounding, and the greedy outputs are the same. With the cache, each step processes one new token instead of the full prefix. The speed-up grows with the length: the work without a cache is $O(T^2)$ per token for attention and $O(T)$ for the rest.
+**Result.** The cached logits match the full pass to float32 rounding, and the greedy outputs are identical. With the cache, each step processes one new token instead of re-running the whole prefix, so the speed-up grows with the length. Without a cache, every new token redoes the attention over all previous tokens, which costs $O(T^2)$, and the rest of the network over all of them, which costs $O(T)$.
 
 ---
 ## 5. QK-norm, and no bias
 
-Two small changes protect the training of large models.
+The changes so far made models better or cheaper. These last two are about something else: keeping the training of a big model from falling apart.
 
-* **QK-norm:** an RMSNorm on each query head and each key head, before RoPE. Qwen3 uses RMSNorm on the head dimension, with a learned gain.
-* **No bias:** no bias vector in any linear layer and no bias in the norms.
+* **QK-norm:** an RMSNorm on every query head and every key head, applied before RoPE. Qwen3 uses RMSNorm over the head dimension, with a learned gain.
+* **No bias:** no bias vector in any linear layer, and none in the norms either.
 
 ### 📐 Notation
 
-With QK-norm, $\hat{\mathbf{q}} = \operatorname{RMSNorm}(\mathbf{q})$ and $\hat{\mathbf{k}} = \operatorname{RMSNorm}(\mathbf{k})$ have length $\sqrt{d_k}$ before the gains $\mathbf{g}_q, \mathbf{g}_k$. RoPE keeps the length. Thus the attention logit has a bound that the inputs cannot change:
+### Why the logits can run away
+
+An attention logit is $\mathbf{q}\cdot\mathbf{k}/\sqrt{d_k}$, where $\mathbf{q} = \mathbf{x}W_Q$ and $\mathbf{k} = \mathbf{x}W_K$. Nothing in the standard design limits how big $\mathbf{q}$ and $\mathbf{k}$ get. If training makes $W_Q$ and $W_K$ larger (and a high learning rate makes big updates), the logits grow roughly with the *product* of the two weight sizes, which can get large very quickly.
+
+Why does a big logit matter? Because of softmax. Here's what happens to one row of four logits as you scale them up:
+
+![Scaling up a row of logits makes the softmax one-hot and its gradient vanish](figures/06/softmax_saturation.png)
+
+At small scale the weights are spread out, and changing any logit changes the output, so gradient flows back. As the logits grow, the softmax snaps to one-hot: the top key gets essentially all the weight, and nudging any logit barely changes anything. The "gradient size" in each title (the summed magnitude of the softmax's Jacobian) falls from 1.4 to 0.007 to essentially zero. At that point the attention can't learn its way out: it's stuck attending to one key, and the gradient that would fix it has vanished. This is the "near-zero entropy" failure that the 🧭 section quotes from ViT-22B.
+
+### How QK-norm stops it
+
+QK-norm normalizes $\mathbf{q}$ and $\mathbf{k}$ just before the dot product. After RMSNorm, $\hat{\mathbf{q}}$ and $\hat{\mathbf{k}}$ each have length exactly $\sqrt{d_k}$, times a learned gain, no matter how large $W_Q$, $W_K$, or $\mathbf{x}$ have become. (RoPE comes after and doesn't change the length.) So the logit has a ceiling that the weights can't push through:
 $$\Big|\frac{\hat{\mathbf{q}}\cdot\hat{\mathbf{k}}}{\sqrt{d_k}}\Big| \le \sqrt{d_k}\,\max_j|g_{q,j}|\,\max_j|g_{k,j}|.$$
-Without QK-norm, the logit grows with the norms of $W_Q$, $W_K$, and of the input.
+The only way left for the logits to grow is through the gains $\mathbf{g}_q$ and $\mathbf{g}_k$, which are $2d_k$ numbers that start at 1 and move slowly.
 
-### Why the logit can grow without limit, and how the norm stops it
-
-```
-without QK-norm:  x ──► W_Q ──► q      logit = q·k/√d_k      |q| grows with |W_Q|
-                  x ──► W_K ──► k                            |k| grows with |W_K|
-                  a large learning rate makes |W_Q| and |W_K| larger: the logit grows as the product
-
-with QK-norm:     x ──► W_Q ──► q ──► RMSNorm ──► q̂      |q̂| = √d_k · gain, for each |W_Q|
-                  x ──► W_K ──► k ──► RMSNorm ──► k̂      |k̂| = √d_k · gain, for each |W_K|
-                  the logit can grow only through the small gains
-```
-
-A large logit is a problem because of softmax. If one logit is 100 and the others are near 0, the weight of that key is $e^{100}/(e^{100} + \dots)$, which is 1 to many decimals. Then the gradient that softmax sends back is almost 0 (notebook 01, the 🧮 deep dive on $\sqrt{d_k}$), and the attention cannot learn to change. The 🔬 cell measures this growth.
-
-**What QK-norm does not do.** It does not normalize the values $\mathbf{v}$, or the output of the attention. It bounds the logits, but it does not fix other instabilities. The 🔬 cell shows a learning rate at which both models train badly.
+**What QK-norm doesn't do:** it leaves the values $\mathbf{v}$ and the attention output alone, and it only removes this one cause of instability. The 🔬 test below includes a learning rate where both models train badly anyway.
 
 ### 🧭 Why this design? QK-norm
 
-**The problem.** Dehghani et al. (2023, §2, "QK Normalization") trained ViT-22B and "observed divergent training loss after a few thousand steps", at about 8B parameters. It "was caused by extremely large values in attention logits, which lead to (almost one-hot) attention weights with near-zero entropy". A LayerNorm on the queries and the keys prevents the "divergence due to uncontrolled attention logit growth".
+**The problem.** Dehghani et al. (2023, §2, "QK Normalization") hit this while scaling up ViT-22B. Around 8B parameters they "observed divergent training loss after a few thousand steps", which "was caused by extremely large values in attention logits, which lead to (almost one-hot) attention weights with near-zero entropy": exactly the saturation in the figure above. A LayerNorm on the queries and keys prevented the "divergence due to uncontrolled attention logit growth".
 
-**The small-scale proxy.** Wortsman et al. (2023, §3.1) show the same instability in small Transformers at high learning rates. QK-layernorm removes it. Thus you can see it on a laptop.
+**You can see it on a laptop.** Wortsman et al. (2023, §3.1) showed that small Transformers trained at high learning rates fail the same way, and QK-layernorm fixes them too. That's what makes the next experiment possible on a CPU.
 
 **Who uses it.** Qwen3 (Yang et al., 2025, §2) writes that it introduces "QK-Norm (Dehghani et al., 2023) to the attention mechanism to ensure stable training". DeepSeek-V4 applies an RMSNorm to each query head and to its compressed key-value entries (§2.3.3).
 
 ### 🔬 Test the claim: without QK-norm, the attention logits grow without limit at a high learning rate
 
-The cell trains a small model (2 layers, $d = 64$, $d_k = 16$) for 150 steps at three constant learning rates, with no warmup and no weight decay. It records the largest absolute attention logit $|\mathbf{q}\cdot\mathbf{k}|/\sqrt{d_k}$ in the model at each step.
+The cell trains a small model (2 layers, $d = 64$, $d_k = 16$) for 150 steps at three constant learning rates, with no warmup and no weight decay, to provoke the problem on purpose. At each step it records the largest attention logit $|\mathbf{q}\cdot\mathbf{k}|/\sqrt{d_k}$ anywhere in the model.
 
 %% code
 from llmlab.gpt import get_batch
@@ -1276,22 +1239,21 @@ plt.show()
 print(f"bound at initialization with QK-norm: sqrt(d_k) = {math.sqrt(16):.1f}")
 
 %% md
-**Result.** Without QK-norm, the largest logit grows to hundreds or thousands, and it grows faster at a higher learning rate. A logit of 100 makes the softmax one-hot: this is the "near-zero entropy" state of Dehghani et al. With QK-norm, the logit starts below the bound $\sqrt{d_k} = 4$ and stays small, because only the gains can grow. At the two lower learning rates, the model with QK-norm also has a lower training loss after 150 steps. At $10^{-1}$, both models train badly. QK-norm removes one instability, not all of them.
+**Result.**
+
+![The largest attention logit at steps 1, 50, and 150, with and without QK-norm](figures/06/qk_norm_logits.png)
+
+Without QK-norm (dashed lines), the largest logit climbs into the hundreds, thousands, and at the highest learning rate past 29,000, faster the higher the learning rate. Any logit above about 20 already puts the softmax in the flat, one-hot region of the earlier figure. With QK-norm (solid lines), the logit starts near the bound $\sqrt{d_k} = 4$ and stays between 4 and 17, because only the gains can grow. At the two lower learning rates, the model with QK-norm also reaches a lower training loss after 150 steps. At $10^{-1}$ both models train badly, a reminder that QK-norm removes one instability, not all of them.
 
 ### 🧭 Why this design? No bias
 
-PaLM (Chowdhery et al., 2022, §2) writes: "No biases were used in any of the dense kernels or layer norms. We found this to result in increased training stability for large models." LLaMA, Qwen3, and DeepSeek-V4 also have no bias in attention (`attention_bias: false` in their configs). Qwen3 (§2) removes "QKV-bias used in Qwen2".
+The main argument is empirical. PaLM (Chowdhery et al., 2022, §2) reports: "No biases were used in any of the dense kernels or layer norms. We found this to result in increased training stability for large models." LLaMA, Qwen3, and DeepSeek-V4 all leave out the attention biases (`attention_bias: false` in their configs), and Qwen3 (§2) explicitly removed the "QKV-bias used in Qwen2".
 
-There is also a simple argument for the **key** bias. Without RoPE, a key bias $\mathbf{b}_k$ adds $\mathbf{q}_t\cdot\mathbf{b}_k$ to each score in row $t$. The same value goes to each key, and softmax does not change when you add a constant to a row (notebook 00, Exercise 3). Thus the key bias has no effect, and its gradient is zero. With RoPE, the bias is rotated by a different angle at each position, so it has an effect.
+For one bias, the **key** bias, there's also a neat argument that it was useless all along, at least without RoPE. A key bias $\mathbf{b}_k$ adds $\mathbf{q}_t\cdot\mathbf{b}_k$ to the score of query $t$ with *every* key. It's the same number $c$ for every key in the row, and adding a constant to a whole row doesn't change a softmax (notebook 00, Exercise 3):
 
-```
-one row of scores (query t):   key 0       key 1       key 2
-no bias                        q·k_0       q·k_1       q·k_2
-key bias, no RoPE              q·k_0 + c   q·k_1 + c   q·k_2 + c     c = q·b_k: the SAME c
-key bias and RoPE              q·k_0 + c_0 q·k_1 + c_1 q·k_2 + c_2   b_k turned: a different c_s
-```
+![Adding the same constant to each score of a row leaves the softmax weights unchanged](figures/06/key_bias_shift.png)
 
-A worked example: the scores $(1, 2, 0.5)$ give the weights $(0.231, 0.629, 0.140)$. The scores $(4, 5, 3.5)$, which are the same plus 3, give exactly the same weights. Thus the constant $c$ has no effect on the output, and no gradient can reach $\mathbf{b}_k$.
+The weights are identical, so the bias has no effect on the output, and no gradient can ever reach it. RoPE changes this: it rotates the key bias by a different angle at each position, so the added amount becomes $c_0, c_1, c_2, \dots$, different for each key, and the bias does matter.
 
 ### 🔬 Test the claim: the gradient of the key bias is zero without RoPE
 
@@ -1313,19 +1275,19 @@ for pos in ["learned", "rope"]:
     )
 
 %% md
-**Result.** With learned absolute positions, the gradient of the key bias is about $10^{-10}$, which is float32 rounding of zero. The query and value biases get real gradients. With RoPE, the key bias gets a real gradient, as the argument predicts. The main reason to remove the biases is the stability result of PaLM. This experiment only shows that some biases are useless by construction.
+**Result.** With learned absolute positions, the key bias gets a gradient of about $10^{-10}$, which is just float32 rounding of zero, while the query and value biases get real gradients. With RoPE, the key bias gets a real gradient too, as predicted. Keep this in proportion: the main reason models dropped biases is PaLM's stability finding. This experiment only shows that one of them was doing nothing in a pre-RoPE model.
 
 ---
 ## 6. The modern block, and a check against real models
 
-`llmlab.modern.ModernBlock` puts the parts together, in the pre-norm order of Llama:
+`llmlab.modern.ModernBlock` puts all the parts together, in Llama's pre-norm order (the block diagram at the top of the notebook):
 
 ```
 x = x + o_proj( GQA( RoPE(qk_norm(q_proj(RMSNorm(x)))), RoPE(qk_norm(k_proj(…))), v_proj(…) ) )
 x = x + SwiGLU( RMSNorm(x) )
 ```
 
-The parameter names are the names of the Hugging Face Llama and Qwen3 code (`q_proj`, `gate_proj`, `input_layernorm`). Thus `ModernGPT.from_hf` can load a real checkpoint. If each part is correct, the logits are the same.
+The parameter names match the Hugging Face Llama and Qwen3 code (`q_proj`, `gate_proj`, `input_layernorm`), so `ModernGPT.from_hf` can load a real checkpoint directly. That gives us the strongest test there is: if every part you built is right, our code should produce the same logits as the real model.
 
 ### 🔬 Test the claim: our block is a Llama block and a Qwen3 block
 
@@ -1446,7 +1408,7 @@ del hf_model, our_model
 ---
 ## 7. Hyper-connections and mHC: the residual design of DeepSeek-V4
 
-Each block since 2017 keeps one residual stream: $\mathbf{x}_{\ell+1} = \mathbf{x}_\ell + \mathcal{F}_\ell(\mathbf{x}_\ell)$. The identity path keeps the gradient alive (notebook 01). **Hyper-connections** (HC, Zhu et al., 2025, ICLR) keep $n$ streams instead, and learn how the layers read from them and write to them. **Manifold-constrained hyper-connections** (mHC, Xie et al., 2025) add a constraint that makes HC stable at scale. DeepSeek-V4 uses mHC in each block (DeepSeek-AI, 2026, §2.2).
+Every block since 2017 has the same residual connection: $\mathbf{x}_{\ell+1} = \mathbf{x}_\ell + \mathcal{F}_\ell(\mathbf{x}_\ell)$, one stream that each layer reads from and adds to. That identity path is what keeps gradients alive through deep stacks (notebook 01). But it's fixed: every layer reads the whole stream and writes back with weight 1, and nothing is learned about *how* layers connect. **Hyper-connections** (HC, Zhu et al., 2025, ICLR) widen the stream into $n$ parallel streams and learn how each layer reads from them and writes to them. **Manifold-constrained hyper-connections** (mHC, Xie et al., 2025) add one constraint that makes HC stable at scale, and DeepSeek-V4 uses mHC in every block (DeepSeek-AI, 2026, §2.2).
 
 ### 📐 Notation
 
@@ -1463,37 +1425,31 @@ The symbols follow the mHC paper. The DeepSeek-V4 paper calls the same three map
 
 $$X_{\ell+1} = H^{\text{res}}_\ell X_\ell + H^{\text{post}\,\top}_\ell\, \mathcal{F}_\ell\big(H^{\text{pre}}_\ell X_\ell\big) \qquad \text{(mHC Eq. 3, V4 Eq. 1)}.$$
 
-```
-normal residual (n = 1):        mHC with n = 4 streams, around one sublayer F:
+Here's one mHC step around a sublayer $\mathcal{F}$ (attention or the MLP), with $n = 4$ streams:
 
-x ───────────────┐              X = [x_1, x_2, x_3, x_4]           (n, d): four streams
-│                │               │
-└─► F ──► (+) ◄──┘               ├──► read:  h = Σ_j H_pre[j]·x_j      (d): one vector
-          │                      │             │
-          ▼                      │             ▼
-                                 │           F(h)                    (d): F runs once, at width d
-                                 │             │
-                                 │             ▼ write: H_post[i]·F(h) into each stream i
-                                 ├──► mix:   Σ_j H_res[i, j]·x_j      (n, d)
-                                 ▼
-                                X' = mix + write                     (n, d)
-```
+![One mHC step: read the streams into h, run F once, mix the streams, and write F(h) back](figures/06/mhc_flow.png)
 
-The layer itself still sees one vector of width $d$, so its cost does not change. Only the cheap read, write, and mix steps work on the $n$ streams. With $n = 1$ and $H^{\text{pre}} = H^{\text{res}} = H^{\text{post}} = 1$, this is the normal residual connection. HC §2.1 copies the embedding into the $n$ streams, and sums the streams before the final norm. The layer itself still works at width $d$, so the cost in FLOPs is small.
+Follow the numbers in the figure:
+1. **Read:** take a weighted sum of the 4 streams, $\mathbf{h} = \sum_j H^{\text{pre}}_j\mathbf{x}_j$. That gives one ordinary width-$d$ vector.
+2. **Compute:** run the sublayer on it, $\mathcal{F}(\mathbf{h})$. It runs once, at the normal width $d$, so the expensive part costs the same as without mHC.
+3. **Mix:** form new streams as weighted averages of the old ones, $H^{\text{res}}X$. This is the learned version of the identity path.
+4. **Write:** add $\mathcal{F}(\mathbf{h})$ back into each stream $i$, scaled by $H^{\text{post}}_i$.
+
+With $n = 1$ and all three maps equal to 1, this is exactly the normal residual connection, so mHC is a strict generalization. HC §2.1 copies the token embedding into all $n$ streams at the start and sums them before the final norm. Only the cheap read, mix, and write steps work with all $n$ streams, so the extra FLOPs are small.
 
 **The three maps depend on the input** (mHC Eqs. 7–8, V4 Eqs. 3–7). Flatten $X_\ell$ to $\hat{\mathbf{x}} = \operatorname{RMSNorm}(\operatorname{vec}(X_\ell))$ of length $nd$. Then
 $$H^{\text{pre}} = \sigma\big(\alpha^{\text{pre}}\,\hat{\mathbf{x}}\varphi^{\text{pre}} + \mathbf{b}^{\text{pre}}\big), \quad H^{\text{post}} = 2\sigma\big(\alpha^{\text{post}}\,\hat{\mathbf{x}}\varphi^{\text{post}} + \mathbf{b}^{\text{post}}\big), \quad H^{\text{res}} = \operatorname{SK}\big(\alpha^{\text{res}}\operatorname{mat}(\hat{\mathbf{x}}\varphi^{\text{res}}) + \mathbf{b}^{\text{res}}\big).$$
-The gating factors $\alpha$ start small (0.01 in mHC Table 5). $\operatorname{SK}$ is the Sinkhorn-Knopp projection of Exercise 5.
+The gating factors $\alpha$ start small (0.01 in mHC Table 5), so at the start of training the maps are almost fixed and the model behaves like a normal residual. $\operatorname{SK}$ is the Sinkhorn-Knopp projection that you build in Exercise 5.
 
 ### 🧭 Why this design? From HC to mHC
 
-**HC.** Zhu et al. (2025, §1) describe a "seesaw effect": pre-norm risks representation collapse in deep layers, and post-norm risks vanishing gradients. HC learns the strength of the connections instead of fixing it. Their initialization makes HC equal to a pre-norm residual (§2.3). In OLMo-1B ablations (Table 1), $n > 1$ beats the baseline, $n = 4$ is a good choice, and $n = 8$ gives "minimal additional benefits" (§4.1).
+**HC.** Zhu et al. (2025, §1) describe a "seesaw effect": pre-norm risks representation collapse in deep layers, and post-norm risks vanishing gradients, so the fixed residual design is always a compromise. HC lets the model learn the connection strengths instead. Their initialization makes HC start out identical to a pre-norm residual (§2.3), so it can only move away from that if it helps. In their OLMo-1B ablations (Table 1), $n > 1$ beats the baseline, $n = 4$ works well, and $n = 8$ gives "minimal additional benefits" (§4.1).
 
-**The problem with HC.** Unroll the update over many layers. The identity path becomes the product $\prod_i H^{\text{res}}_{L-i}$ (mHC Eq. 4). An unconstrained product can grow or shrink without limit. In a 27B model, mHC Fig. 3 measures the largest row sum or column sum of this product (the "Amax Gain Magnitude"). It has "peaks of 3000", and HC "exhibits an unexpected loss surge around the 12k step" (§3.1).
+**The problem with HC.** Follow a signal down the identity path through $L$ layers and it gets multiplied by every mixing matrix on the way: $\prod_i H^{\text{res}}_{L-i}$ (mHC Eq. 4). Each matrix is only slightly different from the identity, but a product of many "slightly off" matrices can grow or shrink without limit. In a 27B model, mHC Fig. 3 tracks the largest row or column sum of that product (the "Amax Gain Magnitude"). It reaches "peaks of 3000", and HC "exhibits an unexpected loss surge around the 12k step" (§3.1).
 
-### Why a product of mixing matrices can explode, and why doubly stochastic ones cannot
+### Why the product explodes, and how doubly stochastic matrices stop it
 
-The identity path of $L$ layers multiplies $L$ mixing matrices. A small error in one matrix becomes large after many layers. A worked example with $n = 2$, and the same matrix in each of 10 layers:
+You can see the problem with 2 streams and the same matrix repeated over 10 layers:
 
 ```
 unconstrained, near I:  A = [1.2 0.1]     A^10: row sums 9.79 and 2.59    a gain of almost 10
@@ -1503,37 +1459,30 @@ doubly stochastic:      D = [0.9 0.1]     D^10 = [0.554 0.446]   row sums 1, 1
                            [0.1 0.9]            [0.446 0.554]   column sums 1, 1
 ```
 
-Each row of a doubly stochastic matrix is a set of weights that sums to 1. Thus each output stream is a **weighted mean** of the input streams, and a mean cannot be larger than the largest input. A product of such matrices is again doubly stochastic, so the bound holds after any number of layers. The cost: the streams become more similar with depth, because each layer averages them. In $D^{10}$, the two streams are already close to their mean.
+$A$ looks harmless, with entries close to the identity. But its row sums are 1.3 and 1.1, so it amplifies the signal a bit every layer, and after 10 layers the first stream is almost 10 times larger. Here's the same effect with 4 streams and 60 layers of random near-identity matrices, the experiment you'll run in this section:
 
-**The mHC fix.** Constrain $H^{\text{res}}$ to the **doubly stochastic** matrices: non-negative entries, each row and each column sums to 1 (the Birkhoff polytope, mHC Eq. 6). Three properties follow (§4.1):
+![The gain of the identity path over 60 layers, unconstrained against mHC](figures/06/mhc_gain.png)
+
+$D$ is different because every row sums to 1. Each new stream is then a **weighted average** of the old streams, and an average can never be bigger than its largest input. The product of two such matrices is again a matrix whose rows and columns sum to 1, so the guarantee holds after any number of layers: the green line stays at 1.
+
+There's a cost, visible in $D^{10}$: averaging again and again makes the streams more and more alike. After enough layers they all drift toward their common mean.
+
+**The mHC fix.** Force every $H^{\text{res}}$ to be **doubly stochastic**: non-negative entries, with each row and each column summing to 1 (the Birkhoff polytope, mHC Eq. 6). Three properties follow (§4.1), and they're the formal version of the picture above:
 * The spectral norm is at most 1, so the map is non-expansive.
 * A product of doubly stochastic matrices is doubly stochastic, so the bound holds at each depth.
 * Each such matrix is a convex combination of permutations, so $H^{\text{res}}X$ is a weighted mean of the streams.
 
-$H^{\text{pre}}$ and $H^{\text{post}}$ go through a sigmoid, so they are non-negative and "prevents signal cancellation" (§4.1).
+$H^{\text{pre}}$ and $H^{\text{post}}$ go through a sigmoid, which keeps them non-negative. The paper's reason is that this "prevents signal cancellation" (§4.1): streams can't be subtracted from each other on the way in or out.
 
-**The results.** In the 27B model, mHC reaches "a final loss reduction of 0.021 compared to the baseline" (§5.2). BBH goes from 43.8 (baseline) to 48.9 (HC) and 51.0 (mHC) (Table 4). The composite gain stays below about 1.6, instead of 3000 (§5.4). With fused kernels and recomputation, the extra training time is 6.7% at $n = 4$ (§4.3). DeepSeek-V4-Flash and V4-Pro use $n_{hc} = 4$ and $t_{\max} = 20$ Sinkhorn-Knopp iterations (V4 §4.2.1).
+**The results.** In the 27B model, mHC reaches "a final loss reduction of 0.021 compared to the baseline" (§5.2), and BBH goes from 43.8 (baseline) to 48.9 (HC) and 51.0 (mHC) (Table 4). The composite gain stays below about 1.6, instead of HC's 3000 (§5.4). It isn't free: even with fused kernels and recomputation, training takes 6.7% longer at $n = 4$ (§4.3). DeepSeek-V4-Flash and V4-Pro use $n_{hc} = 4$ and $t_{\max} = 20$ Sinkhorn-Knopp iterations (V4 §4.2.1).
 
 ### ✍️ Exercise 5 ⭐⭐ — the Sinkhorn-Knopp projection
 
-Start from $M^{(0)} = \exp(\text{logits})$. Then repeat: normalize the columns, then normalize the rows: $M^{(t)} = T_r(T_c(M^{(t-1)}))$ (mHC Eq. 9). The function works on a batch of matrices `(..., n, n)`.
+How do you turn an arbitrary matrix of learned logits into a doubly stochastic one? Exponentiate to make every entry positive, then alternate: divide each column by its sum, then each row by its sum, and repeat (mHC Eq. 9, $M^{(t)} = T_r(T_c(M^{(t-1)}))$). Each step fixes one set of sums and slightly breaks the other, but the error shrinks every round:
 
-A trace of the algorithm on a positive $2 \times 2$ matrix. Each normalization fixes one set of sums and breaks the other a little. The error becomes smaller at each iteration:
+![Sinkhorn-Knopp on a 2x2 matrix: the column sums (in red) converge to 1](figures/06/sinkhorn_trace.png)
 
-```
-start                       [4 1]
-                            [1 1]
-iteration 1   columns ──►   [0.800 0.500]   rows ──►   [0.615 0.385]    column sums 0.901, 1.099
-                            [0.200 0.500]              [0.286 0.714]
-iteration 2   columns ──►   [0.683 0.350]   rows ──►   [0.661 0.339]    column sums 0.989, 1.011
-                            [0.317 0.650]              [0.328 0.672]
-iteration 3                                 rows ──►   [0.666 0.334]    column sums 0.999, 1.001
-                                                       [0.333 0.667]
-iteration 4                                 rows ──►   [0.667 0.333]    column sums 1.000, 1.000
-                                                       [0.333 0.667]
-```
-
-After each iteration, the rows sum to exactly 1, because the row step is the last one. The column sums go to 1: the error is 0.099, then 0.011, then 0.001. DeepSeek-V4 stops after 20 iterations.
+After each iteration the rows sum to exactly 1, because rows are normalized last. The column sums (in red) start at 5 and 2 and converge: 0.901 and 1.099 after one iteration, then 0.989 and 1.011, then 0.999 and 1.001. DeepSeek-V4 stops after 20 iterations, which is plenty for $4 \times 4$ matrices. Your function works on a batch of matrices `(..., n, n)`.
 
 %% code
 def sinkhorn_knopp(logits, iters=20):
@@ -1587,7 +1536,7 @@ passed(5)
 %% md
 ### ✍️ Exercise 6 ⭐⭐⭐ — one mHC residual step
 
-`x` has the shape `(..., n, d)`. `h_pre` and `h_post` have the shape `(..., n)`, and `h_res` has the shape `(..., n, n)`. `layer_fn` maps `(..., d)` to `(..., d)`. Implement
+Now the step from the mHC figure. `x` has shape `(..., n, d)`, `h_pre` and `h_post` have shape `(..., n)`, `h_res` has shape `(..., n, n)`, and `layer_fn` maps `(..., d)` to `(..., d)`. Implement read, compute, mix, and write:
 $$\mathbf{h} = \sum_j H^{\text{pre}}_j\,\mathbf{x}_j, \qquad \mathbf{x}'_i = \sum_j H^{\text{res}}_{ij}\,\mathbf{x}_j + H^{\text{post}}_i\,\mathcal{F}(\mathbf{h}).$$
 
 %% code
@@ -1649,7 +1598,7 @@ passed(6)
 %% md
 ### 🔬 Test the claim: the doubly stochastic constraint keeps the identity path bounded over 60 layers
 
-The cell multiplies 60 random mixing matrices, as the identity path of a 60-layer HC model does. Each unconstrained matrix is $I + 0.15\,R$ with a random $R$: it is close to the identity, like a trained HC map. Each constrained matrix is the Sinkhorn-Knopp projection of a near-identity logit matrix plus noise. The "gain" is the largest absolute row sum (forward) and column sum (backward), as in mHC Fig. 3.
+This is the experiment behind the gain figure above. The cell multiplies 60 random mixing matrices, as the identity path of a 60-layer HC model would. Each unconstrained matrix is $I + 0.15\,R$ with random $R$: close to the identity, as a trained HC map tends to be. Each constrained matrix is the Sinkhorn-Knopp projection of near-identity logits plus noise. The "gain" is the largest absolute row sum (forward) and column sum (backward) of the product, as in mHC Fig. 3.
 
 %% code
 def gains(M):
@@ -1693,11 +1642,11 @@ print(
 )
 
 %% md
-**Result.** One unconstrained matrix has a gain of about 1.7. The product of 60 of them has a gain of about 60 forward and 45 backward, and the gain grows with more layers. The mHC product keeps a gain of 1, up to the small error of 20 Sinkhorn-Knopp iterations, and a spectral norm of 1. It also mixes the streams: after 60 layers, each entry is close to $1/n$. This is the "conservation" property that mHC Eq. 4 and §4.1 describe.
+**Result.** Each unconstrained matrix has a gain of only about 1.7, but the product of 60 of them reaches about 60 forward and 45 backward, and keeps growing with depth. The mHC product stays at a gain of 1 (up to the tiny error left after 20 Sinkhorn-Knopp iterations), with spectral norm 1. The printed matrix also shows the cost from earlier: after 60 layers of averaging, every entry is close to $1/n = 0.25$, so the streams have nearly merged. This is the "conservation" property of mHC Eq. 4 and §4.1.
 
 ### 🔬 Test the claim: mHC in a tiny language model
 
-`ModernGPT` turns on mHC when `hc_streams > 1`. The cell trains a 2-layer model for 150 steps with $n = 1$ (a normal residual) and with $n = 4$ (mHC), on the same batches.
+Does mHC help a real (tiny) language model? `ModernGPT` turns on mHC when `hc_streams > 1`. The cell trains a 2-layer model for 150 steps twice on the same batches, once with $n = 1$ (a normal residual) and once with $n = 4$ (mHC).
 
 %% code
 mhc_runs = {}
@@ -1728,12 +1677,12 @@ print(
 )
 
 %% md
-**Result.** At this size and length, mHC gives no gain: the two validation losses are close, and the mHC model is several times slower on this CPU. The learned $H^{\text{res}}$ is still almost the identity, because the gating factors start at 0.01 and 150 steps are few. This does not contradict the paper. mHC shows its gain on 3B to 27B models with fused kernels (mHC §5). It changes the residual stream, so its benefit grows with depth, and a 2-layer model has almost no depth. The 🖥️ ablation that follows trains a deeper model on a GPU.
+**Result.** No gain here: the two validation losses are about the same, and the mHC model is several times slower on this CPU. The printed $H^{\text{res}}$ explains part of it. It's still almost the identity, because the gating factors start at 0.01 and 150 steps is not enough to move them far. This doesn't contradict the paper. mHC's gains show up on 3B to 27B models with fused kernels (mHC §5), and since it changes the residual path, its benefit should grow with depth. A 2-layer model has almost no depth for it to help with. The 🖥️ ablation below trains a deeper model on a GPU.
 
 ---
 ## 8. The ablation: the modern block against the GPT of notebook 03
 
-The last experiment compares `llmlab.gpt.GPT` (the model of notebook 03) with `ModernGPT` at the **same compute**. Then it removes one modern part at a time.
+Time to put it all together. The last experiment compares `llmlab.gpt.GPT`, the model of notebook 03, with `ModernGPT` at the **same compute**, and then takes the modern parts out one at a time to see which ones matter.
 
 **Same compute.** Each model has 4 layers, $d = 128$, 4 query heads, and 795,904 parameters (without the position table, the rule of `GPT.num_params`). The matrix parameters of one block are the same:
 
@@ -1742,15 +1691,9 @@ The last experiment compares `llmlab.gpt.GPT` (the model of notebook 03) with `M
 | GPT | $Q, K, V, O$: $4d^2 = 65{,}536$ | GELU, $d_{ff} = 4d$: $8d^2 = 131{,}072$ | 196,608 |
 | ModernGPT | $Q, O$: $2d^2$, and $K, V$ with $h_{kv} = 2$: $d^2$. Total 49,152 | SwiGLU, $d_{ff} = 3d$: $9d^2 = 147{,}456$ | 196,608 |
 
-```
-parameters of one block, d = 128:
+![Parameters of one GPT block and one ModernGPT block](figures/06/param_budget.png)
 
-GPT        attention  ████████████████ 65,536      MLP  ████████████████████████████████ 131,072
-ModernGPT  attention  ████████████ 49,152          MLP  ████████████████████████████████████ 147,456
-                      GQA saves 16,384 here  ──────────────►  and SwiGLU uses them here
-```
-
-Thus GQA pays for the wider SwiGLU, and the forward pass has the same number of multiply-adds per token ($\approx 2N$). The "no SwiGLU" variant uses a GELU MLP with $d_{ff} = 576 = 4.5d$, so it also has 196,608 parameters per block. Each model trains for 250 steps with the recipe of `llmlab.gpt` on the same batches. 250 steps is short: this is a quick CPU version.
+So GQA's savings pay for SwiGLU's extra matrix, and both models do the same number of multiply-adds per token ($\approx 2N$). That matters: a fair comparison has to hold the budget fixed, or the bigger model just wins. The "no SwiGLU" variant uses a GELU MLP with $d_{ff} = 576 = 4.5d$, so it also has exactly 196,608 parameters per block. Every model trains for 250 steps with the `llmlab.gpt` recipe, on the same batches. 250 steps is a quick CPU run, not a full training.
 
 %% code
 variants = {
@@ -1801,12 +1744,12 @@ plt.tight_layout()
 plt.show()
 
 %% md
-**Result.** At the same parameter count and the same multiply-adds, `ModernGPT` reaches a lower validation loss than the GPT of notebook 03 after 250 steps. The ablation shows where the gain comes from in this small character model:
-* **RoPE** gives the largest part of the gain. Learned positions must learn one vector per position from data, but RoPE gives each head the distance for free.
-* **SwiGLU** gives the second part.
-* **RMSNorm** against LayerNorm makes almost no difference to the loss, as Section 1 predicts. Its benefit is speed and simplicity.
+**Result.** With the same parameters and the same compute, `ModernGPT` reaches a clearly lower validation loss than the notebook 03 GPT (1.960 against 2.262). Removing one part at a time shows where that gain comes from in this small character model:
+* **RoPE** is the biggest single piece (+0.224 when you swap it for learned positions). With learned positions, the model has to learn a separate vector for every position from data. RoPE hands every head the relative distance for free.
+* **SwiGLU** is second (+0.067 with a GELU MLP instead).
+* **RMSNorm** against LayerNorm barely matters (+0.014), just as Section 1 predicted. Its win is speed and simplicity, not quality.
 
-**The limits of this result.** This is one seed, 250 steps, and a 0.8M-parameter character model. One seed cannot resolve a difference of about 0.02: in a test run with seed 1, the loss of `ModernGPT` was 0.025 higher. Differences between architectures often shrink with longer training, and the papers report smaller gains at large scale (for example 0.04 in log-perplexity for SwiGLU against GELU in Shazeer, 2020, Table 1). The 🖥️ cell that follows runs a larger version with three seeds.
+**How much to trust this.** It's one seed, 250 steps, and a 0.8M-parameter character model. One seed can't resolve a difference of about 0.02: in a test run with seed 1, `ModernGPT`'s loss came out 0.025 higher. The RMSNorm row is within that noise. Architecture differences also tend to shrink with longer training, and the papers report smaller gains at large scale (about 0.04 in log-perplexity for SwiGLU against GELU in Shazeer, 2020, Table 1). The 🖥️ cell below runs a bigger version with three seeds, if you have a GPU.
 
 %% code gpu
 # Needs 1 GPU (an L40 is enough, about 30 to 60 minutes: 18 runs of 3000 steps). A larger ablation with 3 seeds, QK-norm, and mHC.
@@ -1853,13 +1796,13 @@ for name, make_model in big_variants.items():
 
 | Part | What it does | What you measured |
 |---|---|---|
-| RMSNorm | Divides by the root mean square. No mean, no bias. | Faster in plain PyTorch. The same loss as LayerNorm. |
-| RoPE | Rotates the queries and keys by the angle $m\theta_i$. | The score depends only on $m - n$. The largest gain in the ablation. |
-| SwiGLU | $(\operatorname{SiLU}(\mathbf{x}W_g)\odot\mathbf{x}W_u)W_d$, with $d_{ff}\approx\frac{2}{3}4d$. | It learns products of features much better at the same parameter count. |
-| GQA | Groups of $g$ query heads share one key/value head. Each head keeps its own query. | The KV cache is $g$ times smaller (4 GiB instead of 16 GiB for Llama-3-8B at 32k tokens). A decode step costs bytes, not FLOPs, so it gets faster, but only if the kernel does not copy the shared heads. About the same loss as MHA for $h_{kv} = 2$ and $4$. A converted MHA model learns far faster than a new one. |
-| QK-norm | RMSNorm on each query and key head. | The attention logits stay bounded at a high learning rate. |
-| No bias | No bias vectors. | Without RoPE, the key bias has a zero gradient. |
-| mHC | $n$ residual streams with a doubly stochastic mixing matrix. | The 60-layer identity path keeps a gain of 1, against about 60 without the constraint. No gain in a 2-layer model. |
+| RMSNorm | Divides by the root mean square: rescales, doesn't shift. | Faster in plain PyTorch, about the same speed when fused. Same loss as LayerNorm. |
+| RoPE | Rotates each pair of $\mathbf{q}$ and $\mathbf{k}$ by $m\theta_i$, so scores see only the angle between them. | The score depends only on $m - n$. The biggest gain in the ablation. |
+| SwiGLU | A gate direction decides, a value direction carries: $(\operatorname{SiLU}(\mathbf{x}W_g)\odot\mathbf{x}W_u)W_d$, with $d_{ff}\approx\frac{2}{3}4d$. | About 50 times lower error on products of features, at the same size. Second-biggest gain in the ablation. |
+| GQA | Groups of $g$ query heads share one key/value head. Each head keeps its own query, so it still attends on its own. | The KV cache is $g$ times smaller (4 GiB instead of 16 GiB for Llama-3-8B at 32k tokens). Decoding is limited by bytes, not FLOPs, so it gets faster, but only if the kernel doesn't copy the shared heads. About the same loss as MHA for $h_{kv} = 2$ and $4$. A converted MHA model learns far faster than a new one. |
+| QK-norm | RMSNorm on each query and key head, so the logits have a ceiling. | Without it the logits reached 29,000. With it they stayed under 17. |
+| No bias | No bias vectors anywhere. | Without RoPE, the key bias gets zero gradient: it never did anything. |
+| mHC | $n$ residual streams, mixed by doubly stochastic (averaging) matrices. | The 60-layer identity path keeps a gain of 1, against about 60 without the constraint. No gain in a 2-layer model. |
 
 **Next:** notebook 07 replaces the dense MLP with a mixture of experts. Notebook 08 compresses the KV cache further (MLA, CSA, HCA) and extends RoPE to long contexts. Notebook 16 builds a mini-vLLM on top of `ModernGPT` and its KV cache.
 
