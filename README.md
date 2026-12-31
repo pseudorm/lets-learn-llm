@@ -70,7 +70,7 @@ You can start any notebook without the earlier ones. Later notebooks import the 
 | `solutions/` | The same notebooks with all solutions and the outputs of a CPU run. |
 | `src/` | The source of each notebook. The build script makes both versions from it. |
 | `llmlab/` | The reference code of each notebook, which later notebooks import. |
-| `scripts/` | The build and test scripts. |
+| `scripts/` | The build, test, and setup scripts. |
 | `k8s/` | The pod template for the EKS test runner. |
 | `docker/` | The Linux CPU image for the 🐧 cells. |
 | `NOTATION.md` | The symbols that all notebooks use. |
@@ -90,9 +90,53 @@ You do not need to install `llmlab`. The setup cell of each notebook finds the `
 
 For notebook 13 on a Trainium host, also install `requirements-neuron.txt` with the Neuron pip index (the file shows the command).
 
+## Install on a remote JupyterLab server (conda)
+
+On a remote server, you can use a conda environment as the kernel, and keep the default kernel of the server as it is. `scripts/setup_conda_kernel.sh` does all the steps:
+
+1. It finds conda. If conda is not installed, it installs Miniforge into `~/miniforge3`. This step needs no root access.
+2. It creates the conda environment `llmlab` with Python 3.12.
+3. It installs `torch` and `requirements.txt`. On a server with no GPU, it installs the CPU build of `torch`, which is much smaller.
+4. It registers the environment as the Jupyter kernel "Python (llmlab)".
+5. It makes sure that the kernel can import `torch` and `llmlab`.
+
+Open a terminal in JupyterLab (**File → New → Terminal**). Then run these commands:
+
+```bash
+git clone https://github.com/pseudorm/lets-learn-llm.git
+cd lets-learn-llm
+scripts/setup_conda_kernel.sh
+```
+
+Then do these steps in JupyterLab:
+
+1. Reload the page in the browser.
+2. Open a notebook in `notebooks/` of the cloned repository.
+3. Select **Kernel → Change Kernel… → Python (llmlab)**.
+4. To make sure that the notebook uses the environment, run `import sys; print(sys.executable)` in a cell. The path must end in `llmlab/bin/python`.
+
+The options of the script:
+
+| Option | What it does |
+|---|---|
+| `--name NAME` | Use another name for the environment and the kernel (default: `llmlab`). |
+| `--prefix PATH` | Create the environment in `PATH`. Use it if the server erases your home folder when it restarts. |
+| `--torch cpu`, `--torch cuda` | Select the build of `torch`. The default, `auto`, selects `cuda` if `nvidia-smi` finds a GPU. |
+| `--python VERSION` | Use another Python version (default: 3.12). |
+| `--kernel-prefix PATH` | Install the kernel into `PATH/share/jupyter/kernels`. |
+| `--uninstall` | Remove the kernel and the environment. Give the same `--name`, `--prefix`, and `--kernel-prefix` as for the install. |
+
+You can run the script again. It uses the environment that exists and updates the packages.
+
+**If the kernel does not show in JupyterLab:**
+
+* The server can look for kernels in other folders, for example on JupyterHub in a container. Run `jupyter --paths` in the terminal, and look at the folders under `data:`. Then run the script again with `--kernel-prefix` and one of these folders without its `share/jupyter` part.
+* If the server has `nb_conda_kernels`, it shows each conda environment that has `ipykernel` as "Python [conda env:llmlab]". You can select that kernel.
+* If the kernel uses CUDA and `torch.cuda.is_available()` is `False`, the driver of the server can be too old for the default `torch` build. Run `nvidia-smi` to see the CUDA version of the driver. Then install a `torch` build from the matching `https://download.pytorch.org/whl/cuXXX` index into the environment.
+
 ## Use
 
-1. Start Jupyter with the `.venv` Python, then open a notebook in `notebooks/`.
+1. Start Jupyter with the `.venv` Python (or select the conda kernel), then open a notebook in `notebooks/`.
 2. Run the setup cell first. It makes `llmlab` importable, sets the cache folders, and selects the device: CUDA, then Neuron, then CPU.
 3. Replace each `raise NotImplementedError(...)` line with your code. Then run the check cell after it.
 
