@@ -31,10 +31,14 @@ A GPU or a Trainium chip can do hundreds of trillions of operations each second.
 import math
 import os
 import shutil
+import warnings
 
 from llmlab.env import passed, repo_root, setup
 
-os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", str(repo_root() / ".cache" / "inductor"))
+# Set the cache folder of torch.compile before the first compile (see the text above).
+os.environ.setdefault(
+    "TORCHINDUCTOR_CACHE_DIR", str(repo_root() / ".cache" / "inductor")
+)
 
 import matplotlib.pyplot as plt
 import torch
@@ -44,10 +48,12 @@ from torch.utils.flop_counter import FlopCounterMode
 from llmlab import roofline as rl
 
 device = setup(seed=0)
-import warnings
 warnings.filterwarnings("ignore", message="IProgress not found")
 HAVE_CC = shutil.which("cc") is not None or shutil.which("gcc") is not None
-print(f"threads: {torch.get_num_threads()} | C compiler for torch.compile on CPU: {HAVE_CC}")
+print(
+    f"threads: {torch.get_num_threads()} | "
+    f"C compiler for torch.compile on CPU: {HAVE_CC}"
+)
 
 %% md
 ---
@@ -81,28 +87,38 @@ for spec in (rl.L40, rl.TRN2, rl.APPLE_M4):
 
 **Claim.** If the data fits in a cache, the chip reads it faster than from main memory.
 
-The cell reads one vector many times with `x.expand(R, n).sum(dim=1)`. `expand` makes no copy, so the same `n` values come back `R` times. Each call reads 256 MiB in total. Only the size of the vector changes. A small vector stays in L1 or L2. A large vector must come from main memory each time.
+The cell reads one vector many times with `vector.expand(repeats, num_values).sum(dim=1)`. `expand` makes no copy, so the same `num_values` values come back `repeats` times. Each call reads 256 MiB in total. Only the size of the vector changes. A small vector stays in L1 or L2. A large vector must come from main memory each time.
 
 %% code
-total_bytes = 256 * 2**20
+def read_bandwidth(working_set_kib, total_bytes=256 * 2**20):
+    """Bytes/s when the CPU reads the same FP32 vector again and again."""
+    num_values = working_set_kib * 1024 // 4
+    vector = torch.rand(num_values)
+    repeats = max(1, total_bytes // vector.nbytes)
+    repeated_view = vector.expand(repeats, num_values)  # no copy: the same memory
+    seconds = rl.best_time(lambda: repeated_view.sum(dim=1), reps=5)
+    return repeats * vector.nbytes / seconds
+
+
 sizes_kib = [16, 64, 256, 1024, 4096, 16384, 65536, 262144]
 read_bw = []
 for kib in sizes_kib:
-    n = kib * 1024 // 4
-    x = torch.rand(n)
-    R = max(1, total_bytes // (n * 4))
-    v = x.expand(R, n)
-    t = rl.best_time(lambda: v.sum(dim=1), reps=5)
-    read_bw.append(R * n * 4 / t)
+    read_bw.append(read_bandwidth(kib))
     print(f"working set {kib:7d} KiB   read bandwidth {read_bw[-1] / 1e9:6.1f} GB/s")
-del x, v
-print(f"\nsmallest working set / largest working set: {read_bw[0] / read_bw[-1]:.1f}x faster")
+speed_ratio = read_bw[0] / read_bw[-1]
+print(f"\nsmallest working set / largest working set: {speed_ratio:.1f}x faster")
 
 plt.figure(figsize=(6, 3))
-plt.semilogx([k * 1024 for k in sizes_kib], [b / 1e9 for b in read_bw], "o-")
-plt.axvline(128 * 1024, ls=":", c="gray"); plt.axvline(16 * 2**20, ls=":", c="gray")
-plt.text(128 * 1024, 5, " L1", color="gray"); plt.text(16 * 2**20, 5, " L2", color="gray")
-plt.xlabel("working set (bytes)"); plt.ylabel("GB/s"); plt.ylim(bottom=0); plt.tight_layout(); plt.show()
+plt.semilogx([kib * 1024 for kib in sizes_kib], [bw / 1e9 for bw in read_bw], "o-")
+plt.axvline(128 * 1024, ls=":", c="gray")
+plt.axvline(16 * 2**20, ls=":", c="gray")
+plt.text(128 * 1024, 5, " L1", color="gray")
+plt.text(16 * 2**20, 5, " L2", color="gray")
+plt.xlabel("working set (bytes)")
+plt.ylabel("GB/s")
+plt.ylim(bottom=0)
+plt.tight_layout()
+plt.show()
 
 %% md
 **Result.** The small working sets read several times faster than the 256 MiB working set. The steps between the levels are not sharp. The CPU prefetches data, and other programs on this laptop share the caches. The exact numbers change from run to run.
@@ -136,37 +152,56 @@ where $b$ is the number of bytes per element (4 for FP32, 2 for BF16, 1 for FP8)
 
 %% code
 def matmul_cost(M, N, K, bytes_per_el=4):
-    """(FLOPs, bytes) of C = A @ B with A (M, K), B (K, N), C (M, N)."""
+    """(FLOPs, bytes) of C = A @ B with A (M, K), B (K, N), C (M, N).
+
+    Both values are floats. bytes_per_el is b in the Notation table.
+    """
     # >>> EXERCISE 1a: cost of a matmul
-    # TODO: FLOPs: 2 for each multiply-add. Bytes: A, B and C each move once.
+    # TODO: return (F, Q) of this matmul, with the cost model of the Notation table.
     # ---
-    return 2.0 * M * N * K, float(M * K + K * N + M * N) * bytes_per_el
+    flops = 2.0 * M * N * K
+    elements_moved = M * K + K * N + M * N  # A, B and C, each one time
+    return flops, float(elements_moved) * bytes_per_el
     # <<<
+
 
 def elementwise_cost(n, n_inputs=1, n_outputs=1, flops_per_el=1, bytes_per_el=4):
-    """(FLOPs, bytes) of an element-wise op on n elements of each input and output."""
+    """(FLOPs, bytes) of an element-wise op on n elements of each input and output.
+
+    Both values are floats.
+    """
     # >>> EXERCISE 1a: cost of an element-wise op
-    # TODO: FLOPs: flops_per_el for each element. Bytes: each input and each output moves once.
+    # TODO: return (F, Q) of the op. Each input and each output tensor has n elements.
     # ---
-    return float(n) * flops_per_el, float(n) * (n_inputs + n_outputs) * bytes_per_el
+    flops = float(n) * flops_per_el
+    elements_moved = n * (n_inputs + n_outputs)
+    return flops, float(elements_moved) * bytes_per_el
     # <<<
 
 %% hint
-The output also moves: the chip writes `C` back to main memory. The bytes are $b\,(MK + KN + MN)$.
+The model counts only the traffic of main memory, because the caches and registers are much faster. Each tensor that the op uses crosses that boundary one time: the inputs come in, and the outputs go out. If you forget the output, then $Q$ is too small and the op looks more compute-bound than it is.
 
 %% hint
-`x + y` on `n` elements reads 2 tensors and writes 1, so it moves $3 n b$ bytes for $n$ FLOPs.
+For the matmul, count the elements of the three matrices $A$, $B$, and $C$, then multiply by $b$. A multiply-add is 2 FLOPs, and $C$ has $MN$ elements that each need $K$ multiply-adds. For the element-wise op, the count of tensors is `n_inputs + n_outputs`. For example, `x + y` reads 2 tensors and writes 1, so it moves $3nb$ bytes.
 
 %% code
 # ✅ Check Exercise 1a: compare the FLOPs with PyTorch's FlopCounterMode and the bytes with .nbytes
 _A, _B = torch.randn(64, 96), torch.randn(96, 48)
-with FlopCounterMode(display=False) as _fc:
+with FlopCounterMode(display=False) as _counter:
     _C = _A @ _B
-_f, _q = matmul_cost(64, 48, 96)
-assert _f == _fc.get_total_flops(), f"FLOPs {_f}, FlopCounterMode says {_fc.get_total_flops()}"
-assert _q == _A.nbytes + _B.nbytes + _C.nbytes, "bytes must be A, B and C once each"
-assert matmul_cost(64, 48, 96, bytes_per_el=2)[1] == _q / 2, "use bytes_per_el"
-assert elementwise_cost(1000, n_inputs=2) == (1000.0, 12000.0), "x + y on 1000 FP32 values: 1000 FLOPs, 12000 bytes"
+_flops, _nbytes = matmul_cost(64, 48, 96)
+_expected_flops = _counter.get_total_flops()
+assert (
+    _flops == _expected_flops
+), f"FLOPs {_flops}, FlopCounterMode says {_expected_flops}"
+assert (
+    _nbytes == _A.nbytes + _B.nbytes + _C.nbytes
+), "bytes must be A, B and C once each"
+assert matmul_cost(64, 48, 96, bytes_per_el=2)[1] == _nbytes / 2, "use bytes_per_el"
+assert elementwise_cost(1000, n_inputs=2) == (
+    1000.0,
+    12000.0,
+), "x + y on 1000 FP32 values: 1000 FLOPs, 12000 bytes"
 assert elementwise_cost(10, flops_per_el=5, bytes_per_el=2) == (50.0, 40.0)
 passed("1a")
 
@@ -175,30 +210,55 @@ passed("1a")
 
 %% code
 def roofline_time(flops, nbytes, peak_flops, mem_bw):
+    """t_min in seconds. peak_flops is P (FLOP/s), mem_bw is beta (byte/s)."""
     # >>> EXERCISE 1b: roofline time
-    # TODO: the larger of the compute time and the memory time
+    # TODO: return t_min of the Notation table.
     # ---
-    return max(flops / peak_flops, nbytes / mem_bw)
+    compute_time = flops / peak_flops
+    memory_time = nbytes / mem_bw
+    return max(compute_time, memory_time)
     # <<<
 
+
 def bound(flops, nbytes, peak_flops, mem_bw):
+    """The roof that limits the op: the string "memory" or "compute"."""
     # >>> EXERCISE 1b: which roof limits the op
-    # TODO: return "memory" if the memory time is larger than the compute time, else "compute"
+    # TODO: return "memory" if the op is memory-bound, else "compute". A tie is "compute".
     # ---
-    return "memory" if nbytes / mem_bw > flops / peak_flops else "compute"
+    compute_time = flops / peak_flops
+    memory_time = nbytes / mem_bw
+    return "memory" if memory_time > compute_time else "compute"
     # <<<
 
 %% hint
-Compute time is `flops / peak_flops`. Memory time is `nbytes / mem_bw`. Both are in seconds.
+The compute units and the memory system work at the same time, so the two times overlap and do not add. Thus the slower of the two jobs sets the time. Make the two times in seconds first: FLOPs divided by FLOP/s, and bytes divided by byte/s.
+
+%% hint
+`bound` asks which of the same two times is larger. If you compare the intensity $F/Q$ with the ridge $P/\beta$, you get the same answer, because the two tests are the same inequality. Use a strict `>` for "memory", so that a tie gives "compute" as the TODO asks.
 
 %% code
 # ✅ Check Exercise 1b
-_P, _bw = rl.L40.peak_flops["bf16"], rl.L40.mem_bw
-for _case in [matmul_cost(1, 4096, 4096, 2), matmul_cost(4096, 4096, 4096, 2), elementwise_cost(2**24, 2, 1, 1, 2)]:
-    assert math.isclose(roofline_time(*_case, _P, _bw), rl.roofline_time(*_case, _P, _bw)), "roofline_time is wrong"
-    assert bound(*_case, _P, _bw) == rl.bound(*_case, _P, _bw), "bound is wrong"
-assert bound(*matmul_cost(1, 4096, 4096, 2), _P, _bw) == "memory", "a matrix-vector product is memory-bound"
-assert bound(*matmul_cost(4096, 4096, 4096, 2), _P, _bw) == "compute", "a large square matmul is compute-bound"
+_peak, _bandwidth = rl.L40.peak_flops["bf16"], rl.L40.mem_bw
+for _case in [
+    matmul_cost(1, 4096, 4096, 2),
+    matmul_cost(4096, 4096, 4096, 2),
+    elementwise_cost(2**24, 2, 1, 1, 2),
+]:
+    assert math.isclose(
+        roofline_time(*_case, _peak, _bandwidth),
+        rl.roofline_time(*_case, _peak, _bandwidth),
+    ), "roofline_time is wrong"
+    assert bound(*_case, _peak, _bandwidth) == rl.bound(
+        *_case, _peak, _bandwidth
+    ), "bound is wrong"
+_matvec = matmul_cost(1, 4096, 4096, 2)
+_square = matmul_cost(4096, 4096, 4096, 2)
+assert (
+    bound(*_matvec, _peak, _bandwidth) == "memory"
+), "a matrix-vector product is memory-bound"
+assert (
+    bound(*_square, _peak, _bandwidth) == "compute"
+), "a large square matmul is compute-bound"
 passed("1b")
 
 %% md
@@ -226,13 +286,25 @@ The paper uses the term **operational intensity** for FLOPs per byte of DRAM tra
 
 %% code
 cpu = rl.measure_cpu_spec()
-print(f"measured CPU: FP32 matmul {cpu.peak_flops['fp32'] / 1e12:.2f} TFLOP/s, copy bandwidth {cpu.mem_bw / 1e9:.0f} GB/s "
-      f"(the spec sheet says 120 GB/s; this run uses {torch.get_num_threads()} threads)\n")
-print(f"{'device':28s} {'dtype':6s} {'peak TFLOP/s':>13s} {'GB/s':>7s} {'ridge (FLOP/byte)':>18s}")
+print(
+    f"measured CPU: FP32 matmul {cpu.peak_flops['fp32'] / 1e12:.2f} TFLOP/s, "
+    f"copy bandwidth {cpu.mem_bw / 1e9:.0f} GB/s "
+    f"(the spec sheet says 120 GB/s; this run uses {torch.get_num_threads()} threads)\n"
+)
+print(
+    f"{'device':28s} {'dtype':6s} {'peak TFLOP/s':>13s} {'GB/s':>7s} "
+    f"{'ridge (FLOP/byte)':>18s}"
+)
 for spec in (rl.L40, rl.TRN2, cpu):
-    for dt in ("fp32", "bf16", "fp8"):
-        if dt in spec.peak_flops:
-            print(f"{spec.name:28s} {dt:6s} {spec.peak_flops[dt] / 1e12:13.1f} {spec.mem_bw / 1e9:7.0f} {spec.ridge(dt):18.1f}")
+    for dtype in ("fp32", "bf16", "fp8"):
+        if dtype not in spec.peak_flops:
+            continue
+        peak_tflops = spec.peak_flops[dtype] / 1e12
+        bandwidth_gbs = spec.mem_bw / 1e9
+        print(
+            f"{spec.name:28s} {dtype:6s} {peak_tflops:13.1f} {bandwidth_gbs:7.0f} "
+            f"{spec.ridge(dtype):18.1f}"
+        )
 
 %% md
 The ridge of the L40 in BF16 is about 210 FLOP/byte. In FP8 it is about 420. An op must do hundreds of FLOPs for each byte to use the L40 fully. Each new chip generation raises the compute peak faster than the bandwidth, so the ridge moves to the right. Thus the low-precision formats of Section 5 matter twice: they raise $P$ and they reduce $Q$.
@@ -246,37 +318,56 @@ The scores are $S = QK^{\top}$ for each batch item and each head. `q` has shape 
 
 %% code
 def attention_scores_cost(B, h, T, S, d_k, bytes_per_el=4):
-    """(FLOPs, bytes) of q @ k.transpose(-2, -1)."""
+    """(FLOPs, bytes) of q @ k.transpose(-2, -1).
+
+    q: (B, h, T, d_k), k: (B, h, S, d_k), scores: (B, h, T, S).
+    """
     # >>> EXERCISE 2a: attention scores
-    # TODO: B*h independent matmuls of shape (T, d_k) @ (d_k, S). Reuse matmul_cost.
+    # TODO: return (F, Q) of the scores. q, k and the scores each move one time.
+    #       Use your matmul_cost.
     # ---
-    f, q = matmul_cost(T, S, d_k, bytes_per_el)
-    return B * h * f, B * h * q
+    num_matmuls = B * h  # one independent (T, d_k) @ (d_k, S) for each head
+    flops_one, bytes_one = matmul_cost(T, S, d_k, bytes_per_el)
+    return num_matmuls * flops_one, num_matmuls * bytes_one
     # <<<
+
 
 def softmax_cost(n, bytes_per_el=4):
-    """(FLOPs, bytes) of a softmax over n scores. Count 5 FLOPs per element (max, subtract, exp, sum, divide)."""
+    """(FLOPs, bytes) of a softmax over n scores (one input and one output tensor).
+
+    Count 5 FLOPs per element (max, subtract, exp, sum, divide).
+    """
     # >>> EXERCISE 2b: softmax
-    # TODO: one input, one output, 5 FLOPs for each element. Reuse elementwise_cost.
+    # TODO: return (F, Q) of the softmax. Use your elementwise_cost.
     # ---
-    return elementwise_cost(n, 1, 1, 5, bytes_per_el)
+    return elementwise_cost(
+        n, n_inputs=1, n_outputs=1, flops_per_el=5, bytes_per_el=bytes_per_el
+    )
     # <<<
 
 %% hint
-Batch dimensions multiply both the FLOPs and the bytes. Nothing is shared between the `B * h` small matmuls.
+The batch dimensions $B$ and $h$ do not share data: each head of each batch item has its own slice of `q` and `k`, and its own block of scores. Thus the op is $B \cdot h$ independent matmuls, and the total cost is the sum of their costs. Find the shape of one of these matmuls in the $(M, K) \times (K, N)$ form of Exercise 1a.
 
 %% hint
-The FLOP count of softmax is a convention. The exp alone costs more than one instruction on most hardware. The conclusion ("memory-bound") does not change if you count 10 FLOPs.
+One head computes $QK^{\top}$ with $Q$ of shape $(T, d_k)$ and $K^{\top}$ of shape $(d_k, S)$. Thus $M = T$, $K = d_k$, and $N = S$. Do not add bytes for `k.transpose(-2, -1)`: a transpose is a view of the same memory, so it moves no data.
+
+%% hint
+Softmax reads each score one time and writes each probability one time, so it is element-wise for the cost model. The FLOP count of 5 is a convention: the exp alone costs more than one instruction on most hardware. The conclusion ("memory-bound") does not change if you count 10 FLOPs.
 
 %% code
 # ✅ Check Exercise 2: compare with FlopCounterMode and .nbytes
 _q, _k = torch.randn(2, 3, 16, 8), torch.randn(2, 3, 24, 8)
-with FlopCounterMode(display=False) as _fc:
-    _s = _q @ _k.transpose(-2, -1)
-_f, _b = attention_scores_cost(2, 3, 16, 24, 8)
-assert _f == _fc.get_total_flops(), f"FLOPs {_f}, FlopCounterMode says {_fc.get_total_flops()}"
-assert _b == _q.nbytes + _k.nbytes + _s.nbytes, "bytes must be q, k and the scores once each"
-assert softmax_cost(_s.numel()) == (5.0 * _s.numel(), 2.0 * _s.nbytes)
+with FlopCounterMode(display=False) as _counter:
+    _scores = _q @ _k.transpose(-2, -1)
+_flops, _nbytes = attention_scores_cost(2, 3, 16, 24, 8)
+_expected_flops = _counter.get_total_flops()
+assert (
+    _flops == _expected_flops
+), f"FLOPs {_flops}, FlopCounterMode says {_expected_flops}"
+assert (
+    _nbytes == _q.nbytes + _k.nbytes + _scores.nbytes
+), "bytes must be q, k and the scores once each"
+assert softmax_cost(_scores.numel()) == (5.0 * _scores.numel(), 2.0 * _scores.nbytes)
 passed(2)
 
 %% md
@@ -298,33 +389,54 @@ The next cell profiles six ops of a Transformer block on this CPU, in FP32. Befo
 
 %% code
 torch.manual_seed(0)
-Ntok, d = 16384, 1024
-B_, h_, T_, dk_ = 8, 16, 512, 64
-x, x2 = torch.randn(Ntok, d), torch.randn(Ntok, d)
-W_qkv = torch.randn(3 * d, d)
-hid = torch.randn(Ntok // 2, 4 * d)
-q, k = torch.randn(B_, h_, T_, dk_), torch.randn(B_, h_, T_, dk_)
-scores = torch.randn(B_, h_, T_, T_)
+num_tokens, d_model = 16384, 1024
+B, h, T, d_k = 8, 16, 512, 64
+x = torch.randn(num_tokens, d_model)
+residual = torch.randn(num_tokens, d_model)
+W_qkv = torch.randn(3 * d_model, d_model)
+hidden = torch.randn(num_tokens // 2, 4 * d_model)
+q = torch.randn(B, h, T, d_k)
+k = torch.randn(B, h, T, d_k)
+scores = torch.randn(B, h, T, T)
 
-ops = {   # name: (function, FLOPs, FP32 bytes, FLOPs per element for the BF16 estimate)
-    "qkv linear":   (lambda: F.linear(x, W_qkv), *matmul_cost(Ntok, 3 * d, d)),
-    "attn scores":  (lambda: q @ k.transpose(-2, -1), *attention_scores_cost(B_, h_, T_, T_, dk_)),
-    "softmax":      (lambda: scores.softmax(-1), *softmax_cost(scores.numel())),
-    "layer norm":   (lambda: F.layer_norm(x, (d,)), *elementwise_cost(x.numel(), 1, 1, 8)),
-    "gelu":         (lambda: F.gelu(hid), *elementwise_cost(hid.numel(), 1, 1, 10)),
-    "residual add": (lambda: x + x2, *elementwise_cost(x.numel(), 2, 1, 1)),
+ops = {  # name: (function, FLOPs, FP32 bytes)
+    "qkv linear": (
+        lambda: F.linear(x, W_qkv),
+        *matmul_cost(num_tokens, 3 * d_model, d_model),
+    ),
+    "attn scores": (
+        lambda: q @ k.transpose(-2, -1),
+        *attention_scores_cost(B, h, T, T, d_k),
+    ),
+    "softmax": (lambda: scores.softmax(-1), *softmax_cost(scores.numel())),
+    "layer norm": (
+        lambda: F.layer_norm(x, (d_model,)),
+        *elementwise_cost(x.numel(), 1, 1, 8),
+    ),
+    "gelu": (lambda: F.gelu(hidden), *elementwise_cost(hidden.numel(), 1, 1, 10)),
+    "residual add": (lambda: x + residual, *elementwise_cost(x.numel(), 2, 1, 1)),
 }
 P_cpu, bw_cpu = cpu.peak_flops["fp32"], cpu.mem_bw
 P_l40, bw_l40 = rl.L40.peak_flops["bf16"], rl.L40.mem_bw
-measured = {}
-print(f"{'op':13s} {'I fp32':>7s} {'CPU pred':>9s} {'L40 bf16 pred':>14s} | {'time':>8s} {'% peak FLOP/s':>14s} {'% peak GB/s':>12s}  top aten op")
-for name, (fn, fl, by) in ops.items():
-    self_t = rl.profile_self_times(fn, reps=5)
-    t = sum(self_t.values())
-    measured[name] = (fl, by, t)
-    top = max(self_t, key=self_t.get)
-    print(f"{name:13s} {fl / by:7.2f} {bound(fl, by, P_cpu, bw_cpu):>9s} {bound(fl, by / 2, P_l40, bw_l40):>14s} | "
-          f"{t * 1e3:6.2f}ms {fl / t / P_cpu:14.1%} {by / t / bw_cpu:12.1%}  {top}")
+measured = {}  # name: (FLOPs, bytes, seconds)
+print(
+    f"{'op':13s} {'I fp32':>7s} {'CPU pred':>9s} {'L40 bf16 pred':>14s} | "
+    f"{'time':>8s} {'% peak FLOP/s':>14s} {'% peak GB/s':>12s}  top aten op"
+)
+for name, (op_fn, flops, nbytes) in ops.items():
+    self_times = rl.profile_self_times(op_fn, reps=5)
+    seconds = sum(self_times.values())
+    measured[name] = (flops, nbytes, seconds)
+    top_op = max(self_times, key=self_times.get)
+    cpu_bound = bound(flops, nbytes, P_cpu, bw_cpu)
+    l40_bound = bound(flops, nbytes / 2, P_l40, bw_l40)  # BF16: half the FP32 bytes
+    flops_fraction = flops / seconds / P_cpu
+    bandwidth_fraction = nbytes / seconds / bw_cpu
+    print(
+        f"{name:13s} {flops / nbytes:7.2f} {cpu_bound:>9s} {l40_bound:>14s} | "
+        f"{seconds * 1e3:6.2f}ms {flops_fraction:14.1%} {bandwidth_fraction:12.1%}"
+        f"  {top_op}"
+    )
 
 %% md
 **Result.** Read the two percentage columns:
@@ -337,13 +449,28 @@ The L40 column changes one answer: the attention scores move to the memory-bound
 
 %% code
 fig, ax = plt.subplots(figsize=(7, 4.5))
-pts = [(n, fl / by, fl / t) for n, (fl, by, t) in measured.items()]
-rl.plot_roofline(ax, P_cpu, bw_cpu, pts, label=f"this CPU, FP32 (ridge {cpu.ridge('fp32'):.0f})")
-rl.plot_roofline(ax, rl.L40.peak_flops["bf16"], rl.L40.mem_bw, label="L40, BF16 (ridge 210)")
-rl.plot_roofline(ax, rl.L40.peak_flops["fp8"], rl.L40.mem_bw, label="L40, FP8 (ridge 419)")
-rl.plot_roofline(ax, rl.TRN2.peak_flops["bf16"], rl.TRN2.mem_bw, label="Trainium2 chip, BF16 (ridge 230)")
-ax.legend(fontsize=8, loc="lower right"); ax.set_title("Rooflines, with the measured CPU ops as dots")
-plt.tight_layout(); plt.show()
+points = []  # (name, intensity, measured FLOP/s)
+for name, (flops, nbytes, seconds) in measured.items():
+    points.append((name, flops / nbytes, flops / seconds))
+rl.plot_roofline(
+    ax, P_cpu, bw_cpu, points, label=f"this CPU, FP32 (ridge {cpu.ridge('fp32'):.0f})"
+)
+rl.plot_roofline(
+    ax, rl.L40.peak_flops["bf16"], rl.L40.mem_bw, label="L40, BF16 (ridge 210)"
+)
+rl.plot_roofline(
+    ax, rl.L40.peak_flops["fp8"], rl.L40.mem_bw, label="L40, FP8 (ridge 419)"
+)
+rl.plot_roofline(
+    ax,
+    rl.TRN2.peak_flops["bf16"],
+    rl.TRN2.mem_bw,
+    label="Trainium2 chip, BF16 (ridge 230)",
+)
+ax.legend(fontsize=8, loc="lower right")
+ax.set_title("Rooflines, with the measured CPU ops as dots")
+plt.tight_layout()
+plt.show()
 
 %% md
 ### ✍️ Exercise 3 ⭐⭐ — the critical batch size of a linear layer
@@ -354,32 +481,52 @@ Write `critical_batch`: the smallest $M$ for which `x (M, K) @ W (K, N)` is comp
 
 %% code
 def critical_batch(K, N, peak_flops, mem_bw, bytes_per_el, max_m=1 << 16):
+    """The smallest batch M in 1 ... max_m for which x (M, K) @ W (K, N) is
+    compute-bound. None if no M in that range is compute-bound."""
     # >>> EXERCISE 3: smallest compute-bound batch
-    # TODO: try M = 1, 2, 3, ... and return the first M for which bound(...) == "compute"
-    # TODO: return None if no M up to max_m is compute-bound
+    # TODO: return the smallest compute-bound M, or None. Use your matmul_cost and
+    #       bound, so that the answer agrees with the roofline model exactly.
     # ---
     for M in range(1, max_m + 1):
-        if bound(*matmul_cost(M, N, K, bytes_per_el), peak_flops, mem_bw) == "compute":
+        flops, nbytes = matmul_cost(M, N, K, bytes_per_el)
+        if bound(flops, nbytes, peak_flops, mem_bw) == "compute":
             return M
     return None
     # <<<
 
 %% hint
-A loop is fast enough. The answer for the L40 in BF16 with a 4096 × 4096 weight is a few hundred.
+The intensity grows with $M$: the weight $KN$ moves one time for any $M$, but the FLOPs grow linearly with $M$. Thus there is one crossover point. Each $M$ below it is memory-bound, and each $M$ above it is compute-bound. The first compute-bound $M$ is the answer.
 
 %% hint
-You can also solve $2MKN / (b(MK + KN + MN)) = I^*$ for $M$ by hand. The loop avoids the off-by-one errors.
+A simple search over $M = 1, 2, 3, \dots$ is fast enough, because the answer for the L40 in BF16 with a 4096 × 4096 weight is only a few hundred. You can also solve $2MKN / (b(MK + KN + MN)) = I^*$ for $M$ by hand. A search that calls `bound` avoids the off-by-one errors of the rounding, and the tie rule of `bound` stays the same.
 
 %% code
 # ✅ Check Exercise 3: compare with the closed form M* = I* b K N / (2KN - I* b (K + N)), rounded up
-def _closed_form(K, N, P, bw, b):
-    r = P / bw
-    return math.floor(r * b * K * N / (2 * K * N - r * b * (K + N))) + 1
-for _spec, _dt, _b in [(rl.L40, "bf16", 2), (rl.L40, "fp8", 1), (rl.L40, "fp32", 4), (rl.TRN2, "bf16", 2), (cpu, "fp32", 4)]:
-    _m = critical_batch(4096, 4096, _spec.peak_flops[_dt], _spec.mem_bw, _b)
-    assert _m == _closed_form(4096, 4096, _spec.peak_flops[_dt], _spec.mem_bw, _b), f"{_spec.name} {_dt}: got {_m}"
-    print(f"{_spec.name:28s} {_dt:5s}: a 4096 x 4096 linear is compute-bound from a batch of {_m}")
-assert critical_batch(64, 64, 1e15, 1e9, 2) is None, "a tiny layer on a huge-compute device is never compute-bound"
+def _closed_form(K, N, peak_flops, mem_bw, bytes_per_el):
+    ridge = peak_flops / mem_bw
+    numerator = ridge * bytes_per_el * K * N
+    denominator = 2 * K * N - ridge * bytes_per_el * (K + N)
+    return math.floor(numerator / denominator) + 1
+
+
+for _spec, _dtype, _bytes_per_el in [
+    (rl.L40, "bf16", 2),
+    (rl.L40, "fp8", 1),
+    (rl.L40, "fp32", 4),
+    (rl.TRN2, "bf16", 2),
+    (cpu, "fp32", 4),
+]:
+    _peak = _spec.peak_flops[_dtype]
+    _batch = critical_batch(4096, 4096, _peak, _spec.mem_bw, _bytes_per_el)
+    _expected = _closed_form(4096, 4096, _peak, _spec.mem_bw, _bytes_per_el)
+    assert _batch == _expected, f"{_spec.name} {_dtype}: got {_batch}"
+    print(
+        f"{_spec.name:28s} {_dtype:5s}: a 4096 x 4096 linear is compute-bound "
+        f"from a batch of {_batch}"
+    )
+assert (
+    critical_batch(64, 64, 1e15, 1e9, 2) is None
+), "a tiny layer on a huge-compute device is never compute-bound"
 passed(3)
 
 %% md
@@ -394,18 +541,28 @@ torch.manual_seed(0)
 W = torch.randn(4096, 4096)
 m_star = critical_batch(4096, 4096, P_cpu, bw_cpu, 4)
 print(f"predicted critical batch on this CPU (FP32): {m_star}")
-batches, times = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512], []
+batches = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512]
+times, predicted_times = [], []
 for M in batches:
-    xb = torch.randn(M, 4096)
-    times.append(rl.best_time(lambda: xb @ W.T, reps=5))
-    pred = roofline_time(*matmul_cost(M, 4096, 4096), P_cpu, bw_cpu)
-    print(f"M = {M:4d}   measured {times[-1] * 1e3:6.2f} ms   roofline {pred * 1e3:6.2f} ms   "
-          f"{M / times[-1]:9.0f} tokens/s")
+    x_batch = torch.randn(M, 4096)
+    times.append(rl.best_time(lambda: x_batch @ W.T, reps=5))
+    predicted_times.append(roofline_time(*matmul_cost(M, 4096, 4096), P_cpu, bw_cpu))
+    print(
+        f"M = {M:4d}   measured {times[-1] * 1e3:6.2f} ms   "
+        f"roofline {predicted_times[-1] * 1e3:6.2f} ms   "
+        f"{M / times[-1]:9.0f} tokens/s"
+    )
 plt.figure(figsize=(5, 3))
-plt.loglog(batches, [t * 1e3 for t in times], "o-", label="measured")
-plt.loglog(batches, [roofline_time(*matmul_cost(M, 4096, 4096), P_cpu, bw_cpu) * 1e3 for M in batches], "--", label="roofline")
+plt.loglog(batches, [seconds * 1e3 for seconds in times], "o-", label="measured")
+plt.loglog(
+    batches, [seconds * 1e3 for seconds in predicted_times], "--", label="roofline"
+)
 plt.axvline(m_star, ls=":", c="gray", label=f"critical batch {m_star}")
-plt.xlabel("batch M"); plt.ylabel("ms"); plt.legend(); plt.tight_layout(); plt.show()
+plt.xlabel("batch M")
+plt.ylabel("ms")
+plt.legend()
+plt.tight_layout()
+plt.show()
 
 %% md
 **Result.** The measured time grows slowly from $M = 2$ to $M = 64$: 32 times more tokens cost less than 1.5 times the time. After the knee, the time grows about linearly with the batch, and it comes close to the roofline. The knee is near the predicted critical batch. For small batches the measured time is above the roofline, because this matmul reads the 64 MiB weight at less than the copy bandwidth. $M = 1$ is faster than $M = 2$, because PyTorch uses a different kernel for a single row.
@@ -415,9 +572,11 @@ plt.xlabel("batch M"); plt.ylabel("ms"); plt.legend(); plt.tight_layout(); plt.s
 SmolLM2-135M has about 135 M parameters. In FP32 the weights are about 540 MB. One decode step reads all weights once (the output head shares its matrix with the embedding). With the context set to one token, the KV cache is negligible. The roofline time of one step is $\max(2NB/P,\; 4N/\beta)$.
 
 %% code
-from llmlab.hf import load_small_lm
+from functools import partial
 
 from transformers.utils import logging as hf_logging
+
+from llmlab.hf import load_small_lm
 
 hf_logging.disable_progress_bar()
 lm, lm_tok = load_small_lm("smollm2-135m")
@@ -425,13 +584,23 @@ n_params = sum(p.numel() for p in lm.parameters())
 print(f"parameters: {n_params / 1e6:.1f} M, FP32 weights: {4 * n_params / 1e6:.0f} MB")
 step_times = {}
 with torch.no_grad():
-    for Bs in [1, 4, 16, 64]:
-        ids = torch.randint(0, lm.config.vocab_size, (Bs, 1))
-        step_times[Bs] = t = rl.best_time(lambda: lm(ids, use_cache=False), reps=5)
-        pred = roofline_time(2 * n_params * Bs, 4 * n_params, P_cpu, bw_cpu)
-        print(f"batch {Bs:3d}: one step {t * 1e3:6.1f} ms (roofline {pred * 1e3:5.1f} ms, "
-              f"{bound(2 * n_params * Bs, 4 * n_params, P_cpu, bw_cpu)}-bound), {Bs / t:7.0f} tokens/s")
-print(f"\nbatch 16 does 16x the work of batch 1 in {step_times[16] / step_times[1]:.1f}x the time")
+    for batch_size in [1, 4, 16, 64]:
+        token_ids = torch.randint(0, lm.config.vocab_size, (batch_size, 1))
+        # partial binds the model now, so that the later `del lm` does not affect it.
+        decode_step = partial(lm, token_ids, use_cache=False)
+        seconds = rl.best_time(decode_step, reps=5)
+        step_times[batch_size] = seconds
+        step_flops = 2 * n_params * batch_size  # one multiply-add per weight and token
+        step_bytes = 4 * n_params  # each FP32 weight moves one time
+        predicted = roofline_time(step_flops, step_bytes, P_cpu, bw_cpu)
+        step_bound = bound(step_flops, step_bytes, P_cpu, bw_cpu)
+        print(
+            f"batch {batch_size:3d}: one step {seconds * 1e3:6.1f} ms "
+            f"(roofline {predicted * 1e3:5.1f} ms, {step_bound}-bound), "
+            f"{batch_size / seconds:7.0f} tokens/s"
+        )
+time_ratio = step_times[16] / step_times[1]
+print(f"\nbatch 16 does 16x the work of batch 1 in {time_ratio:.1f}x the time")
 
 %% md
 **Result.** At batch 1 the step takes longer than the roofline time: a real model also runs hundreds of small ops, and each has a fixed cost. When the batch grows 16 times, the time grows only about 2 times. At batch 64 the roofline says "compute-bound", and the time grows faster. This is the reason that LLM servers batch many requests together (notebook 16), and the reason that a smaller weight format makes decoding faster (Section 5 and notebook 17).
@@ -444,50 +613,101 @@ del lm, lm_tok
 # Measure the real peaks of the L40 and compare them with the data sheet.
 gpu = torch.device("cuda")
 torch.backends.cuda.matmul.allow_tf32 = False
-bw = rl.measure_bandwidth(1 << 30, device=gpu)
-print(f"copy bandwidth: {bw / 1e9:.0f} GB/s  ({bw / rl.L40.mem_bw:.0%} of 864 GB/s)")
-for name, dt in [("fp32", torch.float32), ("bf16", torch.bfloat16), ("fp16", torch.float16)]:
-    f = rl.measure_matmul_flops(8192, dt, device=gpu)
-    print(f"{name} matmul: {f / 1e12:6.1f} TFLOP/s  ({f / rl.L40.peak_flops[name]:.0%} of the data sheet)")
+gpu_bandwidth = rl.measure_bandwidth(1 << 30, device=gpu)
+print(
+    f"copy bandwidth: {gpu_bandwidth / 1e9:.0f} GB/s  "
+    f"({gpu_bandwidth / rl.L40.mem_bw:.0%} of 864 GB/s)"
+)
+for name, dtype in [
+    ("fp32", torch.float32),
+    ("bf16", torch.bfloat16),
+    ("fp16", torch.float16),
+]:
+    gpu_flops = rl.measure_matmul_flops(8192, dtype, device=gpu)
+    print(
+        f"{name} matmul: {gpu_flops / 1e12:6.1f} TFLOP/s  "
+        f"({gpu_flops / rl.L40.peak_flops[name]:.0%} of the data sheet)"
+    )
 torch.backends.cuda.matmul.allow_tf32 = True
-f = rl.measure_matmul_flops(8192, torch.float32, device=gpu)
-print(f"tf32 matmul: {f / 1e12:6.1f} TFLOP/s  ({f / rl.L40.peak_flops['tf32']:.0%} of the data sheet)")
+gpu_flops = rl.measure_matmul_flops(8192, torch.float32, device=gpu)
+print(
+    f"tf32 matmul: {gpu_flops / 1e12:6.1f} TFLOP/s  "
+    f"({gpu_flops / rl.L40.peak_flops['tf32']:.0%} of the data sheet)"
+)
 torch.backends.cuda.matmul.allow_tf32 = False
 # FP8 E4M3 on the Ada Tensor Cores. _scaled_mm needs a row-major A and a column-major B.
-n = 8192
-a8 = torch.randn(n, n, device=gpu).to(torch.float8_e4m3fn)
-b8 = torch.randn(n, n, device=gpu).to(torch.float8_e4m3fn).t()
-one = torch.tensor(1.0, device=gpu)
-t = rl.best_time(lambda: torch._scaled_mm(a8, b8, scale_a=one, scale_b=one, out_dtype=torch.bfloat16), device=gpu)
-print(f"fp8 matmul: {2 * n**3 / t / 1e12:6.1f} TFLOP/s  ({2 * n**3 / t / rl.L40.peak_flops['fp8']:.0%} of the data sheet)")
+size = 8192
+A_fp8 = torch.randn(size, size, device=gpu).to(torch.float8_e4m3fn)
+B_fp8 = torch.randn(size, size, device=gpu).to(torch.float8_e4m3fn).t()
+unit_scale = torch.tensor(1.0, device=gpu)
+seconds = rl.best_time(
+    lambda: torch._scaled_mm(
+        A_fp8, B_fp8, scale_a=unit_scale, scale_b=unit_scale, out_dtype=torch.bfloat16
+    ),
+    device=gpu,
+)
+fp8_flops = 2 * size**3 / seconds
+print(
+    f"fp8 matmul: {fp8_flops / 1e12:6.1f} TFLOP/s  "
+    f"({fp8_flops / rl.L40.peak_flops['fp8']:.0%} of the data sheet)"
+)
 
 # The batch sweep of Exercise 3 on the L40 in BF16. The predicted knee is near M = 234.
-Wg = torch.randn(4096, 4096, device=gpu, dtype=torch.bfloat16)
-print("predicted critical batch:", critical_batch(4096, 4096, rl.L40.peak_flops["bf16"], rl.L40.mem_bw, 2))
+W_gpu = torch.randn(4096, 4096, device=gpu, dtype=torch.bfloat16)
+print(
+    "predicted critical batch:",
+    critical_batch(4096, 4096, rl.L40.peak_flops["bf16"], rl.L40.mem_bw, 2),
+)
 for M in [1, 16, 64, 128, 256, 512, 1024, 4096]:
-    xg = torch.randn(M, 4096, device=gpu, dtype=torch.bfloat16)
-    tg = rl.best_time(lambda: xg @ Wg.T, reps=20, device=gpu)
-    print(f"M = {M:5d}: {tg * 1e6:8.1f} us  {2 * M * 4096 * 4096 / tg / 1e12:6.1f} TFLOP/s")
+    x_gpu = torch.randn(M, 4096, device=gpu, dtype=torch.bfloat16)
+    seconds = rl.best_time(lambda: x_gpu @ W_gpu.T, reps=20, device=gpu)
+    tflops = 2 * M * 4096 * 4096 / seconds / 1e12
+    print(f"M = {M:5d}: {seconds * 1e6:8.1f} us  {tflops:6.1f} TFLOP/s")
 
 %% code gpu
-# Needs: one NVIDIA GPU (L40). Profile the same six ops in BF16 on the GPU and compare with the L40 roofline.
-P_g, bw_g = rl.L40.peak_flops["bf16"], rl.L40.mem_bw
-bf = dict(device="cuda", dtype=torch.bfloat16)
-xg, xg2, Wq = torch.randn(Ntok, d, **bf), torch.randn(Ntok, d, **bf), torch.randn(3 * d, d, **bf)
-hg = torch.randn(Ntok // 2, 4 * d, **bf)
-qg, kg, sg = torch.randn(B_, h_, T_, dk_, **bf), torch.randn(B_, h_, T_, dk_, **bf), torch.randn(B_, h_, T_, T_, **bf)
-gops = {
-    "qkv linear":   (lambda: F.linear(xg, Wq), *matmul_cost(Ntok, 3 * d, d, 2)),
-    "attn scores":  (lambda: qg @ kg.transpose(-2, -1), *attention_scores_cost(B_, h_, T_, T_, dk_, 2)),
-    "softmax":      (lambda: sg.softmax(-1), *softmax_cost(sg.numel(), 2)),
-    "layer norm":   (lambda: F.layer_norm(xg, (d,)), *elementwise_cost(xg.numel(), 1, 1, 8, 2)),
-    "gelu":         (lambda: F.gelu(hg), *elementwise_cost(hg.numel(), 1, 1, 10, 2)),
-    "residual add": (lambda: xg + xg2, *elementwise_cost(xg.numel(), 2, 1, 1, 2)),
+# Needs: one NVIDIA GPU (L40). Profile the same six ops in BF16 on the GPU and compare
+# with the L40 roofline.
+P_gpu, bw_gpu = rl.L40.peak_flops["bf16"], rl.L40.mem_bw
+bf16_cuda = dict(device="cuda", dtype=torch.bfloat16)
+x_gpu = torch.randn(num_tokens, d_model, **bf16_cuda)
+residual_gpu = torch.randn(num_tokens, d_model, **bf16_cuda)
+W_qkv_gpu = torch.randn(3 * d_model, d_model, **bf16_cuda)
+hidden_gpu = torch.randn(num_tokens // 2, 4 * d_model, **bf16_cuda)
+q_gpu = torch.randn(B, h, T, d_k, **bf16_cuda)
+k_gpu = torch.randn(B, h, T, d_k, **bf16_cuda)
+scores_gpu = torch.randn(B, h, T, T, **bf16_cuda)
+gpu_ops = {  # name: (function, FLOPs, BF16 bytes)
+    "qkv linear": (
+        lambda: F.linear(x_gpu, W_qkv_gpu),
+        *matmul_cost(num_tokens, 3 * d_model, d_model, 2),
+    ),
+    "attn scores": (
+        lambda: q_gpu @ k_gpu.transpose(-2, -1),
+        *attention_scores_cost(B, h, T, T, d_k, 2),
+    ),
+    "softmax": (lambda: scores_gpu.softmax(-1), *softmax_cost(scores_gpu.numel(), 2)),
+    "layer norm": (
+        lambda: F.layer_norm(x_gpu, (d_model,)),
+        *elementwise_cost(x_gpu.numel(), 1, 1, 8, 2),
+    ),
+    "gelu": (
+        lambda: F.gelu(hidden_gpu),
+        *elementwise_cost(hidden_gpu.numel(), 1, 1, 10, 2),
+    ),
+    "residual add": (
+        lambda: x_gpu + residual_gpu,
+        *elementwise_cost(x_gpu.numel(), 2, 1, 1, 2),
+    ),
 }
-for name, (fn, fl, by) in gops.items():
-    t = sum(rl.profile_self_times(fn, reps=20, device="cuda").values())
-    print(f"{name:13s} I = {fl / by:7.1f}  pred {bound(fl, by, P_g, bw_g):7s}  {t * 1e6:8.1f} us  "
-          f"{fl / t / P_g:6.1%} of peak FLOP/s  {by / t / bw_g:6.1%} of peak GB/s")
+for name, (op_fn, flops, nbytes) in gpu_ops.items():
+    seconds = sum(rl.profile_self_times(op_fn, reps=20, device="cuda").values())
+    predicted_bound = bound(flops, nbytes, P_gpu, bw_gpu)
+    print(
+        f"{name:13s} I = {flops / nbytes:7.1f}  pred {predicted_bound:7s}  "
+        f"{seconds * 1e6:8.1f} us  "
+        f"{flops / seconds / P_gpu:6.1%} of peak FLOP/s  "
+        f"{nbytes / seconds / bw_gpu:6.1%} of peak GB/s"
+    )
 
 %% md
 ---
@@ -507,22 +727,34 @@ The FLOPs do not change. Only $Q$ changes, so the intensity grows by $k$. For a 
 ### 🔬 Test the claim: eager time grows with k, fused time does not
 
 %% code
-def affine_chain(x, k):
-    for _ in range(k):
-        x = x * 1.01 + 0.01        # 2 element-wise ops per step
+def affine_chain(x, num_steps):
+    for _ in range(num_steps):
+        x = x * 1.01 + 0.01  # 2 element-wise ops per step
     return x
 
-xc = torch.randn(32 * 2**20)       # 128 MiB: much larger than the caches
+
+x_chain = torch.randn(32 * 2**20)  # 128 MiB: much larger than the caches
 if HAVE_CC:
-    print(f"{'ops':>4s} {'eager':>9s} {'compiled':>9s} {'speed-up':>9s}   bytes: eager / fused")
-    for kk in [1, 2, 4, 8]:
-        f = lambda x, kk=kk: affine_chain(x, kk)
-        fc = torch.compile(f)
-        fc(xc)                                     # the first call compiles
-        te, tc = rl.best_time(lambda: f(xc), reps=5), rl.best_time(lambda: fc(xc), reps=5)
-        print(f"{2 * kk:4d} {te * 1e3:7.1f}ms {tc * 1e3:7.1f}ms {te / tc:8.1f}x   {2 * kk * 2:d} x n / 2 x n")
+    print(
+        f"{'ops':>4s} {'eager':>9s} {'compiled':>9s} {'speed-up':>9s}   "
+        "bytes: eager / fused"
+    )
+    for num_steps in [1, 2, 4, 8]:
+        num_ops = 2 * num_steps
+        eager_fn = lambda x, num_steps=num_steps: affine_chain(x, num_steps)
+        compiled_fn = torch.compile(eager_fn)
+        compiled_fn(x_chain)  # the first call compiles
+        eager_time = rl.best_time(lambda: eager_fn(x_chain), reps=5)
+        compiled_time = rl.best_time(lambda: compiled_fn(x_chain), reps=5)
+        print(
+            f"{num_ops:4d} {eager_time * 1e3:7.1f}ms {compiled_time * 1e3:7.1f}ms "
+            f"{eager_time / compiled_time:8.1f}x   {2 * num_ops:d} x n / 2 x n"
+        )
 else:
-    print("No C compiler: torch.compile cannot build CPU kernels. The 🖥️ cell after Exercise 4 runs this on a GPU.")
+    print(
+        "No C compiler: torch.compile cannot build CPU kernels. "
+        "The 🖥️ cell after Exercise 4 runs this on a GPU."
+    )
 
 %% md
 **Result.** The eager time grows about linearly with the number of ops. The compiled time grows much more slowly, because the fused kernel reads `x` once and writes `y` once. For a few ops, the speed-up is close to the ratio of the bytes, as the traffic model predicts. For 16 ops the speed-up is below the byte ratio of 16, because the fused kernel does enough math to show in its time.
@@ -533,11 +765,16 @@ The cell that follows shows the C++ that TorchInductor wrote for four steps. It 
 if HAVE_CC:
     from torch._inductor.utils import run_and_get_code
 
-    _, codes = run_and_get_code(torch.compile(lambda x: affine_chain(x, 4)), torch.randn(1024))
-    src = codes[0]
-    print("fused kernels in the generated code:", src.count("async_compile.cpp_pybinding"))
-    start = src.find("extern")
-    print(src[start:src.find("inductor_cpu_integer_div_error_flag = nullptr")])
+    _, generated_codes = run_and_get_code(
+        torch.compile(lambda x: affine_chain(x, 4)), torch.randn(1024)
+    )
+    wrapper_code = generated_codes[0]
+    num_kernels = wrapper_code.count("async_compile.cpp_pybinding")
+    print("fused kernels in the generated code:", num_kernels)
+    # Print only the C++ kernel: it starts at "extern" and ends before this marker.
+    kernel_start = wrapper_code.find("extern")
+    kernel_end = wrapper_code.find("inductor_cpu_integer_div_error_flag = nullptr")
+    print(wrapper_code[kernel_start:kernel_end])
 
 %% md
 ### ✍️ Exercise 4 ⭐⭐ — RMSNorm from primitive ops, then compile it
@@ -548,39 +785,57 @@ In eager mode your version runs several kernels: square, mean, add, rsqrt, and t
 
 %% code
 def rms_norm(x, w, eps=1e-6):
-    # x: (..., d), w: (d,)
+    """RMSNorm over the last dim. x: (..., d), w: (d,). Returns the shape of x."""
     # >>> EXERCISE 4: RMSNorm with primitive ops
-    # TODO: x * rsqrt(mean(x^2 over the last dim, keepdim) + eps) * w
+    # TODO: compute the formula above with element-wise ops and one reduction.
+    #       Do not call F.rms_norm or nn.RMSNorm: the check compares with them.
     # ---
-    return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps) * w
+    mean_square = x.pow(2).mean(dim=-1, keepdim=True)  # (..., 1)
+    return x * torch.rsqrt(mean_square + eps) * w
     # <<<
 
 %% hint
-`torch.rsqrt(v)` is `1 / sqrt(v)`. Use `keepdim=True` so that the mean of shape `(..., 1)` broadcasts against `x`.
+The normalization is per row: each vector $\mathbf{x}$ of length $d$ gets its own scale. Thus the mean runs over the last dimension only. Then each element of the row must divide by the scale of its own row, and `w` multiplies each position of the row.
+
+%% hint
+Keep the reduced dimension (`keepdim=True`), so that the mean has the shape `(..., 1)`. Then broadcasting divides each row by its own value. If you drop that dimension, the shape `(...,)` aligns with the last dimension of `x`, and the result is wrong or raises an error. `torch.rsqrt(v)` is `1 / sqrt(v)` in one op.
 
 %% code
 # ✅ Check Exercise 4: compare with F.rms_norm, in eager mode and compiled
 _x, _w = torch.randn(4, 7, 64), torch.randn(64)
-assert torch.allclose(rms_norm(_x, _w), F.rms_norm(_x, (64,), _w, eps=1e-6), atol=1e-5), "values do not match F.rms_norm"
-assert torch.allclose(rms_norm(_x, _w, eps=10.0), F.rms_norm(_x, (64,), _w, eps=10.0), atol=1e-5), "use eps"
+assert torch.allclose(
+    rms_norm(_x, _w), F.rms_norm(_x, (64,), _w, eps=1e-6), atol=1e-5
+), "values do not match F.rms_norm"
+assert torch.allclose(
+    rms_norm(_x, _w, eps=10.0), F.rms_norm(_x, (64,), _w, eps=10.0), atol=1e-5
+), "use eps"
 if HAVE_CC:
-    rms_norm_c = torch.compile(rms_norm)
-    assert torch.allclose(rms_norm_c(_x, _w), F.rms_norm(_x, (64,), _w, eps=1e-6), atol=1e-5), "compiled version is wrong"
+    rms_norm_compiled = torch.compile(rms_norm)
+    assert torch.allclose(
+        rms_norm_compiled(_x, _w), F.rms_norm(_x, (64,), _w, eps=1e-6), atol=1e-5
+    ), "compiled version is wrong"
 passed(4)
 
 %% code
-xr, wr = torch.randn(8192, 2048), torch.randn(2048)      # 64 MiB
-n_eager = sum(1 for _ in rl.profile_self_times(lambda: rms_norm(xr, wr), reps=1))
-t_eager = rl.best_time(lambda: rms_norm(xr, wr))
-t_lib = rl.best_time(lambda: F.rms_norm(xr, (2048,), wr, eps=1e-6))
-t_floor = 2 * xr.nbytes / bw_cpu
-print(f"eager, primitive ops : {t_eager * 1e3:6.2f} ms  ({n_eager} different aten ops)")
-print(f"F.rms_norm           : {t_lib * 1e3:6.2f} ms")
+x_norm = torch.randn(8192, 2048)  # 64 MiB
+w_norm = torch.randn(2048)
+num_eager_ops = len(rl.profile_self_times(lambda: rms_norm(x_norm, w_norm), reps=1))
+eager_time = rl.best_time(lambda: rms_norm(x_norm, w_norm))
+library_time = rl.best_time(lambda: F.rms_norm(x_norm, (2048,), w_norm, eps=1e-6))
+roofline_floor = 2 * x_norm.nbytes / bw_cpu  # read x once, write y once
+print(
+    f"eager, primitive ops : {eager_time * 1e3:6.2f} ms  "
+    f"({num_eager_ops} different aten ops)"
+)
+print(f"F.rms_norm           : {library_time * 1e3:6.2f} ms")
 if HAVE_CC:
-    rms_norm_c(xr, wr)
-    t_comp = rl.best_time(lambda: rms_norm_c(xr, wr))
-    print(f"torch.compile        : {t_comp * 1e3:6.2f} ms   speed-up over eager {t_eager / t_comp:.1f}x")
-print(f"roofline (read x once, write y once): {t_floor * 1e3:.2f} ms")
+    rms_norm_compiled(x_norm, w_norm)  # the first call compiles
+    compiled_time = rl.best_time(lambda: rms_norm_compiled(x_norm, w_norm))
+    print(
+        f"torch.compile        : {compiled_time * 1e3:6.2f} ms   "
+        f"speed-up over eager {eager_time / compiled_time:.1f}x"
+    )
+print(f"roofline (read x once, write y once): {roofline_floor * 1e3:.2f} ms")
 
 %% md
 **Result.** The compiled RMSNorm is faster than the eager version of the same code. It is about as fast as the library kernel `F.rms_norm`, or faster: the compiler fused the primitive ops into one kernel. The speed-up is smaller than in the affine chain, because the reduction over each row costs time too. All three versions are above the roofline. The roofline assumes one read and one write of `x`. A fused kernel needs the sum of squares of a row before it can scale that row, so it reads each row twice. A row of 8 KiB stays in L1 between the two passes.
@@ -595,19 +850,36 @@ The roofline explains the result. Element-wise ops and reductions are far below 
 
 %% code gpu
 # Needs: one NVIDIA GPU (L40). torch.compile writes Triton kernels on the GPU.
-xg = torch.randn(64 * 2**20, device="cuda", dtype=torch.bfloat16)       # 128 MiB
-for kk in [1, 2, 4, 8]:
-    f = lambda x, kk=kk: affine_chain(x, kk)
-    fc = torch.compile(f); fc(xg)
-    te, tc = rl.best_time(lambda: f(xg), reps=20, device="cuda"), rl.best_time(lambda: fc(xg), reps=20, device="cuda")
-    print(f"{2 * kk:2d} ops: eager {te * 1e6:7.1f} us, compiled {tc * 1e6:7.1f} us, speed-up {te / tc:4.1f}x, "
-          f"compiled bandwidth {2 * xg.nbytes / tc / 1e9:5.0f} GB/s")
-xr_g, wr_g = torch.randn(8192, 4096, device="cuda", dtype=torch.bfloat16), torch.randn(4096, device="cuda", dtype=torch.bfloat16)
-rc = torch.compile(rms_norm); rc(xr_g, wr_g)
-for label, fn in [("eager", lambda: rms_norm(xr_g, wr_g)), ("compiled", lambda: rc(xr_g, wr_g)),
-                  ("F.rms_norm", lambda: F.rms_norm(xr_g, (4096,), wr_g, eps=1e-6))]:
-    t = rl.best_time(fn, reps=20, device="cuda")
-    print(f"RMSNorm {label:10s}: {t * 1e6:7.1f} us  ({2 * xr_g.nbytes / t / 1e9:5.0f} GB/s)")
+x_chain_gpu = torch.randn(64 * 2**20, device="cuda", dtype=torch.bfloat16)  # 128 MiB
+for num_steps in [1, 2, 4, 8]:
+    eager_fn = lambda x, num_steps=num_steps: affine_chain(x, num_steps)
+    compiled_fn = torch.compile(eager_fn)
+    compiled_fn(x_chain_gpu)  # the first call compiles
+    eager_time = rl.best_time(lambda: eager_fn(x_chain_gpu), reps=20, device="cuda")
+    compiled_time = rl.best_time(
+        lambda: compiled_fn(x_chain_gpu), reps=20, device="cuda"
+    )
+    compiled_bandwidth = 2 * x_chain_gpu.nbytes / compiled_time
+    print(
+        f"{2 * num_steps:2d} ops: eager {eager_time * 1e6:7.1f} us, "
+        f"compiled {compiled_time * 1e6:7.1f} us, "
+        f"speed-up {eager_time / compiled_time:4.1f}x, "
+        f"compiled bandwidth {compiled_bandwidth / 1e9:5.0f} GB/s"
+    )
+x_norm_gpu = torch.randn(8192, 4096, device="cuda", dtype=torch.bfloat16)
+w_norm_gpu = torch.randn(4096, device="cuda", dtype=torch.bfloat16)
+rms_norm_compiled_gpu = torch.compile(rms_norm)
+rms_norm_compiled_gpu(x_norm_gpu, w_norm_gpu)  # the first call compiles
+for label, norm_fn in [
+    ("eager", lambda: rms_norm(x_norm_gpu, w_norm_gpu)),
+    ("compiled", lambda: rms_norm_compiled_gpu(x_norm_gpu, w_norm_gpu)),
+    ("F.rms_norm", lambda: F.rms_norm(x_norm_gpu, (4096,), w_norm_gpu, eps=1e-6)),
+]:
+    seconds = rl.best_time(norm_fn, reps=20, device="cuda")
+    bandwidth = 2 * x_norm_gpu.nbytes / seconds
+    print(
+        f"RMSNorm {label:10s}: {seconds * 1e6:7.1f} us  ({bandwidth / 1e9:5.0f} GB/s)"
+    )
 
 %% md
 ---
@@ -633,10 +905,18 @@ If $E = 0$, the number is **subnormal**: $v = (-1)^s \cdot 2^{1 - \text{bias}} \
 E4M3 has no infinity. Its top exponent holds normal numbers up to 448 (Micikevicius et al., 2022, Section 3.1). FP4 E2M1 has only 15 values: ±0, ±0.5, ±1, ±1.5, ±2, ±3, ±4, ±6. The L40 has no FP4 unit, so this notebook emulates FP4 in FP32.
 
 %% code
-for name, dt in [("fp32", torch.float32), ("bf16", torch.bfloat16), ("fp16", torch.float16),
-                 ("e5m2", torch.float8_e5m2), ("e4m3", torch.float8_e4m3fn)]:
-    fi = torch.finfo(dt)
-    print(f"{name:5s} bits {fi.bits:2d}  max {fi.max:10.4g}  smallest normal {fi.smallest_normal:9.3g}  eps {fi.eps:9.3g}")
+for name, dtype in [
+    ("fp32", torch.float32),
+    ("bf16", torch.bfloat16),
+    ("fp16", torch.float16),
+    ("e5m2", torch.float8_e5m2),
+    ("e4m3", torch.float8_e4m3fn),
+]:
+    info = torch.finfo(dtype)
+    print(
+        f"{name:5s} bits {info.bits:2d}  max {info.max:10.4g}  "
+        f"smallest normal {info.smallest_normal:9.3g}  eps {info.eps:9.3g}"
+    )
 
 %% md
 ### ✍️ Exercise 5 ⭐⭐⭐ — round to any small float format
@@ -647,43 +927,64 @@ Method. For each $x$, find its exponent $e = \lfloor \log_2 |x| \rfloor$. Values
 
 %% code
 def round_to_float(x, exp_bits, man_bits, max_value):
+    """Round each value of x to the nearest value of the format ExMy.
+
+    Ties go to the even neighbor. Subnormals are kept. Values above max_value
+    saturate to +-max_value. Returns a float32 tensor of the shape of x.
+    """
     # >>> EXERCISE 5: emulate an ExMy float format
-    # TODO 1: bias = 2**(exp_bits - 1) - 1, and e_min = 1 - bias
-    # TODO 2: _, e = torch.frexp(x) gives x = m * 2**e with 0.5 <= |m| < 1, so floor(log2|x|) = e - 1
-    # TODO 3: clamp the exponent to at least e_min, then step = 2**(exponent - man_bits) (torch.ldexp)
-    # TODO 4: return round(x / step) * step, clamped to [-max_value, max_value]
+    # TODO: implement the method above for all values at once (no Python loop).
+    #       The result must equal x.to(dtype).float() of PyTorch, bit for bit.
     # ---
     x = x.float()
     bias = 2 ** (exp_bits - 1) - 1
-    e_min = 1 - bias
-    _, e = torch.frexp(x)
-    e = (e - 1).clamp(min=e_min)
-    step = torch.ldexp(torch.ones_like(x), e - man_bits)
-    return (torch.round(x / step) * step).clamp(-max_value, max_value)
+    e_min = 1 - bias  # the exponent of the smallest normal number
+    _, frexp_exp = torch.frexp(x)  # x = mantissa * 2**frexp_exp, 0.5 <= |mantissa| < 1
+    exponent = (frexp_exp - 1).clamp(min=e_min)  # floor(log2|x|), not below e_min
+    step = torch.ldexp(torch.ones_like(x), exponent - man_bits)  # 2**(e - y)
+    rounded = torch.round(x / step) * step
+    return rounded.clamp(-max_value, max_value)
     # <<<
 
 %% hint
-`torch.round` already rounds ties to even: `torch.round(torch.tensor([0.5, 1.5, 2.5]))` is `[0, 2, 2]`. Division and multiplication by a power of two are exact in FP32, so no extra error enters.
+Inside one binade $[2^e, 2^{e+1})$, the values of the format are evenly spaced, with the step $2^{e-y}$. Thus "round to the format" is "round to a multiple of the step" for each value. The step depends on $x$, so compute one step for each element. Below the smallest normal, the step stays at its value for $e_{\min}$, so that the subnormals are evenly spaced too.
 
 %% hint
-`torch.frexp(0.0)` gives the exponent 0. After the clamp to `e_min`, the step is the subnormal step, and `round(0 / step) * step` is 0. Zero needs no special case.
+Do not compute $\lfloor \log_2 |x| \rfloor$ with `torch.log2`, because for a value just below a power of two, the rounded log can be the next integer. Also, the log of zero is $-\infty$. `torch.frexp` reads the exponent from the bits, so it is exact. It returns $x = m \cdot 2^{e'}$ with $0.5 \le |m| < 1$, thus $\lfloor \log_2 |x| \rfloor = e' - 1$. `torch.ldexp(ones, n)` makes the exact power $2^n$.
+
+%% hint
+Division and multiplication by a power of two are exact in FP32, so the only rounding is the one that you want. `torch.round` rounds ties to even, as IEEE formats do: `torch.round(torch.tensor([0.5, 1.5, 2.5]))` is `[0, 2, 2]`. Zero needs no special case: `torch.frexp(0.0)` gives the exponent 0, the clamp to $e_{\min}$ gives the subnormal step, and $0$ rounds to $0$.
 
 %% code
 # ✅ Check Exercise 5: compare with PyTorch's own casts, bit for bit
 torch.manual_seed(0)
-_x = torch.randn(200_000) * torch.exp(torch.randn(200_000) * 4)          # values over many binades
-_ties = torch.tensor([1.0625, 1.1875, 2.0**-10, 3 * 2.0**-10, 0.0, -0.0])   # exact ties and subnormals for E4M3
-for _name, _dt, (_e, _m, _max) in [("e4m3", torch.float8_e4m3fn, rl.FORMATS["e4m3"]),
-                                    ("e5m2", torch.float8_e5m2, rl.FORMATS["e5m2"]),
-                                    ("fp16", torch.float16, rl.FORMATS["fp16"]),
-                                    ("bf16", torch.bfloat16, rl.FORMATS["bf16"])]:
-    _v = torch.cat([_x[_x.abs() <= _max], _ties])
-    _mine, _ref = round_to_float(_v, _e, _m, _max), _v.to(_dt).float()
-    _bad = (_mine != _ref).sum().item()
-    assert _bad == 0, f"{_name}: {_bad} values differ, for example {_v[_mine != _ref][:3].tolist()}"
-assert round_to_float(torch.tensor([1000.0, -1e9]), 4, 3, 448.0).tolist() == [448.0, -448.0], "values above max must saturate"
-_grid = sorted(set(round_to_float(torch.linspace(-7, 7, 1001), 2, 1, 6.0).abs().tolist()))
-assert _grid == [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], f"FP4 E2M1 must have the magnitudes 0 ... 6, got {_grid}"
+_values = torch.randn(200_000) * torch.exp(torch.randn(200_000) * 4)  # many binades
+# exact ties and subnormals for E4M3
+_ties = torch.tensor([1.0625, 1.1875, 2.0**-10, 3 * 2.0**-10, 0.0, -0.0])
+for _name, _dtype in [
+    ("e4m3", torch.float8_e4m3fn),
+    ("e5m2", torch.float8_e5m2),
+    ("fp16", torch.float16),
+    ("bf16", torch.bfloat16),
+]:
+    _exp_bits, _man_bits, _max_value = rl.FORMATS[_name]
+    _in_range = _values[_values.abs() <= _max_value]
+    _inputs = torch.cat([_in_range, _ties])
+    _mine = round_to_float(_inputs, _exp_bits, _man_bits, _max_value)
+    _reference = _inputs.to(_dtype).float()
+    _differs = _mine != _reference
+    _num_bad = _differs.sum().item()
+    assert (
+        _num_bad == 0
+    ), f"{_name}: {_num_bad} values differ, for example {_inputs[_differs][:3].tolist()}"
+_saturated = round_to_float(torch.tensor([1000.0, -1e9]), 4, 3, 448.0)
+assert _saturated.tolist() == [448.0, -448.0], "values above max must saturate"
+_fp4_values = round_to_float(torch.linspace(-7, 7, 1001), 2, 1, 6.0)
+_grid = sorted(set(_fp4_values.abs().tolist()))
+_expected_grid = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
+assert (
+    _grid == _expected_grid
+), f"FP4 E2M1 must have the magnitudes 0 ... 6, got {_grid}"
 passed(5)
 print("FP4 E2M1 magnitudes:", _grid)
 
@@ -695,17 +996,28 @@ Two failures of 16-bit training are well known:
 * **Lost updates.** If an update is much smaller than the weight, the sum rounds back to the weight. BF16 has only 7 mantissa bits, so this happens already for an update of 1/256 of the weight. For this reason, mixed-precision training keeps an FP32 master copy of the weights (Section 3.1 of the same paper).
 
 %% code
+def short_list(values):
+    return [f"{value:.3g}" for value in values.tolist()]
+
+
 grads = torch.tensor([1e-3, 1e-5, 1e-7, 1e-8, 1e-9])
+grads_bf16 = grads.to(torch.bfloat16).float()
+grads_scaled_fp16 = (grads * 1024).to(torch.float16).float() / 1024
 print("gradient       :", grads.tolist())
 print("as FP16        :", grads.to(torch.float16).float().tolist())
-print("as BF16        :", [f"{g:.3g}" for g in grads.to(torch.bfloat16).float().tolist()])
-print(f"FP16 loss scale 1024 then back: {[f'{g:.3g}' for g in ((grads * 1024).to(torch.float16).float() / 1024).tolist()]}")
+print("as BF16        :", short_list(grads_bf16))
+print(f"FP16 loss scale 1024 then back: {short_list(grads_scaled_fp16)}")
 
-for name, dt in [("fp32", torch.float32), ("bf16", torch.bfloat16), ("fp16", torch.float16)]:
-    w = torch.tensor(1.0, dtype=dt)
-    for _ in range(1000):
-        w = w + torch.tensor(1e-3, dtype=dt)         # 1000 small updates; the exact result is 2.0
-    print(f"1.0 + 1000 updates of 0.001 in {name}: {w.item():.4f}")
+for name, dtype in [
+    ("fp32", torch.float32),
+    ("bf16", torch.bfloat16),
+    ("fp16", torch.float16),
+]:
+    weight = torch.tensor(1.0, dtype=dtype)
+    update = torch.tensor(1e-3, dtype=dtype)
+    for _ in range(1000):  # 1000 small updates: the exact result is 2.0
+        weight = weight + update
+    print(f"1.0 + 1000 updates of 0.001 in {name}: {weight.item():.4f}")
 
 %% md
 **Result.** FP16 sets the two smallest gradients to zero. BF16 keeps them, with 2 to 3 significant digits. A loss scale of 1024 moves the FP16 values back into range. In the update test, BF16 never moves from 1.0: each update is smaller than half the distance to the next BF16 value. FP32 gets 2.0. FP16 lands on a wrong value, because each update rounds to a multiple of its step.
@@ -722,14 +1034,23 @@ for name, dt in [("fp32", torch.float32), ("bf16", torch.bfloat16), ("fp16", tor
 
 %% code
 torch.manual_seed(0)
-A, Bm = torch.randn(256, 512), torch.randn(384, 512)
-s_a, s_b = A.abs().max() / 448, Bm.abs().max() / 448           # map amax to the E4M3 maximum
-A8, B8 = (A / s_a).to(torch.float8_e4m3fn), (Bm / s_b).to(torch.float8_e4m3fn)
-print(f"bytes: FP32 {A.nbytes + Bm.nbytes:,}, FP8 {A8.nbytes + B8.nbytes:,}")
-C8 = torch._scaled_mm(A8, B8.t(), scale_a=s_a, scale_b=s_b, out_dtype=torch.float32)
-C_deq = (A8.float() * s_a) @ (B8.float() * s_b).t()
-print(f"max |scaled_mm - dequantized matmul| = {(C8 - C_deq).abs().max().item():.2e}")
-print(f"relative error of the FP8 matmul against FP32: {rl.relative_error(A @ Bm.t(), C8):.4f}")
+A, B_matrix = torch.randn(256, 512), torch.randn(384, 512)
+# One scale for each tensor: map the amax of the tensor to the E4M3 maximum of 448.
+scale_A = A.abs().max() / 448
+scale_B = B_matrix.abs().max() / 448
+A_fp8 = (A / scale_A).to(torch.float8_e4m3fn)
+B_fp8 = (B_matrix / scale_B).to(torch.float8_e4m3fn)
+print(
+    f"bytes: FP32 {A.nbytes + B_matrix.nbytes:,}, FP8 {A_fp8.nbytes + B_fp8.nbytes:,}"
+)
+C_fp8 = torch._scaled_mm(
+    A_fp8, B_fp8.t(), scale_a=scale_A, scale_b=scale_B, out_dtype=torch.float32
+)
+C_dequantized = (A_fp8.float() * scale_A) @ (B_fp8.float() * scale_B).t()
+max_difference = (C_fp8 - C_dequantized).abs().max().item()
+print(f"max |scaled_mm - dequantized matmul| = {max_difference:.2e}")
+fp8_error = rl.relative_error(A @ B_matrix.t(), C_fp8)
+print(f"relative error of the FP8 matmul against FP32: {fp8_error:.4f}")
 
 %% md
 **Result.** The FP8 matmul equals the matmul of the dequantized values (up to the order of the additions). All of its error comes from the rounding of the inputs. A relative error of a few percent is typical for E4M3 with one scale for each tensor.
@@ -754,48 +1075,71 @@ The conversion rule (Section 6.3) is: "Set $X$ to be the largest power-of-two le
 
 Write `mx_quantize(x, elem, block)`. It splits the last dimension into blocks, computes $X$ with the rule of Section 6.3, rounds with your `round_to_float`, and returns the dequantized values $X \cdot P_i$ (FP32, same shape as `x`).
 
+Two edge cases:
+* A block of only zeros has no amax to use. Give it $X = 1$ (shared exponent 0), so that it stays zero.
+* $X$ is an E8M0 value, so its exponent must stay in $[-127, 127]$.
+
 %% code
 def mx_quantize(x, elem="e2m1", block=32):
-    exp_bits, man_bits, max_elem = rl.FORMATS[elem]        # for example (2, 1, 6.0) for FP4 E2M1
+    """Quantize, then dequantize, x along its last dim with an MX format.
+
+    elem: a key of rl.FORMATS (the element type). The last dim of x must be a
+    multiple of block. Returns float32 values X * P_i in the shape of x.
+    """
+    exp_bits, man_bits, max_elem = rl.FORMATS[elem]  # FP4 E2M1: (2, 1, 6.0)
     shape = x.shape
-    v = x.float().reshape(-1, block)                       # one row per block
+    blocks = x.float().reshape(-1, block)  # (num_blocks, block)
     # >>> EXERCISE 6: MX block scaling (OCP MX v1.0, Section 6.3)
-    # TODO 1: amax = the max of |v| in each row (keepdim=True)
-    # TODO 2: shared_exp = floor(log2(amax)) - floor(log2(max_elem)). Use torch.frexp for floor(log2(amax)).
-    # TODO 3: for an all-zero block use shared_exp = 0. Clamp shared_exp to [-127, 127] (the range of E8M0).
-    # TODO 4: X = 2**shared_exp; return (round_to_float(v / X, ...) * X) in the original shape
+    # TODO: compute the shared scale X of each row of `blocks` with the rule
+    #       above, and return X * P_i in the shape of x. Follow the two edge cases.
     # ---
-    amax = v.abs().amax(-1, keepdim=True)
-    _, e = torch.frexp(amax)
-    shared_exp = e - 1 - math.floor(math.log2(max_elem))
-    shared_exp = torch.where(amax > 0, shared_exp, torch.zeros_like(shared_exp)).clamp(-127, 127)
+    amax = blocks.abs().amax(dim=-1, keepdim=True)  # (num_blocks, 1)
+    _, frexp_exp = torch.frexp(amax)
+    amax_exp = frexp_exp - 1  # floor(log2(amax)), exact
+    elem_exp = math.floor(math.log2(max_elem))  # largest power of two of the element
+    shared_exp = amax_exp - elem_exp
+    shared_exp = torch.where(amax > 0, shared_exp, torch.zeros_like(shared_exp))
+    shared_exp = shared_exp.clamp(-127, 127)  # the range of E8M0
     X = torch.ldexp(torch.ones_like(amax), shared_exp)
-    return (round_to_float(v / X, exp_bits, man_bits, max_elem) * X).reshape(shape)
+    elements = round_to_float(blocks / X, exp_bits, man_bits, max_elem)  # P_i
+    return (elements * X).reshape(shape)
     # <<<
 
 %% hint
-For FP4 E2M1 the largest power of two in the format is 4 (not 6). For E4M3 it is 256 (not 448). Thus `floor(log2(max_elem))` is 2 for FP4 and 8 for E4M3.
+The scale must be a power of two, because E8M0 stores only an exponent. Thus all of the work is with exponents: the exponent of the block amax, minus the exponent of the largest power of two of the element type. Your `round_to_float` already shows how to read $\lfloor \log_2 \rfloor$ exactly from the bits of a tensor. The element type has one fixed exponent, so plain `math` is enough for it.
 
 %% hint
-With this rule, the largest element of a block becomes a value in $[4, 8)$ for FP4. A value above 6 saturates to 6. The spec accepts this clamp.
+The rule uses the largest power of two of the element type, not its largest value. For FP4 E2M1 this is 4 (not 6). For E4M3 it is 256 (not 448). If you use the largest value, then the scale is off by a factor of 2 for some blocks, and the comparison with `rl.mx_quantize` fails.
+
+%% hint
+With this rule, the largest element of a block becomes a value in $[4, 8)$ for FP4. A value above 6 saturates to 6, because `round_to_float` clamps at `max_value`. The spec accepts this clamp. The amax of a zero block is 0, and the exponent of 0 is not useful, so use `torch.where` to replace the shared exponent of these blocks before you make $X$.
 
 %% code
 # ✅ Check Exercise 6: compare with llmlab.roofline.mx_quantize, and test the properties of the format
 torch.manual_seed(0)
-_w = torch.randn(8, 256) * torch.exp(torch.randn(8, 1) * 2)      # rows with different scales
-_w[0, 5] = 50.0                                                  # one outlier
-_w[1, :32] = 0.0                                                 # one all-zero block
+_w = torch.randn(8, 256) * torch.exp(
+    torch.randn(8, 1) * 2
+)  # rows with different scales
+_w[0, 5] = 50.0  # one outlier
+_w[1, :32] = 0.0  # one all-zero block
 for _elem in ("e2m1", "e4m3"):
-    _mine, _ref = mx_quantize(_w, _elem), rl.mx_quantize(_w, _elem)
+    _mine = mx_quantize(_w, _elem)
+    _reference = rl.mx_quantize(_w, _elem)
     assert _mine.shape == _w.shape, "keep the shape"
-    assert torch.equal(_mine, _ref), f"{_elem}: max difference {(_mine - _ref).abs().max().item()}"
+    _max_difference = (_mine - _reference).abs().max().item()
+    assert torch.equal(_mine, _reference), f"{_elem}: max difference {_max_difference}"
 assert (mx_quantize(_w)[1, :32] == 0).all(), "a zero block must stay zero"
+# Divide each block by its expected scale X: the result must be on the FP4 grid.
 _blocks = mx_quantize(_w).reshape(-1, 32)
 _amax = _w.reshape(-1, 32).abs().amax(-1)
-_X = torch.ldexp(torch.ones_like(_amax), torch.frexp(_amax)[1] - 1 - 2)
+_amax_exp = torch.frexp(_amax)[1] - 1
+_X = torch.ldexp(torch.ones_like(_amax), _amax_exp - 2)  # 2 = log2(4) for FP4
 _X = torch.where(_amax > 0, _X, torch.ones_like(_X))
-_P = (_blocks / _X[:, None]).abs()
-assert set(_P.unique().tolist()) <= {0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0}, "the elements must be FP4 E2M1 values"
+_elements = (_blocks / _X[:, None]).abs()
+_fp4_grid = {0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0}
+assert (
+    set(_elements.unique().tolist()) <= _fp4_grid
+), "the elements must be FP4 E2M1 values"
 passed(6)
 
 %% md
@@ -812,34 +1156,46 @@ The dequantized value is $\hat x_i \cdot \hat s_b \cdot s_{dec}$. The storage is
 
 ### ✍️ Exercise 7 ⭐⭐⭐ — NVFP4 quantize and dequantize
 
+Write the two-level procedure above. $q$ rounds to FP4 E2M1. The function returns the dequantized values in FP32, in the shape of `x`.
+
+Edge case: the E4M3 block scale $\hat s_b$ of a block with a very small amax can be 0 (underflow). The output of such a block must be 0, with no NaN.
+
 %% code
 def nvfp4_quantize(x, block=16):
+    """Quantize, then dequantize, x along its last dim with NVFP4.
+
+    The last dim of x must be a multiple of block. Returns float32 values in the
+    shape of x.
+    """
     shape = x.shape
-    v = x.float().reshape(-1, block)
-    amax_x = v.abs().max()
+    blocks = x.float().reshape(-1, block)  # (num_blocks, block)
+    amax_x = blocks.abs().max()
     if amax_x == 0:
         return torch.zeros(shape)
     # >>> EXERCISE 7: two-level NVFP4 scaling (NVIDIA 2025, Appendix B)
-    # TODO 1: s_enc = 6 * 448 / amax_x and s_dec = 1 / s_enc (the FP32 tensor scale)
-    # TODO 2: s_dec_b = amax of each row / 6, then s_b = (s_dec_b * s_enc).to(torch.float8_e4m3fn).float()
-    # TODO 3: scale = s_b * s_dec. Where scale == 0, the block is zero: return 0 there.
-    # TODO 4: q = round_to_float(v / scale, 2, 1, 6.0); return q * scale in the original shape
+    # TODO: compute s_enc, s_dec, and the E4M3 block scales of Equations 1 to 3, then
+    #       quantize each block with Equation 4 and dequantize. Follow the edge case.
     # ---
-    s_enc = 6.0 * 448.0 / amax_x
+    s_enc = 6.0 * 448.0 / amax_x  # Eq. 1: amax of the tensor -> 6 * 448
     s_dec = 1.0 / s_enc
-    s_dec_b = v.abs().amax(-1, keepdim=True) / 6.0
-    s_b = (s_dec_b * s_enc).to(torch.float8_e4m3fn).float()
-    scale = s_b * s_dec
-    safe = torch.where(scale > 0, scale, torch.ones_like(scale))
-    q = round_to_float(v / safe, 2, 1, 6.0)
-    return torch.where(scale > 0, q * scale, torch.zeros_like(q)).reshape(shape)
+    s_dec_b = blocks.abs().amax(dim=-1, keepdim=True) / 6.0  # Eq. 2, (num_blocks, 1)
+    s_b_e4m3 = (s_dec_b * s_enc).to(torch.float8_e4m3fn).float()  # Eq. 3
+    block_scale = s_b_e4m3 * s_dec  # the real scale of each block
+    is_nonzero = block_scale > 0
+    safe_scale = torch.where(is_nonzero, block_scale, torch.ones_like(block_scale))
+    elements = round_to_float(blocks / safe_scale, 2, 1, 6.0)  # Eq. 4, FP4 E2M1
+    dequantized = torch.where(is_nonzero, elements * block_scale, 0.0)
+    return dequantized.reshape(shape)
     # <<<
 
 %% hint
-PyTorch's cast `.to(torch.float8_e4m3fn)` rounds to nearest even, which is what Appendix B asks for. Your `round_to_float(..., 4, 3, 448.0)` gives the same result.
+The tensor scale $s_{enc}$ maps the amax of the whole tensor to $6 \cdot 448$: the largest FP4 value times the largest E4M3 value. Then the block scale of the largest block is exactly 448, and all other block scales are smaller. Thus each block scale fits in the range of E4M3, and the largest value of the tensor stays exact.
 
 %% hint
-A block with a very small amax can get the E4M3 scale 0 (underflow). Divide by a safe value there and set the output to 0.
+The real scale of a block is the product of its stored E4M3 value and $s_{dec}$, so divide by this product before you round to FP4, and multiply by the same product after. The E4M3 cast `.to(torch.float8_e4m3fn).float()` rounds to nearest even, which is what Appendix B asks for. Your `round_to_float(..., 4, 3, 448.0)` gives the same result.
+
+%% hint
+If a block scale is 0, then the division gives NaN (0 / 0) or infinity. A `torch.where` after the division does not help, because the NaN goes into `round_to_float` first. Thus replace the zero scales with a safe value (for example 1) before the division, and then set the output of these blocks to 0.
 
 %% code
 # ✅ Check Exercise 7: compare with llmlab.roofline.nvfp4_quantize, and test the properties
@@ -847,11 +1203,16 @@ torch.manual_seed(0)
 _w = torch.randn(16, 128) * torch.exp(torch.randn(16, 1) * 2)
 _w[2, 7] = -80.0
 _w[3, :16] = 0.0
-_mine, _ref = nvfp4_quantize(_w), rl.nvfp4_quantize(_w)
+_mine, _reference = nvfp4_quantize(_w), rl.nvfp4_quantize(_w)
 assert _mine.shape == _w.shape, "keep the shape"
-assert torch.allclose(_mine, _ref, rtol=1e-6, atol=0), f"max difference {(_mine - _ref).abs().max().item()}"
+_max_difference = (_mine - _reference).abs().max().item()
+assert torch.allclose(
+    _mine, _reference, rtol=1e-6, atol=0
+), f"max difference {_max_difference}"
 assert (_mine[3, :16] == 0).all(), "a zero block must stay zero"
-assert torch.isclose(_mine.abs().max(), _w.abs().max(), rtol=1e-6), "the largest value of the tensor must be exact"
+assert torch.isclose(
+    _mine.abs().max(), _w.abs().max(), rtol=1e-6
+), "the largest value of the tensor must be exact"
 assert torch.equal(nvfp4_quantize(torch.zeros(4, 16)), torch.zeros(4, 16))
 passed(7)
 
@@ -877,11 +1238,19 @@ The cell measures the relative RMS error $\lVert x - \hat x \rVert / \lVert x \r
 %% code
 torch.manual_seed(0)
 w = torch.randn(256, 1024)
-w_out = w.clone(); w_out[0, 0] = 200.0
-print(f"{'format':26s} {'bits/value':>10s} {'error, Gaussian':>16s} {'error, 1 outlier':>17s}")
-for name, quant in rl.QUANTIZERS.items():
-    print(f"{name:26s} {rl.BITS_PER_VALUE[name]:10.2f} {rl.relative_error(w, quant(w)):16.4f} "
-          f"{rl.relative_error(w_out, quant(w_out)):17.4f}")
+w_outlier = w.clone()
+w_outlier[0, 0] = 200.0
+print(
+    f"{'format':26s} {'bits/value':>10s} {'error, Gaussian':>16s} "
+    f"{'error, 1 outlier':>17s}"
+)
+for name, quantize in rl.QUANTIZERS.items():
+    gaussian_error = rl.relative_error(w, quantize(w))
+    outlier_error = rl.relative_error(w_outlier, quantize(w_outlier))
+    print(
+        f"{name:26s} {rl.BITS_PER_VALUE[name]:10.2f} {gaussian_error:16.4f} "
+        f"{outlier_error:17.4f}"
+    )
 
 %% md
 **Result.** Fewer bits give a larger error. Without an outlier, FP4 with one tensor scale is only a little worse than MXFP4. With one outlier, FP4 with one tensor scale loses most of the matrix: the outlier sets the scale and most other values round to zero. MXFP4 and NVFP4 change only the block of the outlier. NVFP4 has a lower error than MXFP4 in both tests, because of its finer scale and its smaller block. The rounded-up MX scale is a little better for MXFP8 and a little worse for MXFP4 on this Gaussian data.
@@ -891,23 +1260,37 @@ for name, quant in rl.QUANTIZERS.items():
 The cell replaces the weight of each linear layer of SmolLM2-135M by its quantized version. The model still computes in FP32: this tests the stored weights only (**weight-only quantization**). The embedding (which the output head shares) stays in its original format. The metric is the perplexity on 2048 tokens of Tiny Shakespeare. This is a small test: notebook 17 does a real evaluation.
 
 %% code
+from huggingface_hub import hf_hub_download
+from safetensors import safe_open
+
 from llmlab.data import tiny_shakespeare
 
 lm, lm_tok = load_small_lm("smollm2-135m")
-eval_ids = torch.tensor(lm_tok(tiny_shakespeare()[:20000]).input_ids[:2048]).view(4, 512)
-original = {kk: vv.clone() for kk, vv in lm.state_dict().items()}
-from safetensors import safe_open
-from huggingface_hub import hf_hub_download
-with safe_open(hf_hub_download("HuggingFaceTB/SmolLM2-135M", "model.safetensors"), "pt") as f_st:
-    print("dtype of the weights in the checkpoint file:", f_st.get_tensor("model.embed_tokens.weight").dtype)
+eval_tokens = lm_tok(tiny_shakespeare()[:20000]).input_ids[:2048]
+eval_ids = torch.tensor(eval_tokens).view(4, 512)
+original = {key: value.clone() for key, value in lm.state_dict().items()}
+
+checkpoint_path = hf_hub_download("HuggingFaceTB/SmolLM2-135M", "model.safetensors")
+with safe_open(checkpoint_path, "pt") as checkpoint:
+    print(
+        "dtype of the weights in the checkpoint file:",
+        checkpoint.get_tensor("model.embed_tokens.weight").dtype,
+    )
 ppl = {}
 with torch.no_grad():
-    for name, quant in rl.QUANTIZERS.items():
+    for name, quantize in rl.QUANTIZERS.items():
         lm.load_state_dict(original)
-        n_q = rl.fake_quantize_linears(lm, quant)
+        num_quantized = rl.fake_quantize_linears(lm, quantize)
         ppl[name] = math.exp(lm(eval_ids, labels=eval_ids).loss.item())
-        print(f"{name:26s} {rl.BITS_PER_VALUE[name]:5.2f} bits   perplexity {ppl[name]:10.2f}")
-print(f"\nquantized weights: {n_q / 1e6:.0f} M of {sum(p.numel() for p in lm.parameters()) / 1e6:.0f} M parameters")
+        print(
+            f"{name:26s} {rl.BITS_PER_VALUE[name]:5.2f} bits   "
+            f"perplexity {ppl[name]:10.2f}"
+        )
+num_params = sum(p.numel() for p in lm.parameters())
+print(
+    f"\nquantized weights: {num_quantized / 1e6:.0f} M "
+    f"of {num_params / 1e6:.0f} M parameters"
+)
 del lm, lm_tok, original
 
 %% md
@@ -922,16 +1305,32 @@ del lm, lm_tok, original
 # The L40 has no FP4 unit: MXFP4 and NVFP4 need a Blackwell GPU, so this cell covers FP8 only.
 torch.manual_seed(0)
 M, K, N = 4096, 4096, 4096
-xg = torch.randn(M, K, device="cuda", dtype=torch.bfloat16)
-wg = torch.randn(N, K, device="cuda", dtype=torch.bfloat16) / 64
-sx, sw = xg.abs().max().float() / 448, wg.abs().max().float() / 448
-x8, w8 = (xg / sx).to(torch.float8_e4m3fn), (wg / sw).to(torch.float8_e4m3fn)
-ref = xg.float() @ wg.float().t()
-y8 = torch._scaled_mm(x8, w8.t(), scale_a=sx, scale_b=sw, out_dtype=torch.bfloat16)
-print(f"relative error of the FP8 linear: {rl.relative_error(ref, y8):.4f}")
-t16 = rl.best_time(lambda: xg @ wg.t(), reps=20, device="cuda")
-t8 = rl.best_time(lambda: torch._scaled_mm(x8, w8.t(), scale_a=sx, scale_b=sw, out_dtype=torch.bfloat16), reps=20, device="cuda")
-print(f"BF16: {2 * M * N * K / t16 / 1e12:6.1f} TFLOP/s, FP8: {2 * M * N * K / t8 / 1e12:6.1f} TFLOP/s, speed-up {t16 / t8:.2f}x")
+x_gpu = torch.randn(M, K, device="cuda", dtype=torch.bfloat16)
+w_gpu = torch.randn(N, K, device="cuda", dtype=torch.bfloat16) / 64
+scale_x = x_gpu.abs().max().float() / 448
+scale_w = w_gpu.abs().max().float() / 448
+x_fp8 = (x_gpu / scale_x).to(torch.float8_e4m3fn)
+w_fp8 = (w_gpu / scale_w).to(torch.float8_e4m3fn)
+reference = x_gpu.float() @ w_gpu.float().t()
+
+
+def fp8_linear():
+    return torch._scaled_mm(
+        x_fp8, w_fp8.t(), scale_a=scale_x, scale_b=scale_w, out_dtype=torch.bfloat16
+    )
+
+
+print(
+    f"relative error of the FP8 linear: {rl.relative_error(reference, fp8_linear()):.4f}"
+)
+bf16_time = rl.best_time(lambda: x_gpu @ w_gpu.t(), reps=20, device="cuda")
+fp8_time = rl.best_time(fp8_linear, reps=20, device="cuda")
+matmul_flops = 2 * M * N * K
+print(
+    f"BF16: {matmul_flops / bf16_time / 1e12:6.1f} TFLOP/s, "
+    f"FP8: {matmul_flops / fp8_time / 1e12:6.1f} TFLOP/s, "
+    f"speed-up {bf16_time / fp8_time:.2f}x"
+)
 
 %% md
 ---

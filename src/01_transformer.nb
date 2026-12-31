@@ -59,14 +59,17 @@ The main part is **self-attention**. Each token compares itself with all other t
 A model needs numbers. Each token gets an integer ID. An **embedding table** (`nn.Embedding`) stores one learned vector of size $d$ for each ID. Notebook 02 shows how real tokenizers split text into tokens.
 
 %% code
-vocab_size, d_model = 10, 8          # for example, the digits 0-9
+vocab_size, d_model = 10, 8  # for example, the digits 0-9
 embedding = nn.Embedding(vocab_size, d_model)
-tokens = torch.tensor([[3, 1, 4, 1, 5]])   # (B=1, T=5)
+tokens = torch.tensor([[3, 1, 4, 1, 5]])  # (B=1, T=5)
 vectors = embedding(tokens)
 
 print("token ids shape :", tuple(tokens.shape), "-> (B, T)")
 print("embedded shape  :", tuple(vectors.shape), "-> (B, T, d)")
-print("Token 1 is at positions 1 and 3. Same vector?", torch.equal(vectors[0, 1], vectors[0, 3]))
+print(
+    "Token 1 is at positions 1 and 3. Same vector?",
+    torch.equal(vectors[0, 1], vectors[0, 3]),
+)
 
 %% md
 Token `1` gets the **same** vector at both positions. Thus the embedding does not contain the position of a token. Attention also does not see the order (Section 3 shows this). But "dog bites man" and "man bites dog" are different sentences. The model must get the order from somewhere else.
@@ -97,9 +100,7 @@ The wavelengths make a **geometric series**. Each wavelength is $10000^{2/d}$ ti
 
 ### ✍️ Exercise 1 ⭐ — fill in the positional-encoding table
 
-The code gives you `position` with shape `(max_len, 1)` and `div_term` with shape `(d/2,)`, with `div_term[i]` $= \omega_i$.
-* Fill the **even** columns (`0, 2, 4, …`) with `sin(position * div_term)`.
-* Fill the **odd** columns (`1, 3, 5, …`) with `cos(position * div_term)`.
+The code gives you `position` with shape `(max_len, 1)` and `div_term` with shape `(d/2,)`, with `div_term[i]` $= \omega_i$. Fill the table `pe` of shape `(max_len, d)` with the formula above: row $pos$ is $PE(pos)$. Use no Python loop.
 
 %% code
 class PositionalEncoding(nn.Module):
@@ -108,43 +109,65 @@ class PositionalEncoding(nn.Module):
     def __init__(self, d_model, max_len=512):
         super().__init__()
         pe = torch.zeros(max_len, d_model)
-        position = torch.arange(max_len).unsqueeze(1)                                       # (max_len, 1)
-        div_term = torch.exp(torch.arange(0, d_model, 2) * (-math.log(10000.0) / d_model))  # (d/2,)
+        position = torch.arange(max_len).unsqueeze(1)  # (max_len, 1)
+        # w_i = 10000^(-2i/d), computed as exp(2i * (-log(10000) / d))
+        div_term = torch.exp(
+            torch.arange(0, d_model, 2) * (-math.log(10000.0) / d_model)
+        )  # (d/2,)
         # >>> EXERCISE 1: fill in the positional encoding
-        # TODO: fill the even columns of pe with sin and the odd columns with cos
+        # TODO: fill pe (max_len, d) so that pe[pos, 2i] and pe[pos, 2i+1] follow the
+        #       formula above, for all positions and all pairs. No Python loop.
         # ---
-        pe[:, 0::2] = torch.sin(position * div_term)
-        pe[:, 1::2] = torch.cos(position * div_term)
+        angles = position * div_term  # (max_len, d/2): the angle pos * w_i
+        pe[:, 0::2] = torch.sin(angles)
+        pe[:, 1::2] = torch.cos(angles)
         # <<<
-        self.register_buffer("pe", pe.unsqueeze(0))     # (1, max_len, d). A buffer moves with .to(device) but is not trained.
+        # (1, max_len, d). A buffer moves with .to(device), but it is not trained.
+        self.register_buffer("pe", pe.unsqueeze(0))
 
-    def forward(self, x):                               # x: (B, T, d)
+    def forward(self, x):  # x: (B, T, d)
         return x + self.pe[:, : x.size(1)]
 
 %% hint
-`pe[:, 0::2]` selects each second column, from column 0. `pe[:, 1::2]` starts at column 1.
+All entries in one table use the same angle $pos\cdot\omega_i$: the sin column and the cos column of pair $i$ differ only in the function. Thus compute the table of angles once, with one row for each position and one column for each pair. Broadcasting does this, because `(max_len, 1)` times `(d/2,)` gives `(max_len, d/2)`.
 
 %% hint
-`position * div_term` broadcasts `(max_len, 1) * (d/2,)` into `(max_len, d/2)`. This is the shape of `pe[:, 0::2]`.
+The angle table has $d/2$ columns, but `pe` has $d$ columns. A strided slice selects the even columns or the odd columns of `pe`, so that you can assign the sin values and the cos values in one step each. The slice `pe[:, 1::2]` starts at column 1 and takes each second column.
 
 %% code
 # ✅ Check Exercise 1
 _pe = PositionalEncoding(d_model=16, max_len=50).pe[0]
 assert _pe.shape == (50, 16), f"wrong shape {_pe.shape}"
-assert torch.allclose(_pe[0, 0::2], torch.zeros(8)), "position 0, even columns must be sin(0) = 0"
-assert torch.allclose(_pe[0, 1::2], torch.ones(8)), "position 0, odd columns must be cos(0) = 1"
-_pos, _i = torch.arange(50.0)[:, None], torch.arange(8.0)[None, :]
-_angle = _pos * 10000 ** (-2 * _i / 16)
-assert torch.allclose(_pe[:, 0::2], torch.sin(_angle), atol=1e-5), "even columns are wrong"
-assert torch.allclose(_pe[:, 1::2], torch.cos(_angle), atol=1e-5), "odd columns are wrong: they use cos"
+assert torch.allclose(
+    _pe[0, 0::2], torch.zeros(8)
+), "position 0, even columns must be sin(0) = 0"
+assert torch.allclose(
+    _pe[0, 1::2], torch.ones(8)
+), "position 0, odd columns must be cos(0) = 1"
+_positions = torch.arange(50.0)[:, None]  # (50, 1)
+_pair_index = torch.arange(8.0)[None, :]  # (1, 8)
+_angle = _positions * 10000 ** (-2 * _pair_index / 16)
+assert torch.allclose(
+    _pe[:, 0::2], torch.sin(_angle), atol=1e-5
+), "even columns are wrong"
+assert torch.allclose(
+    _pe[:, 1::2], torch.cos(_angle), atol=1e-5
+), "odd columns are wrong: they use cos"
 _x = torch.randn(2, 7, 16)
-assert torch.allclose(PositionalEncoding(16, 50)(_x), _x + _pe[:7]), "forward must add PE to the first T rows"
+assert torch.allclose(
+    PositionalEncoding(16, 50)(_x), _x + _pe[:7]
+), "forward must add PE to the first T rows"
 passed(1)
 
 plt.figure(figsize=(10, 3.2))
 plt.imshow(PositionalEncoding(64, 100).pe[0].T, aspect="auto", cmap="RdBu")
-plt.xlabel("position pos"); plt.ylabel("column (2i and 2i+1)")
-plt.title("Positional encoding: the top rows change fast, the bottom rows change slowly"); plt.colorbar(); plt.show()
+plt.xlabel("position pos")
+plt.ylabel("column (2i and 2i+1)")
+plt.title(
+    "Positional encoding: the top rows change fast, the bottom rows change slowly"
+)
+plt.colorbar()
+plt.show()
 
 %% md
 ### A shift in position is a rotation
@@ -181,18 +204,24 @@ Write `rotation_matrix(k, i, d)`. It returns the 2×2 matrix $R_{k,i}$ as a floa
 def rotation_matrix(k, i, d):
     """The 2x2 matrix R with PE[pos + k, 2i:2i+2] = PE[pos, 2i:2i+2] @ R, for each pos."""
     # >>> EXERCISE 1b: the rotation for a shift of k positions
-    # TODO: compute the frequency w_i = 10000 ** (-2 * i / d) and the angle b = k * w_i
-    # TODO: return torch.tensor([[cos b, -sin b], [sin b, cos b]])
+    # TODO: return R_{k,i} from the formula above as a (2, 2) float tensor. Row vectors
+    #       multiply it from the left: PE[pos + k, 2i:2i+2] = PE[pos, 2i:2i+2] @ R.
     # ---
-    b = k * 10000 ** (-2 * i / d)
-    return torch.tensor([[math.cos(b), -math.sin(b)], [math.sin(b), math.cos(b)]])
+    frequency = 10000 ** (-2 * i / d)  # w_i
+    angle = k * frequency  # the angle b = k * w_i that a shift of k adds
+    cos_b = math.cos(angle)
+    sin_b = math.sin(angle)
+    return torch.tensor([[cos_b, -sin_b], [sin_b, cos_b]])
     # <<<
 
 %% hint
-The pair is a **row** vector $(\sin a, \cos a)$, and it multiplies the matrix from the left. Write out $(\sin a, \cos a)\,R$ with the addition formulas, and compare each entry.
+A shift of $k$ positions adds the same angle $b = k\,\omega_i$ to pair $i$ at each position, because the angle of pair $i$ is $pos\cdot\omega_i$. Thus the matrix depends only on $b$, and you compute $b$ from `k`, `i`, and `d`.
 
 %% hint
-Use `math.cos` and `math.sin` on the Python float `b`, then build the tensor with `torch.tensor([[...], [...]])`.
+The pair is a **row** vector $(\sin a, \cos a)$, and it multiplies the matrix from the left. Thus column 0 of $R$ makes the new sin entry, and column 1 makes the new cos entry. Write out $(\sin a, \cos a)\,R$ with the addition formulas in the 🧮 deep dive, and compare each entry.
+
+%% hint
+If you put $-\sin b$ in the lower-left entry instead of the upper-right entry, then you get the rotation for a shift of $-k$. The check finds this, because `PE(pos) @ R` then moves backward.
 
 %% code
 # ✅ Check Exercise 1b: one matrix per (k, i) moves EVERY position forward by k
@@ -202,13 +231,27 @@ for _k in [1, 3, 17, 40]:
     for _i in range(_d // 2):
         _R = rotation_matrix(_k, _i, _d).double()
         assert _R.shape == (2, 2), "R must be a 2x2 matrix"
-        _pairs = _pe[:_T, 2 * _i : 2 * _i + 2]            # pair i at positions 0 ... T-1
-        _shifted = _pe[_k : _k + _T, 2 * _i : 2 * _i + 2]  # pair i at positions k ... k+T-1
-        assert torch.allclose(_pairs @ _R, _shifted, atol=1e-5), f"PE(pos+{_k}) != PE(pos) @ R for pair {_i}"
-        assert torch.allclose(_R @ _R.T, torch.eye(2, dtype=_R.dtype), atol=1e-6), "R must be orthogonal"
-        assert abs(torch.linalg.det(_R).item() - 1) < 1e-6, "R must be a rotation (det = 1)"
-assert torch.allclose(rotation_matrix(0, 3, _d), torch.eye(2), atol=1e-6), "a shift of 0 must be the identity"
-assert torch.allclose(rotation_matrix(5, 2, _d) @ rotation_matrix(7, 2, _d), rotation_matrix(12, 2, _d), atol=1e-6), "R_5 R_7 must be R_12"
+        _pairs = _pe[:_T, 2 * _i : 2 * _i + 2]  # pair i at positions 0 ... T-1
+        _shifted = _pe[
+            _k : _k + _T, 2 * _i : 2 * _i + 2
+        ]  # pair i at positions k ... k+T-1
+        assert torch.allclose(
+            _pairs @ _R, _shifted, atol=1e-5
+        ), f"PE(pos+{_k}) != PE(pos) @ R for pair {_i}"
+        assert torch.allclose(
+            _R @ _R.T, torch.eye(2, dtype=_R.dtype), atol=1e-6
+        ), "R must be orthogonal"
+        assert (
+            abs(torch.linalg.det(_R).item() - 1) < 1e-6
+        ), "R must be a rotation (det = 1)"
+assert torch.allclose(
+    rotation_matrix(0, 3, _d), torch.eye(2), atol=1e-6
+), "a shift of 0 must be the identity"
+assert torch.allclose(
+    rotation_matrix(5, 2, _d) @ rotation_matrix(7, 2, _d),
+    rotation_matrix(12, 2, _d),
+    atol=1e-6,
+), "R_5 R_7 must be R_12"
 passed("1b")
 
 %% md
@@ -218,18 +261,33 @@ The deep dive predicts $PE(pos)\cdot PE(pos+k) = \sum_i \cos(k\,\omega_i)$ for e
 
 %% code
 _d = 64
-P = PositionalEncoding(_d, 600).pe[0]
-w = 10000 ** (-torch.arange(0, _d, 2) / _d)
+pe_table = PositionalEncoding(_d, 600).pe[0]  # (600, d)
+frequencies = 10000 ** (-torch.arange(0, _d, 2) / _d)  # w_i, shape (d/2,)
 for k in [1, 4, 16, 64]:
-    dots = (P[: 600 - k] * P[k:]).sum(-1)        # one value for each start position
-    print(f"k = {k:3d}   mean = {dots.mean():7.3f}   spread (max - min) = {dots.max() - dots.min():.1e}"
-          f"   formula sum cos(k w_i) = {torch.cos(k * w).sum():7.3f}")
+    # row pos of pe_table[: 600 - k] meets row pos + k of pe_table[k:]
+    dots = (pe_table[: 600 - k] * pe_table[k:]).sum(-1)  # one value for each pos
+    spread = dots.max() - dots.min()
+    formula = torch.cos(k * frequencies).sum()
+    print(
+        f"k = {k:3d}   mean = {dots.mean():7.3f}   spread (max - min) = {spread:.1e}"
+        f"   formula sum cos(k w_i) = {formula:7.3f}"
+    )
 
-ks = torch.arange(0, 200)
+
+def dot_with_shifts(start, distances):
+    """PE(start) . PE(start + k) for each k in distances."""
+    return (pe_table[start] * pe_table[start + distances]).sum(-1)
+
+
+distances = torch.arange(0, 200)
 plt.figure(figsize=(6, 2.6))
-plt.plot(ks, (P[100] * P[100 + ks]).sum(-1), label="pos = 100")
-plt.plot(ks, (P[300] * P[300 + ks]).sum(-1), "--", label="pos = 300")
-plt.xlabel("distance k"); plt.ylabel("PE(pos) · PE(pos+k)"); plt.legend(); plt.tight_layout(); plt.show()
+plt.plot(distances, dot_with_shifts(100, distances), label="pos = 100")
+plt.plot(distances, dot_with_shifts(300, distances), "--", label="pos = 300")
+plt.xlabel("distance k")
+plt.ylabel("PE(pos) · PE(pos+k)")
+plt.legend()
+plt.tight_layout()
+plt.show()
 
 %% md
 The two curves are on top of each other. The dot product is largest at $k = 0$ and becomes smaller as the distance grows. Thus near positions look similar, and far positions look different.
@@ -260,27 +318,40 @@ Concatenation `[token vector, position vector]` keeps the two parts separate. Bu
 The cell makes inputs $\mathbf{x} = E[\text{token}] + PE[pos]$ with random embeddings $E$ (65 tokens) and 64 positions. Then it trains two linear classifiers ("probes") on $\mathbf{x}$: one predicts the token, the other predicts the position. The accuracy on new inputs shows how much each part survives the addition.
 
 %% code
-def probe_accuracy(X, labels, n_classes, steps=300):
-    """Train a linear classifier on 80% of X. Return its accuracy on the other 20%."""
-    n = int(0.8 * len(X))
+def probe_accuracy(inputs, labels, num_classes, steps=300):
+    """Train a linear classifier on 80% of the inputs. Return its accuracy on the other 20%."""
+    num_train = int(0.8 * len(inputs))
+    train_inputs, test_inputs = inputs[:num_train], inputs[num_train:]
+    train_labels, test_labels = labels[:num_train], labels[num_train:]
     torch.manual_seed(0)
-    lin = nn.Linear(X.size(1), n_classes)
-    opt = torch.optim.Adam(lin.parameters(), lr=1e-2)
+    probe = nn.Linear(inputs.size(1), num_classes)
+    optimizer = torch.optim.Adam(probe.parameters(), lr=1e-2)
     for _ in range(steps):
-        loss = F.cross_entropy(lin(X[:n]), labels[:n])
-        opt.zero_grad(); loss.backward(); opt.step()
+        loss = F.cross_entropy(probe(train_inputs), train_labels)
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
     with torch.no_grad():
-        return (lin(X[n:]).argmax(-1) == labels[n:]).float().mean().item()
+        predictions = probe(test_inputs).argmax(-1)
+    return (predictions == test_labels).float().mean().item()
 
-n_tok, n_pos = 65, 64
+
+num_tokens, num_positions, num_samples = 65, 64, 20000
 for d in [16, 64, 256]:
     torch.manual_seed(0)
-    E = torch.randn(n_tok, d)                       # random token embeddings, entries with variance 1
-    P = PositionalEncoding(d, n_pos).pe[0]
-    tok, pos = torch.randint(0, n_tok, (20000,)), torch.randint(0, n_pos, (20000,))
-    X = E[tok] + P[pos]
-    print(f"d = {d:3d}   token accuracy = {probe_accuracy(X, tok, n_tok):6.1%}   "
-          f"position accuracy = {probe_accuracy(X, pos, n_pos):6.1%}   (chance: {1/n_tok:.1%}, {1/n_pos:.1%})")
+    # random token embeddings, entries with variance 1
+    token_table = torch.randn(num_tokens, d)
+    pe_table = PositionalEncoding(d, num_positions).pe[0]
+    token_ids = torch.randint(0, num_tokens, (num_samples,))
+    positions = torch.randint(0, num_positions, (num_samples,))
+    inputs = token_table[token_ids] + pe_table[positions]  # x = E[token] + PE[pos]
+    token_acc = probe_accuracy(inputs, token_ids, num_tokens)
+    position_acc = probe_accuracy(inputs, positions, num_positions)
+    print(
+        f"d = {d:3d}   token accuracy = {token_acc:6.1%}   "
+        f"position accuracy = {position_acc:6.1%}   "
+        f"(chance: {1 / num_tokens:.1%}, {1 / num_positions:.1%})"
+    )
 
 %% md
 **Result.** A linear map reads the token from the sum at each width. The position is harder to read in a narrow model, and almost exact at $d = 256$. Thus addition costs little when $d$ is large, and real models have $d \ge 768$. A linear probe is also a weak reader. Attention uses dot products of two linear maps, and the next layers add more nonlinear steps. RoPE (notebook 06) removes the mix: it never adds the position to the residual stream.
@@ -315,7 +386,7 @@ Output row $t$ is a weighted mean of the value rows. The weights come from the m
 
 ### ✍️ Exercise 2 ⭐⭐ — write attention
 
-Do the four steps in the comments. Return **both** the output and the weights. Later cells plot the weights.
+Compute $\operatorname{Attention}(Q, K, V)$ with the mask $M$ from the notation table. Return **both** the output and the weights $W$, because later cells plot the weights. The function must work for any number of leading batch dimensions (`...`), so that the next exercise can give it all heads at once. Use no Python loop.
 
 %% code
 def scaled_dot_product_attention(Q, K, V, mask=None):
@@ -324,40 +395,54 @@ def scaled_dot_product_attention(Q, K, V, mask=None):
     Returns (output, weights) with shapes (..., T, d_v) and (..., T, S).
     """
     # >>> EXERCISE 2: scaled dot-product attention
-    # TODO step 1: scores = Q @ K-transposed, divided by sqrt(d_k)        -> (..., T, S)
-    # TODO step 2: if a mask is given, set the scores where mask == 0 to -inf
-    # TODO step 3: weights = softmax of the scores over the LAST dimension
-    # TODO step 4: output = weights @ V
+    # TODO: compute softmax(Q K^T / sqrt(d_k)) V. Where mask == 0, the weight must be
+    #       exactly 0. Each row of the weights sums to 1 over the S keys.
     # ---
-    scores = Q @ K.transpose(-2, -1) / math.sqrt(Q.size(-1))
+    d_k = Q.size(-1)
+    scores = Q @ K.transpose(-2, -1) / math.sqrt(d_k)  # (..., T, S)
     if mask is not None:
         scores = scores.masked_fill(mask == 0, float("-inf"))
-    weights = F.softmax(scores, dim=-1)
-    return weights @ V, weights
+    weights = F.softmax(scores, dim=-1)  # normalize over the keys
+    output = weights @ V  # (..., T, d_v)
+    return output, weights
     # <<<
 
 %% hint
-Matrix multiplication is `@`. Use `K.transpose(-2, -1)` to transpose the last two dimensions. Then the function also works with extra batch and head dimensions.
+Use only operations on the **last two** dimensions, so that the leading dimensions `...` act as a batch. `@` on tensors with more than 2 dimensions does a separate matrix multiplication for each batch item. For $QK^{\top}$, swap only the last two dimensions of `K` with `K.transpose(-2, -1)`. The attribute `K.T` reverses all dimensions, and it fails when `K` has batch or head dimensions.
 
 %% hint
-`scores.masked_fill(mask == 0, float("-inf"))` replaces the blocked entries. `F.softmax(scores, dim=-1)` makes each row sum to 1.
+The mask must act **before** the softmax, because the softmax divides by the sum of all entries in the row. If you set the blocked weights to 0 after the softmax, then the row no longer sums to 1. A score of $-\infty$ gives $e^{-\infty} = 0$, so the softmax ignores it. `masked_fill` replaces the entries where a boolean tensor is `True`.
+
+%% hint
+Row $t$ of the weights is a distribution over the keys $s$, so the softmax runs over the key dimension: the last one. If you use `dim=-2`, then the shapes are correct, but each column sums to 1, and the check against `F.scaled_dot_product_attention` fails.
 
 %% code
 # ✅ Check Exercise 2: compare with PyTorch's built-in attention
 torch.manual_seed(0)
-_q, _k, _v = torch.randn(3, 2, 6, 8).unbind(0)
-_out, _w = scaled_dot_product_attention(_q, _k, _v)
-assert _out.shape == (2, 6, 8) and _w.shape == (2, 6, 6), "wrong output shapes"
-assert torch.allclose(_w.sum(-1), torch.ones(2, 6), atol=1e-5), "each row of the weights must sum to 1"
-assert torch.allclose(_out, F.scaled_dot_product_attention(_q, _k, _v), atol=1e-5), "output does not match PyTorch (do you divide by sqrt(d_k)?)"
+_q, _k, _v = torch.randn(3, 2, 6, 8).unbind(0)  # each (B=2, T=6, d_k=8)
+_out, _weights = scaled_dot_product_attention(_q, _k, _v)
+assert _out.shape == (2, 6, 8), "wrong output shape"
+assert _weights.shape == (2, 6, 6), "wrong weights shape"
+assert torch.allclose(
+    _weights.sum(-1), torch.ones(2, 6), atol=1e-5
+), "each row of the weights must sum to 1"
+assert torch.allclose(
+    _out, F.scaled_dot_product_attention(_q, _k, _v), atol=1e-5
+), "output does not match PyTorch (do you divide by sqrt(d_k)?)"
 _mask = torch.tril(torch.ones(6, 6))
-_out, _w = scaled_dot_product_attention(_q, _k, _v, _mask)
-assert torch.allclose(_out, F.scaled_dot_product_attention(_q, _k, _v, is_causal=True), atol=1e-5), "masked output is wrong"
-assert (_w.triu(1) == 0).all(), "masked positions must get the weight 0"
-_kk, _vv = torch.randn(2, 9, 8), torch.randn(2, 9, 5)          # S = 9 keys, d_v = 5
-_out, _w = scaled_dot_product_attention(_q, _kk, _vv)
-assert _out.shape == (2, 6, 5) and _w.shape == (2, 6, 9), "S can differ from T, and d_v can differ from d_k"
-assert torch.allclose(_out, F.scaled_dot_product_attention(_q, _kk, _vv), atol=1e-5), "output with S != T is wrong"
+_out, _weights = scaled_dot_product_attention(_q, _k, _v, _mask)
+assert torch.allclose(
+    _out, F.scaled_dot_product_attention(_q, _k, _v, is_causal=True), atol=1e-5
+), "masked output is wrong"
+assert (_weights.triu(1) == 0).all(), "masked positions must get the weight 0"
+_k_long = torch.randn(2, 9, 8)  # S = 9 keys
+_v_long = torch.randn(2, 9, 5)  # d_v = 5
+_out, _weights = scaled_dot_product_attention(_q, _k_long, _v_long)
+_shapes_ok = _out.shape == (2, 6, 5) and _weights.shape == (2, 6, 9)
+assert _shapes_ok, "S can differ from T, and d_v can differ from d_k"
+assert torch.allclose(
+    _out, F.scaled_dot_product_attention(_q, _k_long, _v_long), atol=1e-5
+), "output with S != T is wrong"
 passed(2)
 
 %% md
@@ -367,14 +452,18 @@ passed(2)
 Q = torch.tensor([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]])
 K = torch.tensor([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]])
 V = torch.tensor([[10.0, 0.0], [0.0, 10.0], [5.0, 5.0]])
-out, w = scaled_dot_product_attention(Q, K, V)
-print("Attention weights (row = query, column = key):\n", w.round(decimals=2))
+out, weights = scaled_dot_product_attention(Q, K, V)
+print("Attention weights (row = query, column = key):\n", weights.round(decimals=2))
 print("\nOutput (weighted mix of the values):\n", out.round(decimals=2))
 
 causal_mask = torch.tril(torch.ones(5, 5))
-_, w = scaled_dot_product_attention(*[torch.randn(5, 4)] * 3, mask=causal_mask)
+x = torch.randn(5, 4)  # self-attention: x gives the queries, the keys, and the values
+_, weights = scaled_dot_product_attention(x, x, x, mask=causal_mask)
 print("\nCausal mask:\n", causal_mask)
-print("Weights with the causal mask (the upper triangle is 0):\n", w.round(decimals=2))
+print(
+    "Weights with the causal mask (the upper triangle is 0):\n",
+    weights.round(decimals=2),
+)
 
 %% md
 🤔 **Think about it.** Query 0 is `[1, 0]`. Its dot product is 1 with key 0, 0 with key 1, and 1 with key 2. Thus its output mixes values 0 and 2 more than value 1.
@@ -387,9 +476,13 @@ If you reorder the keys and the values together, the output does not change. If 
 torch.manual_seed(0)
 x = torch.randn(6, 8)
 perm = torch.randperm(6)
+x_reordered = x[perm]
 out, _ = scaled_dot_product_attention(x, x, x)
-out_p, _ = scaled_dot_product_attention(x[perm], x[perm], x[perm])
-print("reordered input gives reordered output:", torch.allclose(out[perm], out_p, atol=1e-6))
+out_reordered, _ = scaled_dot_product_attention(x_reordered, x_reordered, x_reordered)
+print(
+    "reordered input gives reordered output:",
+    torch.allclose(out[perm], out_reordered, atol=1e-6),
+)
 
 %% md
 ### Why divide by $\sqrt{d_k}$?
@@ -420,28 +513,53 @@ The cell makes random $Q$ and $K$ with entries of variance 1 and $S = 32$ keys. 
 %% code
 torch.manual_seed(0)
 S = 32
-rows = []
+rows = []  # one dict for each (d_k, scaled)
 for d_k in [4, 16, 64, 256, 1024]:
-    q, k = torch.randn(512, S, d_k), torch.randn(512, S, d_k)
+    q = torch.randn(512, S, d_k)
+    k = torch.randn(512, S, d_k)
     for scaled in (False, True):
-        scores = (q @ k.transpose(-2, -1) / (math.sqrt(d_k) if scaled else 1.0)).requires_grad_(True)
+        scale = math.sqrt(d_k) if scaled else 1.0
+        scores = (q @ k.transpose(-2, -1) / scale).requires_grad_(True)
         weights = scores.softmax(-1)
-        (weights * torch.randn_like(weights)).sum().backward()      # a random upstream gradient
-        rows.append((d_k, scaled, scores.std().item(), weights.max(-1).values.mean().item(),
-                     scores.grad.norm(dim=-1).mean().item()))
-print(f"{'d_k':>5} {'scaled':>7} {'std(scores)':>12} {'mean max weight':>16} {'grad norm':>10}")
-for d_k, scaled, s, m, g in rows:
-    print(f"{d_k:5d} {str(scaled):>7} {s:12.2f} {m:16.3f} {g:10.4f}")
+        upstream_grad = torch.randn_like(weights)  # a random gradient from above
+        (weights * upstream_grad).sum().backward()
+        rows.append(
+            {
+                "d_k": d_k,
+                "scaled": scaled,
+                "score_std": scores.std().item(),
+                "max_weight": weights.max(-1).values.mean().item(),
+                "grad_norm": scores.grad.norm(dim=-1).mean().item(),
+            }
+        )
+print(
+    f"{'d_k':>5} {'scaled':>7} {'std(scores)':>12} {'mean max weight':>16} {'grad norm':>10}"
+)
+for row in rows:
+    print(
+        f"{row['d_k']:5d} {str(row['scaled']):>7} {row['score_std']:12.2f} "
+        f"{row['max_weight']:16.3f} {row['grad_norm']:10.4f}"
+    )
 
 fig, ax = plt.subplots(1, 2, figsize=(10, 3))
 for scaled, style in ((False, "o-"), (True, "s--")):
-    r = [x for x in rows if x[1] == scaled]
-    lab = "QKᵀ/√d_k" if scaled else "QKᵀ (no scale)"
-    ax[0].semilogx([x[0] for x in r], [x[3] for x in r], style, label=lab)
-    ax[1].semilogx([x[0] for x in r], [x[4] for x in r], style, label=lab)
-ax[0].set_xlabel("d_k"); ax[0].set_ylabel("mean max weight"); ax[0].legend()
-ax[1].set_xlabel("d_k"); ax[1].set_ylabel("gradient norm on the scores"); ax[1].legend()
-plt.tight_layout(); plt.show()
+    selected = [row for row in rows if row["scaled"] == scaled]
+    label = "QKᵀ/√d_k" if scaled else "QKᵀ (no scale)"
+    d_k_values = [row["d_k"] for row in selected]
+    ax[0].semilogx(
+        d_k_values, [row["max_weight"] for row in selected], style, label=label
+    )
+    ax[1].semilogx(
+        d_k_values, [row["grad_norm"] for row in selected], style, label=label
+    )
+ax[0].set_xlabel("d_k")
+ax[0].set_ylabel("mean max weight")
+ax[0].legend()
+ax[1].set_xlabel("d_k")
+ax[1].set_ylabel("gradient norm on the scores")
+ax[1].legend()
+plt.tight_layout()
+plt.show()
 
 %% md
 **Result.** Without the scale, the standard deviation of the scores grows as $\sqrt{d_k}$. At $d_k = 1024$, the mean largest weight is about 0.95: the softmax is almost one-hot. The gradient on the scores is then about 5 times smaller than with the scale. With the scale, all three values stay the same for each $d_k$.
@@ -459,26 +577,41 @@ $$a_{ts} = \mathbf{v}^{\top}\tanh(\mathbf{q}_t W_1 + \mathbf{k}_s W_2).$$
 
 %% code
 def additive_scores(q, k, W1, W2, v):
-    # (B, T, 1, d) + (B, 1, S, d) -> (B, T, S, d): one d-vector for each pair (t, s)
-    return torch.tanh((q @ W1)[:, :, None, :] + (k @ W2)[:, None, :, :]) @ v
+    """a_ts = v . tanh(q_t W1 + k_s W2) for all pairs (t, s). Returns (B, T, S)."""
+    query_part = (q @ W1)[:, :, None, :]  # (B, T, 1, d)
+    key_part = (k @ W2)[:, None, :, :]  # (B, 1, S, d)
+    # broadcasting gives (B, T, S, d): one d-vector for each pair (t, s)
+    return torch.tanh(query_part + key_part) @ v
+
 
 def best_time(fn, reps=5):
-    fn()                                  # warm-up
+    """The shortest wall time of reps calls to fn, after one warm-up call."""
+    fn()  # warm-up
     times = []
     for _ in range(reps):
-        t0 = time.perf_counter(); fn(); times.append(time.perf_counter() - t0)
+        start = time.perf_counter()
+        fn()
+        times.append(time.perf_counter() - start)
     return min(times)
+
 
 torch.manual_seed(0)
 d = 64
-W1, W2, v = torch.randn(d, d) / 8, torch.randn(d, d) / 8, torch.randn(d)
+batch_size = 8
+W1 = torch.randn(d, d) / 8
+W2 = torch.randn(d, d) / 8
+v = torch.randn(d)
 for T in [64, 128, 256]:
-    q, k = torch.randn(8, T, d), torch.randn(8, T, d)
+    q = torch.randn(batch_size, T, d)
+    k = torch.randn(batch_size, T, d)
     t_dot = best_time(lambda: q @ k.transpose(-2, -1))
     t_add = best_time(lambda: additive_scores(q, k, W1, W2, v))
-    mem = 8 * T * T * d * 4 / 2**20
-    print(f"T = {T:3d}   dot product {t_dot * 1e3:7.2f} ms   additive {t_add * 1e3:8.2f} ms   "
-          f"ratio {t_add / t_dot:5.0f}x   extra tensor for additive: {mem:6.0f} MiB")
+    # the (B, T, S, d) float32 tensor of additive attention, with S = T
+    extra_mib = batch_size * T * T * d * 4 / 2**20
+    print(
+        f"T = {T:3d}   dot product {t_dot * 1e3:7.2f} ms   additive {t_add * 1e3:8.2f} ms   "
+        f"ratio {t_add / t_dot:5.0f}x   extra tensor for additive: {extra_mib:6.0f} MiB"
+    )
 
 %% md
 The ratio depends on your CPU, but additive attention is always much slower. Its intermediate tensor also grows as $T \cdot S \cdot d$. Notebook 11 explains why a matrix multiplication is the fastest operation on an accelerator. Notebook 12 (FlashAttention) goes further: it computes attention without the `(T, S)` score matrix in memory.
@@ -510,69 +643,96 @@ Your attention function treats `(B, h)` as batch dimensions, so it does all head
 
 ### ✍️ Exercise 3 ⭐⭐⭐ — write `split_heads` and `forward`
 
+* **3a.** `split_heads(x)` takes a `(B, T, d)` tensor and returns `(B, h, T, d_k)`. Head $j$ must get the columns $j\,d_k \dots (j+1)\,d_k - 1$ (the notation table).
+* **3b.** `forward(x, mask)` computes $\operatorname{MHA}(x)$ from the formula above, with all $h$ heads in **one** call to your attention function. It returns `(B, T, d)`. It keeps the `(B, h, T, T)` attention weights in `self.last_attn`, because later cells plot them.
+
 %% code
 class MultiHeadAttention(nn.Module):
     def __init__(self, d_model, num_heads):
         super().__init__()
         assert d_model % num_heads == 0, "d_model must be divisible by num_heads"
-        self.num_heads, self.d_k = num_heads, d_model // num_heads
+        self.num_heads = num_heads
+        self.d_k = d_model // num_heads
         self.W_q = nn.Linear(d_model, d_model)
         self.W_k = nn.Linear(d_model, d_model)
         self.W_v = nn.Linear(d_model, d_model)
         self.W_o = nn.Linear(d_model, d_model)
-        self.last_attn = None      # the weights of the last forward pass, for the plots
+        self.last_attn = None  # the weights of the last forward pass, for the plots
 
     def split_heads(self, x):
-        """(B, T, d) -> (B, h, T, d_k)"""
+        """(B, T, d) -> (B, h, T, d_k). Head j gets the columns j*d_k ... (j+1)*d_k - 1."""
         B, T, _ = x.shape
         # >>> EXERCISE 3a: split the heads
-        # TODO: use .view(B, T, num_heads, d_k), then .transpose(1, 2)
+        # TODO: return x as (B, h, T, d_k), with the columns of head j as above.
+        #       Use no copy of the data and no Python loop over the heads.
         # ---
-        return x.view(B, T, self.num_heads, self.d_k).transpose(1, 2)
+        per_head = x.view(B, T, self.num_heads, self.d_k)  # split d into (h, d_k)
+        return per_head.transpose(1, 2)  # (B, h, T, d_k)
         # <<<
 
     def forward(self, x, mask=None):
-        B, T, D = x.shape
+        """x: (B, T, d). Returns (B, T, d). Keeps the weights (B, h, T, T) in self.last_attn."""
+        B, T, d_model = x.shape
         # >>> EXERCISE 3b: the forward pass
-        # TODO 1: project x with W_q, W_k, W_v, and split each result into heads
-        # TODO 2: out, attn = scaled_dot_product_attention(Q, K, V, mask)
-        # TODO 3: store the weights in self.last_attn
-        # TODO 4: merge the heads: (B, h, T, d_k) -> (B, T, d) with .transpose(1, 2).contiguous().view(B, T, D)
-        # TODO 5: apply W_o and return the result
+        # TODO: compute MHA(x) from the formula above, with all h heads in ONE call to
+        #       scaled_dot_product_attention. Keep the attention weights in self.last_attn.
         # ---
-        Q, K, V = (self.split_heads(f(x)) for f in (self.W_q, self.W_k, self.W_v))
-        out, self.last_attn = scaled_dot_product_attention(Q, K, V, mask)
-        return self.W_o(out.transpose(1, 2).contiguous().view(B, T, D))
+        Q = self.split_heads(self.W_q(x))  # (B, h, T, d_k)
+        K = self.split_heads(self.W_k(x))
+        V = self.split_heads(self.W_v(x))
+        heads, self.last_attn = scaled_dot_product_attention(Q, K, V, mask)
+        concat = heads.transpose(1, 2).reshape(B, T, d_model)  # undo split_heads
+        return self.W_o(concat)
         # <<<
 
 %% hint
-`split_heads`: `x.view(B, T, self.num_heads, self.d_k).transpose(1, 2)`.
+**3a.** The last dimension of `x` holds the $h$ heads side by side: first the $d_k$ columns of head 0, then the $d_k$ columns of head 1. Thus you can cut the dimension $d$ into two dimensions $(h, d_k)$ with no copy, because the order of the values in memory does not change. `view` does this.
 
 %% hint
-Why `.contiguous()`? After `transpose`, the memory layout of the tensor is different from its shape, and `.view` needs contiguous memory. `.reshape(B, T, D)` also works.
+**3a.** After the cut, the shape is `(B, T, h, d_k)`. Your attention function multiplies the last two dimensions, so they must be `(T, d_k)`. Thus the head dimension must move before `T`. `transpose` swaps two dimensions. A `view` cannot do this step, because a view never changes the order of the values.
+
+%% hint
+**3b.** One linear layer of size `d → d` makes the queries of all heads at once, because head $j$ is only columns $j\,d_k \dots (j+1)\,d_k - 1$ of its output. Thus project first, then split. Your attention function treats all dimensions before the last two as batch dimensions, so a `(B, h, T, d_k)` input runs all heads in parallel.
+
+%% hint
+**3b.** "Concat" must undo `split_heads` exactly, in the reverse order: first move the head dimension back next to $d_k$, then merge the two. If you merge before you move, the reshape puts values of different positions in one row. The shape is correct, but the check against `nn.MultiheadAttention` fails.
+
+%% hint
+**3b.** After `transpose`, the memory layout of the tensor is not the same as its shape. `.view` needs a contiguous layout and raises an error. `.reshape` copies the data when it must, so it always works.
 
 %% code
 # ✅ Check Exercise 3: copy your weights into nn.MultiheadAttention and compare the outputs
 torch.manual_seed(0)
 _mha = MultiHeadAttention(d_model=16, num_heads=4)
 _x = torch.randn(2, 5, 16)
-assert _mha.split_heads(_x).shape == (2, 4, 5, 4), "split_heads must return (B, h, T, d_k)"
-assert torch.equal(_mha.split_heads(_x)[:, 1], _x[:, :, 4:8]), "head 1 must be columns 4 ... 7"
+_heads = _mha.split_heads(_x)
+assert _heads.shape == (2, 4, 5, 4), "split_heads must return (B, h, T, d_k)"
+assert torch.equal(_heads[:, 1], _x[:, :, 4:8]), "head 1 must be columns 4 ... 7"
 _y = _mha(_x)
 assert _y.shape == (2, 5, 16), f"output must be (B, T, d), got {tuple(_y.shape)}"
-assert _mha.last_attn is not None and _mha.last_attn.shape == (2, 4, 5, 5), "store the weights in self.last_attn"
+assert _mha.last_attn is not None, "store the weights in self.last_attn"
+assert _mha.last_attn.shape == (2, 4, 5, 5), "self.last_attn must be (B, h, T, T)"
 
 _ref = nn.MultiheadAttention(16, 4, batch_first=True)
 with torch.no_grad():
-    _ref.in_proj_weight.copy_(torch.cat([_mha.W_q.weight, _mha.W_k.weight, _mha.W_v.weight]))
+    _ref.in_proj_weight.copy_(
+        torch.cat([_mha.W_q.weight, _mha.W_k.weight, _mha.W_v.weight])
+    )
     _ref.in_proj_bias.copy_(torch.cat([_mha.W_q.bias, _mha.W_k.bias, _mha.W_v.bias]))
-    _ref.out_proj.weight.copy_(_mha.W_o.weight); _ref.out_proj.bias.copy_(_mha.W_o.bias)
-_y_ref, _w_ref = _ref(_x, _x, _x, average_attn_weights=False)
-assert torch.allclose(_y, _y_ref, atol=1e-5), "output is different from nn.MultiheadAttention. Examine your reshapes"
-assert torch.allclose(_mha.last_attn, _w_ref, atol=1e-5), "the stored weights are different from nn.MultiheadAttention"
-_m = torch.tril(torch.ones(5, 5))
-_y_ref, _ = _ref(_x, _x, _x, attn_mask=(_m == 0))      # PyTorch: True = blocked
-assert torch.allclose(_mha(_x, _m), _y_ref, atol=1e-5), "the mask is not passed to attention"
+    _ref.out_proj.weight.copy_(_mha.W_o.weight)
+    _ref.out_proj.bias.copy_(_mha.W_o.bias)
+_y_ref, _weights_ref = _ref(_x, _x, _x, average_attn_weights=False)
+assert torch.allclose(
+    _y, _y_ref, atol=1e-5
+), "output is different from nn.MultiheadAttention. Examine your reshapes"
+assert torch.allclose(
+    _mha.last_attn, _weights_ref, atol=1e-5
+), "the stored weights are different from nn.MultiheadAttention"
+_mask = torch.tril(torch.ones(5, 5))
+_y_ref, _ = _ref(_x, _x, _x, attn_mask=(_mask == 0))  # PyTorch: True = blocked
+assert torch.allclose(
+    _mha(_x, _mask), _y_ref, atol=1e-5
+), "the mask is not passed to attention"
 passed(3)
 
 %% md
@@ -591,13 +751,17 @@ The task: the target at position $t$ is $(x_{t-1} + x_{t+1}) \bmod 10$, with wra
 %% code
 class OneBlockModel(nn.Module):
     """Embedding + positions + ONE block of your attention + a linear head."""
+
     def __init__(self, num_heads, d=32, vocab=10):
         super().__init__()
-        self.embed, self.pos = nn.Embedding(vocab, d), PositionalEncoding(d, 16)
-        self.ln1, self.attn = nn.LayerNorm(d), MultiHeadAttention(d, num_heads)
+        self.embed = nn.Embedding(vocab, d)
+        self.pos = PositionalEncoding(d, 16)
+        self.ln1 = nn.LayerNorm(d)
+        self.attn = MultiHeadAttention(d, num_heads)
         self.ln2 = nn.LayerNorm(d)
         self.ffn = nn.Sequential(nn.Linear(d, 4 * d), nn.GELU(), nn.Linear(4 * d, d))
-        self.ln_f, self.head = nn.LayerNorm(d), nn.Linear(d, vocab)
+        self.ln_f = nn.LayerNorm(d)
+        self.head = nn.Linear(d, vocab)
 
     def forward(self, idx):
         x = self.pos(self.embed(idx))
@@ -605,28 +769,42 @@ class OneBlockModel(nn.Module):
         x = x + self.ffn(self.ln2(x))
         return self.head(self.ln_f(x))
 
-def neighbour_sum_batch(B, T=8):
-    x = torch.randint(0, 10, (B, T), device=device)
-    return x, (x.roll(1, dims=1) + x.roll(-1, dims=1)) % 10
+
+def neighbour_sum_batch(batch_size, T=8):
+    """Digits x and targets y with y[t] = (x[t-1] + x[t+1]) mod 10, with wrap-around."""
+    x = torch.randint(0, 10, (batch_size, T), device=device)
+    left_neighbour = x.roll(1, dims=1)  # x[t-1] at position t
+    right_neighbour = x.roll(-1, dims=1)  # x[t+1] at position t
+    return x, (left_neighbour + right_neighbour) % 10
+
+
+def count_parameters(model):
+    return sum(p.numel() for p in model.parameters())
+
 
 t0 = time.time()
 head_results = {}
-for h in [1, 2]:
-    accs = []
+for num_heads in [1, 2]:
+    accuracies = []
     for seed in range(5):
         torch.manual_seed(seed)
-        m = OneBlockModel(h).to(device)
-        opt = torch.optim.AdamW(m.parameters(), lr=3e-3)
-        for step in range(600):
+        model = OneBlockModel(num_heads).to(device)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=3e-3)
+        for _ in range(600):
             x, y = neighbour_sum_batch(128)
-            loss = F.cross_entropy(m(x).reshape(-1, 10), y.reshape(-1))
-            opt.zero_grad(); loss.backward(); opt.step()
+            loss = F.cross_entropy(model(x).reshape(-1, 10), y.reshape(-1))
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
         with torch.no_grad():
             x, y = neighbour_sum_batch(2000)
-            accs.append((m(x).argmax(-1) == y).float().mean().item())
-    head_results[h] = accs
-    print(f"heads = {h}   parameters = {sum(p.numel() for p in m.parameters()):,}   "
-          f"test accuracy per seed = {[f'{a:.1%}' for a in accs]}")
+            predictions = model(x).argmax(-1)
+            accuracies.append((predictions == y).float().mean().item())
+    head_results[num_heads] = accuracies
+    print(
+        f"heads = {num_heads}   parameters = {count_parameters(model):,}   "
+        f"test accuracy per seed = {[f'{acc:.1%}' for acc in accuracies]}"
+    )
 print(f"({time.time() - t0:.0f} s)")
 
 %% md
@@ -670,7 +848,10 @@ class FeedForward(nn.Module):
     def __init__(self, d_model, d_ff, dropout=0.1):
         super().__init__()
         self.net = nn.Sequential(
-            nn.Linear(d_model, d_ff), nn.GELU(), nn.Linear(d_ff, d_model), nn.Dropout(dropout)
+            nn.Linear(d_model, d_ff),
+            nn.GELU(),
+            nn.Linear(d_ff, d_model),
+            nn.Dropout(dropout),
         )
 
     def forward(self, x):
@@ -709,9 +890,11 @@ Pre-norm is not perfect. The residual stream grows with depth, and the last bloc
 
 ### ✍️ Exercise 4 ⭐⭐ — write the `forward` of the block (2 lines)
 
+Write the pre-norm block from the formula above. The dropout `self.drop` acts on the output of the attention sublayer. `FeedForward` already ends with its own dropout.
+
 %% code
 class TransformerBlock(nn.Module):
-    """Pre-norm block: x + attn(ln1(x)), then x + ffn(ln2(x))."""
+    """Pre-norm block: x + MHA(LN_1(x)), then x + FFN(LN_2(x))."""
 
     def __init__(self, d_model, num_heads, d_ff, dropout=0.1):
         super().__init__()
@@ -722,42 +905,65 @@ class TransformerBlock(nn.Module):
         self.drop = nn.Dropout(dropout)
 
     def forward(self, x, mask=None):
+        """x: (B, T, d). Returns (B, T, d). mask goes to the attention sublayer."""
         # >>> EXERCISE 4: the pre-norm block
-        # TODO 1: attention sublayer with a residual:   x = x + drop(attn(ln1(x), mask))
-        # TODO 2: feed-forward sublayer with a residual: x = x + ffn(ln2(x))
+        # TODO: apply the two pre-norm sublayers from the formula above, each with a
+        #       residual connection. Return a (B, T, d) tensor.
         # ---
-        x = x + self.drop(self.attn(self.ln1(x), mask))
-        return x + self.ffn(self.ln2(x))
+        attn_update = self.drop(self.attn(self.ln1(x), mask))
+        x = x + attn_update
+        ffn_update = self.ffn(self.ln2(x))
+        return x + ffn_update
         # <<<
 
 %% hint
-Pass `mask` to `self.attn`.
+A residual connection **adds** the output of the sublayer to `x`, and it does not replace `x`. Thus the input has a direct path to the output, and a sublayer that outputs zero leaves `x` unchanged. The check tests this case: it sets the last layer of each sublayer to zero.
 
 %% hint
-A residual connection **adds** the output of the sublayer to `x`. It does not replace `x`.
+In pre-norm, the LayerNorm acts only on the **input of the sublayer**, and the residual stream `x` itself stays unnormalized. If you normalize the sum instead, you get the post-norm block of §3.1, and the check against `norm_first=True` fails.
+
+%% hint
+The FFN sublayer reads the output of the attention sublayer, because the block is a sequence of two edits. Thus update `x` after the first sublayer, before the second one starts. Pass `mask` to `self.attn`, so that a causal model cannot see the future.
 
 %% code
 # ✅ Check Exercise 4: compare with nn.TransformerEncoderLayer(norm_first=True)
 torch.manual_seed(0)
-_blk = TransformerBlock(16, 4, 32, dropout=0.0).eval()
+_block = TransformerBlock(16, 4, 32, dropout=0.0).eval()
 _x = torch.randn(2, 6, 16)
-_m = torch.tril(torch.ones(6, 6))
-assert _blk(_x).shape == _x.shape, "the block must keep the shape (B, T, d)"
+_mask = torch.tril(torch.ones(6, 6))
+assert _block(_x).shape == _x.shape, "the block must keep the shape (B, T, d)"
 
-_ref = nn.TransformerEncoderLayer(16, 4, 32, dropout=0.0, activation="gelu", batch_first=True, norm_first=True).eval()
+_ref = nn.TransformerEncoderLayer(
+    16, 4, 32, dropout=0.0, activation="gelu", batch_first=True, norm_first=True
+).eval()
 with torch.no_grad():
-    _ref.self_attn.in_proj_weight.copy_(torch.cat([_blk.attn.W_q.weight, _blk.attn.W_k.weight, _blk.attn.W_v.weight]))
-    _ref.self_attn.in_proj_bias.copy_(torch.cat([_blk.attn.W_q.bias, _blk.attn.W_k.bias, _blk.attn.W_v.bias]))
-    _ref.self_attn.out_proj.load_state_dict(_blk.attn.W_o.state_dict())
-    _ref.linear1.load_state_dict(_blk.ffn.net[0].state_dict()); _ref.linear2.load_state_dict(_blk.ffn.net[2].state_dict())
-    _ref.norm1.load_state_dict(_blk.ln1.state_dict()); _ref.norm2.load_state_dict(_blk.ln2.state_dict())
-    assert torch.allclose(_blk(_x), _ref(_x), atol=1e-5), "output is different from a pre-norm nn.TransformerEncoderLayer"
-    assert torch.allclose(_blk(_x, _m), _ref(_x, src_mask=(_m == 0)), atol=1e-5), "the mask is not passed to attention"
+    _ref.self_attn.in_proj_weight.copy_(
+        torch.cat(
+            [_block.attn.W_q.weight, _block.attn.W_k.weight, _block.attn.W_v.weight]
+        )
+    )
+    _ref.self_attn.in_proj_bias.copy_(
+        torch.cat([_block.attn.W_q.bias, _block.attn.W_k.bias, _block.attn.W_v.bias])
+    )
+    _ref.self_attn.out_proj.load_state_dict(_block.attn.W_o.state_dict())
+    _ref.linear1.load_state_dict(_block.ffn.net[0].state_dict())
+    _ref.linear2.load_state_dict(_block.ffn.net[2].state_dict())
+    _ref.norm1.load_state_dict(_block.ln1.state_dict())
+    _ref.norm2.load_state_dict(_block.ln2.state_dict())
+    assert torch.allclose(
+        _block(_x), _ref(_x), atol=1e-5
+    ), "output is different from a pre-norm nn.TransformerEncoderLayer"
+    assert torch.allclose(
+        _block(_x, _mask), _ref(_x, src_mask=(_mask == 0)), atol=1e-5
+    ), "the mask is not passed to attention"
 
     # Residual test: if both sublayers output zero, the block must return its input
-    for _lin in (_blk.attn.W_o, _blk.ffn.net[2]):
-        _lin.weight.zero_(); _lin.bias.zero_()
-    assert torch.allclose(_blk(_x), _x), "with zero sublayers the output must be the input: use x + ..."
+    for _linear in (_block.attn.W_o, _block.ffn.net[2]):
+        _linear.weight.zero_()
+        _linear.bias.zero_()
+    assert torch.allclose(
+        _block(_x), _x
+    ), "with zero sublayers the output must be the input: use x + ..."
 passed(4)
 
 %% md
@@ -771,24 +977,42 @@ class NoResidualBlock(TransformerBlock):
         x = self.attn(self.ln1(x), mask)
         return self.ffn(self.ln2(x))
 
-def grad_norms_at_init(block_cls, L, d=64, vocab=50, seed=0):
-    """One backward pass through emb -> L blocks -> LN -> head. Returns the gradient norm of each block and of the embedding."""
-    torch.manual_seed(seed)
-    emb, blocks = nn.Embedding(vocab, d), nn.ModuleList([block_cls(d, 4, 4 * d, 0.0) for _ in range(L)])
-    ln_f, head = nn.LayerNorm(d), nn.Linear(d, vocab)
-    idx, y = torch.randint(0, vocab, (16, 32)), torch.randint(0, vocab, (16, 32))
-    x = emb(idx)
-    for b in blocks:
-        x = b(x)
-    F.cross_entropy(head(ln_f(x)).reshape(-1, vocab), y.reshape(-1)).backward()
-    per_block = [torch.cat([p.grad.flatten() for p in b.parameters()]).norm().item() for b in blocks]
-    return per_block, emb.weight.grad.norm().item()
 
-for L in [8, 32]:
-    for cls in (TransformerBlock, NoResidualBlock):
-        g, g_emb = grad_norms_at_init(cls, L)
-        print(f"L = {L:2d}  {cls.__name__:17s} first block {g[0]:.2e}   last block {g[-1]:.2e}   "
-              f"ratio last/first {g[-1] / g[0]:5.1f}   embedding {g_emb:.2e}")
+def gradient_norm(module):
+    """The norm of all parameter gradients of a module, as one long vector."""
+    return torch.cat([p.grad.flatten() for p in module.parameters()]).norm().item()
+
+
+def grad_norms_at_init(block_cls, num_layers, d=64, vocab=50, seed=0):
+    """One backward pass through embedding -> blocks -> LN -> head, at initialization.
+
+    Returns (the gradient norm of each block, the gradient norm of the embedding).
+    """
+    torch.manual_seed(seed)
+    embedding = nn.Embedding(vocab, d)
+    blocks = nn.ModuleList([block_cls(d, 4, 4 * d, 0.0) for _ in range(num_layers)])
+    ln_f = nn.LayerNorm(d)
+    head = nn.Linear(d, vocab)
+    idx = torch.randint(0, vocab, (16, 32))
+    targets = torch.randint(0, vocab, (16, 32))
+    x = embedding(idx)
+    for block in blocks:
+        x = block(x)
+    logits = head(ln_f(x))
+    F.cross_entropy(logits.reshape(-1, vocab), targets.reshape(-1)).backward()
+    per_block = [gradient_norm(block) for block in blocks]
+    return per_block, embedding.weight.grad.norm().item()
+
+
+for num_layers in [8, 32]:
+    for block_cls in (TransformerBlock, NoResidualBlock):
+        block_grads, embedding_grad = grad_norms_at_init(block_cls, num_layers)
+        first, last = block_grads[0], block_grads[-1]
+        print(
+            f"L = {num_layers:2d}  {block_cls.__name__:17s} "
+            f"first block {first:.2e}   last block {last:.2e}   "
+            f"ratio last/first {last / first:5.1f}   embedding {embedding_grad:.2e}"
+        )
 
 %% md
 **Result.** With residual connections, the first and the last blocks get gradients of about the same size, at 8 and at 32 layers. Without them, the gradient becomes smaller on its way back. At 32 layers, the first block gets about 6 times less gradient than the last block. The embedding gets about 7 times less than with residuals.
@@ -800,22 +1024,40 @@ Xiong et al. (2020) predict that post-norm has large gradients in the layers nea
 %% code
 class PostNormBlock(TransformerBlock):
     """The original order (§3.1): x = LN(x + sublayer(x))."""
+
     def forward(self, x, mask=None):
         x = self.ln1(x + self.drop(self.attn(x, mask)))
         return self.ln2(x + self.ffn(x))
 
-L = 24
-curves = {}
-for cls in (TransformerBlock, PostNormBlock):
-    runs = torch.tensor([grad_norms_at_init(cls, L, seed=s)[0] for s in range(5)])
-    curves[cls.__name__] = runs.mean(0)
-    c = curves[cls.__name__]
-    print(f"{cls.__name__:15s} block 0: {c[0]:.3f}   block {L // 2}: {c[L // 2]:.3f}   block {L - 1}: {c[-1]:.3f}")
+
+num_layers = 24
+middle = num_layers // 2
+curves = {}  # block class name -> mean gradient norm of each block
+for block_cls in (TransformerBlock, PostNormBlock):
+    per_seed = [
+        grad_norms_at_init(block_cls, num_layers, seed=seed)[0] for seed in range(5)
+    ]
+    curve = torch.tensor(per_seed).mean(0)  # (num_layers,)
+    curves[block_cls.__name__] = curve
+    print(
+        f"{block_cls.__name__:15s} block 0: {curve[0]:.3f}   "
+        f"block {middle}: {curve[middle]:.3f}   block {num_layers - 1}: {curve[-1]:.3f}"
+    )
 
 plt.figure(figsize=(6, 3))
-for name, c in curves.items():
-    plt.plot(range(L), c, "o-", ms=3, label=name.replace("TransformerBlock", "pre-norm (your block)"))
-plt.xlabel("block index ℓ"); plt.ylabel("gradient norm at init"); plt.legend(); plt.tight_layout(); plt.show()
+for name, curve in curves.items():
+    plt.plot(
+        range(num_layers),
+        curve,
+        "o-",
+        ms=3,
+        label=name.replace("TransformerBlock", "pre-norm (your block)"),
+    )
+plt.xlabel("block index ℓ")
+plt.ylabel("gradient norm at init")
+plt.legend()
+plt.tight_layout()
+plt.show()
 
 %% md
 **Result.** In post-norm, the gradient norm grows toward the output blocks. In pre-norm, it does not grow: it becomes slightly smaller toward the output. The difference is moderate at this small size. But it is in the direction that Xiong et al. predict, and the next experiment shows its effect on training.
@@ -831,62 +1073,103 @@ The dashed line is the entropy of the character frequencies. A model at this los
 
 %% code
 shakespeare = tiny_shakespeare()
-chars = sorted(set(shakespeare))
-stoi = {c: i for i, c in enumerate(chars)}
-data = torch.tensor([stoi[c] for c in shakespeare], dtype=torch.long)
-n_split = int(0.9 * len(data))
-train_data, val_data = data[:n_split], data[n_split:]
+chars = sorted(set(shakespeare))  # the vocabulary: each distinct character
+num_chars = len(chars)
+stoi = {char: index for index, char in enumerate(chars)}  # "string to integer"
+data = torch.tensor([stoi[char] for char in shakespeare], dtype=torch.long)
+num_train = int(0.9 * len(data))
+train_data, val_data = data[:num_train], data[num_train:]
+
 
 def get_text_batch(batch_size, block=64, split="train"):
-    d = train_data if split == "train" else val_data
-    ix = torch.randint(0, len(d) - block - 1, (batch_size,))
-    x = torch.stack([d[i : i + block] for i in ix])
-    y = torch.stack([d[i + 1 : i + block + 1] for i in ix])    # the same text, shifted by one
+    """batch_size random windows of the text. y is x shifted one character left."""
+    source = train_data if split == "train" else val_data
+    starts = torch.randint(0, len(source) - block - 1, (batch_size,))
+    x = torch.stack([source[start : start + block] for start in starts])
+    y = torch.stack([source[start + 1 : start + block + 1] for start in starts])
     return x.to(device), y.to(device)
 
+
 class CharLM(nn.Module):
-    def __init__(self, block_cls, L=6, d=64, vocab=len(chars), block=64):
+    """A causal character model. block_cls selects the block type (pre-norm or post-norm)."""
+
+    def __init__(self, block_cls, num_layers=6, d=64, vocab=num_chars, block=64):
         super().__init__()
-        self.embed, self.pos = nn.Embedding(vocab, d), PositionalEncoding(d, block)
-        self.blocks = nn.ModuleList([block_cls(d, 4, 4 * d, 0.0) for _ in range(L)])
-        self.ln_f = nn.LayerNorm(d) if block_cls is not PostNormBlock else nn.Identity()  # post-norm already ends with LN
+        self.embed = nn.Embedding(vocab, d)
+        self.pos = PositionalEncoding(d, block)
+        self.blocks = nn.ModuleList(
+            [block_cls(d, 4, 4 * d, 0.0) for _ in range(num_layers)]
+        )
+        # post-norm already ends with a LayerNorm, so it needs no final one
+        is_post_norm = block_cls is PostNormBlock
+        self.ln_f = nn.Identity() if is_post_norm else nn.LayerNorm(d)
         self.head = nn.Linear(d, vocab)
 
     def forward(self, idx):
         T = idx.size(1)
         mask = torch.tril(torch.ones(T, T, device=idx.device))
         x = self.pos(self.embed(idx))
-        for b in self.blocks:
-            x = b(x, mask)
+        for block in self.blocks:
+            x = block(x, mask)
         return self.head(self.ln_f(x))
 
+
+def linear_warmup(warmup_steps):
+    """The learning-rate factor for each step: it grows from 1/warmup_steps to 1."""
+    if warmup_steps == 0:
+        return lambda step: 1.0
+    return lambda step: min(1.0, (step + 1) / warmup_steps)
+
+
 def train_char_lm(block_cls, warmup_steps=0, steps=200, lr=1e-2):
+    """Train a CharLM. Returns the training loss of each step."""
     torch.manual_seed(0)
     model = CharLM(block_cls).to(device)
-    opt = torch.optim.Adam(model.parameters(), lr=lr)
-    sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: min(1.0, (s + 1) / warmup_steps) if warmup_steps else 1.0)
-    torch.manual_seed(1)                     # the same batches for each version
+    optimizer = torch.optim.Adam(model.parameters(), lr=lr)
+    scheduler = torch.optim.lr_scheduler.LambdaLR(
+        optimizer, linear_warmup(warmup_steps)
+    )
+    torch.manual_seed(1)  # the same batches for each version
     losses = []
     for _ in range(steps):
         x, y = get_text_batch(32)
-        loss = F.cross_entropy(model(x).reshape(-1, len(chars)), y.reshape(-1))
-        opt.zero_grad(); loss.backward(); opt.step(); sched.step()
+        loss = F.cross_entropy(model(x).reshape(-1, num_chars), y.reshape(-1))
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+        scheduler.step()
         losses.append(loss.item())
     return losses
 
-freq = torch.bincount(train_data, minlength=len(chars)).float() / len(train_data)
-unigram_entropy = -(freq * freq.clamp_min(1e-12).log()).sum().item()
+
+char_counts = torch.bincount(train_data, minlength=num_chars).float()
+char_freq = char_counts / len(train_data)
+unigram_entropy = -(char_freq * char_freq.clamp_min(1e-12).log()).sum().item()
 
 t0 = time.time()
-runs = {"pre-norm, no warmup": train_char_lm(TransformerBlock),
-        "post-norm, no warmup": train_char_lm(PostNormBlock),
-        "post-norm, 100-step warmup": train_char_lm(PostNormBlock, warmup_steps=100)}
+runs = {
+    "pre-norm, no warmup": train_char_lm(TransformerBlock),
+    "post-norm, no warmup": train_char_lm(PostNormBlock),
+    "post-norm, 100-step warmup": train_char_lm(PostNormBlock, warmup_steps=100),
+}
 plt.figure(figsize=(7, 3))
-for name, ls in runs.items():
-    plt.plot(torch.tensor(ls).unfold(0, 10, 1).mean(1), label=name)
-    print(f"{name:27s} mean loss of the last 20 steps: {sum(ls[-20:]) / 20:.3f}")
-plt.axhline(unigram_entropy, ls="--", c="gray", label=f"character-frequency entropy {unigram_entropy:.2f}")
-plt.xlabel("step"); plt.ylabel("loss (nats)"); plt.legend(); plt.tight_layout(); plt.show()
+for name, losses in runs.items():
+    # a moving mean over 10 steps makes the curves easier to compare
+    smoothed = torch.tensor(losses).unfold(0, 10, 1).mean(1)
+    plt.plot(smoothed, label=name)
+    final_loss = sum(losses[-20:]) / 20
+    print(f"{name:27s} mean loss of the last 20 steps: {final_loss:.3f}")
+plt.axhline(
+    unigram_entropy,
+    ls="--",
+    c="gray",
+    label=f"character-frequency entropy {unigram_entropy:.2f}",
+)
+plt.xlabel("step")
+plt.ylabel("loss (nats)")
+plt.legend()
+plt.tight_layout()
+plt.show()
 print(f"({time.time() - t0:.0f} s)")
 
 %% md
@@ -909,60 +1192,85 @@ With `causal=True`, the model can look only **backward**. This is the mask of a 
 
 ### ✍️ Exercise 5 ⭐⭐ — write the `forward` of the model
 
+Put the parts together in the order of the diagram in Section 1: `self.embed`, `self.pos`, each block of `self.blocks`, `self.ln_f`, `self.head`. If `self.causal` is true, each block gets the causal mask $M$. If it is false, the blocks get no mask.
+
 %% code
 class TinyTransformer(nn.Module):
-    def __init__(self, vocab_size, d_model=64, num_heads=4, num_layers=2,
-                 d_ff=128, max_len=256, dropout=0.1, causal=False):
+    def __init__(
+        self,
+        vocab_size,
+        d_model=64,
+        num_heads=4,
+        num_layers=2,
+        d_ff=128,
+        max_len=256,
+        dropout=0.1,
+        causal=False,
+    ):
         super().__init__()
         self.causal = causal
         self.embed = nn.Embedding(vocab_size, d_model)
         self.pos = PositionalEncoding(d_model, max_len)
         self.blocks = nn.ModuleList(
-            [TransformerBlock(d_model, num_heads, d_ff, dropout) for _ in range(num_layers)]
+            [
+                TransformerBlock(d_model, num_heads, d_ff, dropout)
+                for _ in range(num_layers)
+            ]
         )
         self.ln_f = nn.LayerNorm(d_model)
         self.head = nn.Linear(d_model, vocab_size)
 
-    def forward(self, idx):                     # idx: (B, T) integer tokens
+    def forward(self, idx):
+        """idx: (B, T) integer tokens. Returns the logits (B, T, vocab_size)."""
         T = idx.size(1)
         # >>> EXERCISE 5: the forward pass of the model
-        # TODO 1: x = the embedding of idx, then add the positional encoding (self.pos)
-        # TODO 2: mask = a (T, T) lower-triangular matrix of ones if self.causal, else None
-        #         (make it on the same device as idx: device=idx.device)
-        # TODO 3: pass x through each block in self.blocks, with the mask
-        # TODO 4: return self.head(self.ln_f(x))      -> (B, T, vocab_size)
+        # TODO: compute the logits from idx with the parts of the diagram. Use the causal
+        #       mask M (shape (T, T), on the device of idx) only if self.causal.
         # ---
-        x = self.pos(self.embed(idx))
-        mask = torch.tril(torch.ones(T, T, device=idx.device)) if self.causal else None
+        x = self.pos(self.embed(idx))  # (B, T, d)
+        mask = None
+        if self.causal:
+            mask = torch.tril(torch.ones(T, T, device=idx.device))  # M[t, s] = [s <= t]
         for block in self.blocks:
             x = block(x, mask)
-        return self.head(self.ln_f(x))
+        return self.head(self.ln_f(x))  # (B, T, vocab_size)
         # <<<
 
 %% hint
-`x = self.pos(self.embed(idx))`
+The model is a pipeline: each part takes the output of the part before it. `self.pos` **adds** the encoding to its input and returns the sum, so it takes the embedded tokens and not the token IDs. Each block keeps the shape `(B, T, d)`, so the output of one block is the input of the next one.
 
 %% hint
-`for block in self.blocks: x = block(x, mask)`
+The causal mask is the same for all blocks, because "query $t$ can see keys $0 \dots t$" does not depend on the layer. Thus make it once, before the loop over the blocks. `torch.tril` keeps the lower triangle of a matrix, and the lower triangle is where $s \le t$.
+
+%% hint
+If the mask is on the CPU and the activations are on a GPU, then `masked_fill` raises an error. Make the mask on `idx.device`, so that the model runs on each device.
 
 %% code
 # ✅ Check Exercise 5
 torch.manual_seed(0)
-_m = TinyTransformer(vocab_size=10, dropout=0.0).eval()
+_model = TinyTransformer(vocab_size=10, dropout=0.0).eval()
 _idx = torch.randint(0, 10, (2, 7))
-assert _m(_idx).shape == (2, 7, 10), "the output must be (B, T, vocab_size)"
-_idx2 = _idx.clone(); _idx2[:, 0] = (_idx[:, 0] + 1) % 10
-assert not torch.allclose(_m(_idx)[:, -1], _m(_idx2)[:, -1]), "non-causal model: the last position must see the first token"
-_c = TinyTransformer(vocab_size=10, dropout=0.0, causal=True).eval()
-_idx3 = _idx.clone(); _idx3[:, -1] = (_idx[:, -1] + 1) % 10
-assert torch.allclose(_c(_idx)[:, :-1], _c(_idx3)[:, :-1], atol=1e-5), "the causal model sees the future. Examine your mask"
+assert _model(_idx).shape == (2, 7, 10), "the output must be (B, T, vocab_size)"
+_idx_new_first = _idx.clone()
+_idx_new_first[:, 0] = (_idx[:, 0] + 1) % 10  # change only the first token
+assert not torch.allclose(
+    _model(_idx)[:, -1], _model(_idx_new_first)[:, -1]
+), "non-causal model: the last position must see the first token"
+_causal = TinyTransformer(vocab_size=10, dropout=0.0, causal=True).eval()
+_idx_new_last = _idx.clone()
+_idx_new_last[:, -1] = (_idx[:, -1] + 1) % 10  # change only the last token
+assert torch.allclose(
+    _causal(_idx)[:, :-1], _causal(_idx_new_last)[:, :-1], atol=1e-5
+), "the causal model sees the future. Examine your mask"
 with torch.no_grad():
-    _x = _c.pos(_c.embed(_idx))
-    for _b in _c.blocks:
-        _x = _b(_x, torch.tril(torch.ones(7, 7)))
-    assert torch.allclose(_c(_idx), _c.head(_c.ln_f(_x)), atol=1e-5), "use embed, pos, all blocks with the mask, ln_f, and head"
+    _x = _causal.pos(_causal.embed(_idx))
+    for _block in _causal.blocks:
+        _x = _block(_x, torch.tril(torch.ones(7, 7)))
+    assert torch.allclose(
+        _causal(_idx), _causal.head(_causal.ln_f(_x)), atol=1e-5
+    ), "use embed, pos, all blocks with the mask, ln_f, and head"
 passed(5)
-print(f"Parameters in a default TinyTransformer: {sum(p.numel() for p in _m.parameters()):,}")
+print(f"Parameters in a default TinyTransformer: {count_parameters(_model):,}")
 
 %% md
 ### Teacher forcing: T training examples in one forward pass
@@ -977,14 +1285,17 @@ At generation time, the model gets its own samples as input. The model never saw
 
 %% code
 torch.manual_seed(0)
-_c = TinyTransformer(vocab_size=10, dropout=0.0, causal=True).eval()
+causal_model = TinyTransformer(vocab_size=10, dropout=0.0, causal=True).eval()
 idx = torch.randint(0, 10, (1, 32))
 with torch.no_grad():
     t0 = time.perf_counter()
-    full = _c(idx)                                                        # one pass, T predictions
+    full = causal_model(idx)  # one pass, T predictions
     t_full = time.perf_counter() - t0
+
     t0 = time.perf_counter()
-    prefix = torch.stack([_c(idx[:, : t + 1])[0, -1] for t in range(32)])   # T passes, one prediction each
+    # T passes, one prediction each: the last logits of the prefix x_0 ... x_t
+    prefix_logits = [causal_model(idx[:, : t + 1])[0, -1] for t in range(32)]
+    prefix = torch.stack(prefix_logits)
     t_prefix = time.perf_counter() - t0
 print("max difference:", (full[0] - prefix).abs().max().item())
 print(f"one pass: {t_full * 1e3:.1f} ms   32 prefix passes: {t_prefix * 1e3:.1f} ms")
@@ -997,19 +1308,27 @@ The cell trains the same character model with `causal=False` for 300 steps. Posi
 %% code
 t0 = time.time()
 torch.manual_seed(0)
-cheat = TinyTransformer(len(chars), 64, 4, 3, 256, max_len=64, dropout=0.0, causal=False).to(device)
-opt = torch.optim.AdamW(cheat.parameters(), lr=3e-3)
-for step in range(300):
+cheat = TinyTransformer(
+    num_chars, 64, 4, 3, 256, max_len=64, dropout=0.0, causal=False
+).to(device)
+optimizer = torch.optim.AdamW(cheat.parameters(), lr=3e-3)
+for _ in range(300):
     x, y = get_text_batch(32)
-    loss = F.cross_entropy(cheat(x).reshape(-1, len(chars)), y.reshape(-1))
-    opt.zero_grad(); loss.backward(); opt.step()
-print(f"training loss of the cheating model after 300 steps: {loss.item():.3f} nats ({time.time() - t0:.0f} s)")
+    loss = F.cross_entropy(cheat(x).reshape(-1, num_chars), y.reshape(-1))
+    optimizer.zero_grad()
+    loss.backward()
+    optimizer.step()
+print(
+    f"training loss of the cheating model after 300 steps: {loss.item():.3f} nats "
+    f"({time.time() - t0:.0f} s)"
+)
 
 cheat.eval()
-idx = torch.tensor([[stoi[c] for c in "ROMEO:"]], device=device)
+idx = torch.tensor([[stoi[char] for char in "ROMEO:"]], device=device)
 with torch.no_grad():
     for _ in range(80):
-        next_id = torch.multinomial(F.softmax(cheat(idx[:, -64:])[:, -1], -1), 1)
+        last_logits = cheat(idx[:, -64:])[:, -1]  # (1, V)
+        next_id = torch.multinomial(F.softmax(last_logits, -1), 1)
         idx = torch.cat([idx, next_id], dim=1)
 print("its generation:", repr("".join(chars[i] for i in idx[0].tolist())))
 
@@ -1026,9 +1345,11 @@ To make output position $t$, the model must get the input token at position $T -
 %% code
 SEQ_LEN, VOCAB = 8, 10
 
+
 def make_reverse_batch(batch_size, seq_len=SEQ_LEN):
     x = torch.randint(0, VOCAB, (batch_size, seq_len))
     return x.to(device), torch.flip(x, dims=[1]).to(device)
+
 
 x, y = make_reverse_batch(3)
 for i in range(3):
@@ -1038,61 +1359,84 @@ for i in range(3):
 ### ✍️ Exercise 6 ⭐ — the training loop
 
 Almost every PyTorch training loop has the same 5 steps:
-1. **Forward:** `logits = model(x)`, with the shape `(B, T, VOCAB)`.
-2. **Loss:** `F.cross_entropy` expects 2-D logits `(N, classes)` and 1-D targets `(N,)`. Flatten them with `.reshape(-1, VOCAB)` and `.reshape(-1)`.
-3. `optimizer.zero_grad()` clears the old gradients (notebook 00 explains why gradients accumulate).
-4. `loss.backward()` computes the new gradients.
-5. `optimizer.step()` updates the weights.
+1. **Forward:** the model gives the logits for the batch, with the shape `(B, T, VOCAB)`.
+2. **Loss:** the mean cross-entropy of the logits against the targets `y`, over all $B \cdot T$ positions.
+3. **Clear** the old gradients (notebook 00 explains why gradients accumulate).
+4. **Backward:** compute the new gradients.
+5. **Update** the weights with the optimizer.
+
+API facts: `F.cross_entropy(logits, targets)` expects 2-D logits `(N, classes)` and 1-D targets `(N,)`. The optimizer has the methods `zero_grad()` and `step()`, and a loss tensor has the method `backward()`.
 
 The model has 2 layers, and AdamW uses the learning rate $10^{-3}$. Training takes about 10 seconds on a CPU.
 
 %% code
 torch.manual_seed(0)
-rev_model = TinyTransformer(vocab_size=VOCAB, d_model=64, num_heads=4, num_layers=2,
-                            d_ff=128, dropout=0.0).to(device)
+rev_model = TinyTransformer(
+    vocab_size=VOCAB, d_model=64, num_heads=4, num_layers=2, d_ff=128, dropout=0.0
+).to(device)
 optimizer = torch.optim.AdamW(rev_model.parameters(), lr=1e-3)
 
 t0 = time.time()
-losses, accs = [], []
+losses, accuracies = [], []
 for step in range(1, 1501):
     x, y = make_reverse_batch(128)
     # >>> EXERCISE 6: the training loop
-    # TODO: the 5 training steps (forward, loss, zero_grad, backward, step)
-    # TODO: name the results `logits` and `loss`, because the code after this region uses them
+    # TODO: do one training step of rev_model on (x, y) with `optimizer` (the 5 steps
+    #       above). Name the results `logits` (B, T, VOCAB) and `loss` (a scalar),
+    #       because the code after this region uses them.
     # ---
-    logits = rev_model(x)                                               # 1. forward
-    loss = F.cross_entropy(logits.reshape(-1, VOCAB), y.reshape(-1))    # 2. loss
-    optimizer.zero_grad()                                               # 3.
-    loss.backward()                                                     # 4.
-    optimizer.step()                                                    # 5.
+    logits = rev_model(x)  # 1. forward: (B, T, VOCAB)
+    # 2. loss: one row for each of the B * T positions
+    loss = F.cross_entropy(logits.reshape(-1, VOCAB), y.reshape(-1))
+    optimizer.zero_grad()  # 3. clear the gradients of the last step
+    loss.backward()  # 4. compute the new gradients
+    optimizer.step()  # 5. update the weights
     # <<<
-    acc = (logits.argmax(-1) == y).float().mean().item()
-    losses.append(loss.item()); accs.append(acc)
+    accuracy = (logits.argmax(-1) == y).float().mean().item()
+    losses.append(loss.item())
+    accuracies.append(accuracy)
     if step % 250 == 0:
-        print(f"step {step:4d} | loss {loss.item():.4f} | token accuracy {acc:.1%}")
+        print(
+            f"step {step:4d} | loss {loss.item():.4f} | token accuracy {accuracy:.1%}"
+        )
 print(f"({time.time() - t0:.0f} s)")
 
 %% hint
-`loss = F.cross_entropy(logits.reshape(-1, VOCAB), y.reshape(-1))`
+`F.cross_entropy` treats its input as $N$ independent classification problems, so it needs one row of logits for each problem. Here each of the $B \cdot T$ output positions is one problem. Thus merge the batch dimension and the position dimension of the logits and of the targets before the call. `reshape(-1, VOCAB)` merges all dimensions except the last one.
 
 %% hint
-The order matters: call `optimizer.zero_grad()` before `loss.backward()`, and `optimizer.step()` after it.
+The order matters, because PyTorch **adds** each new gradient to the `.grad` that is already there. Clear the gradients before the backward pass, so that the update uses only the gradient of this batch. Update the weights after the backward pass, because the update reads the new gradients.
 
 %% code
 # ✅ Check Exercise 6: test on 1000 new sequences
 fig, ax = plt.subplots(1, 2, figsize=(11, 3.2))
-ax[0].plot(losses); ax[0].set_title("training loss"); ax[0].set_xlabel("step"); ax[0].set_yscale("log")
-ax[1].plot(accs); ax[1].set_title("token accuracy"); ax[1].set_xlabel("step"); ax[1].set_ylim(0, 1.05)
-plt.tight_layout(); plt.show()
+ax[0].plot(losses)
+ax[0].set_title("training loss")
+ax[0].set_xlabel("step")
+ax[0].set_yscale("log")
+ax[1].plot(accuracies)
+ax[1].set_title("token accuracy")
+ax[1].set_xlabel("step")
+ax[1].set_ylim(0, 1.05)
+plt.tight_layout()
+plt.show()
 
 rev_model.eval()
 with torch.no_grad():
     x, y = make_reverse_batch(1000)
-    pred = rev_model(x).argmax(-1)
-token_acc = (pred == y).float().mean().item()
-print(f"token accuracy: {token_acc:.2%}   perfect sequences: {(pred == y).all(1).float().mean().item():.2%}\n")
+    predictions = rev_model(x).argmax(-1)
+correct = predictions == y  # (1000, T)
+token_acc = correct.float().mean().item()
+sequence_acc = correct.all(1).float().mean().item()  # all T tokens correct
+print(f"token accuracy: {token_acc:.2%}   perfect sequences: {sequence_acc:.2%}\n")
 for i in range(5):
-    print("✅" if torch.equal(pred[i], y[i]) else "❌", "input", x[i].tolist(), "-> predicted", pred[i].tolist())
+    print(
+        "✅" if torch.equal(predictions[i], y[i]) else "❌",
+        "input",
+        x[i].tolist(),
+        "-> predicted",
+        predictions[i].tolist(),
+    )
 assert token_acc > 0.95, "the accuracy is low. Examine Exercises 2-6"
 passed(6)
 
@@ -1105,17 +1449,31 @@ Each square shows how much an **output position** (row) attends to an **input po
 with torch.no_grad():
     rev_model(make_reverse_batch(1)[0])
 
-for layer_idx, block in enumerate(rev_model.blocks):
-    attn = block.attn.last_attn[0].cpu()        # (h, T, T)
-    fig, axes = plt.subplots(1, attn.size(0), figsize=(3 * attn.size(0), 3))
-    for h in range(attn.size(0)):
-        axes[h].imshow(attn[h], cmap="viridis", vmin=0, vmax=1)
-        axes[h].set_title(f"layer {layer_idx} · head {h}")
-        axes[h].set_xlabel("input position"); axes[h].set_ylabel("output position")
-    plt.tight_layout(); plt.show()
+for layer_index, block in enumerate(rev_model.blocks):
+    attn = block.attn.last_attn[0].cpu()  # (h, T, T)
+    num_heads = attn.size(0)
+    fig, axes = plt.subplots(1, num_heads, figsize=(3 * num_heads, 3))
+    for head_index in range(num_heads):
+        axes[head_index].imshow(attn[head_index], cmap="viridis", vmin=0, vmax=1)
+        axes[head_index].set_title(f"layer {layer_index} · head {head_index}")
+        axes[head_index].set_xlabel("input position")
+        axes[head_index].set_ylabel("output position")
+    plt.tight_layout()
+    plt.show()
 
-anti = torch.stack([b.attn.last_attn[0].cpu().flip(-1).diagonal(dim1=-2, dim2=-1).mean(-1) for b in rev_model.blocks])
-print("mean weight on the anti-diagonal, per layer and head (1.0 = a perfect anti-diagonal):")
+
+def anti_diagonal_mean(weights):
+    """(h, T, T) -> (h,): the mean of weights[t, T-1-t] over t, for each head."""
+    # flip the key dimension, so that the anti-diagonal becomes the diagonal
+    return weights.flip(-1).diagonal(dim1=-2, dim2=-1).mean(-1)
+
+
+anti = torch.stack(
+    [anti_diagonal_mean(block.attn.last_attn[0].cpu()) for block in rev_model.blocks]
+)
+print(
+    "mean weight on the anti-diagonal, per layer and head (1.0 = a perfect anti-diagonal):"
+)
 print(anti.round(decimals=2))
 
 %% md
@@ -1137,26 +1495,35 @@ class LearnedPositions(nn.Module):
     def forward(self, x):
         return x + self.table(torch.arange(x.size(1), device=x.device))
 
+
 class NoPositions(nn.Module):
     def forward(self, x):
         return x
 
+
 t0 = time.time()
-for name, make_pos in [("sinusoidal", None), ("learned", lambda: LearnedPositions(64)), ("none", NoPositions)]:
+for name, make_pos in [
+    ("sinusoidal", None),
+    ("learned", lambda: LearnedPositions(64)),
+    ("none", NoPositions),
+]:
     torch.manual_seed(0)
-    m = TinyTransformer(VOCAB, 64, 4, 2, 128, dropout=0.0)
+    model = TinyTransformer(VOCAB, 64, 4, 2, 128, dropout=0.0)
     if make_pos is not None:
-        m.pos = make_pos()
-    m = m.to(device)
-    opt = torch.optim.AdamW(m.parameters(), lr=1e-3)
-    for step in range(600):
+        model.pos = make_pos()  # replace the sinusoidal encoding
+    model = model.to(device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    for _ in range(600):
         x, y = make_reverse_batch(128)
-        loss = F.cross_entropy(m(x).reshape(-1, VOCAB), y.reshape(-1))
-        opt.zero_grad(); loss.backward(); opt.step()
-    m.eval()
+        loss = F.cross_entropy(model(x).reshape(-1, VOCAB), y.reshape(-1))
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+    model.eval()
     with torch.no_grad():
         x, y = make_reverse_batch(2000)
-        print(f"{name:10s}  test token accuracy = {(m(x).argmax(-1) == y).float().mean().item():.1%}")
+        accuracy = (model(x).argmax(-1) == y).float().mean().item()
+        print(f"{name:10s}  test token accuracy = {accuracy:.1%}")
 print(f"({time.time() - t0:.0f} s)")
 
 %% md
@@ -1175,25 +1542,39 @@ Now use **the same model** with `causal=True` for **next-character prediction**:
 The data is Tiny Shakespeare: about 1.1 million characters of Shakespeare plays. The cell before the post-norm experiment loaded it and made a 90% / 10% split for training and validation.
 
 %% code
-encode = lambda s: [stoi[c] for c in s]
-decode = lambda ids: "".join(chars[i] for i in ids)
-BLOCK = 64   # the context length: the number of characters that the model sees at once
+def encode(text):
+    """A string -> a list of character IDs."""
+    return [stoi[char] for char in text]
+
+
+def decode(ids):
+    """A list of character IDs -> a string."""
+    return "".join(chars[i] for i in ids)
+
+
+BLOCK = 64  # the context length: the number of characters that the model sees at once
 
 print(f"{len(shakespeare):,} characters, a vocabulary of {len(chars)} characters")
 print("encode('To be') =", encode("To be"), "-> decode:", repr(decode(encode("To be"))))
 x, y = get_text_batch(1, BLOCK)
 print("\ninput :", repr(decode(x[0, :24].tolist())))
-print("target:", repr(decode(y[0, :24].tolist())), " <- the same text, shifted one character left")
+print(
+    "target:",
+    repr(decode(y[0, :24].tolist())),
+    " <- the same text, shifted one character left",
+)
 
 %% md
 ### ✍️ Exercise 7 ⭐⭐ — generate text one character at a time
 
-`generate` takes token IDs `idx` of shape `(B, T)` and adds `max_new_tokens` new tokens. In a loop:
-1. Give the model the last `block_size` tokens: `idx[:, -block_size:]`. The model has no positions after `max_len`, so it must not see more.
-2. Keep only the logits of the **last** position: `[:, -1, :]`, with the shape `(B, V)`.
-3. Divide the logits by `temperature`, then apply softmax to get probabilities (notebook 00, Section 2).
-4. **Sample** one token with `torch.multinomial(probs, num_samples=1)`, with the shape `(B, 1)`.
-5. Add it to `idx` with `torch.cat(..., dim=1)`.
+`generate` takes token IDs `idx` of shape `(B, T)` and adds `max_new_tokens` new tokens, one token for each step of the loop. In each step:
+1. The model sees at most the last `block_size` tokens. The model has no positions after `max_len`, so it must not see more.
+2. Only the prediction for the token **after** the last position is necessary.
+3. The probabilities are $\operatorname{softmax}(\mathbf{z}/\tau)$, with the temperature $\tau$ = `temperature` (notebook 00, Section 2).
+4. **Sample** one token for each sequence from these probabilities. Do not take the most probable token.
+5. Add the new tokens to the end of `idx`.
+
+API fact: `torch.multinomial(probs, num_samples=1)` takes `(B, V)` probabilities and returns `(B, 1)` sampled IDs.
 
 The function puts the model in `eval` mode (no dropout) and then gives back the mode that it had before.
 
@@ -1205,46 +1586,73 @@ def generate(model, idx, max_new_tokens, block_size, temperature=1.0):
     model.eval()
     for _ in range(max_new_tokens):
         # >>> EXERCISE 7: sample one token and append it
-        # TODO: steps 1-5 from the list
+        # TODO: sample one new token for each of the B sequences (steps 1-5 above), and
+        #       append it to idx. After the step, idx has the shape (B, T + 1).
         # ---
-        logits = model(idx[:, -block_size:])[:, -1, :]                       # 1 + 2
-        next_id = torch.multinomial(F.softmax(logits / temperature, dim=-1), num_samples=1)  # 3 + 4
-        idx = torch.cat([idx, next_id], dim=1)                                # 5
+        context = idx[:, -block_size:]  # 1. at most block_size tokens
+        logits = model(context)[:, -1, :]  # 2. the last position only: (B, V)
+        probs = F.softmax(logits / temperature, dim=-1)  # 3.
+        next_id = torch.multinomial(probs, num_samples=1)  # 4. (B, 1)
+        idx = torch.cat([idx, next_id], dim=1)  # 5.
         # <<<
     model.train(was_training)
     return idx
 
+
 def sample_text(model, prompt, max_new_tokens=200, temperature=0.8):
+    """Generate text after prompt with a character model. Returns prompt + new text."""
     idx = torch.tensor([encode(prompt)], device=device)
-    return decode(generate(model, idx, max_new_tokens, BLOCK, temperature)[0].tolist())
+    generated = generate(model, idx, max_new_tokens, BLOCK, temperature)
+    return decode(generated[0].tolist())
 
 %% hint
-Sampling adds variety. If you always take the `argmax`, the text often repeats the same few words.
+The model gives logits for **each** position, but the logits at position $t$ predict token $t+1$. Only the last position predicts a token that does not exist yet, so keep only its logits. The other positions predict tokens that are already in `idx`.
 
 %% hint
-`idx = torch.cat([idx, next_id], dim=1)`. Both tensors have the shape `(B, something)`.
+Divide the logits by the temperature **before** the softmax, because the temperature changes how peaked the distribution is. A division after the softmax has no effect on the sample, because `torch.multinomial` normalizes each row again. Sample from the distribution, because the `argmax` always picks the same token, and the text often repeats the same few words.
+
+%% hint
+Cut the context with negative indices, so that a prompt shorter than `block_size` also works: `idx[:, -n:]` gives all of `idx` if it has fewer than `n` columns. Join the new token on the **time** dimension. Both tensors have the shape `(B, something)`.
 
 %% code
 # ✅ Check Exercise 7 (and see the output of an UNtrained model)
 torch.manual_seed(0)
-gpt = TinyTransformer(vocab_size=len(chars), d_model=64, num_heads=4, num_layers=3,
-                      d_ff=256, max_len=BLOCK, dropout=0.1, causal=True).to(device)
-_s = sample_text(gpt, "To be", max_new_tokens=100)
-assert isinstance(_s, str) and len(_s) == 105 and _s.startswith("To be"), "the output must be the prompt + 100 new characters"
-_long = torch.randint(0, len(chars), (2, BLOCK + 10), device=device)
+gpt = TinyTransformer(
+    vocab_size=num_chars,
+    d_model=64,
+    num_heads=4,
+    num_layers=3,
+    d_ff=256,
+    max_len=BLOCK,
+    dropout=0.1,
+    causal=True,
+).to(device)
+_text = sample_text(gpt, "To be", max_new_tokens=100)
+assert (
+    isinstance(_text, str) and len(_text) == 105 and _text.startswith("To be")
+), "the output must be the prompt + 100 new characters"
+_long = torch.randint(0, num_chars, (2, BLOCK + 10), device=device)
 _out = generate(gpt, _long, 5, BLOCK)
-assert _out.shape == (2, BLOCK + 15), "the batch dimension must stay, and each call adds max_new_tokens"
+assert _out.shape == (
+    2,
+    BLOCK + 15,
+), "the batch dimension must stay, and each call adds max_new_tokens"
 assert torch.equal(_out[:, : BLOCK + 10], _long), "generate must keep the prompt"
 # At a very low temperature, sampling becomes greedy: compare with an argmax loop
-_g, _p = _long[:, :10], _long[:, :10]
+_prompt = _long[:, :10]
+_greedy = _prompt
+gpt.eval()
 with torch.no_grad():
     for _ in range(8):
-        _g = torch.cat([_g, gpt.eval()(_g[:, -BLOCK:])[:, -1].argmax(-1, keepdim=True)], dim=1)
-assert torch.equal(generate(gpt, _p, 8, BLOCK, temperature=1e-4), _g), "temperature is not applied as logits / temperature"
+        _last_logits = gpt(_greedy[:, -BLOCK:])[:, -1]
+        _greedy = torch.cat([_greedy, _last_logits.argmax(-1, keepdim=True)], dim=1)
+assert torch.equal(
+    generate(gpt, _prompt, 8, BLOCK, temperature=1e-4), _greedy
+), "temperature is not applied as logits / temperature"
 gpt.train()
 passed(7)
-print(f"\nParameters: {sum(p.numel() for p in gpt.parameters()):,}")
-print("Before training (random characters):\n" + _s)
+print(f"\nParameters: {count_parameters(gpt):,}")
+print("Before training (random characters):\n" + _text)
 
 %% md
 ### Train the tiny GPT
@@ -1257,20 +1665,31 @@ optimizer = torch.optim.AdamW(gpt.parameters(), lr=3e-3)
 gpt_losses = []
 for step in range(1, 1501):
     x, y = get_text_batch(32, BLOCK)
-    loss = F.cross_entropy(gpt(x).reshape(-1, len(chars)), y.reshape(-1))
-    optimizer.zero_grad(); loss.backward(); optimizer.step()
+    loss = F.cross_entropy(gpt(x).reshape(-1, num_chars), y.reshape(-1))
+    optimizer.zero_grad()
+    loss.backward()
+    optimizer.step()
     gpt_losses.append(loss.item())
     if step % 300 == 0:
         gpt.eval()
         with torch.no_grad():
-            xv, yv = get_text_batch(256, BLOCK, split="val")
-            val_loss = F.cross_entropy(gpt(xv).reshape(-1, len(chars)), yv.reshape(-1)).item()
+            x_val, y_val = get_text_batch(256, BLOCK, split="val")
+            val_logits = gpt(x_val).reshape(-1, num_chars)
+            val_loss = F.cross_entropy(val_logits, y_val.reshape(-1)).item()
         gpt.train()
-        print(f"step {step:4d} | train loss {loss.item():.3f} | val loss {val_loss:.3f}")
-print(f"({time.time() - t0:.0f} s)   uniform model: log V = {math.log(len(chars)):.3f}   "
-      f"character frequencies only: {unigram_entropy:.3f}")
+        print(
+            f"step {step:4d} | train loss {loss.item():.3f} | val loss {val_loss:.3f}"
+        )
+print(
+    f"({time.time() - t0:.0f} s)   uniform model: log V = {math.log(num_chars):.3f}   "
+    f"character frequencies only: {unigram_entropy:.3f}"
+)
 
-plt.figure(figsize=(6, 3)); plt.plot(gpt_losses); plt.title("character-level LM loss"); plt.xlabel("step"); plt.show()
+plt.figure(figsize=(6, 3))
+plt.plot(gpt_losses)
+plt.title("character-level LM loss")
+plt.xlabel("step")
+plt.show()
 torch.manual_seed(0)
 print("After training:\n")
 print(sample_text(gpt, "ROMEO:", max_new_tokens=300))
@@ -1298,15 +1717,19 @@ sample = "To be, or not to be"
 with torch.no_grad():
     gpt.eval()
     gpt(torch.tensor([encode(sample)], device=device))
-    attn = gpt.blocks[0].attn.last_attn[0, 0].cpu()   # layer 0, head 0
+    attn = gpt.blocks[0].attn.last_attn[0, 0].cpu()  # layer 0, head 0
 gpt.train()
 print("largest weight above the diagonal:", attn.triu(1).max().item())
 
 plt.figure(figsize=(6, 5))
 plt.imshow(attn, cmap="viridis")
-plt.xticks(range(len(sample)), list(sample)); plt.yticks(range(len(sample)), list(sample))
-plt.xlabel("attends to (key)"); plt.ylabel("current character (query)")
-plt.title("layer 0, head 0: causal attention"); plt.colorbar(); plt.show()
+plt.xticks(range(len(sample)), list(sample))
+plt.yticks(range(len(sample)), list(sample))
+plt.xlabel("attends to (key)")
+plt.ylabel("current character (query)")
+plt.title("layer 0, head 0: causal attention")
+plt.colorbar()
+plt.show()
 
 %% md
 ### 🔬 Test the claim: the FFN works as a key-value memory
@@ -1320,33 +1743,65 @@ The 🧭 section on the FFN gives the claim of Geva et al. (2021): a hidden unit
 5. For a baseline, compare each key with the value of a **different, random** unit.
 
 %% code
+def ffn_activations(model, block, x):
+    """Run model on x. Return the GELU output of block.ffn, as (B * T, d_ff)."""
+    recorded = {}
+
+    def save_output(module, inputs, output):
+        recorded["activations"] = output
+
+    hook = block.ffn.net[1].register_forward_hook(save_output)  # net[1] is the GELU
+    with torch.no_grad():
+        model(x)
+    hook.remove()
+    activations = recorded["activations"]  # (B, T, d_ff)
+    return activations.reshape(-1, activations.size(-1))  # one row per position
+
+
+def hit_rate(next_chars, predicted_chars):
+    """How often the next character is one of the predicted characters of the unit.
+
+    next_chars: (d_ff, 50), predicted_chars: (d_ff, 5).
+    """
+    matches = next_chars[:, :, None] == predicted_chars[:, None, :]  # (d_ff, 50, 5)
+    return matches.any(-1).float().mean().item()
+
+
+def context_before(flat_index, width=8):
+    """The last `width` characters of x_val up to the flat position, in one sequence."""
+    sequence, position = divmod(flat_index, BLOCK)
+    start = max(0, position - width + 1)  # do not go into the sequence before
+    return repr(decode(x_val[sequence, start : position + 1].tolist()))
+
+
 gpt.eval()
 torch.manual_seed(0)
-xv, yv = get_text_batch(400, BLOCK, split="val")
+x_val, y_val = get_text_batch(400, BLOCK, split="val")
 print(f"{'layer':>5} {'key matches own value':>22} {'key with a random value':>24}")
-for layer, block in enumerate(gpt.blocks):
-    store = {}
-    hook = block.ffn.net[1].register_forward_hook(lambda mod, inp, out: store.__setitem__("act", out))
+for layer_index, block in enumerate(gpt.blocks):
+    activations = ffn_activations(gpt, block, x_val)  # (N, d_ff)
     with torch.no_grad():
-        gpt(xv)
-    hook.remove()
-    act = store["act"].reshape(-1, store["act"].size(-1))              # (N, d_ff): one row per position
-    with torch.no_grad():
-        value_logits = gpt.head(gpt.ln_f(block.ffn.net[2].weight.T))     # (d_ff, V): one prediction per value
-    top5 = value_logits.topk(5, dim=-1).indices                          # (d_ff, 5)
-    next_chars = yv.reshape(-1)[act.topk(50, dim=0).indices].T           # (d_ff, 50): the next char after each top match
-    hit = (next_chars[:, :, None] == top5[:, None, :]).any(-1).float().mean().item()
-    shuffled = top5[torch.randperm(top5.size(0), generator=torch.Generator().manual_seed(0))]
-    hit_random = (next_chars[:, :, None] == shuffled[:, None, :]).any(-1).float().mean().item()
-    print(f"{layer:5d} {hit:22.1%} {hit_random:24.1%}")
+        values = block.ffn.net[2].weight.T  # (d_ff, d): row j is the value v_j
+        value_logits = gpt.head(gpt.ln_f(values))  # (d_ff, V): one prediction per value
+    top5 = value_logits.topk(5, dim=-1).indices  # (d_ff, 5)
+    best_positions = activations.topk(50, dim=0).indices  # (50, d_ff)
+    # (d_ff, 50): the next character after each of the 50 best matches of each unit
+    next_chars = y_val.reshape(-1)[best_positions].T
+    shuffle = torch.randperm(top5.size(0), generator=torch.Generator().manual_seed(0))
+    hit = hit_rate(next_chars, top5)
+    hit_random = hit_rate(next_chars, top5[shuffle])
+    print(f"{layer_index:5d} {hit:22.1%} {hit_random:24.1%}")
 
-print("\nExamples from the last layer: the contexts that match a key best, and the top characters of its value")
-units = act.max(0).values.argsort(descending=True)[:6]
-for j in units.tolist():
-    best = act[:, j].topk(4).indices
-    ctxs = [repr(decode(xv.reshape(-1)[max(0, n - 7) : n + 1].tolist())) if n % BLOCK >= 7
-            else repr(decode(xv[n // BLOCK, : n % BLOCK + 1].tolist())) for n in best.tolist()]
-    print(f"unit {j:3d}: {', '.join(ctxs):60s} -> {[chars[c] for c in top5[j].tolist()]}")
+print(
+    "\nExamples from the last layer: the contexts that match a key best, "
+    "and the top characters of its value"
+)
+strongest_units = activations.max(0).values.argsort(descending=True)[:6]
+for unit in strongest_units.tolist():
+    best = activations[:, unit].topk(4).indices
+    contexts = [context_before(flat_index) for flat_index in best.tolist()]
+    top_chars = [chars[c] for c in top5[unit].tolist()]
+    print(f"unit {unit:3d}: {', '.join(contexts):60s} -> {top_chars}")
 gpt.train();
 
 %% md

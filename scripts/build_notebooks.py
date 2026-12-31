@@ -29,6 +29,7 @@ Usage:
     python scripts/build_notebooks.py            # build all
     python scripts/build_notebooks.py 00 02      # build some
 """
+
 from __future__ import annotations
 
 import ast
@@ -51,7 +52,7 @@ END = re.compile(r"^\s*# <<<\s*$")
 
 @dataclass
 class Cell:
-    kind: str                     # md, code, hint
+    kind: str  # md, code, hint
     tags: list[str] = field(default_factory=list)
     lines: list[str] = field(default_factory=list)
 
@@ -78,7 +79,7 @@ def parse(path: Path) -> list[Cell]:
 def split_exercise(code: str) -> tuple[str, str, list[str]]:
     """Return (solution_code, exercise_code, exercise_ids)."""
     sol, exe, ids = [], [], []
-    state = None          # None, "todo", "solution"
+    state = None  # None, "todo", "solution"
     indent = title = ex_id = ""
     for n, line in enumerate(code.splitlines(), 1):
         m = START.match(line)
@@ -128,7 +129,11 @@ def build(path: Path) -> None:
     cells = parse(path)
     sol_nb, exe_nb = nbformat.v4.new_notebook(), nbformat.v4.new_notebook()
     meta = {
-        "kernelspec": {"display_name": "Python 3 (ipykernel)", "language": "python", "name": "python3"},
+        "kernelspec": {
+            "display_name": "Python 3 (ipykernel)",
+            "language": "python",
+            "name": "python3",
+        },
         "language_info": {"name": "python"},
     }
     sol_nb.metadata = dict(meta)
@@ -138,7 +143,9 @@ def build(path: Path) -> None:
     while i < len(cells):
         c = cells[i]
         if c.kind == "hint":
-            raise ValueError(f"{path.name}: a hint cell must follow a code cell with an exercise")
+            raise ValueError(
+                f"{path.name}: a hint cell must follow a code cell with an exercise"
+            )
         if c.kind == "md":
             for nb in (sol_nb, exe_nb):
                 nb.cells.append(nbformat.v4.new_markdown_cell(c.text))
@@ -153,7 +160,7 @@ def build(path: Path) -> None:
         md = {"tags": list(c.tags)} if c.tags else {}
         if ids:
             md.setdefault("tags", []).append("exercise")
-            ast.parse(exe_code)           # the stub version must still be valid Python
+            ast.parse(exe_code)  # the stub version must still be valid Python
         ast.parse(sol_code) if "gpu" not in c.tags else None
         sol_nb.cells.append(nbformat.v4.new_code_cell(sol_code, metadata=dict(md)))
         exe_nb.cells.append(nbformat.v4.new_code_cell(exe_code, metadata=dict(md)))
@@ -167,8 +174,12 @@ def build(path: Path) -> None:
             raise ValueError(f"{path.name}: hints after a code cell with no exercise")
         if ids:
             if hints:
-                sol_nb.cells.append(nbformat.v4.new_markdown_cell(hint_cell(hints, None)))
-            exe_nb.cells.append(nbformat.v4.new_markdown_cell(hint_cell(hints, sol_code)))
+                sol_nb.cells.append(
+                    nbformat.v4.new_markdown_cell(hint_cell(hints, None))
+                )
+            exe_nb.cells.append(
+                nbformat.v4.new_markdown_cell(hint_cell(hints, sol_code))
+            )
 
     # Stable cell ids, so that a rebuild does not change every cell in git.
     for nb in (sol_nb, exe_nb):

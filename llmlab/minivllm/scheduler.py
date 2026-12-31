@@ -16,6 +16,7 @@ prompt is some. The only limits are:
 The order is the same as in vLLM: the running requests first (mostly decodes),
 then the waiting requests (new prompts), first come first served.
 """
+
 from __future__ import annotations
 
 from collections import deque
@@ -29,8 +30,10 @@ from .request import Request, RequestStatus
 class SchedulerOutput:
     """The plan for one step (vLLM: ``vllm/v1/core/sched/output.py``)."""
 
-    num_scheduled_tokens: dict[str, int] = field(default_factory=dict)  # request id -> new tokens
-    scheduled_requests: list[Request] = field(default_factory=list)      # in flat-batch order
+    # request id -> the number of new tokens in this step
+    num_scheduled_tokens: dict[str, int] = field(default_factory=dict)
+    # the scheduled requests, in flat-batch order
+    scheduled_requests: list[Request] = field(default_factory=list)
     preempted: list[str] = field(default_factory=list)
     num_new_requests: int = 0
 
@@ -40,9 +43,15 @@ class SchedulerOutput:
 
 
 class Scheduler:
-    def __init__(self, kv_cache_manager: KVCacheManager, max_num_batched_tokens: int = 512,
-                 max_num_seqs: int = 64, long_prefill_token_threshold: int = 0,
-                 enable_chunked_prefill: bool = True, static_batching: bool = False):
+    def __init__(
+        self,
+        kv_cache_manager: KVCacheManager,
+        max_num_batched_tokens: int = 512,
+        max_num_seqs: int = 64,
+        long_prefill_token_threshold: int = 0,
+        enable_chunked_prefill: bool = True,
+        static_batching: bool = False,
+    ):
         self.kv_cache_manager = kv_cache_manager
         self.max_num_batched_tokens = max_num_batched_tokens
         self.max_num_seqs = max_num_seqs
@@ -65,12 +74,14 @@ class Scheduler:
         return bool(self.waiting or self.running)
 
     # ------------------------------------------------------------------ helpers
-    def num_new_tokens(self, request: Request, num_computed: int, token_budget: int) -> int:
+    def num_new_tokens(
+        self, request: Request, num_computed: int, token_budget: int
+    ) -> int:
         """The tokens that ``request`` gets in this step: what is left, capped twice."""
-        n = request.num_tokens - num_computed
-        if 0 < self.long_prefill_token_threshold < n:
-            n = self.long_prefill_token_threshold
-        return min(n, token_budget)
+        num_left = request.num_tokens - num_computed
+        if 0 < self.long_prefill_token_threshold < num_left:
+            num_left = self.long_prefill_token_threshold
+        return min(num_left, token_budget)
 
     def preempt(self, request: Request) -> None:
         """Recompute preemption: free all blocks. The request starts again from token 0 later."""
@@ -96,21 +107,25 @@ class Scheduler:
             self._group_open = False
         return not self._group_open
 
-    def allocate_or_preempt(self, request: Request, n: int, out: SchedulerOutput) -> bool:
+    def allocate_or_preempt(
+        self, request: Request, n: int, out: SchedulerOutput
+    ) -> bool:
         """Allocate blocks for ``n`` new tokens of a RUNNING request.
 
         If the pool is full, preempt the newest running request and try again.
         Return False if ``request`` itself was preempted.
         """
         while self.kv_cache_manager.allocate_slots(request, n) is None:
-            victim = self.running.pop()          # the newest request
+            victim = self.running.pop()  # the newest request
             self.preempt(victim)
             out.preempted.append(victim.request_id)
             if victim is request:
                 return False
         return True
 
-    def admit(self, request: Request, num_cached: int, n: int, out: SchedulerOutput) -> None:
+    def admit(
+        self, request: Request, num_cached: int, n: int, out: SchedulerOutput
+    ) -> None:
         """Move the first waiting request to the running queue with ``n`` new tokens."""
         assert self.waiting[0] is request
         self.waiting.popleft()
@@ -128,39 +143,52 @@ class Scheduler:
         token_budget = self.max_num_batched_tokens
 
         # 1) Running requests (decodes, and the next chunk of a chunked prefill).
-        for req in list(self.running):
+        for req in list(self.running):  # a copy: preemption changes self.running
             if token_budget == 0:
                 break
-            if req.status != RequestStatus.RUNNING:   # preempted by an earlier request of this loop
-                continue
-            n = self.num_new_tokens(req, req.num_computed_tokens, token_budget)
-            if not self.allocate_or_preempt(req, n, out):
-                break
-            out.num_scheduled_tokens[req.request_id] = n
+            if req.status != RequestStatus.RUNNING:
+                continue  # an earlier request of this loop preempted it
+            num_new = self.num_new_tokens(req, req.num_computed_tokens, token_budget)
+            if not self.allocate_or_preempt(req, num_new, out):
+                break  # req itself was preempted
+            out.num_scheduled_tokens[req.request_id] = num_new
             out.scheduled_requests.append(req)
-            token_budget -= n
+            token_budget -= num_new
 
         # 2) Waiting requests (new prompts). No admission in a step that had to preempt.
         if self.static_batch_is_closed():
             return out
-        while self.waiting and token_budget > 0 and not out.preempted and len(self.running) < self.max_num_seqs:
+        while (
+            self.waiting
+            and token_budget > 0
+            and not out.preempted
+            and len(self.running) < self.max_num_seqs
+        ):
             req = self.waiting[0]
             cached_blocks, num_cached = self.kv_cache_manager.get_computed_blocks(req)
-            n = self.num_new_tokens(req, num_cached, token_budget)
-            if not self.enable_chunked_prefill and num_cached + n < req.num_tokens:
-                break                                 # the full prompt does not fit in this step
-            if self.kv_cache_manager.allocate_slots(req, n, cached_blocks) is None:
-                break                                 # no free blocks: wait for a request to finish
-            self.admit(req, num_cached, n, out)
-            out.num_scheduled_tokens[req.request_id] = n
+            num_new = self.num_new_tokens(req, num_cached, token_budget)
+            if (
+                not self.enable_chunked_prefill
+                and num_cached + num_new < req.num_tokens
+            ):
+                break  # the full prompt does not fit in this step
+            if (
+                self.kv_cache_manager.allocate_slots(req, num_new, cached_blocks)
+                is None
+            ):
+                break  # no free blocks: wait for a request to finish
+            self.admit(req, num_cached, num_new, out)
+            out.num_scheduled_tokens[req.request_id] = num_new
             out.scheduled_requests.append(req)
-            token_budget -= n
+            token_budget -= num_new
 
         assert out.total_num_scheduled_tokens <= self.max_num_batched_tokens
         return out
 
     # ------------------------------------------------------------------ update
-    def update_from_output(self, out: SchedulerOutput, sampled: dict[str, int], now: float | None = None) -> list[Request]:
+    def update_from_output(
+        self, out: SchedulerOutput, sampled: dict[str, int], now: float | None = None
+    ) -> list[Request]:
         """Advance the counters, append the sampled tokens, and free the finished requests.
 
         ``sampled`` has a token only for the requests whose last scheduled token

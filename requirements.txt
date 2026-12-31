@@ -38,3 +38,6 @@ triton; sys_platform == "linux"
 # Notebooks 15 and 20 (multi-process runs), 21 (QLoRA comparison)
 cloudpickle
 bitsandbytes
+# Development: format and lint (scripts/lint.sh)
+black[jupyter]
+ruff

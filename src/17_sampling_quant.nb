@@ -35,7 +35,6 @@ import time
 import matplotlib.pyplot as plt
 import regex
 import torch
-import torch.nn.functional as F
 
 from llmlab import eval as ev
 from llmlab import quant as Q
@@ -51,26 +50,37 @@ The model is SmolLM2-135M: 30 layers, $d = 576$, 9 query heads and 3 key/value h
 
 %% code
 lm, tok = load_small_lm("smollm2-135m")
-eval_ids = Q.wikitext_ids(tok, "test", n_tokens=8192)       # 16 windows of 512 tokens
-calib_ids = Q.wikitext_ids(tok, "train", n_tokens=2048)     # 8 sequences of 256 tokens
+eval_ids = Q.wikitext_ids(tok, "test", n_tokens=8192)  # 16 windows of 512 tokens
+calib_ids = Q.wikitext_ids(tok, "train", n_tokens=2048)  # 8 sequences of 256 tokens
 WINDOW = 512
+
 
 def nll(model=lm, ids=eval_ids):
     return Q.window_nll(model, ids, WINDOW)
 
+
 def ppl_of(nlls):
     return ev.perplexity(sum(nlls), len(nlls) * (WINDOW - 1))
 
+
 def ratio_ci(nlls, base):
     """The perplexity ratio to the baseline, with a 95 % paired bootstrap interval over the windows."""
-    d = [(a - b) / (WINDOW - 1) for a, b in zip(nlls, base)]
-    m, lo, hi = ev.bootstrap_ci(d)
-    return math.exp(m), math.exp(lo), math.exp(hi)
+    # The mean NLL difference per token of each window. exp() of it is a perplexity ratio.
+    per_token_diffs = [
+        (method_nll - baseline_nll) / (WINDOW - 1)
+        for method_nll, baseline_nll in zip(nlls, base)
+    ]
+    mean, ci_low, ci_high = ev.bootstrap_ci(per_token_diffs)
+    return math.exp(mean), math.exp(ci_low), math.exp(ci_high)
 
-t0 = time.time()
+
+start_time = time.time()
 base_nll = nll()
 BASE = ppl_of(base_nll)
-print(f"FP32 perplexity on {len(eval_ids)} WikiText-2 tokens: {BASE:.3f}  ({time.time() - t0:.1f} s for one evaluation)")
+print(
+    f"FP32 perplexity on {len(eval_ids)} WikiText-2 tokens: {BASE:.3f}  "
+    f"({time.time() - start_time:.1f} s for one evaluation)"
+)
 
 %% md
 ---
@@ -110,66 +120,92 @@ Each function takes logits of shape `(..., V)` and returns logits of the same sh
 %% code
 NEG_INF = -float("inf")
 
+
 def top_k_filter(logits, k):
     """Keep the k largest logits of each row. k <= 0 keeps all."""
     if k <= 0 or k >= logits.size(-1):
         return logits
     # >>> EXERCISE 1: top-k
-    # TODO: find the k-th largest value of each row (logits.topk), and set the smaller logits to -inf
+    # TODO: return the logits with all values below the k-th largest value of their row set
+    #       to -inf. Ties with the k-th value stay. No Python loop over the rows.
     # ---
-    kth = logits.topk(k, dim=-1).values[..., -1:]
-    return logits.masked_fill(logits < kth, NEG_INF)
+    kth_largest = logits.topk(k, dim=-1).values[..., -1:]  # (..., 1)
+    return logits.masked_fill(logits < kth_largest, NEG_INF)
     # <<<
+
 
 def top_p_filter(logits, p):
     """Keep the smallest set of tokens whose probabilities sum to at least p."""
     if p >= 1.0:
         return logits
-    sorted_logits, idx = logits.sort(dim=-1, descending=True)
-    probs = sorted_logits.softmax(-1)
+    sorted_logits, sorted_ids = logits.sort(dim=-1, descending=True)
+    sorted_probs = sorted_logits.softmax(-1)
     # >>> EXERCISE 1: top-p
-    # TODO: in the sorted order, remove a token if the tokens BEFORE it already have probability >= p
-    # TODO: move the remove-mask back to the original order with scatter, then set those logits to -inf
+    # TODO: return the logits with all tokens outside the nucleus (the smallest m of the
+    #       formula above) set to -inf, in the ORIGINAL token order. Keep at least 1 token.
     # ---
-    remove_sorted = probs.cumsum(-1) - probs >= p
-    remove = torch.zeros_like(remove_sorted).scatter(-1, idx, remove_sorted)
+    mass_before = sorted_probs.cumsum(-1) - sorted_probs  # mass of the tokens before
+    remove_sorted = mass_before >= p
+    # Undo the sort: put remove_sorted[j] at position sorted_ids[j].
+    remove = torch.zeros_like(remove_sorted).scatter(-1, sorted_ids, remove_sorted)
     return logits.masked_fill(remove, NEG_INF)
     # <<<
+
 
 def min_p_filter(logits, p):
     """Keep the tokens with probability >= p * (the largest probability)."""
     if p <= 0.0:
         return logits
     # >>> EXERCISE 1: min-p
-    # TODO: probs = softmax of the logits; remove the tokens with probs < p * max(probs) of their row
+    # TODO: return the logits with all tokens below the min-p threshold of their row set
+    #       to -inf.
     # ---
     probs = logits.softmax(-1)
-    return logits.masked_fill(probs < p * probs.amax(-1, keepdim=True), NEG_INF)
+    threshold = p * probs.amax(-1, keepdim=True)  # (..., 1), one value for each row
+    return logits.masked_fill(probs < threshold, NEG_INF)
     # <<<
 
 %% hint
-`probs.cumsum(-1) - probs` is the probability of all tokens before each token. The first token always has 0 there, so top-p keeps at least one token.
+All three filters only remove tokens, so each one is a boolean mask and one `masked_fill(mask, NEG_INF)`. Compute the mask with a value of shape `(..., 1)` for each row, so that it broadcasts against the `(..., V)` logits. Then the same code works for one row and for a batch of rows.
 
 %% hint
-`torch.zeros_like(mask).scatter(-1, idx, mask_sorted)` puts `mask_sorted[j]` at position `idx[j]`. This undoes the sort.
+top-p: test each token against the probability of the tokens BEFORE it in the sorted order, not against the sum that includes it. The token that crosses $p_{\text{top}}$ must stay, because it is the last token of the smallest set. With this rule the first token always has 0 before it, so at least one token stays. A cumulative sum minus the probability itself gives the mass before each token.
+
+%% hint
+top-p: the mask is in the sorted order, but the logits are in the token order. `scatter(-1, sorted_ids, values)` writes `values[j]` to position `sorted_ids[j]`, so it undoes the sort. If you apply the sorted mask to the unsorted logits, the shape is correct, but the check against `TopPLogitsWarper` fails.
 
 %% code
 # ✅ Check Exercise 1: compare with the logits warpers of Hugging Face transformers
-from transformers.generation.logits_process import MinPLogitsWarper, TopKLogitsWarper, TopPLogitsWarper
+from transformers.generation.logits_process import (
+    MinPLogitsWarper,
+    TopKLogitsWarper,
+    TopPLogitsWarper,
+)
 
 torch.manual_seed(0)
-_z = torch.randn(4, 2000) * 3
-_ids = torch.zeros(4, 1, dtype=torch.long)
+_logits = torch.randn(4, 2000) * 3
+_input_ids = torch.zeros(
+    4, 1, dtype=torch.long
+)  # the warpers need ids, but ignore them
 for _k in [1, 7, 100]:
-    assert torch.equal(top_k_filter(_z, _k), TopKLogitsWarper(_k)(_ids, _z.clone())), f"top-k {_k}"
+    _expected = TopKLogitsWarper(_k)(_input_ids, _logits.clone())
+    assert torch.equal(top_k_filter(_logits, _k), _expected), f"top-k {_k}"
 for _p in [0.05, 0.5, 0.9, 0.99]:
-    assert torch.equal(torch.isinf(top_p_filter(_z, _p)), torch.isinf(TopPLogitsWarper(_p)(_ids, _z.clone()))), f"top-p {_p}"
+    _expected = TopPLogitsWarper(_p)(_input_ids, _logits.clone())
+    assert torch.equal(
+        torch.isinf(top_p_filter(_logits, _p)), torch.isinf(_expected)
+    ), f"top-p {_p}"
 for _p in [0.01, 0.1, 0.5]:
-    assert torch.equal(min_p_filter(_z, _p), MinPLogitsWarper(_p)(_ids, _z.clone())), f"min-p {_p}"
-_kept = torch.isfinite(top_p_filter(_z, 0.9))
-assert (_z.softmax(-1) * _kept).sum(-1).min() >= 0.9, "the nucleus must hold at least p"
-assert torch.equal(top_k_filter(_z, 0), _z) and torch.equal(min_p_filter(_z, 0.0), _z)
-assert torch.equal(top_p_filter(_z[0], 0.9), top_p_filter(_z, 0.9)[0]), "the filter must work on a 1-D row too"
+    _expected = MinPLogitsWarper(_p)(_input_ids, _logits.clone())
+    assert torch.equal(min_p_filter(_logits, _p), _expected), f"min-p {_p}"
+_kept = torch.isfinite(top_p_filter(_logits, 0.9))
+_kept_mass = (_logits.softmax(-1) * _kept).sum(-1)
+assert _kept_mass.min() >= 0.9, "the nucleus must hold at least p"
+assert torch.equal(top_k_filter(_logits, 0), _logits)
+assert torch.equal(min_p_filter(_logits, 0.0), _logits)
+assert torch.equal(
+    top_p_filter(_logits[0], 0.9), top_p_filter(_logits, 0.9)[0]
+), "the filter must work on a 1-D row too"
 passed(1)
 
 %% md
@@ -183,24 +219,42 @@ Nguyen et al. (2025, §3.3) claim that min-p stays coherent at high temperatures
 The filters apply after the temperature, in the vLLM order.
 
 %% code
+windows = torch.tensor(eval_ids[:1024]).view(2, 512)  # 2 windows of 512 tokens
 with torch.no_grad():
-    _x = torch.tensor(eval_ids[:1024]).view(2, 512)
-    Z = lm(input_ids=_x).logits[:, :-1].reshape(-1, lm.config.vocab_size).float()     # (1022, V)
-Y = _x[:, 1:].reshape(-1)
-P1 = Z.softmax(-1)
-confident = P1.amax(-1) > 0.5
-junk_tokens = P1 < 1e-3
-print(f"positions: {len(Y)}, confident (p_max > 0.5): {confident.float().mean():.0%}\n")
-print(f"{'tau':>4} {'filter':10s} {'kept, confident':>16} {'kept, uncertain':>16} {'P(junk)':>8} {'recall':>7}")
+    window_logits = lm(input_ids=windows).logits
+# Drop the last position of each window: it has no next token in the window.
+position_logits = (
+    window_logits[:, :-1].reshape(-1, lm.config.vocab_size).float()
+)  # (1022, V)
+next_tokens = windows[:, 1:].reshape(-1)  # (1022,), the true next token
+probs_tau1 = position_logits.softmax(-1)
+confident = probs_tau1.amax(-1) > 0.5
+junk_tokens = probs_tau1 < 1e-3
+print(
+    f"positions: {len(next_tokens)}, "
+    f"confident (p_max > 0.5): {confident.float().mean():.0%}\n"
+)
+print(
+    f"{'tau':>4} {'filter':10s} {'kept, confident':>16} {'kept, uncertain':>16} "
+    f"{'P(junk)':>8} {'recall':>7}"
+)
+filters = [
+    ("none", lambda z: z),
+    ("top-k 40", lambda z: top_k_filter(z, 40)),
+    ("top-p 0.9", lambda z: top_p_filter(z, 0.9)),
+    ("min-p 0.1", lambda z: min_p_filter(z, 0.1)),
+]
 for tau in [1.0, 1.5, 2.0]:
-    for name, f in [("none", lambda z: z), ("top-k 40", lambda z: top_k_filter(z, 40)),
-                    ("top-p 0.9", lambda z: top_p_filter(z, 0.9)), ("min-p 0.1", lambda z: min_p_filter(z, 0.1))]:
-        zf = f(Z / tau)
-        keep = torch.isfinite(zf)
-        p_junk = (zf.softmax(-1) * junk_tokens).sum(-1).mean().item()
-        recall = keep.gather(1, Y[:, None]).float().mean().item()
-        print(f"{tau:4.1f} {name:10s} {keep[confident].sum(-1).float().mean():16.1f} "
-              f"{keep[~confident].sum(-1).float().mean():16.1f} {p_junk:8.3f} {recall:7.3f}")
+    for name, filter_fn in filters:
+        filtered = filter_fn(position_logits / tau)  # the vLLM order: temperature first
+        kept = torch.isfinite(filtered)  # (1022, V)
+        n_kept = kept.sum(-1).float()
+        p_junk = (filtered.softmax(-1) * junk_tokens).sum(-1).mean().item()
+        recall = kept.gather(1, next_tokens[:, None]).float().mean().item()
+        print(
+            f"{tau:4.1f} {name:10s} {n_kept[confident].mean():16.1f} "
+            f"{n_kept[~confident].mean():16.1f} {p_junk:8.3f} {recall:7.3f}"
+        )
 
 %% md
 **Result.**
@@ -237,46 +291,72 @@ Here $c_i$ is the number of times token $i$ occurs in the output so far. The vLL
 
 ### ✍️ Exercise 2 ⭐⭐ — the three penalties
 
-`logits` has shape `(V,)`. `prompt_ids` and `output_ids` are lists of token ids. Apply the repetition penalty first, then the frequency and presence penalties, as vLLM does.
+`logits` has shape `(V,)`. `prompt_ids` and `output_ids` are lists of token ids. The cell gives you `out_counts` (the counts $c_i$ of the output tokens) and `in_prompt` (True for each token in the prompt), both of shape `(V,)`. Apply the repetition penalty first, then the frequency and presence penalties, as vLLM does.
 
 %% code
-def apply_penalties(logits, prompt_ids, output_ids, presence=0.0, frequency=0.0, repetition=1.0):
+def apply_penalties(
+    logits, prompt_ids, output_ids, presence=0.0, frequency=0.0, repetition=1.0
+):
+    """logits: (V,). Returns new logits (V,) with the three penalties of the table above."""
     V = logits.size(-1)
-    out_counts = torch.bincount(torch.tensor(list(output_ids), dtype=torch.long), minlength=V)[:V].float()
-    in_prompt = torch.bincount(torch.tensor(list(prompt_ids), dtype=torch.long), minlength=V)[:V] > 0
+    out_counts = Q.token_counts(output_ids, V).float()  # (V,): c_i
+    in_prompt = Q.token_counts(prompt_ids, V) > 0  # (V,) bool
     # >>> EXERCISE 2: the penalties of vLLM
-    # TODO 1: seen = the tokens in the prompt OR in the output
-    # TODO 2: for the seen tokens, divide positive logits by `repetition` and multiply negative logits by it
-    # TODO 3: subtract frequency * out_counts and presence * (out_counts > 0)
+    # TODO: apply the repetition penalty, then the frequency and presence penalties, with
+    #       the rules and the token sets of the table above. Vectorized: no loop over V.
     # ---
-    seen = in_prompt | (out_counts > 0)
-    pen = torch.where(seen, torch.full_like(logits, repetition), torch.ones_like(logits))
-    logits = logits * torch.where(logits > 0, 1.0 / pen, pen)
-    return logits - frequency * out_counts - presence * (out_counts > 0).float()
+    in_output = out_counts > 0
+    seen = in_prompt | in_output
+    # The factor is `repetition` for the seen tokens and 1 (no change) for the others.
+    penalty = torch.where(
+        seen, torch.full_like(logits, repetition), torch.ones_like(logits)
+    )
+    # Divide a positive logit and multiply a negative one, so that both go down.
+    logits = logits * torch.where(logits > 0, 1.0 / penalty, penalty)
+    logits = logits - frequency * out_counts
+    return logits - presence * in_output.float()
     # <<<
 
 %% hint
-Build a tensor `pen` that is `repetition` for the seen tokens and 1 for the others. Then the scale is `1 / pen` where the logit is positive, and `pen` where it is not.
+Do all three penalties as operations on full `(V,)` tensors, because a Python loop over 49,152 tokens at each generation step is very slow. The repetition penalty is then a factor for each token: `repetition` for a seen token and 1 for the other tokens, so that the unseen logits do not change.
 
 %% hint
-The frequency and presence penalties use only `out_counts`, not the prompt. This is the difference to the repetition penalty.
+The repetition penalty must lower each seen logit. Division by $r > 1$ lowers a positive logit, but it RAISES a negative logit toward 0. Thus divide where the logit is positive and multiply where it is not. `torch.where(condition, a, b)` selects between the two factors for each token.
+
+%% hint
+The frequency and presence penalties count only the output, so use `out_counts` and not `in_prompt` for them. This is the difference to the repetition penalty, and the check tests it: tokens 3 and 42 occur only in the prompt, so these two penalties must not change them.
 
 %% code
 # ✅ Check Exercise 2: repetition against transformers, all three against the vLLM formulas
 from transformers.generation.logits_process import RepetitionPenaltyLogitsProcessor
 
 torch.manual_seed(0)
-_z = torch.randn(500) * 4
-_prompt, _out = [3, 3, 7, 42], [7, 9, 9, 9, 100]
-for _r in [1.3, 0.8]:
-    _hf = RepetitionPenaltyLogitsProcessor(_r)(torch.tensor([_prompt + _out]), _z.clone()[None])[0]
-    assert torch.allclose(apply_penalties(_z, _prompt, _out, repetition=_r), _hf, atol=1e-6), f"repetition {_r}"
-_mine = apply_penalties(_z, _prompt, _out, presence=0.5, frequency=0.25)
-_exp = _z.clone()
-_exp[7] -= 0.25 * 1 + 0.5; _exp[9] -= 0.25 * 3 + 0.5; _exp[100] -= 0.25 + 0.5      # 3 and 42 are in the prompt only
-assert torch.allclose(_mine, _exp, atol=1e-6), "frequency and presence count only the output tokens"
-assert torch.allclose(apply_penalties(_z, _prompt, _out), _z), "the defaults must change nothing"
-assert torch.allclose(apply_penalties(_z, _prompt, _out, 0.3, 0.2, 1.2), Q.apply_penalties(_z, _prompt, _out, 0.3, 0.2, 1.2), atol=1e-6)
+_logits = torch.randn(500) * 4
+_prompt = [3, 3, 7, 42]
+_output = [7, 9, 9, 9, 100]
+for _repetition in [1.3, 0.8]:
+    # transformers counts all ids of the sequence, so give it the prompt and the output.
+    _processor = RepetitionPenaltyLogitsProcessor(_repetition)
+    _expected = _processor(torch.tensor([_prompt + _output]), _logits.clone()[None])[0]
+    _mine = apply_penalties(_logits, _prompt, _output, repetition=_repetition)
+    assert torch.allclose(_mine, _expected, atol=1e-6), f"repetition {_repetition}"
+_mine = apply_penalties(_logits, _prompt, _output, presence=0.5, frequency=0.25)
+_expected = _logits.clone()
+_expected[7] -= 0.25 * 1 + 0.5  # once in the output
+_expected[9] -= 0.25 * 3 + 0.5  # 3 times in the output
+_expected[100] -= 0.25 + 0.5
+# 3 and 42 are in the prompt only, so they do not change.
+assert torch.allclose(
+    _mine, _expected, atol=1e-6
+), "frequency and presence count only the output tokens"
+assert torch.allclose(
+    apply_penalties(_logits, _prompt, _output), _logits
+), "the defaults must change nothing"
+assert torch.allclose(
+    apply_penalties(_logits, _prompt, _output, 0.3, 0.2, 1.2),
+    Q.apply_penalties(_logits, _prompt, _output, 0.3, 0.2, 1.2),
+    atol=1e-6,
+)
 passed(2)
 
 %% md
@@ -286,13 +366,18 @@ The first cell generates 120 tokens greedily with `Q.generate` (a loop over the 
 
 %% code
 prompt = tok("The history of the city of London").input_ids
-for name, sp in [("greedy", Q.SamplingParams(temperature=0)),
-                 ("greedy, repetition 1.3", Q.SamplingParams(temperature=0, repetition_penalty=1.3)),
-                 ("greedy, frequency 0.5", Q.SamplingParams(temperature=0, frequency_penalty=0.5)),
-                 ("greedy, presence 1.0", Q.SamplingParams(temperature=0, presence_penalty=1.0)),
-                 ("tau 1, min-p 0.1", Q.SamplingParams(temperature=1.0, min_p=0.1, seed=0))]:
-    out = Q.generate(lm, prompt, sp, max_new_tokens=120)
-    print(f"{name:24s} distinct 4-grams {Q.distinct_ngrams(out, 4):.2f}   {tok.decode(out[:45])!r}")
+for name, sp in [
+    ("greedy", Q.SamplingParams(temperature=0)),
+    ("greedy, repetition 1.3", Q.SamplingParams(temperature=0, repetition_penalty=1.3)),
+    ("greedy, frequency 0.5", Q.SamplingParams(temperature=0, frequency_penalty=0.5)),
+    ("greedy, presence 1.0", Q.SamplingParams(temperature=0, presence_penalty=1.0)),
+    ("tau 1, min-p 0.1", Q.SamplingParams(temperature=1.0, min_p=0.1, seed=0)),
+]:
+    output_ids = Q.generate(lm, prompt, sp, max_new_tokens=120)
+    distinct = Q.distinct_ngrams(output_ids, 4)
+    print(
+        f"{name:24s} distinct 4-grams {distinct:.2f}   {tok.decode(output_ids[:45])!r}"
+    )
 
 %% md
 Greedy decoding repeats one sentence. Each penalty removes the loop. Sampling with min-p does not loop either.
@@ -300,20 +385,32 @@ Greedy decoding repeats one sentence. Each penalty removes the loop. Sampling wi
 A penalty is also a change of the model distribution. Real text repeats tokens ("the", "of", names). The next cell scores 894 tokens of WikiText-2 with teacher forcing. At each position, it applies the penalty with the context so far as the history. For the presence penalty, the whole context counts as "output" here. A higher perplexity means that the penalty fights the real text.
 
 %% code
-with torch.no_grad():
-    _L = lm(input_ids=_x).logits.float()
-for name, kw in [("none", {}), ("repetition 1.1", dict(repetition=1.1)), ("repetition 1.3", dict(repetition=1.3)),
-                 ("presence 0.5", dict(presence=0.5)), ("presence 1.5", dict(presence=1.5))]:
-    total, n = 0.0, 0
-    for b in range(2):
-        row = _x[b].tolist()
-        for t in range(64, 511):
-            prompt_part = row[: t + 1] if "repetition" in kw else []
-            output_part = row[: t + 1] if "presence" in kw else []
-            z = apply_penalties(_L[b, t], prompt_part, output_part, **kw)
-            total -= z.log_softmax(-1)[row[t + 1]].item()
-            n += 1
-    print(f"{name:16s} perplexity of real text {math.exp(total / n):7.2f}")
+window_logits = window_logits.float()  # (2, 512, V), the windows of Section 1
+for name, penalty_kwargs in [
+    ("none", {}),
+    ("repetition 1.1", dict(repetition=1.1)),
+    ("repetition 1.3", dict(repetition=1.3)),
+    ("presence 0.5", dict(presence=0.5)),
+    ("presence 1.5", dict(presence=1.5)),
+]:
+    total_nll = 0.0
+    n_scored = 0
+    for window_index in range(2):
+        tokens = windows[window_index].tolist()
+        for t in range(64, 511):  # skip the first 64 positions: too little history
+            history = tokens[: t + 1]
+            # The repetition penalty counts the prompt. The presence penalty counts the output.
+            prompt_part = history if "repetition" in penalty_kwargs else []
+            output_part = history if "presence" in penalty_kwargs else []
+            penalized = apply_penalties(
+                window_logits[window_index, t],
+                prompt_part,
+                output_part,
+                **penalty_kwargs,
+            )
+            total_nll -= penalized.log_softmax(-1)[tokens[t + 1]].item()
+            n_scored += 1
+    print(f"{name:16s} perplexity of real text {math.exp(total_nll / n_scored):7.2f}")
 
 %% md
 **Result.** A repetition penalty of 1.3 removes the greedy loop. On real text, it almost triples the perplexity: real text uses its earlier tokens again, and the penalty divides each of their logits. A presence penalty of 0.5 costs about 5 %, and 1.5 costs about 27 %. Keskar et al. (2019, §4.1) recommend $\theta \approx 1.2$ "with greedy sampling", not with random sampling. A sampler with min-p needs a weaker penalty or none.
@@ -341,9 +438,18 @@ For a **regular expression**, the format is a finite automaton (a DFA). The deco
 PATTERN = r'\{"name": "[A-Z][a-z]{1,8}", "age": [1-9][0-9]?\}'
 dfa = Q.compile_regex(PATTERN)
 token_strs = Q.token_strings(tok)
-print(f"DFA states: {len(dfa.trans)}, accepting: {sorted(dfa.accept)}, tokens with text: {sum(map(bool, token_strs))} of {len(token_strs)}")
-for s in ['{"name": "Ada", "age": 36}', '{"name": "ada", "age": 36}', '{"name": "Ada", "age": 036}']:
-    print(f"{s!r:32s} DFA: {dfa.fullmatch(s)!s:5s}  re: {bool(re.fullmatch(PATTERN, s))}")
+n_with_text = sum(1 for text in token_strs if text)
+print(
+    f"DFA states: {len(dfa.trans)}, accepting: {sorted(dfa.accept)}, "
+    f"tokens with text: {n_with_text} of {len(token_strs)}"
+)
+for text in [
+    '{"name": "Ada", "age": 36}',
+    '{"name": "ada", "age": 36}',
+    '{"name": "Ada", "age": 036}',
+]:
+    re_match = bool(re.fullmatch(PATTERN, text))
+    print(f"{text!r:32s} DFA: {dfa.fullmatch(text)!s:5s}  re: {re_match}")
 
 %% md
 ### ✍️ Exercise 3 ⭐⭐ — the token mask of one DFA state
@@ -352,41 +458,61 @@ Return a boolean mask of shape `(V,)`. Token $v$ is allowed if `token_strs[v]` i
 
 %% code
 def allowed_tokens(dfa, state, token_strs, eos_id=None):
+    """Returns a bool mask (V,): True for each token that the format allows in `state`."""
     mask = torch.zeros(len(token_strs), dtype=torch.bool)
     # >>> EXERCISE 3: the token mask
-    # TODO: for each token v with a non-empty text, allow it if dfa.walk(state, text) is not None
-    # TODO: if eos_id is given and state is in dfa.accept, allow eos_id too
+    # TODO: set mask[v] to True for each token v that the rule above allows, including
+    #       the end-of-text token eos_id (it can be None).
     # ---
-    for v, s in enumerate(token_strs):
-        if s and dfa.walk(state, s) is not None:
-            mask[v] = True
+    for token_id, text in enumerate(token_strs):
+        if text and dfa.walk(state, text) is not None:
+            mask[token_id] = True
     if eos_id is not None and state in dfa.accept:
         mask[eos_id] = True
     # <<<
     return mask
 
 %% hint
-`dfa.walk(state, text)` reads the characters one at a time and returns `None` as soon as a character has no transition.
+A token is allowed only if ALL its characters fit, because the decoder writes the whole text of the token at once. A token can be several characters long, for example `'", "'`. `dfa.walk(state, text)` reads the characters one at a time and returns `None` as soon as one character has no transition. Thus one call tests the whole token.
 
 %% hint
-A token can be several characters long, for example `'", "'`. The mask accepts it only if all its characters fit.
+`compile_regex` removed the dead states, so each state that `walk` returns can still reach an accepting state. Thus "not `None`" is the full test, and you do not need to search for an accepting state.
+
+%% hint
+Two kinds of tokens need a special rule. A token with an empty text (special tokens, and parts of a UTF-8 character) must stay masked, because `walk` of `""` returns the same state and would allow it in each state. The end-of-text token has no characters in the format, so it is allowed only when the text so far is complete: `state in dfa.accept`.
 
 %% code
 # ✅ Check Exercise 3: compare with the Python `regex` package (partial matches) and with llmlab.quant
 _rng = random.Random(0)
-for _prefix in ['', '{"name": "', '{"name": "Al', '{"name": "Alan", "age": 4', '{"name": "Alan", "age": 42']:
+for _prefix in [
+    "",
+    '{"name": "',
+    '{"name": "Al',
+    '{"name": "Alan", "age": 4',
+    '{"name": "Alan", "age": 42',
+]:
     _state = dfa.walk(dfa.start, _prefix)
     _mask = allowed_tokens(dfa, _state, token_strs, tok.eos_token_id)
     assert _mask.dtype == torch.bool and _mask.shape == (len(token_strs),)
-    assert torch.equal(_mask, Q.allowed_tokens(dfa, _state, token_strs, tok.eos_token_id)), f"prefix {_prefix!r}"
-    _sample = _rng.sample(range(len(token_strs)), 1500) + _mask.nonzero().flatten().tolist()
-    for _v in _sample:
-        _s = token_strs[_v]
-        if _s and _v != tok.eos_token_id:
-            _ok = regex.fullmatch(PATTERN, _prefix + _s, partial=True) is not None
-            assert _mask[_v].item() == _ok, f"token {_s!r} after {_prefix!r}: mask {_mask[_v].item()}, regex {_ok}"
+    assert torch.equal(
+        _mask, Q.allowed_tokens(dfa, _state, token_strs, tok.eos_token_id)
+    ), f"prefix {_prefix!r}"
+    # 1500 random tokens and all allowed tokens
+    _random_ids = _rng.sample(range(len(token_strs)), 1500)
+    _sample_ids = _random_ids + _mask.nonzero().flatten().tolist()
+    for _token_id in _sample_ids:
+        _text = token_strs[_token_id]
+        if _text and _token_id != tok.eos_token_id:
+            _match = regex.fullmatch(PATTERN, _prefix + _text, partial=True)
+            _ok = _match is not None
+            assert _mask[_token_id].item() == _ok, (
+                f"token {_text!r} after {_prefix!r}: "
+                f"mask {_mask[_token_id].item()}, regex {_ok}"
+            )
 _end = dfa.walk(dfa.start, '{"name": "Alan", "age": 42}')
-assert allowed_tokens(dfa, _end, token_strs, tok.eos_token_id)[tok.eos_token_id], "EOS must be allowed at the end"
+assert allowed_tokens(dfa, _end, token_strs, tok.eos_token_id)[
+    tok.eos_token_id
+], "EOS must be allowed at the end"
 passed(3)
 
 %% md
@@ -396,18 +522,28 @@ The cell samples 8 completions at $\tau = 1$, with and without the constraint. `
 
 %% code
 constraint = Q.RegexConstraint(PATTERN, tok, token_strs)
-json_prompt = tok('Write one person as JSON with the keys "name" and "age".\n').input_ids
-valid_free = valid_constrained = 0
-t0 = time.time()
+json_prompt = tok(
+    'Write one person as JSON with the keys "name" and "age".\n'
+).input_ids
+valid_free = 0
+valid_constrained = 0
+start_time = time.time()
 for seed in range(8):
     sp = Q.SamplingParams(temperature=1.0, seed=seed)
-    free = tok.decode(Q.generate(lm, json_prompt, sp, 25, tok.eos_token_id))
-    cons = tok.decode(Q.generate(lm, json_prompt, sp, 25, tok.eos_token_id, constraint=constraint))
-    valid_free += re.fullmatch(PATTERN, free.strip()) is not None
-    valid_constrained += re.fullmatch(PATTERN, cons) is not None
-    print(f"{free[:48]!r:52s} | {cons}")
-print(f"\nvalid: free {valid_free}/8, constrained {valid_constrained}/8   "
-      f"(masks computed: {len(constraint.cache)} of {len(dfa.trans)} states, {time.time() - t0:.1f} s)")
+    free_ids = Q.generate(lm, json_prompt, sp, 25, tok.eos_token_id)
+    constrained_ids = Q.generate(
+        lm, json_prompt, sp, 25, tok.eos_token_id, constraint=constraint
+    )
+    free_text = tok.decode(free_ids)
+    constrained_text = tok.decode(constrained_ids)
+    valid_free += re.fullmatch(PATTERN, free_text.strip()) is not None
+    valid_constrained += re.fullmatch(PATTERN, constrained_text) is not None
+    print(f"{free_text[:48]!r:52s} | {constrained_text}")
+print(
+    f"\nvalid: free {valid_free}/8, constrained {valid_constrained}/8   "
+    f"(masks computed: {len(constraint.cache)} of {len(dfa.trans)} states, "
+    f"{time.time() - start_time:.1f} s)"
+)
 
 %% md
 **Result.** A base model of 135M parameters does not follow the instruction: no free sample matches the pattern. With the mask, each sample matches, and the names and ages still come from the model.
@@ -419,15 +555,26 @@ A mask removes the invalid tokens and renormalizes at **each step**. The ideal i
 For a small, finite language, both distributions can be computed exactly. `Q.constrained_distributions` expands every path of tokens through the DFA and sums over all tokenizations of each string.
 
 %% code
-for prompt_text, pat in [("Q: What is the capital of France?\nA:", r" (Paris|Lyon|Nice)\."),
-                         ("Q: Is fire cold?\nA:", r" (Yes|No)\."),
-                         ("Q: Is fire cold?\nA:", r" (Yes|No), it is\."),
-                         ("My favorite number is", r" (7|seven|42)\.")]:
-    c = Q.RegexConstraint(pat, tok, token_strs)
-    dist, mass, rows = Q.constrained_distributions(lm, tok(prompt_text).input_ids, c)
-    print(f"{prompt_text!r}  pattern {pat!r}  (masked mass found {mass:.3f})")
-    for s, (p_true, p_masked) in sorted(dist.items(), key=lambda kv: -kv[1][0]):
-        print(f"    {s!r:16s} conditioned {p_true:6.3f}   masked decoding {p_masked:6.3f}")
+for prompt_text, pattern in [
+    ("Q: What is the capital of France?\nA:", r" (Paris|Lyon|Nice)\."),
+    ("Q: Is fire cold?\nA:", r" (Yes|No)\."),
+    ("Q: Is fire cold?\nA:", r" (Yes|No), it is\."),
+    ("My favorite number is", r" (7|seven|42)\."),
+]:
+    small_constraint = Q.RegexConstraint(pattern, tok, token_strs)
+    prompt_ids = tok(prompt_text).input_ids
+    distributions, masked_mass, _ = Q.constrained_distributions(
+        lm, prompt_ids, small_constraint
+    )
+    print(
+        f"{prompt_text!r}  pattern {pattern!r}  (masked mass found {masked_mass:.3f})"
+    )
+    # Sort the strings by their conditioned probability, the largest first.
+    by_conditioned = sorted(distributions.items(), key=lambda item: -item[1][0])
+    for text, (p_true, p_masked) in by_conditioned:
+        print(
+            f"    {text!r:16s} conditioned {p_true:6.3f}   masked decoding {p_masked:6.3f}"
+        )
 
 %% md
 **Result.**
@@ -477,58 +624,84 @@ A weight matrix $W$ of a linear layer has shape `(d_out, d_in)`. Quantization st
 
 ### ✍️ Exercise 4 ⭐ — quantize along the last dimension
 
-Return `(q, scale, zero)` with shapes `w.shape`, `(n_groups, 1)`, `(n_groups, 1)`. The groups are rows of the reshaped `x`.
+Return `(q, scale, zero)` with shapes `w.shape`, `(n_groups, 1)`, `(n_groups, 1)`. The groups are the rows of the reshaped tensor `groups`.
 
 %% code
 def quantize(w, bits=8, group_size=None, symmetric=True):
+    """w: (..., d). Returns (q, scale, zero) with q: w.shape, scale and zero: (n_groups, 1).
+
+    The groups are `group_size` consecutive values of the last dimension (None: the full
+    row). w is approximately (q - zero) * scale, group by group.
+    """
     shape = w.shape
     g = shape[-1] if group_size is None else group_size
-    x = w.float().reshape(-1, g)                     # one row for each group
+    groups = w.float().reshape(-1, g)  # (n_groups, g), one row for each group
     # >>> EXERCISE 4: absmax and zero-point quantization
-    # TODO symmetric: qmax = 2**(bits-1) - 1, scale = amax / qmax (clamp it to at least 1e-12), zero = 0,
-    #      q = clamp(round(x / scale), -qmax, qmax)
-    # TODO asymmetric: qmax = 2**bits - 1, lo = min(row min, 0), hi = max(row max, 0),
-    #      scale = (hi - lo) / qmax (clamp >= 1e-12), zero = round(-lo / scale), q = clamp(round(x / scale) + zero, 0, qmax)
+    # TODO: compute scale, zero, and the integer codes q of `groups` with the symmetric
+    #       or the asymmetric formula above, one scale for each row. A group of zeros
+    #       must not divide by 0: keep each scale >= 1e-12.
     # ---
     if symmetric:
         qmax = 2 ** (bits - 1) - 1
-        scale = (x.abs().amax(-1, keepdim=True) / qmax).clamp(min=1e-12)
+        amax = groups.abs().amax(-1, keepdim=True)  # (n_groups, 1)
+        scale = (amax / qmax).clamp(min=1e-12)
         zero = torch.zeros_like(scale)
-        q = torch.clamp(torch.round(x / scale), -qmax, qmax)
+        q = torch.clamp(torch.round(groups / scale), -qmax, qmax)
     else:
-        qmax = 2 ** bits - 1
-        lo = x.amin(-1, keepdim=True).clamp(max=0)
-        hi = x.amax(-1, keepdim=True).clamp(min=0)
-        scale = ((hi - lo) / qmax).clamp(min=1e-12)
-        zero = torch.round(-lo / scale)
-        q = torch.clamp(torch.round(x / scale) + zero, 0, qmax)
+        qmax = 2**bits - 1
+        low = groups.amin(-1, keepdim=True).clamp(max=0)  # so that 0 is on the grid
+        high = groups.amax(-1, keepdim=True).clamp(min=0)
+        scale = ((high - low) / qmax).clamp(min=1e-12)
+        zero = torch.round(-low / scale)
+        q = torch.clamp(torch.round(groups / scale) + zero, 0, qmax)
     # <<<
     return q.reshape(shape), scale, zero
 
+
 def fake_quant(w, bits=8, group_size=None, symmetric=True):
-    q, s, z = quantize(w, bits, group_size, symmetric)
+    """quantize, then dequantize: (q - zero) * scale, with the shape of w."""
+    q, scale, zero = quantize(w, bits, group_size, symmetric)
     g = w.shape[-1] if group_size is None else group_size
-    return ((q.reshape(-1, g) - z) * s).reshape(w.shape)
+    dequantized = (q.reshape(-1, g) - zero) * scale
+    return dequantized.reshape(w.shape)
 
 %% hint
-`x.abs().amax(-1, keepdim=True)` gives one value for each row, with shape `(n_groups, 1)`. It broadcasts against `x`.
+One reshape turns the groups into rows, so each statistic is a reduction over the last dimension: `amax(-1, keepdim=True)` gives shape `(n_groups, 1)`. Keep that dimension, because then `groups / scale` broadcasts one scale over each row, and the check expects scales of shape `(n_groups, 1)`.
 
 %% hint
-`torch.round` rounds half to even, as the reference does. Do not use `x.int()`, which rounds toward zero.
+Asymmetric: clamp the row minimum to at most 0 and the row maximum to at least 0 before you compute the scale. Then 0 is on the grid, so that a zero weight (or zero padding) stays exactly 0 after dequantization. The check tests this with a tensor of zeros.
+
+%% hint
+Use `torch.round`, which rounds half to even, as the reference does. `x.int()` rounds toward zero, so the error can be almost one full step, and the "at most half a step" test of the check fails. Clamp the codes AFTER the rounding, so that they stay in the range of $b$ bits.
 
 %% code
 # ✅ Check Exercise 4: compare with llmlab.quant, and test the properties of each mode
 torch.manual_seed(0)
-_w = torch.randn(64, 256) * torch.rand(64, 1) * 3 + 0.2
-for _bits, _g, _sym in itertools.product([8, 4, 3], [None, 128, 32], [True, False]):
-    _q, _s, _z = quantize(_w, _bits, _g, _sym)
-    _rq, _rs, _rz = Q.quantize(_w, _bits, _g, _sym)
-    assert _q.shape == _w.shape and _s.shape == _rs.shape, "wrong shape"
-    assert torch.equal(_q, _rq) and torch.allclose(_s, _rs) and torch.equal(_z, _rz), f"bits {_bits}, group {_g}, sym {_sym}"
-    assert _q.min() >= (-(2 ** (_bits - 1) - 1) if _sym else 0) and _q.max() <= (2 ** (_bits - 1) - 1 if _sym else 2 ** _bits - 1)
-    _err = (fake_quant(_w, _bits, _g, _sym) - _w).abs().reshape(-1, _g or 256)
-    assert (_err <= _s / 2 + 1e-6).all(), "the rounding error must be at most half a step"
-assert torch.equal(fake_quant(torch.zeros(4, 8), 4, None, False), torch.zeros(4, 8)), "zero must stay exact"
+_w = torch.randn(64, 256) * torch.rand(64, 1) * 3 + 0.2  # rows of different sizes
+for _bits, _group, _symmetric in itertools.product(
+    [8, 4, 3], [None, 128, 32], [True, False]
+):
+    _q, _scale, _zero = quantize(_w, _bits, _group, _symmetric)
+    _ref_q, _ref_scale, _ref_zero = Q.quantize(_w, _bits, _group, _symmetric)
+    assert _q.shape == _w.shape and _scale.shape == _ref_scale.shape, "wrong shape"
+    assert (
+        torch.equal(_q, _ref_q)
+        and torch.allclose(_scale, _ref_scale)
+        and torch.equal(_zero, _ref_zero)
+    ), f"bits {_bits}, group {_group}, symmetric {_symmetric}"
+    if _symmetric:
+        _q_low, _q_high = -(2 ** (_bits - 1) - 1), 2 ** (_bits - 1) - 1
+    else:
+        _q_low, _q_high = 0, 2**_bits - 1
+    assert _q.min() >= _q_low and _q.max() <= _q_high, "codes out of range"
+    _error = fake_quant(_w, _bits, _group, _symmetric) - _w
+    _error = _error.abs().reshape(-1, _group or 256)  # one row for each group
+    assert (
+        _error <= _scale / 2 + 1e-6
+    ).all(), "the rounding error must be at most half a step"
+assert torch.equal(
+    fake_quant(torch.zeros(4, 8), 4, None, False), torch.zeros(4, 8)
+), "zero must stay exact"
 passed(4)
 
 %% md
@@ -537,25 +710,46 @@ passed(4)
 The cell quantizes each linear weight of SmolLM2 (all 210 linears of the 30 blocks, not the embedding, which the output head shares) and measures the perplexity. "per tensor" uses one scale for the whole matrix. "per channel" uses one scale for each output row.
 
 %% code
-in_f = 576
-configs = [("INT8 per tensor",          lambda w: Q.fake_quant_tensor(w, 8),    8.0),
-           ("INT8 per channel",         lambda w: Q.fake_quant(w, 8),           Q.bits_per_weight(8, None, in_f)),
-           ("INT4 per channel, absmax", lambda w: Q.fake_quant(w, 4),           Q.bits_per_weight(4, None, in_f)),
-           ("INT4 per channel, zero-pt", lambda w: Q.fake_quant(w, 4, None, False), Q.bits_per_weight(4, None, in_f, False)),
-           ("INT4 g128, absmax",        lambda w: Q.fake_quant(w, 4, 128),      Q.bits_per_weight(4, 128, in_f)),
-           ("INT4 g128, zero-pt",       lambda w: Q.fake_quant(w, 4, 128, False), Q.bits_per_weight(4, 128, in_f, False)),
-           ("INT4 g32, zero-pt",        lambda w: Q.fake_quant(w, 4, 32, False),  Q.bits_per_weight(4, 32, in_f, False)),
-           ("INT3 g128, zero-pt",       lambda w: Q.fake_quant(w, 3, 128, False), Q.bits_per_weight(3, 128, in_f, False))]
+d_model = 576  # in_features of most linears, for the cost of a per-channel scale
+
+
+def rtn(bits, group_size=None, symmetric=True):
+    """A round-to-nearest weight quantizer, and its storage cost in bits per weight."""
+    quantizer = lambda w: Q.fake_quant(w, bits, group_size, symmetric)
+    cost = Q.bits_per_weight(bits, group_size, d_model, symmetric)
+    return quantizer, cost
+
+
+configs = [
+    ("INT8 per tensor", lambda w: Q.fake_quant_tensor(w, 8), 8.0),
+    ("INT8 per channel", *rtn(8)),
+    ("INT4 per channel, absmax", *rtn(4)),
+    ("INT4 per channel, zero-pt", *rtn(4, None, False)),
+    ("INT4 g128, absmax", *rtn(4, 128)),
+    ("INT4 g128, zero-pt", *rtn(4, 128, False)),
+    ("INT4 g32, zero-pt", *rtn(4, 32, False)),
+    ("INT3 g128, zero-pt", *rtn(3, 128, False)),
+]
 results = {}
-print(f"{'weights':26s} {'bits/weight':>11s} {'perplexity':>10s} {'ratio to FP32 (95% CI)':>26s}")
+print(
+    f"{'weights':26s} {'bits/weight':>11s} {'perplexity':>10s} "
+    f"{'ratio to FP32 (95% CI)':>26s}"
+)
 print(f"{'FP32':26s} {32:11.2f} {BASE:10.2f}")
-for name, fn, bpw in configs:
+for name, quantizer, bits_per_weight in configs:
     with Q.restore_weights(lm):
-        n_q = Q.quantize_weights_(lm, fn)
+        n_quantized = Q.quantize_weights_(lm, quantizer)
         results[name] = nll()
-    r, lo, hi = ratio_ci(results[name], base_nll)
-    print(f"{name:26s} {bpw:11.2f} {ppl_of(results[name]):10.2f}    {r:6.3f} [{lo:.3f}, {hi:.3f}]")
-print(f"\nquantized: {n_q / 1e6:.1f} M weights in linear layers (the embedding has {lm.model.embed_tokens.weight.numel() / 1e6:.1f} M)")
+    ratio, ci_low, ci_high = ratio_ci(results[name], base_nll)
+    print(
+        f"{name:26s} {bits_per_weight:11.2f} {ppl_of(results[name]):10.2f}    "
+        f"{ratio:6.3f} [{ci_low:.3f}, {ci_high:.3f}]"
+    )
+n_embedding = lm.model.embed_tokens.weight.numel()
+print(
+    f"\nquantized: {n_quantized / 1e6:.1f} M weights in linear layers "
+    f"(the embedding has {n_embedding / 1e6:.1f} M)"
+)
 
 %% md
 **Result.**
@@ -589,78 +783,109 @@ $$e = \frac{W_{:,j} - Q_{:,j}}{U_{jj}}, \qquad W_{:,j:} \leftarrow W_{:,j:} - e\
 
 ### ✍️ Exercise 5 ⭐⭐⭐ — the GPTQ column loop
 
-The function gets `W`, the factor `U`, and a grid. For each column $j$, from left to right:
-1. At the start of each group (`j % g == 0`), compute the grid (`scale`, `zero`) from the **current** columns `j ... j+g-1` of `W`.
-2. Quantize column `j` with `Q.quant_column(W[:, j], scale, zero, bits, symmetric)`.
-3. Compute the error `e` and update the columns `j ...` of `W`.
+The function gets `W` and the factor `U`. For each column $j$, from left to right:
+1. At the start of each group (`j % g == 0`), compute the grid (`scale`, `zero`) from the **current** columns `j ... j+g-1` of `W`. The cell does this step for you.
+2. Quantize column `j` on this grid.
+3. Compute the error $e$ and update the columns `j ...` of `W` (the formula above).
+
+The API: `Q.quant_column(w, scale, zero, bits, symmetric)` rounds one column `w` of shape `(d_out,)` to the grid (`scale` and `zero` have shape `(d_out, 1)`), and returns the dequantized column.
 
 This is Algorithm 1 with one block. `Q.gptq_quantize` uses blocks of 128 columns ("lazy batch updates", §4, Step 2), which gives the same result faster.
 
 %% code
 def gptq_columns(W, U, bits=4, group_size=None, symmetric=False):
     """W: (d_out, d_in), U: upper Cholesky factor of H^-1. Returns the dequantized weights."""
-    W = W.clone()
-    Qw = torch.zeros_like(W)
+    W = W.clone()  # the loop changes the columns that are not quantized yet
+    W_quant = torch.zeros_like(W)
     d_in = W.shape[1]
     g = d_in if group_size is None else group_size
     for j in range(d_in):
         if j % g == 0:
-            _, scale, zero = Q.quantize(W[:, j:j + g], bits, None, symmetric)     # the grid of this group
-            scale, zero = scale.to(W.dtype), zero.to(W.dtype)
+            # The grid of this group, from the weights as they are NOW (after the updates).
+            _, scale, zero = Q.quantize(W[:, j : j + g], bits, None, symmetric)
+            scale = scale.to(W.dtype)  # (d_out, 1)
+            zero = zero.to(W.dtype)
         # >>> EXERCISE 5: quantize column j and spread its error
-        # TODO 1: q = Q.quant_column(W[:, j], scale, zero, bits, symmetric); store it in Qw[:, j]
-        # TODO 2: e = (W[:, j] - q) / U[j, j]
-        # TODO 3: W[:, j:] -= outer product of e and U[j, j:]
+        # TODO: put the dequantized column j into W_quant[:, j], then apply the update
+        #       of column j (the formula above) to W. No Python loop over the rows.
         # ---
-        q = Q.quant_column(W[:, j], scale, zero, bits, symmetric)
-        Qw[:, j] = q
-        e = (W[:, j] - q) / U[j, j]
-        W[:, j:] -= e[:, None] * U[j, j:][None, :]
+        q = Q.quant_column(W[:, j], scale, zero, bits, symmetric)  # (d_out,)
+        W_quant[:, j] = q
+        e = (W[:, j] - q) / U[j, j]  # (d_out,), the scaled error of each row
+        W[:, j:] -= torch.outer(e, U[j, j:])  # (d_out, d_in - j)
         # <<<
-    return Qw
+    return W_quant
+
 
 def gptq(W, H, bits=4, group_size=None, symmetric=False, percdamp=0.01):
     """Dampen H by 1% of its mean diagonal (§4, Step 3), then run the column loop."""
-    H = H.clone() + percdamp * torch.diag(H).mean() * torch.eye(H.shape[0], dtype=H.dtype)
-    U = torch.linalg.cholesky(torch.cholesky_inverse(torch.linalg.cholesky(H)), upper=True)
+    damp = percdamp * torch.diag(H).mean()
+    H = H + damp * torch.eye(H.shape[0], dtype=H.dtype)  # keeps H positive definite
+    H_inv = torch.cholesky_inverse(torch.linalg.cholesky(H))
+    U = torch.linalg.cholesky(H_inv, upper=True)  # H^-1 = U^T U
     return gptq_columns(W, U, bits, group_size, symmetric)
 
 %% hint
-After step 3, column `j` of `W` is equal to `q`: the update subtracts `e * U[j, j] = W[:, j] - q` from it. This is a good test for your code.
+All rows of `W` use the same column order and the same factor `U`, because $H$ depends only on the inputs, not on the row. Thus one step updates all `d_out` rows at once: the error is a vector `e` of shape `(d_out,)`, and the update of `W[:, j:]` is the outer product of `e` with the row `U[j, j:]`. `torch.outer(a, b)` has shape `(len(a), len(b))`.
 
 %% hint
-`e[:, None] * U[j, j:][None, :]` has shape `(d_out, d_in - j)`, the shape of `W[:, j:]`.
+Quantize column `j` of the CURRENT `W`, not of the original weights. The earlier columns have already moved column `j` to compensate for their errors, and this is the whole gain of GPTQ. If you clone the original `W` and quantize that, you get RTN again, and the check (a) fails: GPTQ is then not better than RTN.
+
+%% hint
+A test for your code: after the update, column `j` of `W` is equal to `q`, because the update subtracts `e * U[j, j] = W[:, j] - q` from it. The update must include column `j` itself (the slice starts at `j`, not at `j + 1`), so that the later group grids see the quantized value.
 
 %% code
 # ✅ Check Exercise 5: (a) the exact optimum on a tiny layer, (b) the blocked GPTQ of llmlab, (c) a real layer
 torch.manual_seed(0)
-# (a) 4 rows, 6 inputs, 2 bits: 4^6 = 4096 candidates per row, so brute force finds the best grid point
-_X = torch.randn(64, 6, dtype=torch.float64) @ torch.randn(6, 6, dtype=torch.float64)    # correlated inputs (tokens, d_in)
+# (a) 4 rows, 6 inputs, 2 bits: 4^6 = 4096 candidates per row, so brute force finds the
+#     best grid point.
+_mixing = torch.randn(6, 6, dtype=torch.float64)
+_X = (
+    torch.randn(64, 6, dtype=torch.float64) @ _mixing
+)  # correlated inputs (tokens, d_in)
 _W = torch.randn(4, 6, dtype=torch.float64)
 _H = 2 * _X.T @ _X / len(_X)
-_, _s, _z = Q.quantize(_W, 2, None, False)
-_best = []
-for _r in range(4):
-    _grid = ((torch.arange(4, dtype=torch.float64) - _z[_r]) * _s[_r]).tolist()
-    _cand = torch.tensor(list(itertools.product(_grid, repeat=6)), dtype=torch.float64)
-    _best.append(_cand[((_cand - _W[_r]) @ _X.T).pow(2).sum(-1).argmin()])
-_err = {name: Q.layer_output_error(_W, Wq, _X) for name, Wq in
-        [("RTN", Q.fake_quant(_W, 2, None, False).double()), ("GPTQ", gptq(_W, _H, 2, percdamp=0.0)), ("optimum", torch.stack(_best))]}
-print("relative output error on the tiny layer:", {k: round(v, 4) for k, v in _err.items()})
-assert _err["optimum"] - 1e-12 <= _err["GPTQ"] < _err["RTN"], "GPTQ must be better than RTN and not better than the optimum"
+_, _scale, _zero = Q.quantize(_W, 2, None, False)
+_best_rows = []
+for _row in range(4):
+    _levels = torch.arange(4, dtype=torch.float64)  # the 2-bit codes 0 ... 3
+    _grid = ((_levels - _zero[_row]) * _scale[_row]).tolist()
+    _candidates = torch.tensor(
+        list(itertools.product(_grid, repeat=6)), dtype=torch.float64
+    )  # (4096, 6)
+    _output_errors = ((_candidates - _W[_row]) @ _X.T).pow(2).sum(-1)
+    _best_rows.append(_candidates[_output_errors.argmin()])
+_errors = {
+    "RTN": Q.layer_output_error(_W, Q.fake_quant(_W, 2, None, False).double(), _X),
+    "GPTQ": Q.layer_output_error(_W, gptq(_W, _H, 2, percdamp=0.0), _X),
+    "optimum": Q.layer_output_error(_W, torch.stack(_best_rows), _X),
+}
+print(
+    "relative output error on the tiny layer:",
+    {method: round(error, 4) for method, error in _errors.items()},
+)
+assert (
+    _errors["optimum"] - 1e-12 <= _errors["GPTQ"] < _errors["RTN"]
+), "GPTQ must be better than RTN and not better than the optimum"
 # (b) a real layer of SmolLM2, in float64: compare with Q.gptq_quantize (blocks of 128 columns)
 _name = "model.layers.3.mlp.down_proj"
-_Xr = Q.linear_inputs(lm, calib_ids, 256, names=(_name,))[_name].double()
-_Wr = dict(lm.named_modules())[_name].weight.data.double()
-_Hr = 2 * _Xr.T @ _Xr / len(_Xr)
-for _g in [None, 128]:
-    _mine, _ref = gptq(_Wr, _Hr, 4, _g), Q.gptq_quantize(_Wr, _Hr, 4, _g)
-    assert (_mine - _ref).abs().max() < 1e-5, f"group {_g}: max difference {(_mine - _ref).abs().max().item():.2e}"
+_X_real = Q.linear_inputs(lm, calib_ids, 256, names=(_name,))[_name].double()
+_W_real = dict(lm.named_modules())[_name].weight.data.double()
+_H_real = 2 * _X_real.T @ _X_real / len(_X_real)
+for _group in [None, 128]:
+    _mine = gptq(_W_real, _H_real, 4, _group)
+    _ref = Q.gptq_quantize(_W_real, _H_real, 4, _group)
+    _max_diff = (_mine - _ref).abs().max().item()
+    assert _max_diff < 1e-5, f"group {_group}: max difference {_max_diff:.2e}"
 # (c) the output error must be much smaller than with RTN
-_e_rtn = Q.layer_output_error(_Wr, Q.fake_quant(_Wr, 4, 128, False).double(), _Xr)
-_e_gptq = Q.layer_output_error(_Wr, _mine, _Xr)
-print(f"{_name}, INT4 g128: relative output error RTN {_e_rtn:.5f}, GPTQ {_e_gptq:.5f}")
-assert _e_gptq < 0.5 * _e_rtn
+_W_rtn = Q.fake_quant(_W_real, 4, 128, False).double()
+_error_rtn = Q.layer_output_error(_W_real, _W_rtn, _X_real)
+_error_gptq = Q.layer_output_error(_W_real, _mine, _X_real)
+print(
+    f"{_name}, INT4 g128: relative output error "
+    f"RTN {_error_rtn:.5f}, GPTQ {_error_gptq:.5f}"
+)
+assert _error_gptq < 0.5 * _error_rtn
 passed(5)
 
 %% md
@@ -671,12 +896,16 @@ passed(5)
 %% code
 for bits in [4, 3]:
     with Q.restore_weights(lm):
-        t0 = time.time()
+        start_time = time.time()
         Q.gptq_model_(lm, calib_ids, bits=bits, group_size=128, seq_len=256)
         results[f"GPTQ INT{bits} g128"] = nll()
-    rtn = results[f"INT{bits} g128, zero-pt"]
-    print(f"INT{bits} g128, zero-pt:  RTN {ppl_of(rtn):7.2f}   GPTQ {ppl_of(results[f'GPTQ INT{bits} g128']):7.2f}"
-          f"   (FP32 {BASE:.2f}, GPTQ took {time.time() - t0:.0f} s)")
+    gptq_seconds = time.time() - start_time
+    ppl_rtn = ppl_of(results[f"INT{bits} g128, zero-pt"])
+    ppl_gptq = ppl_of(results[f"GPTQ INT{bits} g128"])
+    print(
+        f"INT{bits} g128, zero-pt:  RTN {ppl_rtn:7.2f}   GPTQ {ppl_gptq:7.2f}"
+        f"   (FP32 {BASE:.2f}, GPTQ took {gptq_seconds:.0f} s)"
+    )
 
 %% md
 **Result.** At the same storage, GPTQ removes about a quarter of the excess perplexity of RTN at 4 bits, and more than half at 3 bits. The calibration set here is very small, which limits the gain. The layer objective is a proxy: it ignores how the errors grow through the later layers and the softmax. This is why the gain in perplexity is smaller than the gain in output error of the check cell.
@@ -708,21 +937,42 @@ Thus $\boldsymbol\delta = -\dfrac{w_q - \operatorname{quant}(w_q)}{[H^{-1}]_{qq}
 Lin et al. (2024, §3.1, Table 1) observe that a small set of weights matters much more than the others. The important weights are not the large ones. They are the input channels with large **activations**. The 🔬 cell tests this first: it keeps 1 % of the input channels of each linear in FP32 and quantizes the rest to INT3 g128. It selects the channels by the mean activation $\overline{|x|}$, by the mean weight $\overline{|w|}$, or at random.
 
 %% code
-act_mean = Q.linear_inputs(lm, calib_ids, 256, absmean=True)       # mean |x| for each input channel of each linear
-gen = torch.Generator().manual_seed(0)
-q3 = lambda w: Q.fake_quant(w, 3, 128, False)
+# mean |x| for each input channel of each linear: {name: (d_in,)}
+act_mean = Q.linear_inputs(lm, calib_ids, 256, absmean=True)
+generator = torch.Generator().manual_seed(0)
+int3_g128 = lambda w: Q.fake_quant(w, 3, 128, False)
+
+
+def channel_scores(mode, name, W):
+    """The importance of each input channel (d_in,). The top 1 % stay in FP32."""
+    # Draw the random scores in all modes, so that the state of the generator does not
+    # depend on the mode.
+    random_scores = torch.rand(W.shape[1], generator=generator)
+    if mode == "activation":
+        return act_mean[name]
+    if mode == "weight":
+        return W.abs().mean(0)
+    return random_scores
+
+
 for mode in ["activation", "weight", "random"]:
     with Q.restore_weights(lm), torch.no_grad():
-        for name, mod in Q.linear_layers(lm):
-            W = mod.weight.data
-            score = {"activation": act_mean[name], "weight": W.abs().mean(0),
-                     "random": torch.rand(W.shape[1], generator=gen)}[mode]
-            keep = score.topk(max(1, W.shape[1] // 100)).indices
-            Wq = q3(W)
-            Wq[:, keep] = W[:, keep]
-            mod.weight.copy_(Wq)
-        print(f"INT3 g128, 1% of the channels in FP32, selected by {mode:10s}: perplexity {ppl_of(nll()):7.2f}")
-print(f"INT3 g128, all channels quantized (RTN):                        perplexity {ppl_of(results['INT3 g128, zero-pt']):7.2f}")
+        for name, module in Q.linear_layers(lm):
+            W = module.weight.data
+            n_keep = max(1, W.shape[1] // 100)
+            kept_channels = channel_scores(mode, name, W).topk(n_keep).indices
+            W_quant = int3_g128(W)
+            W_quant[:, kept_channels] = W[:, kept_channels]  # these columns stay FP32
+            module.weight.copy_(W_quant)
+        print(
+            f"INT3 g128, 1% of the channels in FP32, selected by {mode:10s}: "
+            f"perplexity {ppl_of(nll()):7.2f}"
+        )
+ppl_rtn3 = ppl_of(results["INT3 g128, zero-pt"])
+print(
+    f"INT3 g128, all channels quantized (RTN):                        "
+    f"perplexity {ppl_rtn3:7.2f}"
+)
 
 %% md
 **Result.** The observation of the paper holds on SmolLM2. Channels selected by the activation recover most of the loss. Channels selected by the weight size or at random help very little. But a mixed format with 1 % of the columns in FP32 is slow on hardware (§3.1).
@@ -746,47 +996,72 @@ The search space is $\mathbf{s} = \bar{\mathbf{x}}^{\alpha}$ with a grid search 
 
 %% code
 def awq_search(Ws, X, quant_fn, n_grid=20):
-    """Returns (best scales, best alpha, the list of losses)."""
-    x_mean = X.abs().mean(0)
-    W = torch.cat(Ws, 0).float()
-    ref = X @ W.T
-    best, best_s, best_a, losses = float("inf"), None, 0.0, []
-    for n in range(n_grid):
-        a = n / n_grid
+    """Ws: weights (d_out_i, d_in) that read X: (n_tokens, d_in).
+
+    Returns (best scales (d_in,), best alpha, the list of the n_grid losses).
+    """
+    x_mean = X.abs().mean(0)  # (d_in,)
+    W = torch.cat(Ws, 0).float()  # all outputs that read X: (sum of d_out_i, d_in)
+    reference = X @ W.T  # the full-precision outputs
+    best_loss = float("inf")
+    best_scales = None
+    best_alpha = 0.0
+    losses = []
+    for step in range(n_grid):
+        alpha = step / n_grid
         # >>> EXERCISE 6: one point of the grid
-        # TODO 1: s = x_mean ** a, clamped to at least 1e-4, then divided by sqrt(s.max() * s.min())
-        # TODO 2: Wq = quant_fn(W * s) / s     (scale the input channels, quantize, scale back)
-        # TODO 3: loss = mean of (X @ Wq.T - ref)^2; append it, and keep s and a if it is the best
+        # TODO: compute the normalized scales s for this alpha (formula and normalization
+        #       above, each s_j >= 1e-4), and the loss L(s) as the mean squared error
+        #       against `reference`. Append the loss, and keep the best scales and alpha.
         # ---
-        s = x_mean.pow(a).clamp(min=1e-4)
-        s = s / (s.max() * s.min()).sqrt()
-        Wq = quant_fn(W * s) / s
-        loss = (X @ Wq.T - ref).pow(2).mean().item()
+        scales = x_mean.pow(alpha).clamp(min=1e-4)
+        scales = scales / (scales.max() * scales.min()).sqrt()
+        # Scale the input channels, quantize, and scale back: Q(W diag(s)) diag(s)^-1.
+        W_quant = quant_fn(W * scales) / scales
+        loss = (X @ W_quant.T - reference).pow(2).mean().item()
         losses.append(loss)
-        if loss < best:
-            best, best_s, best_a = loss, s, a
+        if loss < best_loss:
+            best_loss = loss
+            best_scales = scales
+            best_alpha = alpha
         # <<<
-    return best_s, best_a, losses
+    return best_scales, best_alpha, losses
 
 %% hint
-`W * s` multiplies column $j$ of each row by $s_j$, because `s` has shape `(d_in,)` and broadcasts over the last dimension.
+The scale must change the rounding, not the function of the layer. Thus multiply the input channels of the weight by $\mathbf{s}$ BEFORE `quant_fn`, and divide by $\mathbf{s}$ AFTER it. Without quantization the two cancel, so all the change in the loss comes from the rounding. `W * scales` multiplies column $j$ of each row by $s_j$, because `scales` has shape `(d_in,)` and broadcasts over the last dimension.
 
 %% hint
-$\alpha = 0$ gives $\mathbf{s} = \mathbf{1}$, which is plain RTN. Thus the best loss is never worse than RTN.
+The loss compares outputs, not weights, because a weight error matters only as much as the input that multiplies it (this is the idea of AWQ). Compute the outputs of the quantized weights on the same `X` and compare them with `reference`. A loss on the weights alone ignores the activations, which are the information that AWQ uses. Then the check against `Q.awq_search` fails.
+
+%% hint
+$\alpha = 0$ gives $\mathbf{s} = \mathbf{1}$, which is plain RTN. Thus the first grid point is RTN, and the best loss is never worse than RTN. The normalization by $\sqrt{\max \mathbf{s} \cdot \min \mathbf{s}}$ keeps the scales near 1, so that `quant_fn` sees weights of a similar size for each $\alpha$.
 
 %% code
 # ✅ Check Exercise 6: compare with llmlab.quant.awq_search on the q/k/v inputs of a real layer
-_names = ["model.layers.5.self_attn.q_proj", "model.layers.5.self_attn.k_proj", "model.layers.5.self_attn.v_proj"]
+_names = [
+    "model.layers.5.self_attn.q_proj",
+    "model.layers.5.self_attn.k_proj",
+    "model.layers.5.self_attn.v_proj",
+]
+# q, k, and v read the same input, so the input of q_proj is enough.
 _X = Q.linear_inputs(lm, calib_ids, 256, names=(_names[0],))[_names[0]][:512]
-_mods = dict(lm.named_modules())
-_Ws = [_mods[n].weight.data for n in _names]
-_q4 = lambda w: Q.fake_quant(w, 4, 128, False)
-_s, _a, _losses = awq_search(_Ws, _X, _q4)
-_rs, _ra, _rlosses = Q.awq_search(_Ws, _X, _q4)
-assert len(_losses) == 20 and _a == _ra and torch.allclose(_s, _rs), f"alpha {_a} != reference {_ra}"
-assert torch.allclose(torch.tensor(_losses), torch.tensor(_rlosses), rtol=1e-4)
-assert min(_losses) <= _losses[0], "the best loss must not be worse than RTN (alpha = 0)"
-print(f"best alpha {_a:.2f}: output MSE {min(_losses):.3e}, RTN {_losses[0]:.3e} ({min(_losses) / _losses[0]:.0%} of RTN)")
+_modules = dict(lm.named_modules())
+_Ws = [_modules[_name].weight.data for _name in _names]
+_int4_g128 = lambda w: Q.fake_quant(w, 4, 128, False)
+_scales, _alpha, _losses = awq_search(_Ws, _X, _int4_g128)
+_ref_scales, _ref_alpha, _ref_losses = Q.awq_search(_Ws, _X, _int4_g128)
+assert len(_losses) == 20, "one loss for each grid point"
+assert _alpha == _ref_alpha and torch.allclose(
+    _scales, _ref_scales
+), f"alpha {_alpha} != reference {_ref_alpha}"
+assert torch.allclose(torch.tensor(_losses), torch.tensor(_ref_losses), rtol=1e-4)
+_best_loss = min(_losses)
+_rtn_loss = _losses[0]  # alpha = 0
+assert _best_loss <= _rtn_loss, "the best loss must not be worse than RTN (alpha = 0)"
+print(
+    f"best alpha {_alpha:.2f}: output MSE {_best_loss:.3e}, RTN {_rtn_loss:.3e} "
+    f"({_best_loss / _rtn_loss:.0%} of RTN)"
+)
 passed(6)
 
 %% md
@@ -796,15 +1071,22 @@ passed(6)
 
 %% code
 for bits in [4, 3]:
+    quantizer = lambda w, bits=bits: Q.fake_quant(w, bits, 128, False)
     with Q.restore_weights(lm):
-        t0 = time.time()
-        alphas = Q.awq_model_(lm, calib_ids, lambda w: Q.fake_quant(w, bits, 128, False), seq_len=256)
+        start_time = time.time()
+        alphas = Q.awq_model_(lm, calib_ids, quantizer, seq_len=256)
         results[f"AWQ INT{bits} g128"] = nll()
-    print(f"INT{bits} g128:  RTN {ppl_of(results[f'INT{bits} g128, zero-pt']):7.2f}   "
-          f"GPTQ {ppl_of(results[f'GPTQ INT{bits} g128']):7.2f}   AWQ {ppl_of(results[f'AWQ INT{bits} g128']):7.2f}"
-          f"   (mean alpha {sum(alphas) / len(alphas):.2f}, AWQ took {time.time() - t0:.0f} s)")
-r, lo, hi = ratio_ci(results["AWQ INT4 g128"], results["GPTQ INT4 g128"])
-print(f"\nINT4 g128, AWQ / GPTQ perplexity: {r:.3f} [{lo:.3f}, {hi:.3f}]")
+    awq_seconds = time.time() - start_time
+    ppl_rtn = ppl_of(results[f"INT{bits} g128, zero-pt"])
+    ppl_gptq = ppl_of(results[f"GPTQ INT{bits} g128"])
+    ppl_awq = ppl_of(results[f"AWQ INT{bits} g128"])
+    mean_alpha = sum(alphas) / len(alphas)
+    print(
+        f"INT{bits} g128:  RTN {ppl_rtn:7.2f}   GPTQ {ppl_gptq:7.2f}   AWQ {ppl_awq:7.2f}"
+        f"   (mean alpha {mean_alpha:.2f}, AWQ took {awq_seconds:.0f} s)"
+    )
+ratio, ci_low, ci_high = ratio_ci(results["AWQ INT4 g128"], results["GPTQ INT4 g128"])
+print(f"\nINT4 g128, AWQ / GPTQ perplexity: {ratio:.3f} [{ci_low:.3f}, {ci_high:.3f}]")
 
 %% md
 **Result.** Both methods improve on RTN at the same storage. AWQ needs no inverse Hessian and no weight updates: one mean per channel and a grid search. At 4 bits, the two are equal within the paired interval. At 3 bits, AWQ is better in this small test. Real toolkits combine the ideas: for example, AWQ scales followed by GPTQ rounding.
@@ -828,21 +1110,35 @@ Floating-point formats give each value its own exponent. Their steps grow with t
 * **INT4 with the same storage**: a uniform grid $-7 \dots 7$, with E4M3 block scales of 16 and one FP32 tensor scale. This control shows the effect of the grid alone.
 
 %% code
-fp_configs = [("FP8 E4M3 per channel", lambda w: Q.fake_quant_fp(w, "e4m3"), 8 + 16 / in_f),
-              ("NVFP4 (block 16)", Q.fake_quant_nvfp4, 4.5),
-              ("INT4, E4M3 scale per 16", Q.fake_quant_int4_e4m3, 4.5)]
-all_w = torch.cat([m_.weight.data.reshape(-1, 16) for _, m_ in Q.linear_layers(lm)])
-print(f"{'weights':26s} {'bits':>5s} {'weight error':>12s} {'perplexity':>10s} {'ratio (95% CI)':>24s}")
-for name, fn, bpw in fp_configs:
+fp_configs = [
+    ("FP8 E4M3 per channel", lambda w: Q.fake_quant_fp(w, "e4m3"), 8 + 16 / d_model),
+    ("NVFP4 (block 16)", Q.fake_quant_nvfp4, 4.5),
+    ("INT4, E4M3 scale per 16", Q.fake_quant_int4_e4m3, 4.5),
+]
+# All linear weights as blocks of 16, so that each quantizer sees the same blocks.
+all_weights = torch.cat(
+    [module.weight.data.reshape(-1, 16) for _, module in Q.linear_layers(lm)]
+)
+print(
+    f"{'weights':26s} {'bits':>5s} {'weight error':>12s} {'perplexity':>10s} "
+    f"{'ratio (95% CI)':>24s}"
+)
+for name, quantizer, bits_per_weight in fp_configs:
     with Q.restore_weights(lm):
-        Q.quantize_weights_(lm, fn)
+        Q.quantize_weights_(lm, quantizer)
         results[name] = nll()
-    r, lo, hi = ratio_ci(results[name], base_nll)
-    rel = ((fn(all_w) - all_w).norm() / all_w.norm()).item()
-    print(f"{name:26s} {bpw:5.2f} {rel:12.4f} {ppl_of(results[name]):10.2f}    {r:6.3f} [{lo:.3f}, {hi:.3f}]")
-r, lo, hi = ratio_ci(results["NVFP4 (block 16)"], results["INT4, E4M3 scale per 16"])
-print(f"\nNVFP4 / INT4 with the same scales: {r:.3f} [{lo:.3f}, {hi:.3f}]")
-del all_w
+    ratio, ci_low, ci_high = ratio_ci(results[name], base_nll)
+    weight_error = quantizer(all_weights) - all_weights
+    relative_error = (weight_error.norm() / all_weights.norm()).item()
+    print(
+        f"{name:26s} {bits_per_weight:5.2f} {relative_error:12.4f} "
+        f"{ppl_of(results[name]):10.2f}    {ratio:6.3f} [{ci_low:.3f}, {ci_high:.3f}]"
+    )
+ratio, ci_low, ci_high = ratio_ci(
+    results["NVFP4 (block 16)"], results["INT4, E4M3 scale per 16"]
+)
+print(f"\nNVFP4 / INT4 with the same scales: {ratio:.3f} [{ci_low:.3f}, {ci_high:.3f}]")
+del all_weights
 
 %% md
 **Result.**
@@ -858,22 +1154,36 @@ Weight-only quantization saves memory and bandwidth, which is the main cost of d
 The cell applies the criteria of LLM.int8() (§4.1) to the inputs of the attention projections of SmolLM2: a dimension with a magnitude of at least 6, in at least 25 % of the layers, and in at least 6 % of the tokens.
 
 %% code
+# The input of q_proj of each layer. k_proj and v_proj read the same tensor.
 qkv_in = Q.linear_inputs(lm, eval_ids[:2048], WINDOW, names=("q_proj",))
 names_q = list(qkv_in)
-big = torch.stack([qkv_in[n].abs() >= 6.0 for n in names_q])            # (layers, tokens, d)
-layer_share, token_share = big.any(1).float().mean(0), big.any(0).float().mean(0)
-outliers = ((layer_share >= 0.25) & (token_share >= 0.06)).nonzero().flatten().tolist()
+large = torch.stack(
+    [qkv_in[name].abs() >= 6.0 for name in names_q]
+)  # (layers, tokens, d)
+# The share of layers (of tokens) in which a dimension has a large value in some token
+# (in some layer).
+layer_share = large.any(1).float().mean(0)  # (d,)
+token_share = large.any(0).float().mean(0)  # (d,)
+is_outlier = (layer_share >= 0.25) & (token_share >= 0.06)
+outliers = is_outlier.nonzero().flatten().tolist()
 print("outlier dimensions (LLM.int8 criteria):", outliers)
-for d in outliers:
-    print(f"  dim {d}: in {layer_share[d]:.0%} of the layers and {token_share[d]:.0%} of the tokens")
-med = torch.stack([qkv_in[n].abs().median() for n in names_q]).median().item()
-print(f"median |x| over all dimensions: {med:.3f}")
+for dim in outliers:
+    print(
+        f"  dim {dim}: in {layer_share[dim]:.0%} of the layers "
+        f"and {token_share[dim]:.0%} of the tokens"
+    )
+layer_medians = torch.stack([qkv_in[name].abs().median() for name in names_q])
+print(f"median |x| over all dimensions: {layer_medians.median().item():.3f}")
 
 plt.figure(figsize=(9, 2.8))
 layer15 = qkv_in[names_q[15]].abs().amax(0)
 plt.bar(range(len(layer15)), layer15, width=1.0)
-plt.xlabel("hidden dimension"); plt.ylabel("max |x|"); plt.yscale("log")
-plt.title("Input of q_proj in layer 15: the max over 2048 tokens of each dimension"); plt.tight_layout(); plt.show()
+plt.xlabel("hidden dimension")
+plt.ylabel("max |x|")
+plt.yscale("log")
+plt.title("Input of q_proj in layer 15: the max over 2048 tokens of each dimension")
+plt.tight_layout()
+plt.show()
 
 %% md
 SmolLM2-135M has one systematic outlier dimension in the attention inputs. Dettmers et al. report a phase shift at about 6.7B parameters, after which the outliers occur in all layers (§1, §4.1, Figure 3). Thus a small model shows the effect only in part.
@@ -882,23 +1192,33 @@ Is the dimension important? §4.2 of the paper sets the outlier features to zero
 
 %% code
 def zero_dims_ppl(dims):
-    mods = dict(lm.named_modules())
-    def pre(mod, args):
-        a = args[0].clone(); a[..., dims] = 0
-        return (a,)
-    hooks = [mods[n.replace("q_proj", p)].register_forward_pre_hook(pre) for n in names_q for p in ("q_proj", "k_proj", "v_proj")]
+    """The perplexity with the input dims `dims` of all q, k, and v projections set to 0."""
+    modules = dict(lm.named_modules())
+
+    def zero_inputs(module, args):
+        hidden = args[0].clone()
+        hidden[..., dims] = 0
+        return (hidden,)
+
+    hooks = []
+    for q_name in names_q:
+        for projection in ("q_proj", "k_proj", "v_proj"):
+            module = modules[q_name.replace("q_proj", projection)]
+            hooks.append(module.register_forward_pre_hook(zero_inputs))
     try:
         return ppl_of(nll(ids=eval_ids[:2048]))
     finally:
-        for h in hooks:
-            h.remove()
+        for hook in hooks:
+            hook.remove()
+
 
 base_2k = ppl_of(nll(ids=eval_ids[:2048]))
 print(f"no change:                 perplexity {base_2k:8.2f}")
 print(f"outlier dims {outliers} set to 0:  perplexity {zero_dims_ppl(outliers):8.2f}")
-for d in random.Random(0).sample([i for i in range(576) if i not in outliers], 3):
-    print(f"random dim [{d}] set to 0:     perplexity {zero_dims_ppl([d]):8.2f}")
-del qkv_in, big
+normal_dims = [dim for dim in range(576) if dim not in outliers]
+for dim in random.Random(0).sample(normal_dims, 3):
+    print(f"random dim [{dim}] set to 0:     perplexity {zero_dims_ppl([dim]):8.2f}")
+del qkv_in, large
 
 %% md
 **Result.** One dimension out of 576 carries information that the model cannot lose. A random dimension costs almost nothing. This dimension is also the one that makes the activations hard to quantize with one scale per token: its value sets the scale, and the other 575 values of the token get few levels.
@@ -910,14 +1230,19 @@ W8 is INT8 per channel for the weights. The activations get INT8 with one scale 
 %% code
 small = eval_ids[:4096]
 base_small = ppl_of(nll(ids=small))
-print(f"{'W8 plus activations':30s} {'perplexity':>10s}   (FP32 {base_small:.2f} on these 4096 tokens)")
-for name, afn in [("INT8 per tensor", lambda x: Q.fake_quant_act(x, 8, "tensor")),
-                  ("INT8 per token", lambda x: Q.fake_quant_act(x, 8, "token")),
-                  ("INT4 per token", lambda x: Q.fake_quant_act(x, 4, "token")),
-                  ("FP8 E4M3 per token", lambda x: Q.fake_quant_fp(x, "e4m3"))]:
+print(
+    f"{'W8 plus activations':30s} {'perplexity':>10s}   "
+    f"(FP32 {base_small:.2f} on these 4096 tokens)"
+)
+for name, act_quantizer in [
+    ("INT8 per tensor", lambda x: Q.fake_quant_act(x, 8, "tensor")),
+    ("INT8 per token", lambda x: Q.fake_quant_act(x, 8, "token")),
+    ("INT4 per token", lambda x: Q.fake_quant_act(x, 4, "token")),
+    ("FP8 E4M3 per token", lambda x: Q.fake_quant_fp(x, "e4m3")),
+]:
     with Q.restore_weights(lm):
         Q.quantize_weights_(lm, lambda w: Q.fake_quant(w, 8))
-        with Q.act_quantized(lm, afn):
+        with Q.act_quantized(lm, act_quantizer):
             print(f"{name:30s} {ppl_of(nll(ids=small)):10.2f}")
 
 %% md
@@ -931,35 +1256,53 @@ for name, afn in [("INT8 per tensor", lambda x: Q.fake_quant_act(x, 8, "tensor")
 def llm_int8_matmul(X, W, threshold=6.0):
     """X: (n, d_in), W: (d_out, d_in). Returns X @ W.T with the outlier columns in float."""
     # >>> EXERCISE 6b: the decomposition of Eq. 8
-    # TODO 1: o = the columns of X with at least one |value| >= threshold (Q.outlier_dims does this)
-    # TODO 2: keep = a boolean mask of the other columns
-    # TODO 3: return X[:, o] @ W[:, o].T + Q.int8_matmul(X[:, keep], W[:, keep])
+    # TODO: return X @ W.T (n, d_out) with the outlier input dimensions multiplied in
+    #       float and all other dimensions with Q.int8_matmul.
     # ---
-    o = Q.outlier_dims(X, threshold)
-    keep = torch.ones(X.shape[1], dtype=torch.bool)
-    keep[o] = False
-    return X[:, o] @ W[:, o].T + Q.int8_matmul(X[:, keep], W[:, keep])
+    outliers = Q.outlier_dims(X, threshold)  # indices of the outlier dimensions
+    regular = torch.ones(X.shape[1], dtype=torch.bool)
+    regular[outliers] = False
+    float_part = X[:, outliers] @ W[:, outliers].T
+    int8_part = Q.int8_matmul(X[:, regular], W[:, regular])
+    return float_part + int8_part
     # <<<
 
 %% hint
-An input dimension $j$ is a column of $X$ and a column of $W$ (both have $d_{in}$ columns). Take the same columns from both.
+A matrix product is a sum over the input dimensions: $XW^{\top} = \sum_j X_{:,j} W_{:,j}^{\top}$. Thus you can split the dimensions into two sets, multiply each set alone, and add the two results. An input dimension $j$ is a column of $X$ AND a column of $W$ (both have $d_{in}$ columns), so take the same columns from both. If you take rows of $W$, you select output channels, and the shapes do not fit.
 
 %% hint
-`keep[o] = False` works when `o` is a tensor of indices.
+The two sets must not overlap, or the outlier dimensions count twice. `Q.outlier_dims(X, threshold)` gives the indices of one set. Make a boolean mask for the other set, because a mask is easy to build from indices (`mask[indices] = False`) and works as a column index too.
+
+%% hint
+The outlier set depends on `X`, not on `W`. One large activation in any token moves the whole dimension to float, because the INT8 scale of that token row is set by its largest value. With `threshold=1e9`, no dimension is an outlier, and your result must be equal to `Q.int8_matmul(X, W)`. The check tests this.
 
 %% code
 # ✅ Check Exercise 6b: compare with llmlab.quant, and with the vector-wise INT8 product
 torch.manual_seed(0)
-_X = torch.randn(64, 256); _X[:, 17] *= 40; _X[:, 200] *= 25
+_X = torch.randn(64, 256)
+_X[:, 17] *= 40
+_X[:, 200] *= 25
 _W = torch.randn(96, 256) * 0.05
-_ref = _X @ _W.T
+_exact = _X @ _W.T
 _mine = llm_int8_matmul(_X, _W)
-assert torch.allclose(_mine, Q.llm_int8_matmul(_X, _W), atol=1e-5), "different from llmlab.quant.llm_int8_matmul"
-_err_int8 = ((Q.int8_matmul(_X, _W) - _ref).norm() / _ref.norm()).item()
-_err_mixed = ((_mine - _ref).norm() / _ref.norm()).item()
-print(f"relative error: vector-wise INT8 {_err_int8:.4f}, LLM.int8() {_err_mixed:.4f}")
-assert _err_mixed < 0.5 * _err_int8, "the outlier columns must stay exact"
-assert torch.allclose(llm_int8_matmul(_X, _W, threshold=1e9), Q.int8_matmul(_X, _W)), "no outliers: plain INT8"
+assert torch.allclose(
+    _mine, Q.llm_int8_matmul(_X, _W), atol=1e-5
+), "different from llmlab.quant.llm_int8_matmul"
+
+
+def _relative_error(result):
+    return ((result - _exact).norm() / _exact.norm()).item()
+
+
+_error_int8 = _relative_error(Q.int8_matmul(_X, _W))
+_error_mixed = _relative_error(_mine)
+print(
+    f"relative error: vector-wise INT8 {_error_int8:.4f}, LLM.int8() {_error_mixed:.4f}"
+)
+assert _error_mixed < 0.5 * _error_int8, "the outlier columns must stay exact"
+assert torch.allclose(
+    llm_int8_matmul(_X, _W, threshold=1e9), Q.int8_matmul(_X, _W)
+), "no outliers: plain INT8"
 passed("6b")
 
 %% md
@@ -968,17 +1311,31 @@ passed("6b")
 The cell computes each linear of SmolLM2 (not the output head) as a vector-wise INT8 product, then as LLM.int8(). It also counts the share of input dimensions that stay in float.
 
 %% code
-share = []
+float_share = []  # for each call of a linear: the share of input dims in float
+
+
 def counted(X, W):
-    share.append(Q.outlier_dims(X).numel() / X.shape[1])
+    """llm_int8_matmul, and record the share of the input dimensions that stay in float."""
+    float_share.append(Q.outlier_dims(X).numel() / X.shape[1])
     return llm_int8_matmul(X, W)
 
-for name, mm in [("vector-wise INT8", Q.int8_matmul), ("LLM.int8(), threshold 6", counted)]:
-    t0 = time.time()
-    with Q.linears_replaced(lm, mm):
-        p = ppl_of(nll(ids=small))
-    print(f"{name:26s} perplexity {p:7.2f}   (FP32 {base_small:.2f}, {time.time() - t0:.0f} s)")
-print(f"input dimensions in float: median over the linears {sorted(share)[len(share) // 2]:.2%}, maximum {max(share):.1%}")
+
+for name, matmul in [
+    ("vector-wise INT8", Q.int8_matmul),
+    ("LLM.int8(), threshold 6", counted),
+]:
+    start_time = time.time()
+    with Q.linears_replaced(lm, matmul):
+        ppl = ppl_of(nll(ids=small))
+    print(
+        f"{name:26s} perplexity {ppl:7.2f}   "
+        f"(FP32 {base_small:.2f}, {time.time() - start_time:.0f} s)"
+    )
+median_share = sorted(float_share)[len(float_share) // 2]
+print(
+    f"input dimensions in float: median over the linears {median_share:.2%}, "
+    f"maximum {max(float_share):.1%}"
+)
 
 %% md
 **Result.** LLM.int8() recovers most of the loss of plain INT8. In most linears, no input dimension stays in float. But in one linear, about 70 % of the dimensions stay in float: the `down_proj` of the last layer has very large activations in SmolLM2. A real kernel then does much of the work in float, and the speed-up is lost. This is one reason why later methods move the difficulty instead of splitting it: SmoothQuant (Xiao et al., 2023, §4, Eq. 4) divides the activations of each channel by $s_j = \max|X_j|^{\alpha}/\max|W_j|^{1-\alpha}$ and multiplies the weights by it, with $\alpha = 0.5$ for most models. Rotation methods (notebook 26) spread an outlier over all dimensions.
@@ -990,11 +1347,22 @@ During decoding, each token stores its keys and values in all layers. For long c
 $$2 \cdot L \cdot h_{kv} \cdot d_k \cdot \frac{b}{8} \;+\; \text{scales}.$$
 
 %% code
-cfg = lm.config
-L_, hkv, dk = cfg.num_hidden_layers, cfg.num_key_value_heads, cfg.head_dim
-for name, bits, g in [("BF16", 16, None), ("INT8, group 32", 8, 32), ("INT4, group 32", 4, 32), ("INT2, group 32", 2, 32)]:
-    b = Q.kv_bytes_per_token(L_, hkv, dk, bits, g)
-    print(f"{name:16s} {b:8.0f} bytes/token   {b * 32768 / 2**20:7.1f} MiB for 32k tokens   ({Q.kv_bytes_per_token(L_, hkv, dk, 16) / b:.1f}x smaller)")
+n_layers = lm.config.num_hidden_layers  # L
+h_kv = lm.config.num_key_value_heads
+d_k = lm.config.head_dim
+bf16_bytes = Q.kv_bytes_per_token(n_layers, h_kv, d_k, 16)
+for name, bits, group_size in [
+    ("BF16", 16, None),
+    ("INT8, group 32", 8, 32),
+    ("INT4, group 32", 4, 32),
+    ("INT2, group 32", 2, 32),
+]:
+    n_bytes = Q.kv_bytes_per_token(n_layers, h_kv, d_k, bits, group_size)
+    mib_32k = n_bytes * 32768 / 2**20
+    print(
+        f"{name:16s} {n_bytes:8.0f} bytes/token   {mib_32k:7.1f} MiB for 32k tokens   "
+        f"({bf16_bytes / n_bytes:.1f}x smaller)"
+    )
 
 %% md
 Keys and values have different statistics. Liu et al. (2024, KIVI, §3.2) find that keys have fixed channels with large magnitudes, and values have no such pattern. Thus KIVI quantizes **keys per channel** (one scale for each channel, over a group of tokens) and **values per token** (one scale for each token, over its channels).
@@ -1010,39 +1378,62 @@ Keys and values have different statistics. Liu et al. (2024, KIVI, §3.2) find t
 
 ### ✍️ Exercise 7 ⭐⭐ — quantize the keys per channel
 
-For each group of `group_size` tokens, quantize each channel with its own asymmetric scale. Use `fake_quant(x, bits, None, symmetric=False)`, which works along the **last** dimension: transpose the group so that the tokens are last.
+For each group of `group_size` tokens, quantize each channel with its own asymmetric scale. Use your `fake_quant` of Exercise 4 with `group_size=None` and `symmetric=False`. It uses one scale for each row of the **last** dimension.
 
 %% code
 def kv_quant_per_channel(x, bits, group_size=32):
-    """x: (B, H, T, D). Asymmetric, one scale per channel and group of tokens. The last group can be shorter."""
+    """x: (B, H, T, D). Returns the fake-quantized x (float32, same shape).
+
+    Asymmetric, one scale for each channel and group of tokens. The last group can be shorter.
+    """
     out = torch.empty_like(x, dtype=torch.float32)
     T = x.shape[2]
-    for t0 in range(0, T, group_size):
+    for start in range(0, T, group_size):
+        tokens = slice(start, start + group_size)  # the tokens of this group
         # >>> EXERCISE 7: one group of tokens
-        # TODO: blk = x[:, :, t0:t0+group_size] transposed to (B, H, D, g); fake-quantize it; transpose back into out
+        # TODO: write the fake-quantized tokens `tokens` of x into out, with one scale
+        #       for each (batch, head, channel) over the tokens of the group.
         # ---
-        blk = x[:, :, t0:t0 + group_size].transpose(-1, -2)
-        out[:, :, t0:t0 + group_size] = fake_quant(blk, bits, None, symmetric=False).transpose(-1, -2)
+        # Put the tokens last, so that each row is one channel over the group of tokens.
+        channels = x[:, :, tokens].transpose(-1, -2)  # (B, H, D, g)
+        quantized = fake_quant(channels, bits, None, symmetric=False)
+        out[:, :, tokens] = quantized.transpose(-1, -2)  # back to (B, H, g, D)
         # <<<
     return out
 
 %% hint
-`x[:, :, t0:t0 + g].transpose(-1, -2)` has shape `(B, H, D, g)`. Each row is now one channel over `g` tokens.
+`fake_quant` computes one scale for each row of the last dimension. In `x`, the last dimension is the channels, so a direct call gives one scale per TOKEN, the wrong axis. Make the tokens the last dimension first. Then each row is one channel over the tokens of the group, which is the per-channel scale of KIVI.
 
 %% hint
-The last slice of tokens can have fewer than `group_size` tokens. The slice and the transpose handle this without a special case.
+`transpose(-1, -2)` swaps the last two dimensions: `(B, H, g, D)` becomes `(B, H, D, g)`. Swap them back before you write into `out`, because `out` has the shape of `x`. If you forget to swap back, the shapes do not fit when `g` is not equal to `D`, and the values go to the wrong positions when they are equal.
+
+%% hint
+The last group of tokens can have fewer than `group_size` tokens (70 tokens in the check, so the last group has 6). A slice past the end of a tensor stops at the end, so the same code handles the last group without a special case.
 
 %% code
 # ✅ Check Exercise 7: compare with llmlab.quant, then test that each channel has its own range
 torch.manual_seed(0)
-_k = torch.randn(2, 3, 70, 64)
-_k[..., 5] = _k[..., 5] * 30 + 50               # one channel with a large offset and range, as KIVI finds in keys
+_keys = torch.randn(2, 3, 70, 64)  # (B, H, T, D)
+# One channel with a large offset and range, as KIVI finds in keys.
+_keys[..., 5] = _keys[..., 5] * 30 + 50
 for _bits in [8, 4, 2]:
-    assert torch.allclose(kv_quant_per_channel(_k, _bits), Q.fake_quant_kv(_k, _bits, "channel"), atol=1e-5), f"{_bits} bits"
-_err_c = (kv_quant_per_channel(_k, 4) - _k)[..., torch.arange(64) != 5].abs().mean()
-_err_t = (Q.fake_quant_kv(_k, 4, "token") - _k)[..., torch.arange(64) != 5].abs().mean()
-print(f"mean error of the normal channels, INT4: per channel {_err_c:.4f}, per token {_err_t:.4f}")
-assert _err_c < 0.2 * _err_t, "per channel, the outlier channel must not spoil the others"
+    assert torch.allclose(
+        kv_quant_per_channel(_keys, _bits),
+        Q.fake_quant_kv(_keys, _bits, "channel"),
+        atol=1e-5,
+    ), f"{_bits} bits"
+_normal_channels = torch.arange(64) != 5
+_error_channel = kv_quant_per_channel(_keys, 4) - _keys
+_error_token = Q.fake_quant_kv(_keys, 4, "token") - _keys
+_error_channel = _error_channel[..., _normal_channels].abs().mean()
+_error_token = _error_token[..., _normal_channels].abs().mean()
+print(
+    f"mean error of the normal channels, INT4: "
+    f"per channel {_error_channel:.4f}, per token {_error_token:.4f}"
+)
+assert (
+    _error_channel < 0.2 * _error_token
+), "per channel, the outlier channel must not spoil the others"
 passed(7)
 
 %% md
@@ -1051,19 +1442,32 @@ passed(7)
 The cell quantizes only the keys or only the values of all layers of SmolLM2 (the keys after RoPE, as the cache stores them) and measures the perplexity. `Q.kv_quantized` registers an attention function in `transformers` that fake-quantizes $K$ and $V$ before the attention. It quantizes all tokens of the window in the same way. KIVI keeps the newest tokens (the "residual" part, §3.3) in full precision, which this test does not do. The last row quantizes both: keys per channel and values per token.
 
 %% code
-print(f"{'':10s} {'K per token':>12s} {'K per channel':>14s} {'V per token':>12s} {'V per channel':>14s}   (FP32 {base_small:.2f})")
+def kv_quantizer(bits, axis):
+    """A function (B, H, T, D) -> (B, H, T, D) for Q.kv_quantized."""
+    return lambda x: Q.fake_quant_kv(x, bits, axis)
+
+
+print(
+    f"{'':10s} {'K per token':>12s} {'K per channel':>14s} "
+    f"{'V per token':>12s} {'V per channel':>14s}   (FP32 {base_small:.2f})"
+)
 for bits in [8, 4, 2]:
     row = []
-    for which in ["k", "v"]:
+    for tensor in ["k", "v"]:
         for axis in ["token", "channel"]:
-            fn = (lambda x, b=bits, a=axis: Q.fake_quant_kv(x, b, a))
-            with Q.kv_quantized(lm, **{f"{which}_fn": fn}):
+            quantizer = kv_quantizer(bits, axis)
+            # Quantize only one of the two tensors: k_fn=... or v_fn=...
+            with Q.kv_quantized(lm, **{f"{tensor}_fn": quantizer}):
                 row.append(ppl_of(nll(ids=small)))
     print(f"INT{bits:<7d} {row[0]:12.2f} {row[1]:14.2f} {row[2]:12.2f} {row[3]:14.2f}")
 for bits in [4, 2]:
-    with Q.kv_quantized(lm, k_fn=lambda x, b=bits: Q.fake_quant_kv(x, b, "channel"),
-                        v_fn=lambda x, b=bits: Q.fake_quant_kv(x, b, "token")):
-        print(f"INT{bits}: K per channel and V per token together: perplexity {ppl_of(nll(ids=small)):.2f}")
+    with Q.kv_quantized(
+        lm,
+        k_fn=kv_quantizer(bits, "channel"),
+        v_fn=kv_quantizer(bits, "token"),
+    ):
+        ppl = ppl_of(nll(ids=small))
+    print(f"INT{bits}: K per channel and V per token together: perplexity {ppl:.2f}")
 
 %% md
 **Result.** At 8 bits, all choices are free. At 4 and 2 bits, the keys need per-channel scales: per token, 2-bit keys destroy the model. The values prefer per-token scales at 2 bits. This is the design of KIVI. With INT4 keys per channel and INT4 values per token together, the KV cache is about 3 times smaller (the table before the exercise) for a small loss of perplexity. INT2 for both costs much more without the full-precision residual of KIVI. Notebook 18 uses `Q.kv_bytes_per_token` for its memory budget.
@@ -1084,56 +1488,87 @@ The first cell measures the speed of the integer and FP8 Tensor Cores of the L40
 %% code gpu
 # Needs: 1 NVIDIA GPU with INT8 and FP8 Tensor Cores (L40S, sm_89). Only torch with CUDA.
 import torch
+
+
 def cuda_ms(fn, reps=50):
     for _ in range(3):
         fn()
     torch.cuda.synchronize()
-    start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+    start = torch.cuda.Event(enable_timing=True)
+    end = torch.cuda.Event(enable_timing=True)
     start.record()
     for _ in range(reps):
         fn()
-    end.record(); torch.cuda.synchronize()
+    end.record()
+    torch.cuda.synchronize()
     return start.elapsed_time(end) / reps
+
 
 K, N = 4096, 4096
 w16 = torch.randn(N, K, device="cuda", dtype=torch.bfloat16) / 64
 w8 = torch.randint(-127, 128, (N, K), device="cuda", dtype=torch.int8)
 wf8 = w16.to(torch.float8_e4m3fn)
 one = torch.ones((), device="cuda")
-for M in [32, 4096]:                     # 32 tokens: a decode batch, 4096 tokens: a prefill
+for M in [32, 4096]:  # 32 tokens: a decode batch, 4096 tokens: a prefill
     x16 = torch.randn(M, K, device="cuda", dtype=torch.bfloat16)
     x8 = torch.randint(-127, 128, (M, K), device="cuda", dtype=torch.int8)
     xf8 = x16.to(torch.float8_e4m3fn)
     t16 = cuda_ms(lambda: x16 @ w16.t())
-    t8 = cuda_ms(lambda: torch._int_mm(x8, w8.t()))                      # int8 x int8 -> int32
-    tf8 = cuda_ms(lambda: torch._scaled_mm(xf8, wf8.t(), scale_a=one, scale_b=one, out_dtype=torch.bfloat16))
-    tf = lambda t: 2 * M * N * K / t / 1e9
-    print(f"M = {M:5d}: BF16 {t16:.3f} ms ({tf(t16):6.1f} TFLOP/s)  INT8 {t8:.3f} ms ({tf(t8):6.1f} TOP/s)  "
-          f"FP8 {tf8:.3f} ms ({tf(tf8):6.1f} TFLOP/s)")
+    t8 = cuda_ms(lambda: torch._int_mm(x8, w8.t()))  # int8 x int8 -> int32
+    tf8 = cuda_ms(
+        lambda: torch._scaled_mm(
+            xf8, wf8.t(), scale_a=one, scale_b=one, out_dtype=torch.bfloat16
+        )
+    )
+    # 2 M N K operations in t milliseconds, in units of 10^12 per second.
+    tera_ops = lambda t_ms, M=M: 2 * M * N * K / t_ms / 1e9
+    print(
+        f"M = {M:5d}: BF16 {t16:.3f} ms ({tera_ops(t16):6.1f} TFLOP/s)  "
+        f"INT8 {t8:.3f} ms ({tera_ops(t8):6.1f} TOP/s)  "
+        f"FP8 {tf8:.3f} ms ({tera_ops(tf8):6.1f} TFLOP/s)"
+    )
 
 %% code gpu
 # Needs: 1 NVIDIA GPU (L40S, 48 GB) and vLLM (pip install vllm). FP8 needs sm_89 or newer.
 # The flags follow the vLLM docs (structured outputs, quantization, quantized KV cache). Check them with your version.
 import importlib.util
+
 if importlib.util.find_spec("vllm") is None:
     print("vllm is not installed: pip install vllm")
 else:
     from vllm import LLM, SamplingParams
     from vllm.sampling_params import StructuredOutputsParams
+
     model_id = "HuggingFaceTB/SmolLM2-360M-Instruct"
     prompts = ['Write one person as JSON with the keys "name" and "age".\n'] * 8
     llm = LLM(model=model_id, max_model_len=2048, gpu_memory_utilization=0.3, seed=0)
-    free = SamplingParams(temperature=1.0, min_p=0.1, repetition_penalty=1.1, max_tokens=40, seed=0)
-    cons = SamplingParams(temperature=1.0, min_p=0.1, max_tokens=40, seed=0,
-                          structured_outputs=StructuredOutputsParams(regex=PATTERN))
-    for name, sp in [("free", free), ("regex", cons)]:
-        texts = [o.outputs[0].text for o in llm.generate(prompts, sp)]
-        print(name, sum(re.fullmatch(PATTERN, t.strip()) is not None for t in texts), "of 8 valid:", texts[0][:60])
+    free_params = SamplingParams(
+        temperature=1.0, min_p=0.1, repetition_penalty=1.1, max_tokens=40, seed=0
+    )
+    regex_params = SamplingParams(
+        temperature=1.0,
+        min_p=0.1,
+        max_tokens=40,
+        seed=0,
+        structured_outputs=StructuredOutputsParams(regex=PATTERN),
+    )
+    for name, params in [("free", free_params), ("regex", regex_params)]:
+        texts = [request.outputs[0].text for request in llm.generate(prompts, params)]
+        n_valid = sum(re.fullmatch(PATTERN, text.strip()) is not None for text in texts)
+        print(name, n_valid, "of 8 valid:", texts[0][:60])
     del llm
     # FP8 weights (dynamic, no calibration) and an FP8 KV cache
-    llm8 = LLM(model=model_id, max_model_len=2048, gpu_memory_utilization=0.3, seed=0,
-               quantization="fp8", kv_cache_dtype="fp8")
-    print("fp8:", llm8.generate(["The history of the city of London"], SamplingParams(temperature=0, max_tokens=40))[0].outputs[0].text)
+    llm8 = LLM(
+        model=model_id,
+        max_model_len=2048,
+        gpu_memory_utilization=0.3,
+        seed=0,
+        quantization="fp8",
+        kv_cache_dtype="fp8",
+    )
+    greedy = SamplingParams(temperature=0, max_tokens=40)
+    fp8_requests = llm8.generate(["The history of the city of London"], greedy)
+    print("fp8:", fp8_requests[0].outputs[0].text)
 
 %% md
 ---

@@ -14,8 +14,10 @@ This module builds on ``llmlab.eval``. It contains:
 
 Later notebooks (05, 06, 10, 17, 21-26) import the evaluators from here.
 """
+
 from __future__ import annotations
 
+import contextlib
 import math
 import os
 import re
@@ -24,9 +26,9 @@ import signal
 import subprocess
 import sys
 import tempfile
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Callable, Sequence
 
 import torch
 import torch.nn.functional as F
@@ -35,77 +37,112 @@ from .env import repo_root, set_cache_dirs
 
 # ----------------------------------------------------------------------------- scoring
 
-LogitsFn = Callable[[torch.Tensor, torch.Tensor], torch.Tensor]   # (ids, attention mask) -> logits
+# (ids, attention mask) -> logits
+LogitsFn = Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
 
 
 def hf_logits_fn(model) -> LogitsFn:
     """Wrap a Hugging Face causal LM as ``f(ids, mask) -> logits``."""
+
     @torch.inference_mode()
-    def f(ids, mask):
+    def logits_fn(ids, mask):
         return model(input_ids=ids, attention_mask=mask).logits
-    return f
+
+    return logits_fn
 
 
 def gpt_logits_fn(model) -> LogitsFn:
     """Wrap ``llmlab.gpt.GPT``. It has no padding mask, so use right padding only."""
+
     @torch.inference_mode()
-    def f(ids, mask):
-        return model(ids[:, -model.cfg.block_size:])[0]
-    return f
+    def logits_fn(ids, mask):
+        logits, _ = model(ids[:, -model.cfg.block_size :])
+        return logits
+
+    return logits_fn
+
+
+def _right_pad(
+    sequences: Sequence[list[int]], pad_id: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Put the sequences in one (B, T) tensor, padded on the right, and its mask."""
+    max_length = max(len(seq) for seq in sequences)
+    ids = torch.full((len(sequences), max_length), pad_id, dtype=torch.long)
+    mask = torch.zeros((len(sequences), max_length), dtype=torch.long)
+    for row, seq in enumerate(sequences):
+        ids[row, : len(seq)] = torch.tensor(seq)
+        mask[row, : len(seq)] = 1
+    return ids, mask
 
 
 @torch.inference_mode()
-def continuation_logprobs(logits_fn: LogitsFn, pairs: Sequence[tuple[list[int], list[int]]],
-                          pad_id: int = 0, batch_size: int = 16, max_len: int | None = None,
-                          device="cpu") -> list[list[float]]:
+def continuation_logprobs(
+    logits_fn: LogitsFn,
+    pairs: Sequence[tuple[list[int], list[int]]],
+    pad_id: int = 0,
+    batch_size: int = 16,
+    max_len: int | None = None,
+    device="cpu",
+) -> list[list[float]]:
     """Log-probability of each continuation token, for many (context, continuation) pairs.
 
     The pairs are right-padded into batches, so one forward pass scores many choices.
     If ``max_len`` is set, the context is cut from the left.
     """
-    out: list[list[float] | None] = [None] * len(pairs)
-    order = sorted(range(len(pairs)), key=lambda i: -(len(pairs[i][0]) + len(pairs[i][1])))
-    for s in range(0, len(order), batch_size):
-        idx = order[s:s + batch_size]
-        seqs, n_cont = [], []
-        for i in idx:
-            ctx, cont = pairs[i]
-            ids = ctx + cont
+    results: list[list[float] | None] = [None] * len(pairs)
+    # Longest first, so that each batch holds sequences of similar length (less padding).
+    longest_first = sorted(
+        range(len(pairs)), key=lambda i: -(len(pairs[i][0]) + len(pairs[i][1]))
+    )
+    for start in range(0, len(longest_first), batch_size):
+        batch_indices = longest_first[start : start + batch_size]
+        sequences, n_scored = [], []
+        for pair_index in batch_indices:
+            context, continuation = pairs[pair_index]
+            seq = context + continuation
             if max_len is not None:
-                ids = ids[-(max_len + 1):]
-            seqs.append(ids)
-            n_cont.append(min(len(cont), len(ids) - 1))
-        T = max(len(x) for x in seqs)
-        ids = torch.full((len(seqs), T), pad_id, dtype=torch.long)
-        mask = torch.zeros((len(seqs), T), dtype=torch.long)
-        for r, x in enumerate(seqs):
-            ids[r, :len(x)] = torch.tensor(x)
-            mask[r, :len(x)] = 1
+                seq = seq[-(max_len + 1) :]
+            sequences.append(seq)
+            # The first token has no prediction, so at most len(seq) - 1 are scored.
+            n_scored.append(min(len(continuation), len(seq) - 1))
+        ids, mask = _right_pad(sequences, pad_id)
         ids, mask = ids.to(device), mask.to(device)
-        logp = F.log_softmax(logits_fn(ids[:, :-1], mask[:, :-1]).float(), dim=-1)
-        tok_lp = logp.gather(-1, ids[:, 1:, None]).squeeze(-1)          # (B, T-1)
-        for r, i in enumerate(idx):
-            L = len(seqs[r])
-            out[i] = tok_lp[r, L - 1 - n_cont[r]:L - 1].tolist()
-    return out  # type: ignore[return-value]
+        logits = logits_fn(ids[:, :-1], mask[:, :-1]).float()
+        logprobs = F.log_softmax(logits, dim=-1)  # (B, T-1, V)
+        targets = ids[:, 1:, None]
+        token_logprobs = logprobs.gather(-1, targets).squeeze(-1)  # (B, T-1)
+        for row, pair_index in enumerate(batch_indices):
+            # Position t predicts token t + 1, so the last real target is at len - 2.
+            end = len(sequences[row]) - 1
+            first = end - n_scored[row]
+            results[pair_index] = token_logprobs[row, first:end].tolist()
+    return results  # type: ignore[return-value]
 
 
-def encode_pair(tok_encode: Callable[[str], list[int]], context: str, continuation: str):
+def encode_pair(
+    tok_encode: Callable[[str], list[int]], context: str, continuation: str
+):
     """Tokenize as lm-evaluation-harness does: encode the whole string, then split.
 
     A trailing space of the context moves to the continuation, so that " word"
     keeps its usual token.
     """
-    n_sp = len(context) - len(context.rstrip())
-    if n_sp:
-        continuation, context = context[-n_sp:] + continuation, context[:-n_sp]
-    whole, ctx = tok_encode(context + continuation), tok_encode(context)
-    return ctx, whole[len(ctx):]
+    n_spaces = len(context) - len(context.rstrip())
+    if n_spaces:
+        continuation = context[-n_spaces:] + continuation
+        context = context[:-n_spaces]
+    whole_ids = tok_encode(context + continuation)
+    context_ids = tok_encode(context)
+    return context_ids, whole_ids[len(context_ids) :]
 
 
-def mc_predict(lls: Sequence[float], n_tokens: Sequence[int] | None = None,
-               n_chars: Sequence[int] | None = None, lls_uncond: Sequence[float] | None = None,
-               norm: str = "none") -> int:
+def mc_predict(
+    lls: Sequence[float],
+    n_tokens: Sequence[int] | None = None,
+    n_chars: Sequence[int] | None = None,
+    lls_uncond: Sequence[float] | None = None,
+    norm: str = "none",
+) -> int:
     """Index of the best choice under one scoring rule (OLMES §3.3 names these rules).
 
     none:  sum log p(a | q)
@@ -113,24 +150,26 @@ def mc_predict(lls: Sequence[float], n_tokens: Sequence[int] | None = None,
     char:  sum log p(a | q) / chars(a)        (lm-eval ``acc_norm``)
     pmi:   sum log p(a | q) - sum log p(a | u) with a short unconditional prompt u
     """
-    s = list(map(float, lls))
+    scores = [float(ll) for ll in lls]
     if norm == "token":
-        s = [v / max(1, n) for v, n in zip(s, n_tokens)]
+        scores = [ll / max(1, count) for ll, count in zip(scores, n_tokens)]
     elif norm == "char":
-        s = [v / max(1, n) for v, n in zip(s, n_chars)]
+        scores = [ll / max(1, count) for ll, count in zip(scores, n_chars)]
     elif norm == "pmi":
-        s = [v - u for v, u in zip(s, lls_uncond)]
+        scores = [ll - ll_uncond for ll, ll_uncond in zip(scores, lls_uncond)]
     elif norm != "none":
         raise ValueError(norm)
-    return max(range(len(s)), key=s.__getitem__)
+    return max(range(len(scores)), key=scores.__getitem__)
 
 
 # ----------------------------------------------------------------------------- datasets
 
-def _load(*args, **kw):
+
+def _load(*args, **kwargs):
     set_cache_dirs()
     from datasets import load_dataset
-    return load_dataset(*args, **kw)
+
+    return load_dataset(*args, **kwargs)
 
 
 def _hs_preprocess(text: str) -> str:
@@ -142,134 +181,222 @@ def _hs_preprocess(text: str) -> str:
 
 @dataclass
 class MCItem:
-    query: str            # the context or question
-    choices: list[str]    # the answer texts
-    gold: int             # index of the correct choice
-    labels: list[str] | None = None   # A, B, C, ... for MCF
+    query: str  # the context or question
+    choices: list[str]  # the answer texts
+    gold: int  # index of the correct choice
+    labels: list[str] | None = None  # A, B, C, ... for MCF
 
 
 def load_hellaswag(n: int = 100, split: str = "validation") -> list[MCItem]:
-    ds = _load("Rowan/hellaswag", split=f"{split}[:{n}]")
+    dataset = _load("Rowan/hellaswag", split=f"{split}[:{n}]")
     items = []
-    for d in ds:
-        ctx = d["ctx_a"] + " " + d["ctx_b"].capitalize()
-        items.append(MCItem(_hs_preprocess(d["activity_label"] + ": " + ctx),
-                            [_hs_preprocess(e) for e in d["endings"]], int(d["label"])))
+    for row in dataset:
+        context = row["ctx_a"] + " " + row["ctx_b"].capitalize()
+        items.append(
+            MCItem(
+                _hs_preprocess(row["activity_label"] + ": " + context),
+                [_hs_preprocess(ending) for ending in row["endings"]],
+                int(row["label"]),
+            )
+        )
     return items
 
 
-def load_arc(n: int = 100, subset: str = "ARC-Easy", split: str = "test") -> list[MCItem]:
-    ds = _load("allenai/ai2_arc", subset, split=f"{split}[:{n}]")
-    return [MCItem(d["question"], list(d["choices"]["text"]), d["choices"]["label"].index(d["answerKey"]),
-                   list(d["choices"]["label"])) for d in ds]
+def load_arc(
+    n: int = 100, subset: str = "ARC-Easy", split: str = "test"
+) -> list[MCItem]:
+    dataset = _load("allenai/ai2_arc", subset, split=f"{split}[:{n}]")
+    return [
+        MCItem(
+            row["question"],
+            list(row["choices"]["text"]),
+            row["choices"]["label"].index(row["answerKey"]),
+            list(row["choices"]["label"]),
+        )
+        for row in dataset
+    ]
 
 
 def load_gsm8k(n: int = 50, split: str = "test") -> list[dict]:
-    ds = _load("openai/gsm8k", "main", split=f"{split}[:{n}]")
-    return [{"question": d["question"], "answer": d["answer"],
-             "target": d["answer"].split("####")[-1].strip()} for d in ds]
+    dataset = _load("openai/gsm8k", "main", split=f"{split}[:{n}]")
+    return [
+        {
+            "question": row["question"],
+            "answer": row["answer"],
+            "target": row["answer"].split("####")[-1].strip(),
+        }
+        for row in dataset
+    ]
 
 
 def load_humaneval(n: int = 164) -> list[dict]:
     return list(_load("openai/openai_humaneval", split=f"test[:{n}]"))
 
 
-def mc_loglik(logits_fn: LogitsFn, tok_encode: Callable[[str], list[int]], items: Sequence[MCItem],
-              pad_id: int = 0, sep: str = " ", uncond_prompt: str | None = None,
-              batch_size: int = 16, max_len: int | None = None, device="cpu"):
+def mc_loglik(
+    logits_fn: LogitsFn,
+    tok_encode: Callable[[str], list[int]],
+    items: Sequence[MCItem],
+    pad_id: int = 0,
+    sep: str = " ",
+    uncond_prompt: str | None = None,
+    batch_size: int = 16,
+    max_len: int | None = None,
+    device="cpu",
+):
     """Cloze scoring of each choice: query + sep + choice.
 
     Returns one dict per item with the keys lls (sum of log-probs per choice), n_tokens,
     n_chars, and lls_uncond (log p(choice | uncond_prompt), only if uncond_prompt is set).
     """
-    pairs, owner = [], []
-    for i, it in enumerate(items):
-        for c in it.choices:
-            pairs.append(encode_pair(tok_encode, it.query, sep + c)); owner.append(i)
-    lp = continuation_logprobs(logits_fn, pairs, pad_id, batch_size, max_len, device)
-    un = None
+    # One (context, continuation) pair per choice, for all items in one flat list.
+    pairs = [
+        encode_pair(tok_encode, item.query, sep + choice)
+        for item in items
+        for choice in item.choices
+    ]
+    logprobs = continuation_logprobs(
+        logits_fn, pairs, pad_id, batch_size, max_len, device
+    )
+    uncond_logprobs = None
     if uncond_prompt is not None:
-        up = [encode_pair(tok_encode, uncond_prompt, sep + c) for it in items for c in it.choices]
-        un = continuation_logprobs(logits_fn, up, pad_id, batch_size, max_len, device)
-    out, k = [], 0
-    for it in items:
-        n = len(it.choices)
-        out.append({"lls": [sum(x) for x in lp[k:k + n]],
-                    "n_tokens": [len(p[1]) for p in pairs[k:k + n]],
-                    "n_chars": [len(c) for c in it.choices],
-                    "lls_uncond": [sum(x) for x in un[k:k + n]] if un else None})
-        k += n
-    return out
+        uncond_pairs = [
+            encode_pair(tok_encode, uncond_prompt, sep + choice)
+            for item in items
+            for choice in item.choices
+        ]
+        uncond_logprobs = continuation_logprobs(
+            logits_fn, uncond_pairs, pad_id, batch_size, max_len, device
+        )
+    results, start = [], 0
+    for item in items:
+        end = start + len(item.choices)  # the choices of this item in the flat list
+        lls_uncond = None
+        if uncond_logprobs:
+            lls_uncond = [sum(token_lps) for token_lps in uncond_logprobs[start:end]]
+        results.append(
+            {
+                "lls": [sum(token_lps) for token_lps in logprobs[start:end]],
+                "n_tokens": [len(continuation) for _, continuation in pairs[start:end]],
+                "n_chars": [len(choice) for choice in item.choices],
+                "lls_uncond": lls_uncond,
+            }
+        )
+        start = end
+    return results
 
 
-def evaluate_mc(logits_fn: LogitsFn, tok_encode, items: Sequence[MCItem], pad_id: int = 0,
-                norms: Sequence[str] = ("none", "char"), **kw) -> dict[str, list[int]]:
+def evaluate_mc(
+    logits_fn: LogitsFn,
+    tok_encode,
+    items: Sequence[MCItem],
+    pad_id: int = 0,
+    norms: Sequence[str] = ("none", "char"),
+    **kwargs,
+) -> dict[str, list[int]]:
     """Per-item correctness (0 or 1) of a cloze multiple-choice task, for each normalization."""
     if "pmi" in norms:
-        kw.setdefault("uncond_prompt", "Answer:")
-    res = mc_loglik(logits_fn, tok_encode, items, pad_id, **kw)
-    return {nm: [int(mc_predict(r["lls"], r["n_tokens"], r["n_chars"], r["lls_uncond"], nm) == it.gold)
-                 for r, it in zip(res, items)] for nm in norms}
+        kwargs.setdefault("uncond_prompt", "Answer:")
+    scored = mc_loglik(logits_fn, tok_encode, items, pad_id, **kwargs)
+    correct = {}
+    for norm in norms:
+        correct[norm] = []
+        for result, item in zip(scored, items):
+            prediction = mc_predict(
+                result["lls"],
+                result["n_tokens"],
+                result["n_chars"],
+                result["lls_uncond"],
+                norm,
+            )
+            correct[norm].append(int(prediction == item.gold))
+    return correct
 
 
 def mcf_prompt(item: MCItem) -> str:
     """The lettered multiple-choice form (MCF). The model must answer with a letter."""
-    body = "".join(f"{l}. {c}\n" for l, c in zip(item.labels, item.choices))
+    body = "".join(
+        f"{label}. {choice}\n" for label, choice in zip(item.labels, item.choices)
+    )
     return f"Question: {item.query}\n{body}Answer:"
 
 
 @torch.inference_mode()
-def last_logits(logits_fn: LogitsFn, seqs: Sequence[list[int]], pad_id: int = 0,
-                batch_size: int = 16, device="cpu") -> list[torch.Tensor]:
+def last_logits(
+    logits_fn: LogitsFn,
+    seqs: Sequence[list[int]],
+    pad_id: int = 0,
+    batch_size: int = 16,
+    device="cpu",
+) -> list[torch.Tensor]:
     """Logits at the last real position of each sequence (right padding)."""
-    out = []
-    for s in range(0, len(seqs), batch_size):
-        chunk = seqs[s:s + batch_size]
-        T = max(len(x) for x in chunk)
-        ids = torch.full((len(chunk), T), pad_id, dtype=torch.long)
-        mask = torch.zeros_like(ids)
-        for r, x in enumerate(chunk):
-            ids[r, :len(x)] = torch.tensor(x); mask[r, :len(x)] = 1
-        lg = logits_fn(ids.to(device), mask.to(device)).float()
-        out += [lg[r, len(x) - 1].cpu() for r, x in enumerate(chunk)]
-    return out
+    results = []
+    for start in range(0, len(seqs), batch_size):
+        batch = seqs[start : start + batch_size]
+        ids, mask = _right_pad(batch, pad_id)
+        logits = logits_fn(ids.to(device), mask.to(device)).float()  # (B, T, V)
+        for row, seq in enumerate(batch):
+            results.append(logits[row, len(seq) - 1].cpu())
+    return results
 
 
-def mcf_predict(logits_fn: LogitsFn, tok_encode, items: Sequence[MCItem], pad_id: int = 0,
-                template: Callable[[str], str] | None = None, letter_prefix: str = " ",
-                batch_size: int = 16, device="cpu") -> list[int]:
+def mcf_predict(
+    logits_fn: LogitsFn,
+    tok_encode,
+    items: Sequence[MCItem],
+    pad_id: int = 0,
+    template: Callable[[str], str] | None = None,
+    letter_prefix: str = " ",
+    batch_size: int = 16,
+    device="cpu",
+) -> list[int]:
     """Predicted index for each item: the letter with the highest next-token logit.
 
     template wraps the MCF prompt (for example a chat template). letter_prefix is " " for
     raw prompts that end in "Answer:" and "" after a chat template.
     """
-    prompts = [mcf_prompt(it) for it in items]
+    prompts = [mcf_prompt(item) for item in items]
     if template is not None:
-        prompts = [template(p) for p in prompts]
-    seqs = [tok_encode(p) for p in prompts]
-    logits = last_logits(logits_fn, seqs, pad_id, batch_size, device)
-    preds = []
-    for it, p, ctx, lg in zip(items, prompts, seqs, logits):
-        ids = [letter_token(tok_encode, p, letter_prefix + l, ctx) for l in it.labels]
-        preds.append(int(torch.stack([lg[i] for i in ids]).argmax()))
-    return preds
+        prompts = [template(prompt) for prompt in prompts]
+    prompt_ids = [tok_encode(prompt) for prompt in prompts]
+    next_logits = last_logits(logits_fn, prompt_ids, pad_id, batch_size, device)
+    predictions = []
+    for item, prompt, ids, logits in zip(items, prompts, prompt_ids, next_logits):
+        letter_ids = [
+            letter_token(tok_encode, prompt, letter_prefix + label, ids)
+            for label in item.labels
+        ]
+        letter_logits = torch.stack([logits[token_id] for token_id in letter_ids])
+        predictions.append(int(letter_logits.argmax()))
+    return predictions
 
 
-def letter_token(tok_encode, prompt: str, letter: str, prompt_ids: list[int] | None = None) -> int:
+def letter_token(
+    tok_encode, prompt: str, letter: str, prompt_ids: list[int] | None = None
+) -> int:
     """The first token after the prompt in tok_encode(prompt + letter).
 
     Unlike encode_pair, this keeps a trailing newline in the prompt. A chat template
     ends with a newline, and the answer token comes after it.
     """
-    prompt_ids = prompt_ids if prompt_ids is not None else tok_encode(prompt)
-    full = tok_encode(prompt + letter)
-    if full[:len(prompt_ids)] != prompt_ids:          # the letter merged with the end of the prompt
-        return encode_pair(tok_encode, prompt, letter)[1][0]
-    return full[len(prompt_ids)]
+    if prompt_ids is None:
+        prompt_ids = tok_encode(prompt)
+    full_ids = tok_encode(prompt + letter)
+    letter_merged_with_prompt = full_ids[: len(prompt_ids)] != prompt_ids
+    if letter_merged_with_prompt:
+        _, letter_ids = encode_pair(tok_encode, prompt, letter)
+        return letter_ids[0]
+    return full_ids[len(prompt_ids)]
 
 
-def shuffle_cloze(text: str, n: int = 150, ctx_len: int = 96, cont_len: int = 32,
-                  n_choices: int = 4, seed: int = 0) -> list[MCItem]:
+def shuffle_cloze(
+    text: str,
+    n: int = 150,
+    ctx_len: int = 96,
+    cont_len: int = 32,
+    n_choices: int = 4,
+    seed: int = 0,
+) -> list[MCItem]:
     """A small cloze task from plain text: pick the true word order of the next span.
 
     The context is ctx_len characters. The gold choice is the next cont_len characters.
@@ -277,64 +404,90 @@ def shuffle_cloze(text: str, n: int = 150, ctx_len: int = 96, cont_len: int = 32
     characters and only the word order tells them apart.
     """
     import random
+
     rng = random.Random(seed)
     items = []
     while len(items) < n:
-        s = rng.randrange(0, len(text) - ctx_len - cont_len)
-        gold = text[s + ctx_len:s + ctx_len + cont_len]
-        words = gold.split(" ")
+        start = rng.randrange(0, len(text) - ctx_len - cont_len)
+        context_end = start + ctx_len
+        gold_text = text[context_end : context_end + cont_len]
+        words = gold_text.split(" ")
         if len(words) < 4:
-            continue
-        choices = [gold]
-        for _ in range(50):
+            continue  # too few words to make 4 different orders
+        choices = [gold_text]
+        for _attempt in range(50):
             if len(choices) == n_choices:
                 break
-            w = words[:]
-            rng.shuffle(w)
-            c = " ".join(w)
-            if c not in choices:
-                choices.append(c)
+            shuffled = words[:]
+            rng.shuffle(shuffled)
+            distractor = " ".join(shuffled)
+            if distractor not in choices:
+                choices.append(distractor)
         if len(choices) < n_choices:
             continue
-        g = rng.randrange(n_choices)
-        choices[0], choices[g] = choices[g], choices[0]
-        items.append(MCItem(text[s:s + ctx_len], choices, g))
+        # Move the gold choice to a random position (it is at index 0 until here).
+        gold_index = rng.randrange(n_choices)
+        choices[0], choices[gold_index] = choices[gold_index], choices[0]
+        items.append(MCItem(text[start:context_end], choices, gold_index))
     return items
 
 
 # ----------------------------------------------------------------------------- generation
 
+
 @torch.inference_mode()
-def hf_generate(model, tok, prompts: Sequence[str], max_new_tokens: int = 128,
-                stop: Sequence[str] = (), do_sample: bool = False, temperature: float = 1.0,
-                top_p: float = 1.0, batch_size: int = 16, seed: int = 0) -> list[str]:
+def hf_generate(
+    model,
+    tok,
+    prompts: Sequence[str],
+    max_new_tokens: int = 128,
+    stop: Sequence[str] = (),
+    do_sample: bool = False,
+    temperature: float = 1.0,
+    top_p: float = 1.0,
+    batch_size: int = 16,
+    seed: int = 0,
+) -> list[str]:
     """Batched generation with left padding. Each output is cut at the first stop string."""
     tok.padding_side = "left"
     torch.manual_seed(seed)
-    outs = []
-    for s in range(0, len(prompts), batch_size):
-        enc = tok(list(prompts[s:s + batch_size]), return_tensors="pt", padding=True)
-        kw = dict(do_sample=do_sample, max_new_tokens=max_new_tokens, pad_token_id=tok.pad_token_id)
-        if do_sample:
-            kw.update(temperature=temperature, top_p=top_p)
-        if stop:
-            kw.update(stop_strings=list(stop), tokenizer=tok)
-        g = model.generate(**enc.to(model.device), **kw)
-        outs += tok.batch_decode(g[:, enc.input_ids.shape[1]:], skip_special_tokens=True)
-    return [truncate_at_stop(o, stop) for o in outs]
+    generate_kwargs = dict(
+        do_sample=do_sample,
+        max_new_tokens=max_new_tokens,
+        pad_token_id=tok.pad_token_id,
+    )
+    if do_sample:
+        generate_kwargs.update(temperature=temperature, top_p=top_p)
+    if stop:
+        generate_kwargs.update(stop_strings=list(stop), tokenizer=tok)
+    outputs = []
+    for start in range(0, len(prompts), batch_size):
+        batch_prompts = list(prompts[start : start + batch_size])
+        encoded = tok(batch_prompts, return_tensors="pt", padding=True)
+        generated = model.generate(**encoded.to(model.device), **generate_kwargs)
+        prompt_length = encoded.input_ids.shape[1]  # the same for all rows (left pad)
+        new_tokens = generated[:, prompt_length:]
+        outputs += tok.batch_decode(new_tokens, skip_special_tokens=True)
+    return [truncate_at_stop(output, stop) for output in outputs]
 
 
 def truncate_at_stop(text: str, stop: Sequence[str]) -> str:
     """Cut the text at the earliest stop string."""
-    cut = min([i for i in (text.find(s) for s in stop) if i >= 0], default=len(text))
-    return text[:cut]
+    positions = [text.find(stop_string) for stop_string in stop]
+    found = [position for position in positions if position >= 0]
+    return text[: min(found, default=len(text))]
 
 
 # ----------------------------------------------------------------------------- GSM8K
 
-GSM8K_STRICT = r"#### (\-?[0-9\.\,]+)"                # lm-eval gsm8k.yaml "strict-match"
-GSM8K_FLEX = r"(-?[$0-9.,]{2,})|(-?[0-9]+)"            # lm-eval gsm8k.yaml "flexible-extract"
-GSM8K_IGNORE = [",", "\\$", "(?s).*#### ", "\\.$"]     # lm-eval gsm8k.yaml regexes_to_ignore
+GSM8K_STRICT = r"#### (\-?[0-9\.\,]+)"  # lm-eval gsm8k.yaml "strict-match"
+GSM8K_FLEX = r"(-?[$0-9.,]{2,})|(-?[0-9]+)"  # lm-eval gsm8k.yaml "flexible-extract"
+GSM8K_IGNORE = [
+    ",",
+    "\\$",
+    "(?s).*#### ",
+    "\\.$",
+]  # lm-eval gsm8k.yaml regexes_to_ignore
 
 
 def extract_answer(text: str, mode: str = "strict") -> str | None:
@@ -345,19 +498,20 @@ def extract_answer(text: str, mode: str = "strict") -> str | None:
     Returns None when nothing matches (lm-eval returns the string "[invalid]").
     """
     if mode == "strict":
-        m = re.findall(GSM8K_STRICT, text)
-        return m[0].strip() if m else None
-    m = re.findall(GSM8K_FLEX, text)
-    if not m:
+        matches = re.findall(GSM8K_STRICT, text)
+        return matches[0].strip() if matches else None
+    # With two groups, findall gives one (group 1, group 2) tuple per match.
+    matches = re.findall(GSM8K_FLEX, text)
+    if not matches:
         return None
-    groups = [g for g in m[-1] if g]
-    return groups[0].strip() if groups else None
+    filled_groups = [group for group in matches[-1] if group]
+    return filled_groups[0].strip() if filled_groups else None
 
 
 def normalize_answer(s: str) -> str:
     """The exact_match normalization of lm-eval gsm8k: drop ',', '$', a '#### ' prefix, a final '.'."""
-    for r in GSM8K_IGNORE:
-        s = re.sub(r, "", s)
+    for pattern in GSM8K_IGNORE:
+        s = re.sub(pattern, "", s)
     return s.lower()
 
 
@@ -367,20 +521,28 @@ def gsm8k_match(pred: str | None, target: str) -> bool:
 
 # ----------------------------------------------------------------------------- pass@k
 
+
 def pass_at_k(n: int, c: int, k: int) -> float:
     """Unbiased pass@k (Chen et al., 2021, Eq. 1): 1 - C(n-c, k) / C(n, k)."""
     if n - c < k:
         return 1.0
-    p = 1.0
+    # C(n-c, k) / C(n, k) as a product of factors in [0, 1], so that nothing overflows.
+    all_fail = 1.0
     for i in range(n - c + 1, n + 1):
-        p *= 1.0 - k / i
-    return 1.0 - p
+        all_fail *= 1.0 - k / i
+    return 1.0 - all_fail
 
 
 # ----------------------------------------------------------------------------- sandbox
 
 SANDBOX_ROOT = repo_root() / "data" / "04_sandbox"
-HUMANEVAL_STOP = ("\nclass", "\ndef", "\n#", "\nif", "\nprint")   # Chen et al., 2021, §3.2
+HUMANEVAL_STOP = (
+    "\nclass",
+    "\ndef",
+    "\n#",
+    "\nif",
+    "\nprint",
+)  # Chen et al., 2021, §3.2
 
 
 @lru_cache(maxsize=1)
@@ -390,22 +552,32 @@ def sandbox_backend() -> str | None:
         return "sandbox-exec"
     if sys.platform.startswith("linux") and shutil.which("unshare"):
         try:
-            r = subprocess.run(["unshare", "--user", "--map-root-user", "--net", "true"],
-                               capture_output=True, timeout=10)
-            if r.returncode == 0:
-                return "unshare"
-        except Exception:
-            pass
+            probe = subprocess.run(
+                ["unshare", "--user", "--map-root-user", "--net", "true"],
+                capture_output=True,
+                timeout=10,
+            )
+        except Exception:  # unshare is present but cannot run here
+            return None
+        if probe.returncode == 0:
+            return "unshare"
     return None
 
 
+# The child process runs this code first: it sets the limits, then runs prog.py.
 _BOOT = """import resource, runpy, sys
-for name, val in [("RLIMIT_CPU", {cpu}), ("RLIMIT_FSIZE", 10 << 20), ("RLIMIT_AS", {mem} << 20),
-                  ("RLIMIT_NPROC", 0), ("RLIMIT_CORE", 0)]:
+LIMITS = [
+    ("RLIMIT_CPU", {cpu}),
+    ("RLIMIT_FSIZE", 10 << 20),
+    ("RLIMIT_AS", {mem} << 20),
+    ("RLIMIT_NPROC", 0),
+    ("RLIMIT_CORE", 0),
+]
+for name, value in LIMITS:
     try:
-        resource.setrlimit(getattr(resource, name), (val, val))
+        resource.setrlimit(getattr(resource, name), (value, value))
     except (ValueError, OSError):
-        pass   # macOS does not support RLIMIT_AS. The other limits still apply.
+        pass  # macOS does not support RLIMIT_AS. The other limits still apply.
 sys.argv = ["prog.py"]
 runpy.run_path("prog.py", run_name="__main__")
 """
@@ -414,7 +586,7 @@ runpy.run_path("prog.py", run_name="__main__")
 @dataclass
 class RunResult:
     passed: bool
-    status: str          # "passed", "failed", "timeout", or "error"
+    status: str  # "passed", "failed", "timeout", or "error"
     detail: str = ""
 
 
@@ -431,88 +603,127 @@ def run_sandboxed(program: str, timeout: float = 5.0, mem_mb: int = 1024) -> Run
     """
     backend = sandbox_backend()
     if backend is None:
-        raise RuntimeError("No network sandbox is available (sandbox-exec or unshare). "
-                           "The code was not run.")
+        raise RuntimeError(
+            "No network sandbox is available (sandbox-exec or unshare). "
+            "The code was not run."
+        )
     SANDBOX_ROOT.mkdir(parents=True, exist_ok=True)
-    work = tempfile.mkdtemp(dir=SANDBOX_ROOT)
+    work_dir = tempfile.mkdtemp(dir=SANDBOX_ROOT)
     try:
-        path = os.path.join(work, "prog.py")
-        with open(path, "w") as f:
-            f.write(program)
-        py = [sys.executable, "-I", "-B", "-c", _BOOT.format(cpu=int(timeout) + 1, mem=mem_mb)]
+        with open(os.path.join(work_dir, "prog.py"), "w") as file:
+            file.write(program)
+        boot_code = _BOOT.format(cpu=int(timeout) + 1, mem=mem_mb)
+        python_cmd = [sys.executable, "-I", "-B", "-c", boot_code]
         if backend == "sandbox-exec":
-            real = os.path.realpath(work)
-            home = os.path.realpath(os.path.expanduser("~"))
-            pyroot = os.path.realpath(sys.prefix)
-            pybase = os.path.realpath(sys.base_prefix)
-            profile = ("(version 1)(allow default)(deny network*)(deny process-fork)"
-                       "(deny file-write*)"
-                       f'(allow file-write* (subpath "{real}") (literal "/dev/null"))'
-                       f'(deny file-read-data (subpath "{home}"))'
-                       f'(allow file-read-data (subpath "{pyroot}") (subpath "{pybase}") (subpath "{real}"))')
-            cmd = ["sandbox-exec", "-p", profile, *py]
+            cmd = ["sandbox-exec", "-p", _macos_profile(work_dir), *python_cmd]
         else:
-            cmd = ["unshare", "--user", "--map-root-user", "--net", *py]
-        env = {"PATH": "/usr/bin:/bin", "HOME": work, "TMPDIR": work, "LANG": "C.UTF-8"}
-        p = subprocess.Popen(cmd, cwd=work, env=env, stdin=subprocess.DEVNULL,
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+            cmd = ["unshare", "--user", "--map-root-user", "--net", *python_cmd]
+        env = {
+            "PATH": "/usr/bin:/bin",
+            "HOME": work_dir,
+            "TMPDIR": work_dir,
+            "LANG": "C.UTF-8",
+        }
+        process = subprocess.Popen(
+            cmd,
+            cwd=work_dir,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,  # a new process group, so that killpg stops all
+        )
         try:
-            out, err = p.communicate(timeout=timeout)
+            _, stderr = process.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
-            try:
-                os.killpg(p.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            p.communicate()
+            with contextlib.suppress(ProcessLookupError):  # it can stop by itself
+                os.killpg(process.pid, signal.SIGKILL)
+            process.communicate()
             return RunResult(False, "timeout")
-        if p.returncode == 0:
+        if process.returncode == 0:
             return RunResult(True, "passed")
-        msg = err.decode(errors="replace").strip().splitlines()
-        last = msg[-1] if msg else f"exit code {p.returncode}"
-        return RunResult(False, "failed" if "Error" in last else "error", last[:300])
+        stderr_lines = stderr.decode(errors="replace").strip().splitlines()
+        if stderr_lines:
+            last_line = stderr_lines[-1]
+        else:
+            last_line = f"exit code {process.returncode}"
+        # A Python exception ends with "SomethingError: ...", so the test failed.
+        status = "failed" if "Error" in last_line else "error"
+        return RunResult(False, status, last_line[:300])
     finally:
-        shutil.rmtree(work, ignore_errors=True)
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def _macos_profile(work_dir: str) -> str:
+    """A sandbox-exec profile: no network, no forks, writes and reads only where needed."""
+    work = os.path.realpath(work_dir)
+    home = os.path.realpath(os.path.expanduser("~"))
+    python_root = os.path.realpath(sys.prefix)
+    python_base = os.path.realpath(sys.base_prefix)
+    return (
+        "(version 1)(allow default)(deny network*)(deny process-fork)"
+        "(deny file-write*)"
+        f'(allow file-write* (subpath "{work}") (literal "/dev/null"))'
+        f'(deny file-read-data (subpath "{home}"))'
+        f'(allow file-read-data (subpath "{python_root}") (subpath "{python_base}")'
+        f' (subpath "{work}"))'
+    )
 
 
 def humaneval_program(problem: dict, completion: str) -> str:
     """The program that HumanEval runs: prompt + completion + tests + check(entry_point)."""
-    return (problem["prompt"] + completion + "\n\n" + problem["test"] + "\n"
-            + f"check({problem['entry_point']})\n")
+    return (
+        problem["prompt"]
+        + completion
+        + "\n\n"
+        + problem["test"]
+        + "\n"
+        + f"check({problem['entry_point']})\n"
+    )
 
 
 # ----------------------------------------------------------------------------- statistics
 
+
 def paired_se(a: Sequence[float], b: Sequence[float]) -> tuple[float, float]:
     """Mean of (a - b) and its standard error, for per-question scores of two models."""
-    d = [x - y for x, y in zip(a, b)]
-    n = len(d)
-    m = sum(d) / n
-    var = sum((x - m) ** 2 for x in d) / (n - 1)
-    return m, math.sqrt(var / n)
+    diffs = [score_a - score_b for score_a, score_b in zip(a, b)]
+    n = len(diffs)
+    mean = sum(diffs) / n
+    variance = sum((diff - mean) ** 2 for diff in diffs) / (n - 1)  # ddof = 1
+    return mean, math.sqrt(variance / n)
 
 
-def sample_size(delta: float, omega2: float, alpha: float = 0.05, power: float = 0.8) -> int:
+def sample_size(
+    delta: float, omega2: float, alpha: float = 0.05, power: float = 0.8
+) -> int:
     """Questions needed to detect a mean difference delta (Miller, 2024, Eq. 9 with K = 1)."""
     from statistics import NormalDist
-    z = NormalDist().inv_cdf
-    return math.ceil((z(1 - alpha / 2) + z(power)) ** 2 * omega2 / delta ** 2)
+
+    z_alpha = NormalDist().inv_cdf(1 - alpha / 2)  # two-sided test
+    z_beta = NormalDist().inv_cdf(power)
+    return math.ceil((z_alpha + z_beta) ** 2 * omega2 / delta**2)
 
 
 # ----------------------------------------------------------------------------- contamination
 
+
 def ngrams(text: str, n: int = 13) -> set[tuple[str, ...]]:
     """Word n-grams of a lowercased text with punctuation removed (GPT-3 style)."""
-    w = re.findall(r"[a-z0-9]+", text.lower())
-    return {tuple(w[i:i + n]) for i in range(len(w) - n + 1)}
+    words = re.findall(r"[a-z0-9]+", text.lower())
+    return {tuple(words[i : i + n]) for i in range(len(words) - n + 1)}
 
 
 def ngram_overlap(text: str, corpus: set, n: int = 13) -> float:
     """Fraction of the text's n-grams that are in the corpus set."""
-    g = ngrams(text, n)
-    return len(g & corpus) / len(g) if g else 0.0
+    text_ngrams = ngrams(text, n)
+    if not text_ngrams:
+        return 0.0
+    return len(text_ngrams & corpus) / len(text_ngrams)
 
 
 # ----------------------------------------------------------------------------- small GPT helpers
+
 
 def char_encoder(tok) -> Callable[[str], list[int]]:
     """Encode text with a llmlab.gpt.CharTokenizer. Unknown characters become a space."""
@@ -520,39 +731,55 @@ def char_encoder(tok) -> Callable[[str], list[int]]:
     return lambda s: [tok.stoi.get(c, space) for c in s]
 
 
-def train_gpt_with_evals(cfg, train_data: torch.Tensor, eval_fn: Callable, eval_steps: Sequence[int],
-                         batch_size: int = 32, lr: float = 3e-3, seed: int = 0, device="cpu"):
+def train_gpt_with_evals(
+    cfg,
+    train_data: torch.Tensor,
+    eval_fn: Callable,
+    eval_steps: Sequence[int],
+    batch_size: int = 32,
+    lr: float = 3e-3,
+    seed: int = 0,
+    device="cpu",
+):
     """Train llmlab.gpt.GPT with AdamW and a constant learning rate after a short warmup.
 
     Calls ``eval_fn(model)`` at each step in eval_steps (step 0 is the untrained model)
     and returns {step: eval_fn(model)}.
     """
     from .gpt import GPT, get_batch
+
     torch.manual_seed(seed)
     model = GPT(cfg).to(device)
-    opt = torch.optim.AdamW(model.parameters(), lr=lr, betas=(0.9, 0.99), weight_decay=0.1)
-    g = torch.Generator().manual_seed(seed)
-    results, last = {}, max(eval_steps)
-    for step in range(last + 1):
+    optimizer = torch.optim.AdamW(
+        model.parameters(), lr=lr, betas=(0.9, 0.99), weight_decay=0.1
+    )
+    batch_generator = torch.Generator().manual_seed(seed)
+    results = {}
+    last_step = max(eval_steps)
+    for step in range(last_step + 1):
         if step in eval_steps:
             model.eval()
             results[step] = eval_fn(model)
             model.train()
-        if step == last:
+        if step == last_step:
             break
-        for grp in opt.param_groups:
-            grp["lr"] = lr * min(1.0, (step + 1) / 20)
-        x, y = get_batch(train_data, cfg.block_size, batch_size, device, g)
-        _, loss = model(x, y)
-        opt.zero_grad(set_to_none=True)
+        warmup_factor = min(1.0, (step + 1) / 20)  # linear warmup over 20 steps
+        for group in optimizer.param_groups:
+            group["lr"] = lr * warmup_factor
+        inputs, targets = get_batch(
+            train_data, cfg.block_size, batch_size, device, batch_generator
+        )
+        _, loss = model(inputs, targets)
+        optimizer.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-        opt.step()
+        optimizer.step()
     model.eval()
     return model, results
 
 
 # ----------------------------------------------------------------------------- a tiny completions server
+
 
 def serve_completions(model, tok, model_name: str, port: int = 0):
     """A minimal OpenAI-style ``/v1/completions`` server for loglikelihood requests.
@@ -572,39 +799,56 @@ def serve_completions(model, tok, model_name: str, port: int = 0):
     @torch.inference_mode()
     def complete(ids: list[int], max_tokens: int):
         x = torch.tensor([ids], device=model.device)
-        logp = F.log_softmax(model(x).logits[0].float(), -1)          # (T, V)
-        nxt = int(logp[-1].argmax())
-        all_ids = ids + [nxt] if max_tokens > 0 else ids
-        tok_lp = [None] + [float(logp[t - 1, all_ids[t]]) for t in range(1, len(all_ids))]
-        top = [None]
+        logprobs = F.log_softmax(model(x).logits[0].float(), -1)  # (T, V)
+        next_id = int(logprobs[-1].argmax())
+        all_ids = ids + [next_id] if max_tokens > 0 else ids
+        # Position t - 1 predicts token t. The first token has no log-probability.
+        token_logprobs = [None]
+        top_logprobs = [None]
         for t in range(1, len(all_ids)):
-            j = int(logp[t - 1].argmax())
-            top.append({tok.convert_ids_to_tokens(j): float(logp[t - 1, j])})
-        return {"text": tok.decode([nxt]) if max_tokens > 0 else "",
-                "logprobs": {"tokens": tok.convert_ids_to_tokens(all_ids),
-                             "token_logprobs": tok_lp, "top_logprobs": top}}
+            token_logprobs.append(float(logprobs[t - 1, all_ids[t]]))
+            best_id = int(logprobs[t - 1].argmax())
+            best_token = tok.convert_ids_to_tokens(best_id)
+            top_logprobs.append({best_token: float(logprobs[t - 1, best_id])})
+        return {
+            "text": tok.decode([next_id]) if max_tokens > 0 else "",
+            "logprobs": {
+                "tokens": tok.convert_ids_to_tokens(all_ids),
+                "token_logprobs": token_logprobs,
+                "top_logprobs": top_logprobs,
+            },
+        }
 
     class Handler(BaseHTTPRequestHandler):
-        def log_message(self, *a):
-            pass
+        def log_message(self, *args):
+            pass  # no log line for each request
 
         def do_POST(self):
             if self.path.rstrip("/") != "/v1/completions":
                 self.send_error(404)
                 return
-            req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            prompts = req["prompt"]
+            body_length = int(self.headers["Content-Length"])
+            request = json.loads(self.rfile.read(body_length))
+            prompts = request["prompt"]
+            # One prompt can be a string or a list of token ids. Make a list of prompts.
             if isinstance(prompts, str) or (prompts and isinstance(prompts[0], int)):
                 prompts = [prompts]
             choices = []
-            with lock:
-                for i, p in enumerate(prompts):
-                    ids = tok(p, add_special_tokens=False).input_ids if isinstance(p, str) else list(p)
-                    c = complete(ids, req.get("max_tokens", 16))
-                    c.update(index=i, finish_reason="length")
-                    choices.append(c)
-            body = json.dumps({"object": "text_completion", "model": model_name,
-                               "choices": choices}).encode()
+            with lock:  # one forward pass at a time
+                for index, prompt in enumerate(prompts):
+                    if isinstance(prompt, str):
+                        ids = tok(prompt, add_special_tokens=False).input_ids
+                    else:
+                        ids = list(prompt)
+                    choice = complete(ids, request.get("max_tokens", 16))
+                    choice.update(index=index, finish_reason="length")
+                    choices.append(choice)
+            response = {
+                "object": "text_completion",
+                "model": model_name,
+                "choices": choices,
+            }
+            body = json.dumps(response).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))

@@ -15,6 +15,7 @@ Section 5 duplicates the design of the ``KVCacheManager`` of notebook 16
 hashes, a free queue in LRU order, and lazy eviction. This module does not
 import ``llmlab.minivllm``, so notebook 18 runs without notebook 16.
 """
+
 from __future__ import annotations
 
 import hashlib
@@ -22,11 +23,10 @@ import inspect
 import math
 import pickle
 import random
-import threading
 import time
 from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import torch
 from torch.utils._python_dispatch import TorchDispatchMode
@@ -42,7 +42,9 @@ GiB = 2**30
 # NVIDIA L40S: 48 GB GDDR6 at 864 GB/s. BF16 Tensor Core 362 TFLOP/s dense (733 with
 # sparsity). PCIe Gen4 x16: 64 GB/s bidirectional, so 32 GB/s in each direction.
 # These are data-sheet peaks. The GPU cells of notebook 18 measure the real values.
-L40S = dict(name="NVIDIA L40S", mem_bytes=48e9, mem_bw=864e9, bf16_flops=362e12, pcie_bw=32e9)
+L40S = dict(
+    name="NVIDIA L40S", mem_bytes=48e9, mem_bw=864e9, bf16_flops=362e12, pcie_bw=32e9
+)
 
 # Links that a KV block or a weight can cross, in bytes/s in ONE direction.
 LINKS = {
@@ -69,27 +71,60 @@ class ModelShape:
     tie_embeddings: bool = True
     qkv_bias: bool = False
     qk_norm: bool = False
-    kv_kind: str = "gqa"          # "mha", "gqa", or "mla"
-    kv_rank: int = 0              # MLA latent size d_c
-    rope_dim: int = 0             # MLA decoupled RoPE key size
+    kv_kind: str = "gqa"  # "mha", "gqa", or "mla"
+    kv_rank: int = 0  # MLA latent size d_c
+    rope_dim: int = 0  # MLA decoupled RoPE key size
 
     @classmethod
-    def from_hf_config(cls, cfg, name: str = "") -> "ModelShape":
-        hd = getattr(cfg, "head_dim", None) or cfg.hidden_size // cfg.num_attention_heads
-        mt = getattr(cfg, "model_type", "")
-        return cls(name or getattr(cfg, "_name_or_path", mt), cfg.num_hidden_layers, cfg.hidden_size,
-                   cfg.num_attention_heads, cfg.num_key_value_heads, hd, cfg.intermediate_size,
-                   cfg.vocab_size, bool(cfg.tie_word_embeddings),
-                   qkv_bias=mt == "qwen2" or bool(getattr(cfg, "attention_bias", False)),
-                   qk_norm=mt.startswith("qwen3"))
+    def from_hf_config(cls, cfg, name: str = "") -> ModelShape:
+        head_dim = _head_dim_of(cfg)
+        model_type = getattr(cfg, "model_type", "")
+        return cls(
+            name or getattr(cfg, "_name_or_path", model_type),
+            cfg.num_hidden_layers,
+            cfg.hidden_size,
+            cfg.num_attention_heads,
+            cfg.num_key_value_heads,
+            head_dim,
+            cfg.intermediate_size,
+            cfg.vocab_size,
+            bool(cfg.tie_word_embeddings),
+            # Qwen2 has q/k/v biases without the attention_bias flag in its config.
+            qkv_bias=model_type == "qwen2"
+            or bool(getattr(cfg, "attention_bias", False)),
+            qk_norm=model_type.startswith("qwen3"),
+        )
+
+
+def _head_dim_of(cfg) -> int:
+    """The head size of a Hugging Face config. Old configs do not store it."""
+    explicit = getattr(cfg, "head_dim", None)
+    return explicit or cfg.hidden_size // cfg.num_attention_heads
 
 
 # Shapes from the config.json files on the Hugging Face Hub.
-QWEN3_8B = ModelShape("Qwen3-8B", 36, 4096, 32, 8, 128, 12288, 151936, tie_embeddings=False, qk_norm=True)
-QWEN3_32B = ModelShape("Qwen3-32B", 64, 5120, 64, 8, 128, 25600, 151936, tie_embeddings=False, qk_norm=True)
-QWEN3_06B = ModelShape("Qwen3-0.6B", 28, 1024, 16, 8, 128, 3072, 151936, tie_embeddings=True, qk_norm=True)
+QWEN3_8B = ModelShape(
+    "Qwen3-8B", 36, 4096, 32, 8, 128, 12288, 151936, tie_embeddings=False, qk_norm=True
+)
+QWEN3_32B = ModelShape(
+    "Qwen3-32B", 64, 5120, 64, 8, 128, 25600, 151936, tie_embeddings=False, qk_norm=True
+)
+QWEN3_06B = ModelShape(
+    "Qwen3-0.6B", 28, 1024, 16, 8, 128, 3072, 151936, tie_embeddings=True, qk_norm=True
+)
 # The attention shape of Llama-2-7B: MHA, 32 layers, 32 heads of 128.
-LLAMA2_7B = ModelShape("Llama-2-7B", 32, 4096, 32, 32, 128, 11008, 32000, tie_embeddings=False, kv_kind="mha")
+LLAMA2_7B = ModelShape(
+    "Llama-2-7B",
+    32,
+    4096,
+    32,
+    32,
+    128,
+    11008,
+    32000,
+    tie_embeddings=False,
+    kv_kind="mha",
+)
 
 
 # ---------------------------------------------------------------------------
@@ -99,14 +134,27 @@ LLAMA2_7B = ModelShape("Llama-2-7B", 32, 4096, 32, 32, 128, 11008, 32000, tie_em
 
 def param_count(m: ModelShape) -> int:
     """The number of weights of a dense Llama/Qwen-style model."""
-    q = m.d_model * m.n_heads * m.head_dim
-    kv = 2 * m.d_model * m.n_kv_heads * m.head_dim
-    o = m.n_heads * m.head_dim * m.d_model
-    bias = (m.n_heads + 2 * m.n_kv_heads) * m.head_dim if m.qkv_bias else 0
-    mlp = 3 * m.d_model * m.d_ff
+    query_width = m.n_heads * m.head_dim  # h * d_h
+    kv_width = m.n_kv_heads * m.head_dim  # h_kv * d_h
+    w_q = m.d_model * query_width
+    w_k_and_w_v = 2 * m.d_model * kv_width
+    w_o = query_width * m.d_model
+    biases = query_width + 2 * kv_width if m.qkv_bias else 0
+    mlp = 3 * m.d_model * m.d_ff  # gate, up, down
     norms = 2 * m.d_model + (2 * m.head_dim if m.qk_norm else 0)
-    embed = m.vocab * m.d_model * (1 if m.tie_embeddings else 2)
-    return embed + m.n_layers * (q + kv + o + bias + mlp + norms) + m.d_model
+    per_layer = w_q + w_k_and_w_v + w_o + biases + mlp + norms
+    return _embedding_count(m) + m.n_layers * per_layer + m.d_model
+
+
+def _embedding_count(m: ModelShape) -> int:
+    """The weights of the embedding, and of the LM head if it is not tied to it."""
+    num_matrices = 1 if m.tie_embeddings else 2
+    return num_matrices * m.vocab * m.d_model
+
+
+def _layer_param_count(m: ModelShape) -> int:
+    """The weights in the layers: all weights except the embedding and the LM head."""
+    return param_count(m) - _embedding_count(m)
 
 
 def kv_bytes_per_token(m: ModelShape, bytes_per_el: float = 2.0) -> float:
@@ -141,29 +189,39 @@ class PeakMemory(TorchDispatchMode):
         self.live = self.peak = 0
         self.seen = {t.untyped_storage().data_ptr() for t in exclude}
 
-    def _free(self, key, n):
-        self.live -= n
-        self.seen.discard(key)
+    def _free(self, storage_ptr, nbytes):
+        self.live -= nbytes
+        self.seen.discard(storage_ptr)
 
     def __torch_dispatch__(self, func, types, args=(), kwargs=None):
         import weakref
+
         out = func(*args, **(kwargs or {}))
-        for t in tree_flatten(out)[0]:
-            if isinstance(t, torch.Tensor) and t.device.type != "meta":
-                st = t.untyped_storage()
-                key, n = st.data_ptr(), st.nbytes()
-                if n == 0 or key in self.seen:
-                    continue
-                self.seen.add(key)
-                self.live += n
-                weakref.finalize(st, self._free, key, n)
-                self.peak = max(self.peak, self.live)
+        for value in tree_flatten(out)[0]:
+            if not isinstance(value, torch.Tensor) or value.device.type == "meta":
+                continue
+            storage = value.untyped_storage()
+            storage_ptr, nbytes = storage.data_ptr(), storage.nbytes()
+            # A view shares the storage of its base: count each storage once.
+            if nbytes == 0 or storage_ptr in self.seen:
+                continue
+            self.seen.add(storage_ptr)
+            self.live += nbytes
+            weakref.finalize(storage, self._free, storage_ptr, nbytes)
+            self.peak = max(self.peak, self.live)
         return out
 
 
-def memory_budget(m: ModelShape, gpu_bytes: float = 48e9, util: float = 0.92,
-                  weight_bytes: float = 2.0, kv_bytes: float = 2.0, act_bytes: float = 2.0,
-                  max_num_batched_tokens: int = 8192, cuda_graph_bytes: float = 0.5 * GiB) -> dict:
+def memory_budget(
+    m: ModelShape,
+    gpu_bytes: float = 48e9,
+    util: float = 0.92,
+    weight_bytes: float = 2.0,
+    kv_bytes: float = 2.0,
+    act_bytes: float = 2.0,
+    max_num_batched_tokens: int = 8192,
+    cuda_graph_bytes: float = 0.5 * GiB,
+) -> dict:
     """Split the GPU memory as vLLM does: what is left after the fixed parts is the KV pool."""
     out = {
         "usable": util * gpu_bytes,
@@ -171,16 +229,22 @@ def memory_budget(m: ModelShape, gpu_bytes: float = 48e9, util: float = 0.92,
         "activations": activation_bytes(m, max_num_batched_tokens, act_bytes),
         "cuda_graphs": cuda_graph_bytes,
     }
-    out["kv_pool"] = out["usable"] - out["weights"] - out["activations"] - out["cuda_graphs"]
+    out["kv_pool"] = (
+        out["usable"] - out["weights"] - out["activations"] - out["cuda_graphs"]
+    )
     out["kv_per_token"] = kv_bytes_per_token(m, kv_bytes)
     return out
 
 
-def max_concurrent_requests(budget: dict, context_len: int, block_size: int = 16) -> int:
+def max_concurrent_requests(
+    budget: dict, context_len: int, block_size: int = 16
+) -> int:
     """How many requests of ``context_len`` tokens fit in the KV pool at the same time."""
     if budget["kv_pool"] <= 0:
         return 0
-    per_request = math.ceil(context_len / block_size) * block_size * budget["kv_per_token"]
+    per_request = (
+        math.ceil(context_len / block_size) * block_size * budget["kv_per_token"]
+    )
     return int(budget["kv_pool"] // per_request)
 
 
@@ -201,17 +265,19 @@ def run_layers(n_layers: int, load, compute, x, prefetch: bool = True):
         for i in range(n_layers):
             x = compute(i, load(i), x)
         return x
-    with ThreadPoolExecutor(max_workers=1) as ex:
-        nxt = ex.submit(load, 0)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        next_load = executor.submit(load, 0)
         for i in range(n_layers):
-            w = nxt.result()
+            weights = next_load.result()  # wait for the load of layer i
             if i + 1 < n_layers:
-                nxt = ex.submit(load, i + 1)
-            x = compute(i, w, x)
+                next_load = executor.submit(load, i + 1)  # overlaps with compute(i)
+            x = compute(i, weights, x)
     return x
 
 
-def streaming_time(n_layers: int, t_load: float, t_compute: float, prefetch: bool = True) -> float:
+def streaming_time(
+    n_layers: int, t_load: float, t_compute: float, prefetch: bool = True
+) -> float:
     """Time of ``run_layers`` when each load takes ``t_load`` and each compute ``t_compute``."""
     if not prefetch:
         return n_layers * (t_load + t_compute)
@@ -236,8 +302,15 @@ class OffloadPolicy:
     w_gpu: float
 
 
-def decode_step_time(m: ModelShape, policy: OffloadPolicy, context_len: int, hw: dict = L40S,
-                     bytes_per_el: float = 2.0, mfu: float = 0.5, link_eff: float = 0.8) -> float:
+def decode_step_time(
+    m: ModelShape,
+    policy: OffloadPolicy,
+    context_len: int,
+    hw: dict = L40S,
+    bytes_per_el: float = 2.0,
+    mfu: float = 0.5,
+    link_eff: float = 0.8,
+) -> float:
     """Seconds for one decode step of ``policy.batch`` sequences (all layers).
 
     Per layer (FlexGen, Section 4.3, with perfect overlap):
@@ -247,40 +320,54 @@ def decode_step_time(m: ModelShape, policy: OffloadPolicy, context_len: int, hw:
     The GPU reads all weights of the layer (resident or just streamed in) and the
     KV cache of the batch from its own memory.
     """
-    w_layer = (param_count(m) - m.vocab * m.d_model * (1 if m.tie_embeddings else 2)) / m.n_layers * bytes_per_el
-    kv_layer = kv_bytes_per_token(m, bytes_per_el) / m.n_layers
-    load = (1 - policy.w_gpu) * w_layer / (link_eff * hw["pcie_bw"])
-    flops = 2 * policy.batch * w_layer / bytes_per_el
-    hbm = w_layer + policy.batch * context_len * kv_layer
-    compute = max(flops / (mfu * hw["bf16_flops"]), hbm / hw["mem_bw"])
+    layer_weight_bytes = _layer_param_count(m) / m.n_layers * bytes_per_el
+    layer_kv_bytes_per_token = kv_bytes_per_token(m, bytes_per_el) / m.n_layers
+    load = (1 - policy.w_gpu) * layer_weight_bytes / (link_eff * hw["pcie_bw"])
+    flops = 2 * policy.batch * layer_weight_bytes / bytes_per_el
+    gpu_memory_reads = (
+        layer_weight_bytes + policy.batch * context_len * layer_kv_bytes_per_token
+    )
+    compute = max(flops / (mfu * hw["bf16_flops"]), gpu_memory_reads / hw["mem_bw"])
     return m.n_layers * max(load, compute)
 
 
-def gpu_bytes_needed(m: ModelShape, policy: OffloadPolicy, context_len: int, bytes_per_el: float = 2.0) -> float:
+def gpu_bytes_needed(
+    m: ModelShape, policy: OffloadPolicy, context_len: int, bytes_per_el: float = 2.0
+) -> float:
     """GPU memory of a policy: the resident weights, two streaming buffers, and the KV cache."""
-    w_all = param_count(m) * bytes_per_el
-    w_layer = w_all / m.n_layers
-    return policy.w_gpu * w_all + 2 * (1 - policy.w_gpu) * w_layer + \
-        policy.batch * context_len * kv_bytes_per_token(m, bytes_per_el)
+    all_weight_bytes = param_count(m) * bytes_per_el
+    layer_weight_bytes = all_weight_bytes / m.n_layers
+    return (
+        policy.w_gpu * all_weight_bytes
+        + 2 * (1 - policy.w_gpu) * layer_weight_bytes
+        + policy.batch * context_len * kv_bytes_per_token(m, bytes_per_el)
+    )
 
 
-def search_policy(m: ModelShape, context_len: int, gpu_bytes: float = 0.9 * 48e9, hw: dict = L40S,
-                  batches=(1, 2, 4, 8, 16, 32, 64, 128, 256), steps: int = 20, **kw):
+def search_policy(
+    m: ModelShape,
+    context_len: int,
+    gpu_bytes: float = 0.9 * 48e9,
+    hw: dict = L40S,
+    batches=(1, 2, 4, 8, 16, 32, 64, 128, 256),
+    steps: int = 20,
+    **kw,
+):
     """A grid search over (batch, w_gpu) for the highest throughput that fits on the GPU.
 
     FlexGen solves a linear program over 9 placement variables for each (batch) choice.
     One variable (w_gpu) is small enough for a grid. Returns (policy, tokens/s).
     """
-    best = (None, 0.0)
-    for b in batches:
-        for k in range(steps, -1, -1):          # on a tie, keep more weights on the GPU
-            p = OffloadPolicy(b, k / steps)
-            if gpu_bytes_needed(m, p, context_len) > gpu_bytes:
+    best_policy, best_tokens_per_s = None, 0.0
+    for batch in batches:
+        for step in range(steps, -1, -1):  # on a tie, keep more weights on the GPU
+            policy = OffloadPolicy(batch, step / steps)
+            if gpu_bytes_needed(m, policy, context_len) > gpu_bytes:
                 continue
-            tps = b / decode_step_time(m, p, context_len, hw, **kw)
-            if tps > best[1]:
-                best = (p, tps)
-    return best
+            tokens_per_s = batch / decode_step_time(m, policy, context_len, hw, **kw)
+            if tokens_per_s > best_tokens_per_s:
+                best_policy, best_tokens_per_s = policy, tokens_per_s
+    return best_policy, best_tokens_per_s
 
 
 # ---------------------------------------------------------------------------
@@ -292,14 +379,18 @@ NONE_HASH = hashlib.sha256(b"llmlab-offload-none-hash").digest()
 
 def hash_block_tokens(parent_hash: bytes | None, block_token_ids) -> bytes:
     """sha256 of (parent hash, token ids): the hash of a block depends on ALL tokens before it."""
-    return hashlib.sha256(pickle.dumps((parent_hash or NONE_HASH, tuple(block_token_ids)))).digest()
+    return hashlib.sha256(
+        pickle.dumps((parent_hash or NONE_HASH, tuple(block_token_ids)))
+    ).digest()
 
 
 def hash_request_blocks(token_ids, block_size: int = 16) -> list[bytes]:
-    hashes, parent = [], None
+    """The chained hashes of the full blocks of a token list. A partial last block has no hash."""
+    hashes, parent_hash = [], None
     for start in range(0, len(token_ids) - block_size + 1, block_size):
-        parent = hash_block_tokens(parent, token_ids[start:start + block_size])
-        hashes.append(parent)
+        block_tokens = token_ids[start : start + block_size]
+        parent_hash = hash_block_tokens(parent_hash, block_tokens)
+        hashes.append(parent_hash)
     return hashes
 
 
@@ -326,7 +417,8 @@ class KVBlock:
     block_id: int
     ref_cnt: int = 0
     block_hash: bytes | None = None
-    parent_hash: bytes | None = None     # the hash of the block before it (None for the first block)
+    # The hash of the block before it (None for the first block).
+    parent_hash: bytes | None = None
 
 
 class BlockPool:
@@ -340,7 +432,9 @@ class BlockPool:
     def __init__(self, num_blocks: int, on_evict=None):
         self.num_blocks = num_blocks
         self.blocks = [KVBlock(i) for i in range(num_blocks)]
-        self.free_queue: OrderedDict[int, KVBlock] = OrderedDict((b.block_id, b) for b in self.blocks)
+        self.free_queue: OrderedDict[int, KVBlock] = OrderedDict(
+            (b.block_id, b) for b in self.blocks
+        )
         self.cached: dict[bytes, KVBlock] = {}
         self.on_evict = on_evict
         self.num_evictions = 0
@@ -351,34 +445,40 @@ class BlockPool:
     def get_new_blocks(self, n: int) -> list[KVBlock]:
         if n > self.num_free():
             raise ValueError(f"cannot get {n} blocks: only {self.num_free()} are free")
-        out = []
+        new_blocks = []
         for _ in range(n):
-            _, b = self.free_queue.popitem(last=False)
-            if b.block_hash is not None:
-                if self.cached.get(b.block_hash) is b:
-                    if self.on_evict is not None:
-                        self.on_evict(b)
-                    del self.cached[b.block_hash]
-                b.block_hash = b.parent_hash = None
-                self.num_evictions += 1
-            b.ref_cnt = 1
-            out.append(b)
-        return out
+            _, block = self.free_queue.popitem(last=False)  # the least recently used
+            if block.block_hash is not None:
+                self._evict(block)
+            block.ref_cnt = 1
+            new_blocks.append(block)
+        return new_blocks
+
+    def _evict(self, block: KVBlock) -> None:
+        """Remove the cached content of a free block, so that it can get new content."""
+        # Two blocks can hold the same hash. Only the one in the map is a cache entry.
+        if self.cached.get(block.block_hash) is block:
+            if self.on_evict is not None:
+                self.on_evict(block)
+            del self.cached[block.block_hash]
+        block.block_hash = block.parent_hash = None
+        self.num_evictions += 1
 
     def touch(self, blocks) -> None:
-        for b in blocks:
-            if b.ref_cnt == 0:
-                del self.free_queue[b.block_id]
-            b.ref_cnt += 1
+        for block in blocks:
+            if block.ref_cnt == 0:
+                del self.free_queue[block.block_id]
+            block.ref_cnt += 1
 
     def free_blocks(self, blocks) -> None:
-        for b in blocks:
-            b.ref_cnt -= 1
-            assert b.ref_cnt >= 0
-            if b.ref_cnt == 0:
-                self.free_queue[b.block_id] = b
+        for block in blocks:
+            block.ref_cnt -= 1
+            assert block.ref_cnt >= 0
+            if block.ref_cnt == 0:
+                self.free_queue[block.block_id] = block
 
     def cache_block(self, b: KVBlock, h: bytes, parent: bytes | None) -> None:
+        """Register block ``b`` in the prefix cache with hash ``h`` and its parent hash."""
         if b.block_hash is None:
             b.block_hash, b.parent_hash = h, parent
             self.cached.setdefault(h, b)
@@ -399,49 +499,59 @@ class AsyncCopier:
     def __init__(self, device="cpu", link_bw: float | None = None):
         self.device = torch.device(device)
         self.link_bw = link_bw
-        self.ex = ThreadPoolExecutor(max_workers=1)
-        self.stream = torch.cuda.Stream(self.device) if self.device.type == "cuda" else None
+        self.executor = ThreadPoolExecutor(
+            max_workers=1
+        )  # one worker: copies run in order
+        self.stream = (
+            torch.cuda.Stream(self.device) if self.device.type == "cuda" else None
+        )
         self.bytes_copied = 0
         self.num_copies = 0
 
     def copy(self, src, src_ids, dst, dst_ids) -> Future:
         self.num_copies += len(src_ids)
         if src is None or dst is None or not src_ids:
-            f = Future()
-            f.set_result(None)
-            return f
-        nbytes = len(src_ids) * src[0].numel() * min(src.element_size(), dst.element_size())
+            done_future = Future()
+            done_future.set_result(None)
+            return done_future
+        bytes_per_element = min(src.element_size(), dst.element_size())
+        nbytes = len(src_ids) * src[0].numel() * bytes_per_element
         self.bytes_copied += nbytes
-        ready = None
+        writes_done = None
         if self.stream is not None:
             # The copy must see all earlier writes of the caller's stream (the model's KV writes).
-            ready = torch.cuda.Event()
-            ready.record(torch.cuda.current_stream(self.device))
+            writes_done = torch.cuda.Event()
+            writes_done.record(torch.cuda.current_stream(self.device))
 
         def job():
-            t0 = time.perf_counter()
+            start = time.perf_counter()
             if self.stream is not None:
-                self.stream.wait_event(ready)
+                self.stream.wait_event(writes_done)
                 with torch.cuda.stream(self.stream):
-                    for s, d in zip(src_ids, dst_ids):
-                        dst[d].copy_(src[s], non_blocking=True)
-                    done = torch.cuda.Event()
-                    done.record(self.stream)
-                done.synchronize()
+                    for src_id, dst_id in zip(src_ids, dst_ids):
+                        dst[dst_id].copy_(src[src_id], non_blocking=True)
+                    copies_done = torch.cuda.Event()
+                    copies_done.record(self.stream)
+                copies_done.synchronize()
             else:
-                for s, d in zip(src_ids, dst_ids):
-                    dst[d].copy_(src[s])
+                for src_id, dst_id in zip(src_ids, dst_ids):
+                    dst[dst_id].copy_(src[src_id])
             if self.link_bw:
-                time.sleep(max(0.0, nbytes / self.link_bw - (time.perf_counter() - t0)))
-        return self.ex.submit(job)
+                link_seconds = nbytes / self.link_bw
+                elapsed = time.perf_counter() - start
+                time.sleep(max(0.0, link_seconds - elapsed))
+
+        return self.executor.submit(job)
 
 
-def make_kv_tensor(num_blocks: int, kv_shape, dtype=torch.float32, device="cpu", pin=False):
+def make_kv_tensor(
+    num_blocks: int, kv_shape, dtype=torch.float32, device="cpu", pin=False
+):
     """One tensor for all blocks: (num_blocks, n_layers, 2, n_kv_heads, block_size, head_dim)."""
     if kv_shape is None:
         return None
-    t = torch.zeros((num_blocks, *kv_shape), dtype=dtype, device=device)
-    return t.pin_memory() if pin else t
+    kv = torch.zeros((num_blocks, *kv_shape), dtype=dtype, device=device)
+    return kv.pin_memory() if pin else kv
 
 
 class KVCacheManager:
@@ -451,10 +561,17 @@ class KVCacheManager:
     then ``wait_for_transfers(req)`` before the forward pass, then ``free(req)``.
     """
 
-    def __init__(self, num_blocks: int, block_size: int = 16, kv_shape=None,
-                 dtype=torch.float32, device="cpu", tail_first: bool = True):
+    def __init__(
+        self,
+        num_blocks: int,
+        block_size: int = 16,
+        kv_shape=None,
+        dtype=torch.float32,
+        device="cpu",
+        tail_first: bool = True,
+    ):
         self.block_size = block_size
-        self.tail_first = tail_first          # free the end of a prompt first, as vLLM does
+        self.tail_first = tail_first  # free the end of a prompt first, as vLLM does
         self.device = torch.device(device)
         self.pool = BlockPool(num_blocks, on_evict=self.on_gpu_evict)
         self.kv = make_kv_tensor(num_blocks, kv_shape, dtype, device)
@@ -478,11 +595,11 @@ class KVCacheManager:
 
     def find_gpu_hit(self, req: Req) -> list[KVBlock]:
         hit = []
-        for h in req.block_hashes[: self.max_hit_blocks(req)]:
-            b = self.pool.cached.get(h)
-            if b is None:
-                break
-            hit.append(b)
+        for block_hash in req.block_hashes[: self.max_hit_blocks(req)]:
+            block = self.pool.cached.get(block_hash)
+            if block is None:
+                break  # the hashes are chained: no later block can match
+            hit.append(block)
         return hit
 
     def get_computed_blocks(self, req: Req) -> tuple[list[KVBlock], int]:
@@ -493,28 +610,36 @@ class KVCacheManager:
 
     def allocate_slots(self, req: Req, num_new_tokens: int, new_computed_blocks=None):
         new_computed_blocks = new_computed_blocks or []
-        bs = self.block_size
+        block_size = self.block_size
         blocks = self.req_to_blocks.setdefault(req.request_id, [])
-        total = req.num_computed_tokens + len(new_computed_blocks) * bs + num_new_tokens
-        n_new = max(0, -(-total // bs) - len(blocks) - len(new_computed_blocks))
-        evictable_hits = sum(1 for b in new_computed_blocks if b.ref_cnt == 0)
-        if n_new > self.pool.num_free() - evictable_hits:
+        total_tokens = (
+            req.num_computed_tokens
+            + len(new_computed_blocks) * block_size
+            + num_new_tokens
+        )
+        blocks_needed = math.ceil(total_tokens / block_size)
+        num_new = max(0, blocks_needed - len(blocks) - len(new_computed_blocks))
+        # A free cache hit is in the free queue now, but touch() takes it out.
+        free_hits = sum(1 for block in new_computed_blocks if block.ref_cnt == 0)
+        if num_new > self.pool.num_free() - free_hits:
             return None
         self.pool.touch(new_computed_blocks)
         blocks.extend(new_computed_blocks)
-        new = self.pool.get_new_blocks(n_new)
-        blocks.extend(new)
+        new_blocks = self.pool.get_new_blocks(num_new)
+        blocks.extend(new_blocks)
         hashes = req.block_hashes
-        for i in range(min(total // bs, len(hashes))):      # register the full blocks
-            self.pool.cache_block(blocks[i], hashes[i], hashes[i - 1] if i else None)
-        return new
+        num_full_blocks = min(total_tokens // block_size, len(hashes))
+        for i in range(num_full_blocks):
+            parent_hash = hashes[i - 1] if i > 0 else None
+            self.pool.cache_block(blocks[i], hashes[i], parent_hash)
+        return new_blocks
 
     def free(self, req: Req) -> None:
         blocks = self.req_to_blocks.pop(req.request_id, [])
         self.pool.free_blocks(reversed(blocks) if self.tail_first else blocks)
 
     def block_ids(self, req: Req) -> list[int]:
-        return [b.block_id for b in self.req_to_blocks.get(req.request_id, [])]
+        return [block.block_id for block in self.req_to_blocks.get(req.request_id, [])]
 
 
 # -- eviction policies of the CPU tier ------------------------------------------
@@ -562,12 +687,12 @@ class TreeLRUPolicy(LRUPolicy):
             self.n_children[parent] = self.n_children.get(parent, 0) + 1
 
     def remove(self, h):
-        p = self.parent[h]
+        parent = self.parent[h]
         super().remove(h)
-        if p is not None:
-            self.n_children[p] -= 1
-            if self.n_children[p] == 0:
-                del self.n_children[p]
+        if parent is not None:
+            self.n_children[parent] -= 1
+            if self.n_children[parent] == 0:
+                del self.n_children[parent]
 
     def victim(self, protected):
         for h in self.order:
@@ -582,13 +707,20 @@ POLICIES = {"lru": LRUPolicy, "tree": TreeLRUPolicy}
 class CPUTier:
     """Blocks in CPU memory, found by hash. Full: evict by policy."""
 
-    def __init__(self, num_blocks: int, kv_shape=None, policy="lru", dtype=torch.float32, pin=False):
+    def __init__(
+        self,
+        num_blocks: int,
+        kv_shape=None,
+        policy="lru",
+        dtype=torch.float32,
+        pin=False,
+    ):
         self.num_blocks = num_blocks
         self.kv = make_kv_tensor(num_blocks, kv_shape, dtype, "cpu", pin)
         self.slot: dict[bytes, int] = {}
         self.free_slots = list(range(num_blocks - 1, -1, -1))
         self.policy = POLICIES[policy]() if isinstance(policy, str) else policy
-        self.pinned: dict[bytes, int] = {}      # hash -> number of pending loads
+        self.pinned: dict[bytes, int] = {}  # hash -> number of pending loads
         self.num_evictions = 0
 
     def __contains__(self, h) -> bool:
@@ -603,16 +735,16 @@ class CPUTier:
     def allocate(self, h: bytes, parent: bytes | None) -> int | None:
         """Give ``h`` a slot. Evict a block if the tier is full. None if all blocks are pinned."""
         if not self.free_slots:
-            v = self.policy.victim(self.pinned)
-            if v is None:
+            victim = self.policy.victim(self.pinned)
+            if victim is None:
                 return None
-            self.policy.remove(v)
-            self.free_slots.append(self.slot.pop(v))
+            self.policy.remove(victim)
+            self.free_slots.append(self.slot.pop(victim))
             self.num_evictions += 1
-        s = self.free_slots.pop()
-        self.slot[h] = s
+        slot = self.free_slots.pop()
+        self.slot[h] = slot
         self.policy.insert(h, parent)
-        return s
+        return slot
 
     def pin(self, h) -> None:
         self.pinned[h] = self.pinned.get(h, 0) + 1
@@ -633,9 +765,19 @@ class TieredKVCacheManager(KVCacheManager):
       the copies just before the forward pass.
     """
 
-    def __init__(self, num_blocks: int, num_cpu_blocks: int, block_size: int = 16, kv_shape=None,
-                 dtype=torch.float32, device="cpu", policy="lru", tail_first: bool = True,
-                 cpu_dtype=None, link_bw: float | None = None):
+    def __init__(
+        self,
+        num_blocks: int,
+        num_cpu_blocks: int,
+        block_size: int = 16,
+        kv_shape=None,
+        dtype=torch.float32,
+        device="cpu",
+        policy="lru",
+        tail_first: bool = True,
+        cpu_dtype=None,
+        link_bw: float | None = None,
+    ):
         super().__init__(num_blocks, block_size, kv_shape, dtype, device, tail_first)
         pin = self.device.type == "cuda"
         self.cpu = CPUTier(num_cpu_blocks, kv_shape, policy, cpu_dtype or dtype, pin)
@@ -645,41 +787,48 @@ class TieredKVCacheManager(KVCacheManager):
         self.stats.update(stores=0, loads=0)
 
     def on_gpu_evict(self, block: KVBlock) -> None:
-        h = block.block_hash
-        if h in self.cpu:
-            self.cpu.touch(h)
+        block_hash = block.block_hash
+        if block_hash in self.cpu:
+            self.cpu.touch(block_hash)  # the same content is in the tier already
             return
-        slot = self.cpu.allocate(h, block.parent_hash)
+        slot = self.cpu.allocate(block_hash, block.parent_hash)
         if slot is None:
-            return
-        self.pending_stores.append(self.copier.copy(self.kv, [block.block_id], self.cpu.kv, [slot]))
+            return  # every CPU block is pinned by a pending load
+        store = self.copier.copy(self.kv, [block.block_id], self.cpu.kv, [slot])
+        self.pending_stores.append(store)
         self.stats["stores"] += 1
 
     def get_computed_blocks(self, req: Req) -> tuple[list[KVBlock], int]:
-        blocks, n = super().get_computed_blocks(req)
-        hits = []
-        for h in req.block_hashes[len(blocks): self.max_hit_blocks(req)]:
-            if h not in self.cpu:
-                break
-            hits.append(h)
-        self.pool.touch(blocks)                       # protect the GPU hits from eviction
-        hits = hits[: self.pool.num_free()]
-        for h in (reversed(hits) if self.tail_first else hits):   # protect the CPU hits from eviction
-            self.cpu.touch(h)
-            self.cpu.pin(h)
-        new = self.pool.get_new_blocks(len(hits))     # this can evict (and store) other blocks
-        self.pool.free_blocks(blocks)
-        for i, (b, h) in enumerate(zip(new, hits)):
-            j = len(blocks) + i
-            self.pool.cache_block(b, h, req.block_hashes[j - 1] if j else None)
-        if hits:
-            fut = self.copier.copy(self.cpu.kv, [self.cpu.slot[h] for h in hits],
-                                   self.kv, [b.block_id for b in new])
-            self.pending_loads[req.request_id] = (fut, hits)
-            self.stats["loads"] += len(hits)
-        self.pool.free_blocks(new)                    # now they look like GPU cache hits
-        self.stats["cpu_hit_tokens"] += len(hits) * self.block_size
-        return blocks + new, n + len(hits) * self.block_size
+        gpu_blocks, num_gpu_hit_tokens = super().get_computed_blocks(req)
+        first_cpu_index = len(gpu_blocks)
+        cpu_hits = []
+        for block_hash in req.block_hashes[first_cpu_index : self.max_hit_blocks(req)]:
+            if block_hash not in self.cpu:
+                break  # the hashes are chained: no later block can match
+            cpu_hits.append(block_hash)
+        self.pool.touch(gpu_blocks)  # protect the GPU hits from eviction
+        cpu_hits = cpu_hits[: self.pool.num_free()]
+        touch_order = reversed(cpu_hits) if self.tail_first else cpu_hits
+        for block_hash in touch_order:  # protect the CPU hits from eviction
+            self.cpu.touch(block_hash)
+            self.cpu.pin(block_hash)
+        # This call can evict (and thus store) other GPU blocks.
+        new_blocks = self.pool.get_new_blocks(len(cpu_hits))
+        self.pool.free_blocks(gpu_blocks)
+        for offset, (new_block, block_hash) in enumerate(zip(new_blocks, cpu_hits)):
+            index = first_cpu_index + offset  # the index of the block in the request
+            parent_hash = req.block_hashes[index - 1] if index > 0 else None
+            self.pool.cache_block(new_block, block_hash, parent_hash)
+        if cpu_hits:
+            cpu_slots = [self.cpu.slot[block_hash] for block_hash in cpu_hits]
+            gpu_ids = [block.block_id for block in new_blocks]
+            load = self.copier.copy(self.cpu.kv, cpu_slots, self.kv, gpu_ids)
+            self.pending_loads[req.request_id] = (load, cpu_hits)
+            self.stats["loads"] += len(cpu_hits)
+        self.pool.free_blocks(new_blocks)  # now they look like GPU cache hits
+        num_cpu_hit_tokens = len(cpu_hits) * self.block_size
+        self.stats["cpu_hit_tokens"] += num_cpu_hit_tokens
+        return gpu_blocks + new_blocks, num_gpu_hit_tokens + num_cpu_hit_tokens
 
     def evict_all_to_cpu(self) -> None:
         """Move every cached GPU block that no request uses to the CPU tier, and wait.
@@ -688,8 +837,11 @@ class TieredKVCacheManager(KVCacheManager):
         each cached block. Then the dummy frees them again as empty blocks.
         """
         dummy = Req("_evict_all", [], self.block_size)
-        n = self.pool.num_free()
-        if n and self.allocate_slots(dummy, n * self.block_size) is not None:
+        num_free = self.pool.num_free()
+        if (
+            num_free
+            and self.allocate_slots(dummy, num_free * self.block_size) is not None
+        ):
             self.wait_for_stores()
             self.free(dummy)
 
@@ -697,70 +849,93 @@ class TieredKVCacheManager(KVCacheManager):
         """The fraction of CPU blocks that a lookup can reach: all their parents are cached too."""
         if not len(self.cpu):
             return 1.0
-        present = set(self.cpu.slot) | set(self.pool.cached)
-        parent = dict(self.cpu.policy.parent)
-        parent.update({h: b.parent_hash for h, b in self.pool.cached.items()})
-        ok = 0
-        for h in self.cpu.slot:
-            p = parent[h]
-            while p is not None and p in present:
-                p = parent[p]
-            ok += p is None
-        return ok / len(self.cpu)
+        cached = set(self.cpu.slot) | set(self.pool.cached)
+        parent_of = dict(self.cpu.policy.parent)
+        for block_hash, block in self.pool.cached.items():
+            parent_of[block_hash] = block.parent_hash
+        num_reachable = 0
+        for block_hash in self.cpu.slot:
+            ancestor = parent_of[block_hash]
+            while ancestor is not None and ancestor in cached:
+                ancestor = parent_of[ancestor]
+            # The walk reached the first block of the prompt: no parent is missing.
+            num_reachable += ancestor is None
+        return num_reachable / len(self.cpu)
 
     def wait_for_stores(self) -> None:
-        for f in self.pending_stores:
-            f.result()
+        for store in self.pending_stores:
+            store.result()
         self.pending_stores.clear()
 
     def wait_for_transfers(self, req: Req) -> None:
         if req.request_id in self.pending_loads:
-            fut, hits = self.pending_loads.pop(req.request_id)
-            fut.result()
-            for h in hits:
-                self.cpu.unpin(h)
+            load, cpu_hits = self.pending_loads.pop(req.request_id)
+            load.result()
+            for block_hash in cpu_hits:
+                self.cpu.unpin(block_hash)
 
 
 # -- a request trace for the eviction experiments --------------------------------
 
 
-def make_trace(n_requests: int = 1500, n_docs: int = 40, doc_blocks: int = 16, sys_blocks: int = 4,
-               p_follow: float = 0.5, zipf: float = 0.8, block_size: int = 16, seed: int = 0):
+def make_trace(
+    n_requests: int = 1500,
+    n_docs: int = 40,
+    doc_blocks: int = 16,
+    sys_blocks: int = 4,
+    p_follow: float = 0.5,
+    zipf: float = 0.8,
+    block_size: int = 16,
+    seed: int = 0,
+):
     """Token lists of a chat workload: a system prompt, one of ``n_docs`` documents (Zipf
     popularity), and a question. With probability ``p_follow`` a request continues one
     of the last 30 conversations instead (multi-turn: the old turns are its prefix)."""
     rng = random.Random(seed)
-    w = [1 / (i + 1) ** zipf for i in range(n_docs)]
-    nxt = iter(range(10_000, 10**9))
-    sys_toks = [next(nxt) for _ in range(sys_blocks * block_size)]
-    docs = [[next(nxt) for _ in range(doc_blocks * block_size)] for _ in range(n_docs)]
-    convs, trace = [], []
+    doc_weights = [1 / (rank + 1) ** zipf for rank in range(n_docs)]
+    # Each new token id is unique, so two prompts share only the prefixes that we build.
+    unique_ids = iter(range(10_000, 10**9))
+    system_prompt = [next(unique_ids) for _ in range(sys_blocks * block_size)]
+    docs = [
+        [next(unique_ids) for _ in range(doc_blocks * block_size)]
+        for _ in range(n_docs)
+    ]
+    conversations, trace = [], []
     for _ in range(n_requests):
-        turn = [next(nxt) for _ in range(rng.randint(2, 6) * block_size + rng.randint(1, 15))]
-        if convs and rng.random() < p_follow:
-            i = rng.randrange(max(0, len(convs) - 30), len(convs))
-            toks = convs[i] + turn
-            convs[i] = toks if len(toks) < 40 * block_size else convs[i]
+        turn_len = rng.randint(2, 6) * block_size + rng.randint(1, 15)
+        turn = [next(unique_ids) for _ in range(turn_len)]
+        if conversations and rng.random() < p_follow:
+            first_recent = max(0, len(conversations) - 30)
+            index = rng.randrange(first_recent, len(conversations))
+            tokens = conversations[index] + turn
+            if len(tokens) < 40 * block_size:  # a very long conversation stops growing
+                conversations[index] = tokens
         else:
-            toks = sys_toks + docs[rng.choices(range(n_docs), w)[0]] + turn
-            convs.append(toks)
-        trace.append(toks)
+            doc = docs[rng.choices(range(n_docs), doc_weights)[0]]
+            tokens = system_prompt + doc + turn
+            conversations.append(tokens)
+        trace.append(tokens)
     return trace
 
 
 def replay(manager: KVCacheManager, trace, block_size: int = 16) -> dict:
     """Run a list of prompts through a manager (prefill only, one at a time). Return the hit rates."""
-    for i, toks in enumerate(trace):
-        r = Req(f"r{i}", toks, block_size)
-        blocks, n = manager.get_computed_blocks(r)
-        if manager.allocate_slots(r, r.num_tokens - n, blocks) is None:
+    for i, tokens in enumerate(trace):
+        req = Req(f"r{i}", tokens, block_size)
+        hit_blocks, num_hit_tokens = manager.get_computed_blocks(req)
+        num_new_tokens = req.num_tokens - num_hit_tokens
+        if manager.allocate_slots(req, num_new_tokens, hit_blocks) is None:
             raise RuntimeError("the GPU pool is too small for one request")
-        manager.wait_for_transfers(r)
+        manager.wait_for_transfers(req)
         manager.wait_for_stores()
-        manager.free(r)
-    s = manager.stats
-    return dict(gpu=s["gpu_hit_tokens"] / s["query_tokens"], cpu=s["cpu_hit_tokens"] / s["query_tokens"],
-                total=(s["gpu_hit_tokens"] + s["cpu_hit_tokens"]) / s["query_tokens"])
+        manager.free(req)
+    stats = manager.stats
+    gpu_hits, cpu_hits = stats["gpu_hit_tokens"], stats["cpu_hit_tokens"]
+    return dict(
+        gpu=gpu_hits / stats["query_tokens"],
+        cpu=cpu_hits / stats["query_tokens"],
+        total=(gpu_hits + cpu_hits) / stats["query_tokens"],
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -769,9 +944,16 @@ def replay(manager: KVCacheManager, trace, block_size: int = 16) -> dict:
 
 
 def kv_shape_of(model, block_size: int = 16) -> tuple:
-    c = model.config
-    hd = getattr(c, "head_dim", None) or c.hidden_size // c.num_attention_heads
-    return (c.num_hidden_layers, 2, c.num_key_value_heads, block_size, hd)
+    """The shape of one KV block of ``model``: (n_layers, 2, n_kv_heads, block_size, head_dim)."""
+    config = model.config
+    head_dim = _head_dim_of(config)
+    return (
+        config.num_hidden_layers,
+        2,
+        config.num_key_value_heads,
+        block_size,
+        head_dim,
+    )
 
 
 class PrefixCacheLM:
@@ -788,61 +970,89 @@ class PrefixCacheLM:
     """
 
     def __init__(self, model, manager: KVCacheManager, overlap: bool = True):
-        self.model, self.m, self.overlap = model, manager, overlap
-        self.bs = manager.block_size
-        self._kw = "cache" if "cache" in inspect.signature(model.forward).parameters else "past_key_values"
-        self._n = 0
+        self.model, self.manager, self.overlap = model, manager, overlap
+        self.block_size = manager.block_size
+        # The name of the cache argument changed between transformers versions.
+        forward_args = inspect.signature(model.forward).parameters
+        self._cache_kwarg = "cache" if "cache" in forward_args else "past_key_values"
+        self._num_prompts = 0
 
-    def _cache_from_blocks(self, ids: list[int]):
+    def _cache_from_blocks(self, block_ids: list[int]):
+        """An HF ``DynamicCache`` that holds the keys and values of the blocks ``block_ids``."""
         from transformers import DynamicCache
+
         cache = DynamicCache(config=self.model.config)
-        if ids:
-            kv = self.m.kv[ids].to(self.model.dtype)              # (nb, L, 2, h, bs, d)
-            nb, L, _, h, bs, d = kv.shape
-            kv = kv.permute(1, 2, 3, 0, 4, 5).reshape(L, 2, 1, h, nb * bs, d)
+        if block_ids:
+            kv = self.manager.kv[block_ids].to(self.model.dtype)
+            num_blocks, L, _, h, block_size, d_h = kv.shape
+            # (num_blocks, L, 2, h, block_size, d_h) -> (L, 2, batch 1, h, tokens, d_h)
+            kv = kv.permute(1, 2, 3, 0, 4, 5)
+            kv = kv.reshape(L, 2, 1, h, num_blocks * block_size, d_h)
             for layer in range(L):
                 cache.update(kv[layer, 0], kv[layer, 1], layer)
         return cache
 
-    def _write_blocks(self, cache, ids: list[int], first: int, T: int) -> None:
-        """Write tokens first*bs ... T-1 of the HF cache into the blocks ids[first:]."""
-        bs = self.bs
-        lo = first * bs
-        k = torch.stack([lay.keys[0, :, lo:T] for lay in cache.layers])     # (L, h, n, d)
-        v = torch.stack([lay.values[0, :, lo:T] for lay in cache.layers])
-        kv = torch.stack([k, v], 1)                                          # (L, 2, h, n, d)
-        nb = len(ids) - first
-        kv = torch.nn.functional.pad(kv, (0, 0, 0, nb * bs - kv.shape[3]))
-        L, _, h, _, d = kv.shape
-        kv = kv.reshape(L, 2, h, nb, bs, d).permute(3, 0, 1, 2, 4, 5)       # (nb, L, 2, h, bs, d)
-        self.m.kv[torch.tensor(ids[first:], device=self.m.kv.device)] = kv.to(self.m.kv.dtype)
+    def _write_blocks(
+        self, cache, block_ids: list[int], first_block: int, num_tokens: int
+    ) -> None:
+        """Write tokens first_block * block_size ... num_tokens - 1 of the HF cache into block_ids[first_block:]."""
+        block_size = self.block_size
+        start = first_block * block_size
+        keys = torch.stack(
+            [layer.keys[0, :, start:num_tokens] for layer in cache.layers]
+        )
+        values = torch.stack(
+            [layer.values[0, :, start:num_tokens] for layer in cache.layers]
+        )
+        kv = torch.stack([keys, values], 1)  # (L, 2, h, new tokens, d_h)
+        num_blocks = len(block_ids) - first_block
+        padding = num_blocks * block_size - kv.shape[3]  # fill the last block
+        kv = torch.nn.functional.pad(kv, (0, 0, 0, padding))
+        L, _, h, _, d_h = kv.shape
+        kv = kv.reshape(L, 2, h, num_blocks, block_size, d_h)
+        kv = kv.permute(3, 0, 1, 2, 4, 5)  # (num_blocks, L, 2, h, block_size, d_h)
+        target_ids = torch.tensor(
+            block_ids[first_block:], device=self.manager.kv.device
+        )
+        self.manager.kv[target_ids] = kv.to(self.manager.kv.dtype)
 
     @torch.no_grad()
     def prefill(self, token_ids) -> tuple[torch.Tensor, dict]:
-        sync = self.m.device.type == "cuda"
+        sync = self.manager.device.type == "cuda"
         if sync:
-            torch.cuda.synchronize(self.m.device)
-        t0 = time.perf_counter()
-        self._n += 1
-        req = Req(f"p{self._n}", token_ids, self.bs)
-        blocks, n_cached = self.m.get_computed_blocks(req)
-        if self.m.allocate_slots(req, req.num_tokens - n_cached, blocks) is None:
+            torch.cuda.synchronize(self.manager.device)
+        start = time.perf_counter()
+        self._num_prompts += 1
+        req = Req(f"p{self._num_prompts}", token_ids, self.block_size)
+        hit_blocks, num_cached_tokens = self.manager.get_computed_blocks(req)
+        num_new_tokens = req.num_tokens - num_cached_tokens
+        if self.manager.allocate_slots(req, num_new_tokens, hit_blocks) is None:
             raise RuntimeError("the GPU pool is too small for this prompt")
-        self.m.wait_for_transfers(req)
+        self.manager.wait_for_transfers(req)
         if not self.overlap:
-            self.m.wait_for_stores()
-        ids = self.m.block_ids(req)
-        cache = self._cache_from_blocks(ids[: n_cached // self.bs])
-        x = torch.tensor([req.token_ids[n_cached:]], device=self.m.device)
-        out = self.model(x, **{self._kw: cache}, use_cache=True, logits_to_keep=1)
-        cache = out[self._kw] if self._kw in out else out["past_key_values"]
-        self.m.wait_for_stores()
-        self._write_blocks(cache, ids, n_cached // self.bs, req.num_tokens)
+            self.manager.wait_for_stores()
+        block_ids = self.manager.block_ids(req)
+        num_cached_blocks = num_cached_tokens // self.block_size
+        cache = self._cache_from_blocks(block_ids[:num_cached_blocks])
+        new_ids = torch.tensor(
+            [req.token_ids[num_cached_tokens:]], device=self.manager.device
+        )
+        cache_kwarg = self._cache_kwarg
+        out = self.model(
+            new_ids, **{cache_kwarg: cache}, use_cache=True, logits_to_keep=1
+        )
+        cache = out[cache_kwarg] if cache_kwarg in out else out["past_key_values"]
+        self.manager.wait_for_stores()  # the evicted blocks are copied out: now overwrite them
+        self._write_blocks(cache, block_ids, num_cached_blocks, req.num_tokens)
         logits = out["logits"][0, -1]
         if sync:
-            torch.cuda.synchronize(self.m.device)
-        self.m.free(req)
-        return logits, dict(cached=n_cached, new=req.num_tokens - n_cached, seconds=time.perf_counter() - t0)
+            torch.cuda.synchronize(self.manager.device)
+        self.manager.free(req)
+        return logits, dict(
+            cached=num_cached_tokens,
+            new=num_new_tokens,
+            seconds=time.perf_counter() - start,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -857,18 +1067,23 @@ def prefill_flops_per_token(m: ModelShape, context_len: int) -> float:
     cache), plus causal attention: a token at position t costs 4 * h * d_h * t per
     layer, so the mean over the prefix is 2 * L * h * d_h * context_len.
     """
-    n = param_count(m) - m.vocab * m.d_model * (1 if m.tie_embeddings else 2)
-    return 2 * n + 2 * m.n_layers * m.n_heads * m.head_dim * context_len
+    linear_flops = 2 * _layer_param_count(m)  # one multiply-add per weight
+    attention_flops = 2 * m.n_layers * m.n_heads * m.head_dim * context_len
+    return linear_flops + attention_flops
 
 
 def load_seconds_per_token(kv_bytes: float, link_bw: float) -> float:
     return kv_bytes / link_bw
 
 
-def recompute_seconds_per_token(flops_per_token: float, peak_flops: float, mfu: float = 0.5) -> float:
+def recompute_seconds_per_token(
+    flops_per_token: float, peak_flops: float, mfu: float = 0.5
+) -> float:
     return flops_per_token / (mfu * peak_flops)
 
 
-def break_even_bandwidth(kv_bytes: float, flops_per_token: float, peak_flops: float, mfu: float = 0.5) -> float:
+def break_even_bandwidth(
+    kv_bytes: float, flops_per_token: float, peak_flops: float, mfu: float = 0.5
+) -> float:
     """The link bandwidth at which loading a token costs the same time as computing it again."""
     return kv_bytes * mfu * peak_flops / flops_per_token

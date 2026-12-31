@@ -21,6 +21,7 @@ float32, so that a normal PyTorch model can use them. Notebook 18 uses
 ``round_to_float`` duplicates ``llmlab.roofline.round_to_float`` of notebook 11,
 so that this module does not depend on it.
 """
+
 from __future__ import annotations
 
 import math
@@ -49,10 +50,14 @@ def top_p_filter(logits: torch.Tensor, p: float) -> torch.Tensor:
     """Keep the smallest set of tokens whose probability sums to at least p (nucleus sampling)."""
     if p >= 1.0:
         return logits
-    sorted_logits, idx = logits.sort(dim=-1, descending=True)
-    probs = sorted_logits.softmax(-1)
-    remove_sorted = probs.cumsum(-1) - probs >= p          # the tokens before it already reach p
-    remove = torch.zeros_like(remove_sorted).scatter(-1, idx, remove_sorted)
+    sorted_logits, sorted_ids = logits.sort(dim=-1, descending=True)
+    sorted_probs = sorted_logits.softmax(-1)
+    # Remove a token if the tokens before it already reach p. The first token has 0
+    # before it, so at least one token stays.
+    mass_before = sorted_probs.cumsum(-1) - sorted_probs
+    remove_sorted = mass_before >= p
+    # Undo the sort: put remove_sorted[j] at position sorted_ids[j].
+    remove = torch.zeros_like(remove_sorted).scatter(-1, sorted_ids, remove_sorted)
     return logits.masked_fill(remove, NEG_INF)
 
 
@@ -61,7 +66,8 @@ def min_p_filter(logits: torch.Tensor, p: float) -> torch.Tensor:
     if p <= 0.0:
         return logits
     probs = logits.softmax(-1)
-    return logits.masked_fill(probs < p * probs.amax(-1, keepdim=True), NEG_INF)
+    threshold = p * probs.amax(-1, keepdim=True)
+    return logits.masked_fill(probs < threshold, NEG_INF)
 
 
 def token_counts(ids, vocab_size: int) -> torch.Tensor:
@@ -70,8 +76,14 @@ def token_counts(ids, vocab_size: int) -> torch.Tensor:
     return torch.bincount(ids, minlength=vocab_size)[:vocab_size]
 
 
-def apply_penalties(logits: torch.Tensor, prompt_ids, output_ids, presence: float = 0.0,
-                    frequency: float = 0.0, repetition: float = 1.0) -> torch.Tensor:
+def apply_penalties(
+    logits: torch.Tensor,
+    prompt_ids,
+    output_ids,
+    presence: float = 0.0,
+    frequency: float = 0.0,
+    repetition: float = 1.0,
+) -> torch.Tensor:
     """The three penalties of vLLM for one row of logits (V,). Returns a new tensor.
 
     repetition (CTRL, Keskar et al. 2019): for each token in the prompt OR the output,
@@ -81,15 +93,23 @@ def apply_penalties(logits: torch.Tensor, prompt_ids, output_ids, presence: floa
     """
     V = logits.size(-1)
     out_counts = token_counts(output_ids, V).to(logits.device)
-    seen = (token_counts(prompt_ids, V).to(logits.device) > 0) | (out_counts > 0)
-    pen = torch.where(seen, torch.full_like(logits, repetition), torch.ones_like(logits))
-    logits = logits * torch.where(logits > 0, 1.0 / pen, pen)
-    return logits - frequency * out_counts.to(logits.dtype) - presence * (out_counts > 0).to(logits.dtype)
+    in_output = out_counts > 0
+    in_prompt = token_counts(prompt_ids, V).to(logits.device) > 0
+    seen = in_prompt | in_output
+    # The penalty is `repetition` for the seen tokens and 1 (no change) for the others.
+    penalty = torch.where(
+        seen, torch.full_like(logits, repetition), torch.ones_like(logits)
+    )
+    # Divide a positive logit and multiply a negative one, so that both go down.
+    logits = logits * torch.where(logits > 0, 1.0 / penalty, penalty)
+    logits = logits - frequency * out_counts.to(logits.dtype)
+    return logits - presence * in_output.to(logits.dtype)
 
 
 @dataclass
 class SamplingParams:
     """The parameters of vLLM's SamplingParams that this module implements. temperature 0 is greedy."""
+
     temperature: float = 1.0
     top_k: int = 0
     top_p: float = 1.0
@@ -100,12 +120,20 @@ class SamplingParams:
     seed: int | None = None
 
 
-def process_logits(logits: torch.Tensor, sp: SamplingParams, prompt_ids=(), output_ids=()) -> torch.Tensor:
+def process_logits(
+    logits: torch.Tensor, sp: SamplingParams, prompt_ids=(), output_ids=()
+) -> torch.Tensor:
     """One row of raw logits (V,) to the logits that the sampler draws from, in the vLLM order."""
     logits = logits.float()
     if sp.presence_penalty or sp.frequency_penalty or sp.repetition_penalty != 1.0:
-        logits = apply_penalties(logits, prompt_ids, output_ids, sp.presence_penalty,
-                                 sp.frequency_penalty, sp.repetition_penalty)
+        logits = apply_penalties(
+            logits,
+            prompt_ids,
+            output_ids,
+            sp.presence_penalty,
+            sp.frequency_penalty,
+            sp.repetition_penalty,
+        )
     if sp.temperature == 0:
         return logits
     logits = logits / sp.temperature
@@ -122,8 +150,14 @@ def sample_token(logits: torch.Tensor, sp: SamplingParams, generator=None) -> in
 
 
 @torch.no_grad()
-def generate(model, prompt_ids, sp: SamplingParams | None = None, max_new_tokens: int = 50,
-             eos_id: int | None = None, constraint=None) -> list[int]:
+def generate(
+    model,
+    prompt_ids,
+    sp: SamplingParams | None = None,
+    max_new_tokens: int = 50,
+    eos_id: int | None = None,
+    constraint=None,
+) -> list[int]:
     """Generate with a Hugging Face causal LM, its KV cache, and process_logits.
 
     constraint: an object with ``mask(state) -> bool (V,)``, ``advance(state, token) -> state``,
@@ -133,37 +167,54 @@ def generate(model, prompt_ids, sp: SamplingParams | None = None, max_new_tokens
     from transformers import DynamicCache
 
     sp = sp or SamplingParams()
-    gen = torch.Generator().manual_seed(sp.seed) if sp.seed is not None else None
-    dev = next(model.parameters()).device
+    generator = None
+    if sp.seed is not None:
+        generator = torch.Generator().manual_seed(sp.seed)
+    device = next(model.parameters()).device
     prompt_ids = list(prompt_ids)
     cache = DynamicCache()
-    x = torch.tensor([prompt_ids], device=dev)
+    input_ids = torch.tensor([prompt_ids], device=device)
     out_ids: list[int] = []
     state = constraint.start if constraint is not None else None
     for _ in range(max_new_tokens):
-        logits = model(input_ids=x, cache=cache, use_cache=True).logits[0, -1].float()
-        V = logits.size(-1)
-        if constraint is not None:
-            sp_pen = SamplingParams(temperature=0, presence_penalty=sp.presence_penalty,
-                                    frequency_penalty=sp.frequency_penalty,
-                                    repetition_penalty=sp.repetition_penalty)
-            logits = process_logits(logits, sp_pen, prompt_ids, out_ids)
-            mask = constraint.mask(state)[:V].to(logits.device)
-            logits = logits.masked_fill(~mask, NEG_INF)
-            sp_rest = SamplingParams(temperature=sp.temperature, top_k=sp.top_k, top_p=sp.top_p, min_p=sp.min_p)
-            logits = process_logits(logits, sp_rest) if sp.temperature else logits
-        else:
+        output = model(input_ids=input_ids, cache=cache, use_cache=True)
+        logits = output.logits[0, -1].float()
+        if constraint is None:
             logits = process_logits(logits, sp, prompt_ids, out_ids)
-        t = sample_token(logits, sp, gen)
-        if eos_id is not None and t == eos_id:
+        else:
+            logits = _constrained_logits(
+                logits, sp, prompt_ids, out_ids, constraint, state
+            )
+        token = sample_token(logits, sp, generator)
+        if eos_id is not None and token == eos_id:
             break
-        out_ids.append(t)
+        out_ids.append(token)
         if constraint is not None:
-            state = constraint.advance(state, t)
+            state = constraint.advance(state, token)
             if constraint.is_done(state):
                 break
-        x = torch.tensor([[t]], device=dev)
+        input_ids = torch.tensor([[token]], device=device)
     return out_ids
+
+
+def _constrained_logits(logits, sp, prompt_ids, out_ids, constraint, state):
+    """The vLLM order with a constraint: penalties, then the mask, then the rest."""
+    penalties_only = SamplingParams(
+        temperature=0,
+        presence_penalty=sp.presence_penalty,
+        frequency_penalty=sp.frequency_penalty,
+        repetition_penalty=sp.repetition_penalty,
+    )
+    logits = process_logits(logits, penalties_only, prompt_ids, out_ids)
+    vocab_size = logits.size(-1)
+    mask = constraint.mask(state)[:vocab_size].to(logits.device)
+    logits = logits.masked_fill(~mask, NEG_INF)
+    if sp.temperature == 0:
+        return logits
+    filters_only = SamplingParams(
+        temperature=sp.temperature, top_k=sp.top_k, top_p=sp.top_p, min_p=sp.min_p
+    )
+    return process_logits(logits, filters_only)
 
 
 @torch.no_grad()
@@ -177,44 +228,56 @@ def constrained_distributions(model, prompt_ids, constraint, prune: float = 1e-6
     Paths with masked probability < prune are dropped. Returns (dict string -> (true, masked),
     the masked mass found, the number of forward rows).
     """
-    dev = next(model.parameters()).device
-    frontier = [([], constraint.start, 0.0, 0.0)]       # (tokens, state, log p raw, log p masked)
-    done: dict[tuple, list] = {}
+    device = next(model.parameters()).device
+    # Each path: (tokens, DFA state, log p of the model, log p of the masked decoder).
+    frontier = [([], constraint.start, 0.0, 0.0)]
+    finished: dict[tuple, tuple] = {}
     rows = 0
     while frontier:
-        x = torch.tensor([list(prompt_ids) + f[0] for f in frontier], device=dev)
-        logp = model(input_ids=x).logits[:, -1].float().log_softmax(-1)
+        batch = [list(prompt_ids) + path[0] for path in frontier]
+        input_ids = torch.tensor(batch, device=device)
+        logprobs = model(input_ids=input_ids).logits[:, -1].float().log_softmax(-1)
         rows += len(frontier)
-        nxt = []
-        for f, lp in zip(frontier, logp):
-            toks, state, raw, msk = f
-            mask = constraint.mask(state)[: lp.numel()].to(dev)
-            lpm = lp.masked_fill(~mask, NEG_INF).log_softmax(-1)
-            for t in mask.nonzero().flatten().tolist():
-                m2 = msk + lpm[t].item()
-                if math.exp(m2) < prune:
+        next_frontier = []
+        for path, token_logprobs in zip(frontier, logprobs):
+            tokens, state, logp_model, logp_masked = path
+            mask = constraint.mask(state)[: token_logprobs.numel()].to(device)
+            masked_logprobs = token_logprobs.masked_fill(~mask, NEG_INF).log_softmax(-1)
+            for token in mask.nonzero().flatten().tolist():
+                new_logp_masked = logp_masked + masked_logprobs[token].item()
+                if math.exp(new_logp_masked) < prune:
                     continue
-                s2 = constraint.advance(state, t)
-                item = (toks + [t], s2, raw + lp[t].item(), m2)
-                if constraint.is_done(s2):
-                    done[tuple(item[0])] = item
+                new_state = constraint.advance(state, token)
+                new_path = (
+                    tokens + [token],
+                    new_state,
+                    logp_model + token_logprobs[token].item(),
+                    new_logp_masked,
+                )
+                if constraint.is_done(new_state):
+                    finished[tuple(new_path[0])] = new_path
                 else:
-                    nxt.append(item)
-        frontier = nxt
+                    next_frontier.append(new_path)
+        frontier = next_frontier
+    # Sum over all tokenizations of each string: [p model, p masked].
     by_string: dict[str, list] = {}
-    for toks, _, raw, msk in done.values():
-        s = "".join(constraint.token_strs[t] for t in toks)
-        acc = by_string.setdefault(s, [0.0, 0.0])
-        acc[0] += math.exp(raw)
-        acc[1] += math.exp(msk)
-    z = sum(v[0] for v in by_string.values())
-    found = sum(v[1] for v in by_string.values())
-    return {s: (v[0] / z, v[1]) for s, v in by_string.items()}, found, rows
+    for tokens, _, logp_model, logp_masked in finished.values():
+        text = "".join(constraint.token_strs[token] for token in tokens)
+        totals = by_string.setdefault(text, [0.0, 0.0])
+        totals[0] += math.exp(logp_model)
+        totals[1] += math.exp(logp_masked)
+    language_mass = sum(p_model for p_model, _ in by_string.values())
+    masked_found = sum(p_masked for _, p_masked in by_string.values())
+    distributions = {
+        text: (p_model / language_mass, p_masked)
+        for text, (p_model, p_masked) in by_string.items()
+    }
+    return distributions, masked_found, rows
 
 
 def distinct_ngrams(ids, n: int = 4) -> float:
     """The share of distinct n-grams in a token list (1.0 = no repeated n-gram)."""
-    grams = [tuple(ids[i:i + n]) for i in range(len(ids) - n + 1)]
+    grams = [tuple(ids[i : i + n]) for i in range(len(ids) - n + 1)]
     return len(set(grams)) / max(1, len(grams))
 
 
@@ -222,10 +285,11 @@ def distinct_ngrams(ids, n: int = 4) -> float:
 # Part 2: structured output with a regular expression
 # =============================================================================
 
-ALPHABET = [chr(c) for c in range(32, 127)] + ["\n", "\t"]
+ALPHABET = [chr(code) for code in range(32, 127)] + ["\n", "\t"]
 _DIGITS = set("0123456789")
 _WORD = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")
 _SPACE = set(" \t\n")
+_ESCAPES = {"d": _DIGITS, "w": _WORD, "s": _SPACE, "n": {"\n"}, "t": {"\t"}}
 
 
 class _Parser:
@@ -238,28 +302,31 @@ class _Parser:
     """
 
     def __init__(self, pattern: str):
-        self.p, self.i = pattern, 0
+        self.pattern = pattern
+        self.pos = 0
 
     def peek(self):
-        return self.p[self.i] if self.i < len(self.p) else None
+        if self.pos < len(self.pattern):
+            return self.pattern[self.pos]
+        return None
 
     def take(self):
-        c = self.p[self.i]
-        self.i += 1
-        return c
+        char = self.pattern[self.pos]
+        self.pos += 1
+        return char
 
     def parse(self):
         node = self.alt()
-        if self.i != len(self.p):
-            raise ValueError(f"unexpected {self.p[self.i]!r} at {self.i}")
+        if self.pos != len(self.pattern):
+            raise ValueError(f"unexpected {self.pattern[self.pos]!r} at {self.pos}")
         return node
 
     def alt(self):
-        items = [self.cat()]
+        branches = [self.cat()]
         while self.peek() == "|":
             self.take()
-            items.append(self.cat())
-        return items[0] if len(items) == 1 else ("alt", items)
+            branches.append(self.cat())
+        return branches[0] if len(branches) == 1 else ("alt", branches)
 
     def cat(self):
         items = []
@@ -270,55 +337,74 @@ class _Parser:
     def repeat(self):
         node = self.atom()
         while self.peek() in ("?", "*", "+", "{"):
-            c = self.take()
-            if c == "?":
+            char = self.take()
+            if char == "?":
                 node = ("rep", node, 0, 1)
-            elif c == "*":
+            elif char == "*":
                 node = ("rep", node, 0, None)
-            elif c == "+":
+            elif char == "+":
                 node = ("rep", node, 1, None)
             else:
-                j = self.p.index("}", self.i)
-                body, self.i = self.p[self.i:j], j + 1
-                lo, _, hi = body.partition(",")
-                node = ("rep", node, int(lo), int(hi) if hi else (int(lo) if "," not in body else None))
+                node = ("rep", node, *self.braces())
         return node
 
+    def braces(self):
+        """Read the body of {m}, {m,} or {m,n} (the "{" is already taken). Returns (lo, hi)."""
+        close = self.pattern.index("}", self.pos)
+        body = self.pattern[self.pos : close]
+        self.pos = close + 1
+        lo_text, comma, hi_text = body.partition(",")
+        lo = int(lo_text)
+        if not comma:
+            return lo, lo  # {m}
+        if not hi_text:
+            return lo, None  # {m,}
+        return lo, int(hi_text)  # {m,n}
+
     def escape(self):
-        c = self.take()
-        return {"d": _DIGITS, "w": _WORD, "s": _SPACE, "n": {"\n"}, "t": {"\t"}}.get(c, {c})
+        char = self.take()
+        return _ESCAPES.get(char, {char})
+
+    def char_class(self):
+        """Read [...] or [^...] (the "[" is already taken). Returns the set of characters."""
+        negated = self.peek() == "^"
+        if negated:
+            self.take()
+        chars: set[str] = set()
+        while self.peek() != "]":
+            first = self.take()
+            members = self.escape() if first == "\\" else {first}
+            is_range = (
+                self.peek() == "-"
+                and self.pattern[self.pos + 1] != "]"
+                and len(members) == 1
+            )
+            if is_range:
+                self.take()  # the "-"
+                last = self.take()
+                members = {chr(code) for code in range(ord(first), ord(last) + 1)}
+            chars |= members
+        self.take()  # the "]"
+        return set(ALPHABET) - chars if negated else chars
 
     def atom(self):
-        c = self.take()
-        if c == "(":
+        char = self.take()
+        if char == "(":
             node = self.alt()
             if self.take() != ")":
                 raise ValueError("missing )")
             return node
-        if c == "[":
-            neg = self.peek() == "^"
-            if neg:
-                self.take()
-            chars: set[str] = set()
-            while self.peek() != "]":
-                a = self.take()
-                s = self.escape() if a == "\\" else {a}
-                if self.peek() == "-" and self.p[self.i + 1] != "]" and len(s) == 1:
-                    self.take()
-                    b = self.take()
-                    s = {chr(k) for k in range(ord(a), ord(b) + 1)}
-                chars |= s
-            self.take()
-            return ("set", frozenset(set(ALPHABET) - chars if neg else chars))
-        if c == "\\":
+        if char == "[":
+            return ("set", frozenset(self.char_class()))
+        if char == "\\":
             return ("set", frozenset(self.escape()))
-        if c == ".":
+        if char == ".":
             return ("set", frozenset(set(ALPHABET) - {"\n"}))
-        return ("set", frozenset({c}))
+        return ("set", frozenset({char}))
 
 
 class _NFA:
-    """Thompson construction: edges[s] is a list of (charset or None for epsilon, target)."""
+    """Thompson construction: edges[state] is a list of (charset or None for epsilon, target)."""
 
     def __init__(self):
         self.edges: list[list] = []
@@ -327,130 +413,160 @@ class _NFA:
         self.edges.append([])
         return len(self.edges) - 1
 
+    def link(self, source: int, target: int) -> None:
+        """Add an epsilon edge."""
+        self.edges[source].append((None, target))
+
     def build(self, node) -> tuple[int, int]:
+        """Build the NFA of node. Returns (entry state, exit state)."""
         kind = node[0]
         if kind == "eps":
-            s = self.new()
-            return s, s
+            state = self.new()
+            return state, state
         if kind == "set":
-            s, t = self.new(), self.new()
-            self.edges[s].append((node[1], t))
-            return s, t
+            entry, exit_ = self.new(), self.new()
+            self.edges[entry].append((node[1], exit_))
+            return entry, exit_
         if kind == "cat":
-            s, t = self.build(node[1][0])
+            entry, exit_ = self.build(node[1][0])
             for child in node[1][1:]:
-                s2, t2 = self.build(child)
-                self.edges[t].append((None, s2))
-                t = t2
-            return s, t
+                child_entry, child_exit = self.build(child)
+                self.link(exit_, child_entry)
+                exit_ = child_exit
+            return entry, exit_
         if kind == "alt":
-            s, t = self.new(), self.new()
+            entry, exit_ = self.new(), self.new()
             for child in node[1]:
-                s2, t2 = self.build(child)
-                self.edges[s].append((None, s2))
-                self.edges[t2].append((None, t))
-            return s, t
+                child_entry, child_exit = self.build(child)
+                self.link(entry, child_entry)
+                self.link(child_exit, exit_)
+            return entry, exit_
         if kind == "rep":
-            _, child, lo, hi = node
-            s = t = self.new()
-            for _ in range(lo):                                   # lo required copies
-                s2, t2 = self.build(child)
-                self.edges[t].append((None, s2))
-                t = t2
-            if hi is None:                                        # then a loop: child*
-                s2, t2 = self.build(child)
-                end = self.new()
-                self.edges[t] += [(None, s2), (None, end)]
-                self.edges[t2] += [(None, s2), (None, end)]
-                return s, end
-            end = self.new()
-            for _ in range(hi - lo):                              # hi - lo optional copies
-                s2, t2 = self.build(child)
-                self.edges[t] += [(None, s2), (None, end)]
-                t = t2
-            self.edges[t].append((None, end))
-            return s, end
+            return self.build_repeat(*node[1:])
         raise ValueError(kind)
+
+    def build_repeat(self, child, lo: int, hi: int | None) -> tuple[int, int]:
+        """child{lo,hi}: lo required copies, then a loop (hi None) or hi - lo optional copies."""
+        entry = current = self.new()
+        for _ in range(lo):
+            child_entry, child_exit = self.build(child)
+            self.link(current, child_entry)
+            current = child_exit
+        if hi is None:
+            child_entry, child_exit = self.build(child)
+            end = self.new()
+            for source in (current, child_exit):
+                self.link(source, child_entry)
+                self.link(source, end)
+            return entry, end
+        end = self.new()
+        for _ in range(hi - lo):
+            child_entry, child_exit = self.build(child)
+            self.link(current, child_entry)
+            self.link(current, end)
+            current = child_exit
+        self.link(current, end)
+        return entry, end
 
 
 @dataclass
 class DFA:
     """A deterministic automaton over characters. trans[state] maps a character to the next state."""
+
     trans: list[dict]
     accept: set
     start: int = 0
 
     def walk(self, state: int, text: str) -> int | None:
         """The state after reading text, or None if the text leaves the language."""
-        for c in text:
-            state = self.trans[state].get(c)
+        for char in text:
+            state = self.trans[state].get(char)
             if state is None:
                 return None
         return state
 
     def fullmatch(self, text: str) -> bool:
-        s = self.walk(self.start, text)
-        return s is not None and s in self.accept
+        end_state = self.walk(self.start, text)
+        return end_state is not None and end_state in self.accept
+
+
+def _epsilon_closure(nfa: _NFA, states) -> frozenset:
+    """All NFA states that the epsilon edges reach from states."""
+    stack = list(states)
+    reached = set(states)
+    while stack:
+        state = stack.pop()
+        for charset, target in nfa.edges[state]:
+            if charset is None and target not in reached:
+                reached.add(target)
+                stack.append(target)
+    return frozenset(reached)
+
+
+def _live_states(trans: list[dict], accept: set) -> set:
+    """The DFA states that can reach an accepting state."""
+    live = set(accept)
+    changed = True
+    while changed:
+        changed = False
+        for state, edges in enumerate(trans):
+            if state not in live and any(t in live for t in edges.values()):
+                live.add(state)
+                changed = True
+    return live
 
 
 def compile_regex(pattern: str) -> DFA:
     """Compile a regex of the small dialect of _Parser into a DFA with no dead states."""
     nfa = _NFA()
-    s0, t0 = nfa.build(_Parser(pattern).parse())
-
-    def closure(states):
-        stack, seen = list(states), set(states)
-        while stack:
-            s = stack.pop()
-            for cs, t in nfa.edges[s]:
-                if cs is None and t not in seen:
-                    seen.add(t)
-                    stack.append(t)
-        return frozenset(seen)
-
-    start = closure({s0})
-    ids, trans, todo = {start: 0}, [{}], [start]
+    nfa_start, nfa_accept = nfa.build(_Parser(pattern).parse())
+    # Subset construction: each DFA state is a set of NFA states.
+    start = _epsilon_closure(nfa, {nfa_start})
+    dfa_id = {start: 0}
+    trans: list[dict] = [{}]
+    todo = [start]
     while todo:
-        S = todo.pop()
-        for c in ALPHABET:
-            nxt = {t for s in S for cs, t in nfa.edges[s] if cs is not None and c in cs}
-            if not nxt:
+        subset = todo.pop()
+        for char in ALPHABET:
+            targets = {
+                target
+                for state in subset
+                for charset, target in nfa.edges[state]
+                if charset is not None and char in charset
+            }
+            if not targets:
                 continue
-            T = closure(nxt)
-            if T not in ids:
-                ids[T] = len(trans)
+            next_subset = _epsilon_closure(nfa, targets)
+            if next_subset not in dfa_id:
+                dfa_id[next_subset] = len(trans)
                 trans.append({})
-                todo.append(T)
-            trans[ids[S]][c] = ids[T]
-    accept = {i for S, i in ids.items() if t0 in S}
+                todo.append(next_subset)
+            trans[dfa_id[subset]][char] = dfa_id[next_subset]
+    accept = {i for subset, i in dfa_id.items() if nfa_accept in subset}
     # Remove the states that cannot reach an accepting state: the model must never enter them.
-    live, changed = set(accept), True
-    while changed:
-        changed = False
-        for i, tr in enumerate(trans):
-            if i not in live and any(t in live for t in tr.values()):
-                live.add(i)
-                changed = True
-    trans = [{c: t for c, t in tr.items() if t in live} for tr in trans]
+    live = _live_states(trans, accept)
+    trans = [{c: t for c, t in edges.items() if t in live} for edges in trans]
     return DFA(trans, accept, 0)
 
 
 def token_strings(tok) -> list[str]:
     """The text of each token id. Special tokens and tokens that are not whole UTF-8 characters get ''."""
     special = set(tok.all_special_ids)
-    out = []
-    for i in range(len(tok)):
-        s = "" if i in special else tok.decode([i])
-        out.append("" if "�" in s else s)
-    return out
+    texts = []
+    for token_id in range(len(tok)):
+        text = "" if token_id in special else tok.decode([token_id])
+        texts.append("" if "�" in text else text)  # a part of a UTF-8 character
+    return texts
 
 
-def allowed_tokens(dfa: DFA, state: int, token_strs: list[str], eos_id: int | None = None) -> torch.Tensor:
+def allowed_tokens(
+    dfa: DFA, state: int, token_strs: list[str], eos_id: int | None = None
+) -> torch.Tensor:
     """Reference token mask: True for each token whose text keeps the DFA alive from state."""
     mask = torch.zeros(len(token_strs), dtype=torch.bool)
-    for i, s in enumerate(token_strs):
-        if s and dfa.walk(state, s) is not None:
-            mask[i] = True
+    for token_id, text in enumerate(token_strs):
+        if text and dfa.walk(state, text) is not None:
+            mask[token_id] = True
     if eos_id is not None and state in dfa.accept:
         mask[eos_id] = True
     return mask
@@ -462,7 +578,9 @@ class RegexConstraint:
     mask_fn(dfa, state, token_strs, eos_id) computes a mask. It defaults to allowed_tokens.
     """
 
-    def __init__(self, pattern: str, tok, token_strs: list[str] | None = None, mask_fn=None):
+    def __init__(
+        self, pattern: str, tok, token_strs: list[str] | None = None, mask_fn=None
+    ):
         self.dfa = compile_regex(pattern)
         self.token_strs = token_strs if token_strs is not None else token_strings(tok)
         self.eos_id = tok.eos_token_id
@@ -472,7 +590,9 @@ class RegexConstraint:
 
     def mask(self, state: int) -> torch.Tensor:
         if state not in self.cache:
-            self.cache[state] = self.mask_fn(self.dfa, state, self.token_strs, self.eos_id)
+            self.cache[state] = self.mask_fn(
+                self.dfa, state, self.token_strs, self.eos_id
+            )
         return self.cache[state]
 
     def advance(self, state: int, token: int) -> int:
@@ -488,7 +608,12 @@ class RegexConstraint:
 # =============================================================================
 
 
-def quantize(w: torch.Tensor, bits: int = 8, group_size: int | None = None, symmetric: bool = True):
+def quantize(
+    w: torch.Tensor,
+    bits: int = 8,
+    group_size: int | None = None,
+    symmetric: bool = True,
+):
     """Quantize w along its last dim. Returns (q, scale, zero) with w ~ (q - zero) * scale.
 
     group_size None: one scale for each row (per output channel of a weight, per token of
@@ -498,32 +623,44 @@ def quantize(w: torch.Tensor, bits: int = 8, group_size: int | None = None, symm
     """
     shape = w.shape
     g = shape[-1] if group_size is None else group_size
-    x = w.float().reshape(-1, g)
+    groups = w.float().reshape(-1, g)  # (n_groups, g)
     if symmetric:
         qmax = 2 ** (bits - 1) - 1
-        scale = (x.abs().amax(-1, keepdim=True) / qmax).clamp(min=1e-12)
+        amax = groups.abs().amax(-1, keepdim=True)  # (n_groups, 1)
+        scale = (amax / qmax).clamp(min=1e-12)  # an all-zero group must not give 0 / 0
         zero = torch.zeros_like(scale)
-        q = torch.clamp(torch.round(x / scale), -qmax, qmax)
+        q = torch.clamp(torch.round(groups / scale), -qmax, qmax)
     else:
-        qmax = 2 ** bits - 1
-        lo = x.amin(-1, keepdim=True).clamp(max=0)
-        hi = x.amax(-1, keepdim=True).clamp(min=0)
-        scale = ((hi - lo) / qmax).clamp(min=1e-12)
-        zero = torch.round(-lo / scale)
-        q = torch.clamp(torch.round(x / scale) + zero, 0, qmax)
+        qmax = 2**bits - 1
+        low = groups.amin(-1, keepdim=True).clamp(max=0)  # so that 0 is on the grid
+        high = groups.amax(-1, keepdim=True).clamp(min=0)
+        scale = ((high - low) / qmax).clamp(min=1e-12)
+        zero = torch.round(-low / scale)
+        q = torch.clamp(torch.round(groups / scale) + zero, 0, qmax)
     return q.reshape(shape), scale, zero
 
 
-def dequantize(q: torch.Tensor, scale: torch.Tensor, zero: torch.Tensor, group_size: int | None = None):
+def dequantize(
+    q: torch.Tensor,
+    scale: torch.Tensor,
+    zero: torch.Tensor,
+    group_size: int | None = None,
+):
+    """(q - zero) * scale, group by group. The inverse of quantize (float32 result)."""
     shape = q.shape
     g = shape[-1] if group_size is None else group_size
     return ((q.float().reshape(-1, g) - zero) * scale).reshape(shape)
 
 
-def fake_quant(w: torch.Tensor, bits: int = 8, group_size: int | None = None, symmetric: bool = True):
+def fake_quant(
+    w: torch.Tensor,
+    bits: int = 8,
+    group_size: int | None = None,
+    symmetric: bool = True,
+):
     """quantize then dequantize (float32 result)."""
-    q, s, z = quantize(w, bits, group_size, symmetric)
-    return dequantize(q, s, z, group_size)
+    q, scale, zero = quantize(w, bits, group_size, symmetric)
+    return dequantize(q, scale, zero, group_size)
 
 
 def fake_quant_tensor(w: torch.Tensor, bits: int = 8) -> torch.Tensor:
@@ -531,8 +668,13 @@ def fake_quant_tensor(w: torch.Tensor, bits: int = 8) -> torch.Tensor:
     return fake_quant(w.reshape(1, -1), bits).reshape(w.shape)
 
 
-def bits_per_weight(bits: int, group_size: int | None, in_features: int, symmetric: bool = True,
-                    scale_bits: int = 16) -> float:
+def bits_per_weight(
+    bits: int,
+    group_size: int | None,
+    in_features: int,
+    symmetric: bool = True,
+    scale_bits: int = 16,
+) -> float:
     """Storage cost: the code, plus one scale (and one zero-point if asymmetric) for each group."""
     g = in_features if group_size is None else group_size
     return bits + (scale_bits + (0 if symmetric else bits)) / g
@@ -543,8 +685,15 @@ def bits_per_weight(bits: int, group_size: int | None, in_features: int, symmetr
 # =============================================================================
 
 
-def gptq_quantize(W: torch.Tensor, H: torch.Tensor, bits: int = 4, group_size: int | None = 128,
-                  symmetric: bool = False, blocksize: int = 128, percdamp: float = 0.01) -> torch.Tensor:
+def gptq_quantize(
+    W: torch.Tensor,
+    H: torch.Tensor,
+    bits: int = 4,
+    group_size: int | None = 128,
+    symmetric: bool = False,
+    blocksize: int = 128,
+    percdamp: float = 0.01,
+) -> torch.Tensor:
     """GPTQ for one linear layer (Frantar et al., 2023, Algorithm 1). Returns the dequantized weight.
 
     W: (d_row, d_col) = (out, in). H: (d_col, d_col), proportional to X X^T of the inputs.
@@ -552,43 +701,52 @@ def gptq_quantize(W: torch.Tensor, H: torch.Tensor, bits: int = 4, group_size: i
     group starts. The reference code (IST-DASLab/gptq, gptq.py) does the same when the
     group starts at a block boundary.
     """
-    dt = torch.float64 if W.dtype == torch.float64 else torch.float32
-    W, H = W.clone().to(dt), H.clone().to(dt)
+    dtype = torch.float64 if W.dtype == torch.float64 else torch.float32
+    W = W.clone().to(dtype)
+    H = H.clone().to(dtype)
     d_row, d_col = W.shape
+    # An input that is always 0 has H_jj = 0. Its weight has no effect, so set it to 0.
     dead = torch.diag(H) == 0
     H[dead, dead] = 1
     W[:, dead] = 0
-    H += percdamp * torch.mean(torch.diag(H)) * torch.eye(d_col, device=H.device)
-    Hinv = torch.linalg.cholesky(torch.cholesky_inverse(torch.linalg.cholesky(H)), upper=True)
-    Q = torch.zeros_like(W)
+    damp = percdamp * torch.mean(torch.diag(H))
+    H += damp * torch.eye(d_col, device=H.device)
+    H_inv = torch.cholesky_inverse(torch.linalg.cholesky(H))
+    U = torch.linalg.cholesky(H_inv, upper=True)  # H^-1 = U^T U
+    W_quant = torch.zeros_like(W)
     g = d_col if group_size is None else group_size
     scale = zero = None
-    for i1 in range(0, d_col, blocksize):
-        i2 = min(i1 + blocksize, d_col)
-        W1, Hinv1 = W[:, i1:i2].clone(), Hinv[i1:i2, i1:i2]
-        Err1 = torch.zeros_like(W1)
-        for i in range(i2 - i1):
-            col = i1 + i
-            if col % g == 0:                                      # a new group: grid from the weights now
-                _, scale, zero = quantize(torch.cat([W1[:, i:], W[:, i2:]], 1)[:, :g], bits, None, symmetric)
-            w, d = W1[:, i], Hinv1[i, i]
+    for block_start in range(0, d_col, blocksize):
+        block_end = min(block_start + blocksize, d_col)
+        W_block = W[:, block_start:block_end].clone()
+        U_block = U[block_start:block_end, block_start:block_end]
+        errors = torch.zeros_like(W_block)  # the scaled error e of each column
+        for i in range(block_end - block_start):
+            column = block_start + i
+            if column % g == 0:
+                # A new group: compute the grid from the weights as they are now.
+                current = torch.cat([W_block[:, i:], W[:, block_end:]], 1)
+                _, scale, zero = quantize(current[:, :g], bits, None, symmetric)
+            w = W_block[:, i]
             q = quant_column(w, scale, zero, bits, symmetric)
-            Q[:, col] = q
-            err = (w - q) / d
-            W1[:, i:] -= err[:, None] @ Hinv1[i, i:][None, :]
-            Err1[:, i] = err
-        W[:, i2:] -= Err1 @ Hinv[i1:i2, i2:]
-    return Q
+            W_quant[:, column] = q
+            error = (w - q) / U_block[i, i]
+            W_block[:, i:] -= error[:, None] @ U_block[i, i:][None, :]
+            errors[:, i] = error
+        # Lazy batch update: apply the errors of the block to the later columns at once.
+        W[:, block_end:] -= errors @ U[block_start:block_end, block_end:]
+    return W_quant
 
 
 def quant_column(w, scale, zero, bits, symmetric):
     """Quantize one column w (d_row,) with a fixed grid: scale, zero are (d_row, 1)."""
-    s, z = scale[:, 0], zero[:, 0]
+    scale, zero = scale[:, 0], zero[:, 0]
     if symmetric:
         qmax = 2 ** (bits - 1) - 1
-        return torch.clamp(torch.round(w / s), -qmax, qmax) * s
-    qmax = 2 ** bits - 1
-    return (torch.clamp(torch.round(w / s) + z, 0, qmax) - z) * s
+        return torch.clamp(torch.round(w / scale), -qmax, qmax) * scale
+    qmax = 2**bits - 1
+    q = torch.clamp(torch.round(w / scale) + zero, 0, qmax)
+    return (q - zero) * scale
 
 
 def layer_output_error(W: torch.Tensor, Wq: torch.Tensor, X: torch.Tensor) -> float:
@@ -609,20 +767,25 @@ def awq_search(Ws: list[torch.Tensor], X: torch.Tensor, quant_fn, n_grid: int = 
     llm-awq (divided by sqrt(max(s) * min(s))). The loss is the MSE of the concatenated outputs.
     Returns (best scales (d_col,), best alpha, list of losses).
     """
-    x_mean = X.abs().mean(0)
-    W = torch.cat(Ws, 0).float()
-    ref = X @ W.T
-    best, best_s, best_a, losses = float("inf"), None, 0.0, []
-    for n in range(n_grid):
-        a = n / n_grid
-        s = x_mean.pow(a).clamp(min=1e-4)
-        s = s / (s.max() * s.min()).sqrt()
-        Wq = quant_fn(W * s) / s
-        loss = (X @ Wq.T - ref).pow(2).mean().item()
+    x_mean = X.abs().mean(0)  # (d_in,)
+    W = torch.cat(Ws, 0).float()  # all outputs that read X: (sum of d_out, d_in)
+    reference = X @ W.T
+    best_loss = float("inf")
+    best_scales = None
+    best_alpha = 0.0
+    losses = []
+    for step in range(n_grid):
+        alpha = step / n_grid
+        scales = x_mean.pow(alpha).clamp(min=1e-4)
+        scales = scales / (scales.max() * scales.min()).sqrt()
+        W_quant = quant_fn(W * scales) / scales
+        loss = (X @ W_quant.T - reference).pow(2).mean().item()
         losses.append(loss)
-        if loss < best:
-            best, best_s, best_a = loss, s, a
-    return best_s, best_a, losses
+        if loss < best_loss:
+            best_loss = loss
+            best_scales = scales
+            best_alpha = alpha
+    return best_scales, best_alpha, losses
 
 
 def awq_apply(W: torch.Tensor, s: torch.Tensor, quant_fn) -> torch.Tensor:
@@ -648,10 +811,10 @@ def int8_matmul(X: torch.Tensor, W: torch.Tensor) -> torch.Tensor:
     The int8 products are summed exactly, then scaled back (Dettmers et al., 2022, Section 3.1).
     A GPU sums in int32. Here float64 is exact too (127^2 * d < 2^53) and much faster on CPU.
     """
-    qx, sx, _ = quantize(X, 8)
-    qw, sw, _ = quantize(W, 8)
-    acc = qx.double() @ qw.double().T                         # exact integer sum
-    return (acc * sx.double() * sw.double().T).float()
+    X_int, X_scale, _ = quantize(X, 8)  # X_scale: (n, 1), one for each token
+    W_int, W_scale, _ = quantize(W, 8)  # W_scale: (d_out, 1), one for each output
+    integer_sum = X_int.double() @ W_int.double().T  # exact
+    return (integer_sum * X_scale.double() * W_scale.double().T).float()
 
 
 def outlier_dims(X: torch.Tensor, threshold: float = 6.0) -> torch.Tensor:
@@ -659,12 +822,16 @@ def outlier_dims(X: torch.Tensor, threshold: float = 6.0) -> torch.Tensor:
     return (X.abs() >= threshold).any(0).nonzero().flatten()
 
 
-def llm_int8_matmul(X: torch.Tensor, W: torch.Tensor, threshold: float = 6.0) -> torch.Tensor:
+def llm_int8_matmul(
+    X: torch.Tensor, W: torch.Tensor, threshold: float = 6.0
+) -> torch.Tensor:
     """LLM.int8(): the outlier columns of X (and those input columns of W) in float, the rest in INT8."""
-    o = outlier_dims(X, threshold)
-    keep = torch.ones(X.shape[1], dtype=torch.bool, device=X.device)
-    keep[o] = False
-    return X[:, o] @ W[:, o].T + int8_matmul(X[:, keep], W[:, keep])
+    outliers = outlier_dims(X, threshold)
+    regular = torch.ones(X.shape[1], dtype=torch.bool, device=X.device)
+    regular[outliers] = False
+    float_part = X[:, outliers] @ W[:, outliers].T
+    int8_part = int8_matmul(X[:, regular], W[:, regular])
+    return float_part + int8_part
 
 
 # =============================================================================
@@ -674,24 +841,31 @@ def llm_int8_matmul(X: torch.Tensor, W: torch.Tensor, threshold: float = 6.0) ->
 FP_FORMATS = {"e4m3": (4, 3, 448.0), "e5m2": (5, 2, 57344.0), "e2m1": (2, 1, 6.0)}
 
 
-def round_to_float(x: torch.Tensor, exp_bits: int, man_bits: int, max_value: float) -> torch.Tensor:
+def round_to_float(
+    x: torch.Tensor, exp_bits: int, man_bits: int, max_value: float
+) -> torch.Tensor:
     """Round to the nearest value of a small float format (ties to even, subnormals kept, saturate)."""
     x = x.float()
-    emin = 2 - 2 ** (exp_bits - 1)
-    _, e = torch.frexp(x)
-    e = (e - 1).clamp(min=emin)
-    step = torch.ldexp(torch.ones_like(x), e - man_bits)
+    min_exponent = 2 - 2 ** (exp_bits - 1)
+    _, exponent = torch.frexp(x)  # x = mantissa * 2^exponent, mantissa in [0.5, 1)
+    # Below the smallest normal exponent, the step stays fixed: the subnormals.
+    exponent = (exponent - 1).clamp(min=min_exponent)
+    step = torch.ldexp(torch.ones_like(x), exponent - man_bits)
     return (torch.round(x / step) * step).clamp(-max_value, max_value)
 
 
-def fake_quant_fp(x: torch.Tensor, fmt: str = "e4m3", group_size: int | None = None) -> torch.Tensor:
+def fake_quant_fp(
+    x: torch.Tensor, fmt: str = "e4m3", group_size: int | None = None
+) -> torch.Tensor:
     """FP8/FP4 with one float32 scale for each row (or group): amax maps to the largest value."""
     shape = x.shape
     g = shape[-1] if group_size is None else group_size
-    v = x.float().reshape(-1, g)
-    e, m, mx = FP_FORMATS[fmt]
-    s = (v.abs().amax(-1, keepdim=True) / mx).clamp(min=1e-12)
-    return (round_to_float(v / s, e, m, mx) * s).reshape(shape)
+    groups = x.float().reshape(-1, g)
+    exp_bits, man_bits, max_value = FP_FORMATS[fmt]
+    amax = groups.abs().amax(-1, keepdim=True)
+    scale = (amax / max_value).clamp(min=1e-12)
+    rounded = round_to_float(groups / scale, exp_bits, man_bits, max_value)
+    return (rounded * scale).reshape(shape)
 
 
 def fake_quant_nvfp4(x: torch.Tensor, block: int = 16) -> torch.Tensor:
@@ -699,32 +873,38 @@ def fake_quant_nvfp4(x: torch.Tensor, block: int = 16) -> torch.Tensor:
 
     The scales follow NVIDIA 2025, "Pretraining LLMs with NVFP4", Appendix B.
     """
-    shape = x.shape
-    v = x.float().reshape(-1, block)
-    amax = v.abs().max()
-    if amax == 0:
-        return torch.zeros(shape)
-    s_enc = 6.0 * 448.0 / amax
-    s_b = (v.abs().amax(-1, keepdim=True) / 6.0 * s_enc).to(torch.float8_e4m3fn).float()
-    scale = s_b / s_enc
-    safe = torch.where(scale > 0, scale, torch.ones_like(scale))
-    q = round_to_float(v / safe, 2, 1, 6.0)
-    return torch.where(scale > 0, q * scale, torch.zeros_like(q)).reshape(shape)
+    return _fake_quant_e4m3_blocks(
+        x, block, 6.0, lambda values: round_to_float(values, 2, 1, 6.0)
+    )
 
 
 def fake_quant_int4_e4m3(x: torch.Tensor, block: int = 16) -> torch.Tensor:
     """The same storage as NVFP4 (4-bit codes, E4M3 block scales, FP32 tensor scale), but a uniform INT4 grid."""
+    return _fake_quant_e4m3_blocks(
+        x, block, 7.0, lambda values: torch.clamp(torch.round(values), -7, 7)
+    )
+
+
+def _fake_quant_e4m3_blocks(x: torch.Tensor, block: int, grid_max: float, round_fn):
+    """Two-level scales: one FP32 scale for the tensor, one E4M3 scale for each block.
+
+    grid_max is the largest value of the 4-bit grid, and round_fn rounds to that grid.
+    """
     shape = x.shape
-    v = x.float().reshape(-1, block)
-    amax = v.abs().max()
+    blocks = x.float().reshape(-1, block)
+    amax = blocks.abs().max()
     if amax == 0:
         return torch.zeros(shape)
-    s_enc = 7.0 * 448.0 / amax
-    s_b = (v.abs().amax(-1, keepdim=True) / 7.0 * s_enc).to(torch.float8_e4m3fn).float()
-    scale = s_b / s_enc
-    safe = torch.where(scale > 0, scale, torch.ones_like(scale))
-    q = torch.clamp(torch.round(v / safe), -7, 7)
-    return torch.where(scale > 0, q * scale, torch.zeros_like(q)).reshape(shape)
+    # The tensor scale maps amax to grid_max * 448, the largest E4M3 value.
+    tensor_scale = grid_max * 448.0 / amax
+    block_amax = blocks.abs().amax(-1, keepdim=True)
+    block_scale = (block_amax / grid_max * tensor_scale).to(torch.float8_e4m3fn).float()
+    scale = block_scale / tensor_scale
+    # A block scale can round to 0 in E4M3. Such a block becomes 0.
+    nonzero = scale > 0
+    safe_scale = torch.where(nonzero, scale, torch.ones_like(scale))
+    codes = round_fn(blocks / safe_scale)
+    return torch.where(nonzero, codes * scale, torch.zeros_like(codes)).reshape(shape)
 
 
 # =============================================================================
@@ -732,7 +912,9 @@ def fake_quant_int4_e4m3(x: torch.Tensor, block: int = 16) -> torch.Tensor:
 # =============================================================================
 
 
-def fake_quant_kv(x: torch.Tensor, bits: int, axis: str = "token", group_size: int = 32) -> torch.Tensor:
+def fake_quant_kv(
+    x: torch.Tensor, bits: int, axis: str = "token", group_size: int = 32
+) -> torch.Tensor:
     """Asymmetric fake quantization of a key or value tensor (B, H, T, D).
 
     axis "token": one scale for each token of each head (over the D channels).
@@ -741,26 +923,38 @@ def fake_quant_kv(x: torch.Tensor, bits: int, axis: str = "token", group_size: i
     """
     if axis == "token":
         return fake_quant(x, bits, None, symmetric=False)
-    B, H, T, D = x.shape
+    T = x.shape[2]
     out = torch.empty_like(x, dtype=torch.float32)
-    for t0 in range(0, T, group_size):
-        blk = x[:, :, t0:t0 + group_size].transpose(-1, -2)            # (B, H, D, g)
-        out[:, :, t0:t0 + group_size] = fake_quant(blk, bits, None, symmetric=False).transpose(-1, -2)
+    for start in range(0, T, group_size):
+        tokens = slice(start, start + group_size)
+        # Put the tokens last, so that each row is one channel over the group of tokens.
+        channels = x[:, :, tokens].transpose(-1, -2)  # (B, H, D, g)
+        quantized = fake_quant(channels, bits, None, symmetric=False)
+        out[:, :, tokens] = quantized.transpose(-1, -2)
     return out
 
 
-def kv_bytes_per_token(n_layers: int, n_kv_heads: int, head_dim: int, bits: float = 16,
-                       group_size: int | None = None, scale_bytes: int = 2) -> float:
+def kv_bytes_per_token(
+    n_layers: int,
+    n_kv_heads: int,
+    head_dim: int,
+    bits: float = 16,
+    group_size: int | None = None,
+    scale_bytes: int = 2,
+) -> float:
     """Bytes of K and V for one token: 2 * layers * kv_heads * head_dim * bits / 8, plus scales.
 
     With group_size, each group of group_size values stores one scale and one zero-point.
     """
-    n = 2 * n_layers * n_kv_heads * head_dim
-    extra = 0.0 if group_size is None else n / group_size * 2 * scale_bytes
-    return n * bits / 8 + extra
+    n_values = 2 * n_layers * n_kv_heads * head_dim
+    scale_cost = 0.0
+    if group_size is not None:
+        scale_cost = n_values / group_size * 2 * scale_bytes
+    return n_values * bits / 8 + scale_cost
 
 
-KV_QUANT = {"k": None, "v": None}      # each None or a function (B, H, T, D) -> (B, H, T, D)
+# Each value is None or a function (B, H, T, D) -> (B, H, T, D).
+KV_QUANT = {"k": None, "v": None}
 
 
 def _kvquant_attention(module, query, key, value, attention_mask, **kwargs):
@@ -782,14 +976,16 @@ def kv_quantized(model, k_fn=None, v_fn=None):
     from transformers import AttentionInterface
 
     AttentionInterface.register("llmlab_kvquant", _kvquant_attention)
-    old = model.config._attn_implementation
-    KV_QUANT["k"], KV_QUANT["v"] = k_fn, v_fn
+    old_implementation = model.config._attn_implementation
+    KV_QUANT["k"] = k_fn
+    KV_QUANT["v"] = v_fn
     model.set_attn_implementation("llmlab_kvquant")
     try:
         yield model
     finally:
-        model.set_attn_implementation(old)
-        KV_QUANT["k"] = KV_QUANT["v"] = None
+        model.set_attn_implementation(old_implementation)
+        KV_QUANT["k"] = None
+        KV_QUANT["v"] = None
 
 
 # =============================================================================
@@ -799,14 +995,18 @@ def kv_quantized(model, k_fn=None, v_fn=None):
 
 def linear_layers(model, skip=("lm_head",)):
     """(name, module) for each nn.Linear of the model, without the names in skip."""
-    return [(n, m) for n, m in model.named_modules()
-            if isinstance(m, torch.nn.Linear) and not any(s in n for s in skip)]
+    return [
+        (name, module)
+        for name, module in model.named_modules()
+        if isinstance(module, torch.nn.Linear)
+        and not any(part in name for part in skip)
+    ]
 
 
 @contextmanager
 def restore_weights(model):
     """Keep a copy of the state dict, and load it again at the end of the block."""
-    saved = {k: v.clone() for k, v in model.state_dict().items()}
+    saved = {key: value.clone() for key, value in model.state_dict().items()}
     try:
         yield model
     finally:
@@ -816,141 +1016,230 @@ def restore_weights(model):
 @torch.no_grad()
 def quantize_weights_(model, fn) -> int:
     """Replace each linear weight W (not lm_head) by fn(W) in place. Returns the number of weights."""
-    n = 0
-    for _, m in linear_layers(model):
-        m.weight.copy_(fn(m.weight.data).to(m.weight.dtype))
-        n += m.weight.numel()
-    return n
+    n_weights = 0
+    for _, module in linear_layers(model):
+        module.weight.copy_(fn(module.weight.data).to(module.weight.dtype))
+        n_weights += module.weight.numel()
+    return n_weights
 
 
 @contextmanager
 def act_quantized(model, fn):
     """Apply fn to the input of each linear (not lm_head): weight-and-activation (W8A8-style) emulation."""
-    hooks = [m.register_forward_pre_hook(lambda mod, args: (fn(args[0]).to(args[0].dtype),))
-             for _, m in linear_layers(model)]
+
+    def quantize_input(module, args):
+        return (fn(args[0]).to(args[0].dtype),)
+
+    hooks = [
+        module.register_forward_pre_hook(quantize_input)
+        for _, module in linear_layers(model)
+    ]
     try:
         yield model
     finally:
-        for h in hooks:
-            h.remove()
+        for hook in hooks:
+            hook.remove()
 
 
 @contextmanager
 def linears_replaced(model, matmul):
     """Compute each linear (not lm_head) as matmul(X, W) on the 2-D input. For LLM.int8() emulation."""
-    def fwd(mod, args, out):
-        x = args[0]
-        return matmul(x.reshape(-1, x.shape[-1]).float(), mod.weight.float()).reshape(out.shape).to(out.dtype)
 
-    hooks = [m.register_forward_hook(fwd) for _, m in linear_layers(model)]
+    def replace_output(module, args, out):
+        x = args[0]
+        rows = x.reshape(-1, x.shape[-1]).float()  # (n_tokens, d_in)
+        result = matmul(rows, module.weight.float())
+        return result.reshape(out.shape).to(out.dtype)
+
+    hooks = [
+        module.register_forward_hook(replace_output)
+        for _, module in linear_layers(model)
+    ]
     try:
         yield model
     finally:
-        for h in hooks:
-            h.remove()
+        for hook in hooks:
+            hook.remove()
 
 
-def wikitext_ids(tok, split: str = "test", n_tokens: int = 4096, offset: int = 0) -> list[int]:
+def wikitext_ids(
+    tok, split: str = "test", n_tokens: int = 4096, offset: int = 0
+) -> list[int]:
     """Token ids of WikiText-2 (raw), the standard perplexity text of the GPTQ and AWQ papers."""
     from datasets import load_dataset
 
-    ds = load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1", split=split)
-    text = "\n\n".join(ds["text"][:3000] if split == "test" else ds["text"][:6000])
+    dataset = load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1", split=split)
+    n_lines = 3000 if split == "test" else 6000
+    text = "\n\n".join(dataset["text"][:n_lines])
     ids = tok(text).input_ids
-    return ids[offset:offset + n_tokens]
+    return ids[offset : offset + n_tokens]
 
 
 @torch.no_grad()
 def window_nll(model, ids: list[int], window: int = 512) -> list[float]:
     """The summed NLL (nats) of each window of `window` tokens (no overlap). Each window predicts window-1 tokens."""
-    dev = next(model.parameters()).device
-    n = len(ids) // window * window
-    x = torch.tensor(ids[:n], device=dev).view(-1, window)
-    out = []
-    for row in x.split(4):
-        logits = model(input_ids=row).logits[:, :-1].float()
-        nll = F.cross_entropy(logits.transpose(1, 2), row[:, 1:], reduction="none").sum(-1)
-        out += nll.tolist()
-    return out
+    device = next(model.parameters()).device
+    n_used = len(ids) // window * window
+    windows = torch.tensor(ids[:n_used], device=device).view(-1, window)
+    nlls = []
+    for batch in windows.split(4):
+        logits = model(input_ids=batch).logits[:, :-1].float()
+        targets = batch[:, 1:]
+        token_nll = F.cross_entropy(logits.transpose(1, 2), targets, reduction="none")
+        nlls += token_nll.sum(-1).tolist()
+    return nlls
 
 
 def perplexity(model, ids: list[int], window: int = 512) -> float:
     """Perplexity on ids in windows of `window` tokens, with llmlab.eval.perplexity."""
-    from .eval import perplexity as ppl
+    from .eval import perplexity as perplexity_from_nll
 
-    nll = window_nll(model, ids, window)
-    return ppl(sum(nll), len(nll) * (window - 1))
+    nlls = window_nll(model, ids, window)
+    return perplexity_from_nll(sum(nlls), len(nlls) * (window - 1))
 
 
-def _decoder_inputs(model, x):
+class _StopForward(Exception):
+    """Raised by a hook to stop the forward pass at the first decoder layer."""
+
+
+def _decoder_inputs(model, input_ids):
     """Run the model up to its first decoder layer. Return (hidden states, the kwargs of each layer)."""
-    store = {}
+    captured = {}
 
-    def pre(mod, args, kwargs):
-        store["h"] = args[0] if args else kwargs["hidden_states"]
-        store["kw"] = {k: v for k, v in kwargs.items()
-                       if k in ("attention_mask", "position_embeddings", "position_ids")}
-        raise _Stop
+    def capture(module, args, kwargs):
+        captured["hidden"] = args[0] if args else kwargs["hidden_states"]
+        captured["kwargs"] = {
+            key: value
+            for key, value in kwargs.items()
+            if key in ("attention_mask", "position_embeddings", "position_ids")
+        }
+        raise _StopForward
 
-    h = model.model.layers[0].register_forward_pre_hook(pre, with_kwargs=True)
+    handle = model.model.layers[0].register_forward_pre_hook(capture, with_kwargs=True)
     try:
-        model(input_ids=x, use_cache=False)
-    except _Stop:
+        model(input_ids=input_ids, use_cache=False)
+    except _StopForward:
         pass
     finally:
-        h.remove()
-    return store["h"], store["kw"]
+        handle.remove()
+    return captured["hidden"], captured["kwargs"]
 
 
-class _Stop(Exception):
-    pass
-
-
-def _run_layer(layer, h, kw):
-    out = layer(h, **kw)
+def _run_layer(layer, hidden, layer_kwargs):
+    out = layer(hidden, **layer_kwargs)
     return out[0] if isinstance(out, tuple) else out
 
 
+def _calibration_batch(model, calib_ids: list[int], seq_len: int) -> torch.Tensor:
+    """calib_ids cut into rows of seq_len tokens: (n_sequences, seq_len)."""
+    n_used = len(calib_ids) // seq_len * seq_len
+    device = next(model.parameters()).device
+    return torch.tensor(calib_ids[:n_used]).view(-1, seq_len).to(device)
+
+
+def _inputs_2d(args) -> torch.Tensor:
+    """The first input of a linear as (n_tokens, d_in) in float32."""
+    x = args[0]
+    return x.reshape(-1, x.shape[-1]).float()
+
+
+def _layer_hessians(layer, hidden, layer_kwargs, linears):
+    """H = 2 X^T X / n_tokens of each linear in linears, from one forward pass of layer."""
+    hessians = {
+        name: torch.zeros(
+            module.in_features, module.in_features, device=module.weight.device
+        )
+        for name, module in linears
+    }
+    n_tokens = dict.fromkeys(hessians, 0)
+
+    def make_hook(name):
+        def accumulate(module, args):
+            x = _inputs_2d(args)
+            hessians[name] += 2 * x.T @ x
+            n_tokens[name] += x.shape[0]
+
+        return accumulate
+
+    handles = [
+        module.register_forward_pre_hook(make_hook(name)) for name, module in linears
+    ]
+    _run_layer(layer, hidden, layer_kwargs)
+    for handle in handles:
+        handle.remove()
+    return {name: hessians[name] / n_tokens[name] for name in hessians}
+
+
 @torch.no_grad()
-def gptq_model_(model, calib_ids: list[int], bits: int = 4, group_size: int | None = 128,
-                seq_len: int = 256, quantize_fn=gptq_quantize, symmetric: bool = False) -> None:
+def gptq_model_(
+    model,
+    calib_ids: list[int],
+    bits: int = 4,
+    group_size: int | None = 128,
+    seq_len: int = 256,
+    quantize_fn=gptq_quantize,
+    symmetric: bool = False,
+) -> None:
     """Quantize all decoder linears with GPTQ, one decoder layer after the other (in place).
 
     The inputs of layer l come from the quantized layers 0 ... l-1, as in the GPTQ code.
     """
-    n = len(calib_ids) // seq_len * seq_len
-    x = torch.tensor(calib_ids[:n]).view(-1, seq_len).to(next(model.parameters()).device)
-    h, kw = _decoder_inputs(model, x)
+    batch = _calibration_batch(model, calib_ids, seq_len)
+    hidden, layer_kwargs = _decoder_inputs(model, batch)
     for layer in model.model.layers:
-        lins = [(n_, m) for n_, m in layer.named_modules() if isinstance(m, torch.nn.Linear)]
-        Hs = {n_: torch.zeros(m.in_features, m.in_features, device=m.weight.device) for n_, m in lins}
-        counts = dict.fromkeys(Hs, 0)
-
-        def hook(name):
-            def f(mod, args):
-                a = args[0].reshape(-1, args[0].shape[-1]).float()
-                Hs[name] += 2 * a.T @ a
-                counts[name] += a.shape[0]
-            return f
-
-        hooks = [m.register_forward_pre_hook(hook(n_)) for n_, m in lins]
-        _run_layer(layer, h, kw)
-        for hk in hooks:
-            hk.remove()
-        for n_, m in lins:
-            m.weight.copy_(quantize_fn(m.weight.data, Hs[n_] / counts[n_], bits, group_size, symmetric))
-        h = _run_layer(layer, h, kw)
+        linears = [
+            (name, module)
+            for name, module in layer.named_modules()
+            if isinstance(module, torch.nn.Linear)
+        ]
+        hessians = _layer_hessians(layer, hidden, layer_kwargs, linears)
+        for name, module in linears:
+            W_quant = quantize_fn(
+                module.weight.data, hessians[name], bits, group_size, symmetric
+            )
+            module.weight.copy_(W_quant)
+        # The next layer sees the output of this layer after quantization.
+        hidden = _run_layer(layer, hidden, layer_kwargs)
 
 
-AWQ_GROUPS = [("input_layernorm", ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"]),
-              ("self_attn.o_proj", ["self_attn.o_proj"]),
-              ("post_attention_layernorm", ["mlp.gate_proj", "mlp.up_proj"]),
-              ("mlp.down_proj", ["mlp.down_proj"])]
+AWQ_GROUPS = [
+    ("input_layernorm", ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"]),
+    ("self_attn.o_proj", ["self_attn.o_proj"]),
+    ("post_attention_layernorm", ["mlp.gate_proj", "mlp.up_proj"]),
+    ("mlp.down_proj", ["mlp.down_proj"]),
+]
+
+
+def _group_inputs(layer, hidden, layer_kwargs, modules):
+    """Run layer once. Return (its output, the input of the first linear of each AWQ group)."""
+    inputs = {}
+
+    def make_hook(name):
+        def store(module, args):
+            inputs[name] = _inputs_2d(args)
+
+        return store
+
+    handles = [
+        modules[names[0]].register_forward_pre_hook(make_hook(names[0]))
+        for _, names in AWQ_GROUPS
+    ]
+    output = _run_layer(layer, hidden, layer_kwargs)
+    for handle in handles:
+        handle.remove()
+    return output, inputs
 
 
 @torch.no_grad()
-def awq_model_(model, calib_ids: list[int], quant_fn, seq_len: int = 256, n_grid: int = 20,
-               max_tokens: int = 512, search=awq_search) -> list[float]:
+def awq_model_(
+    model,
+    calib_ids: list[int],
+    quant_fn,
+    seq_len: int = 256,
+    n_grid: int = 20,
+    max_tokens: int = 512,
+    search=awq_search,
+) -> list[float]:
     """AWQ for all decoder linears (in place). Returns the best alpha of each group.
 
     The groups share one scale, as in llm-awq for Llama: q/k/v (after input_layernorm),
@@ -958,56 +1247,59 @@ def awq_model_(model, calib_ids: list[int], quant_fn, seq_len: int = 256, n_grid
     gate/up (after post_attention_layernorm), and down_proj (after up_proj). The inputs come from
     the full-precision model. The loss is measured at the output of the linears, not of the block.
     """
-    n = len(calib_ids) // seq_len * seq_len
-    x = torch.tensor(calib_ids[:n]).view(-1, seq_len).to(next(model.parameters()).device)
-    h, kw = _decoder_inputs(model, x)
+    batch = _calibration_batch(model, calib_ids, seq_len)
+    hidden, layer_kwargs = _decoder_inputs(model, batch)
     alphas = []
     for layer in model.model.layers:
-        mods = dict(layer.named_modules())
-        inputs = {}
-
-        def hook(name):
-            def f(mod, args):
-                inputs[name] = args[0].reshape(-1, args[0].shape[-1]).float()
-            return f
-
-        hooks = [mods[names[0]].register_forward_pre_hook(hook(names[0])) for _, names in AWQ_GROUPS]
-        h_next = _run_layer(layer, h, kw)
-        for hk in hooks:
-            hk.remove()
-        for prev, names in AWQ_GROUPS:
-            if prev == "self_attn.o_proj" and mods["self_attn.v_proj"].out_features != mods[names[0]].in_features:
+        modules = dict(layer.named_modules())
+        next_hidden, inputs = _group_inputs(layer, hidden, layer_kwargs, modules)
+        for previous_op, names in AWQ_GROUPS:
+            first = modules[names[0]]
+            if (
+                previous_op == "self_attn.o_proj"
+                and modules["self_attn.v_proj"].out_features != first.in_features
+            ):
                 # llm-awq scales o_proj only if 1/s can go into v_proj. With GQA it cannot: use RTN.
-                mods[names[0]].weight.copy_(quant_fn(mods[names[0]].weight.data))
+                first.weight.copy_(quant_fn(first.weight.data))
                 continue
             X = inputs[names[0]]
-            idx = torch.randperm(X.shape[0], generator=torch.Generator().manual_seed(0))[:max_tokens]
-            s, a, _ = search([mods[nm].weight.data for nm in names], X[idx], quant_fn, n_grid)
-            alphas.append(a)
-            for nm in names:
-                mods[nm].weight.copy_(awq_apply(mods[nm].weight.data, s, quant_fn))
-        h = h_next
+            generator = torch.Generator().manual_seed(0)
+            sample = torch.randperm(X.shape[0], generator=generator)[:max_tokens]
+            weights = [modules[name].weight.data for name in names]
+            scales, alpha, _ = search(weights, X[sample], quant_fn, n_grid)
+            alphas.append(alpha)
+            for name in names:
+                module = modules[name]
+                module.weight.copy_(awq_apply(module.weight.data, scales, quant_fn))
+        hidden = next_hidden
     return alphas
 
 
 @torch.no_grad()
-def linear_inputs(model, ids: list[int], seq_len: int = 512, names=None, absmean: bool = False):
+def linear_inputs(
+    model, ids: list[int], seq_len: int = 512, names=None, absmean: bool = False
+):
     """The input (n_tokens, d) of each linear (not lm_head) for ids, from one forward pass.
 
     names: keep only the linears whose name ends with one of these strings.
     absmean: keep only mean |x| per input channel (d,), which needs much less memory.
     """
-    n = len(ids) // seq_len * seq_len
-    x = torch.tensor(ids[:n]).view(-1, seq_len).to(next(model.parameters()).device)
+    batch = _calibration_batch(model, ids, seq_len)
     store = {}
 
-    def keep(name, a):
-        a = a.reshape(-1, a.shape[-1]).float()
-        store[name] = a.abs().mean(0) if absmean else a
+    def make_hook(name):
+        def keep(module, args):
+            x = _inputs_2d(args)
+            store[name] = x.abs().mean(0) if absmean else x
 
-    hooks = [m.register_forward_pre_hook(lambda mod, args, name=name: keep(name, args[0]))
-             for name, m in linear_layers(model) if names is None or name.endswith(tuple(names))]
-    model(input_ids=x, use_cache=False)
-    for hk in hooks:
-        hk.remove()
+        return keep
+
+    handles = [
+        module.register_forward_pre_hook(make_hook(name))
+        for name, module in linear_layers(model)
+        if names is None or name.endswith(tuple(names))
+    ]
+    model(input_ids=batch, use_cache=False)
+    for handle in handles:
+        handle.remove()
     return store

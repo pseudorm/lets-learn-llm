@@ -43,7 +43,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-import llmlab.modern as lm
+import llmlab.modern as modern
 from llmlab.env import passed, setup
 from llmlab.gpt import GPT, GPTConfig
 
@@ -73,7 +73,7 @@ Compute the norm in float32, then convert the result back to the input dtype. Ll
 
 %% code
 class RMSNorm(nn.Module):
-    """y = x / sqrt(mean(x^2) + eps) * weight, over the last dimension."""
+    """RMSNorm over the last dimension, with the gain self.weight (dim,) and self.eps."""
 
     def __init__(self, dim, eps=1e-6):
         super().__init__()
@@ -81,21 +81,23 @@ class RMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(dim))
 
     def forward(self, x):
+        """x: (..., dim). Returns RMSNorm(x), with the shape and the dtype of x."""
         dtype = x.dtype
         x = x.float()
         # >>> EXERCISE 1: RMSNorm
-        # TODO: y = x * rsqrt(mean of x**2 over the last dimension + eps), then multiply by self.weight
-        # TODO: return y in the input dtype
+        # TODO: compute RMSNorm(x) from the formula above, separately for each vector of
+        #       the last dimension. Do all the arithmetic in float32. Return the input dtype.
         # ---
-        y = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
-        return (self.weight.float() * y).to(dtype)
+        mean_square = x.pow(2).mean(-1, keepdim=True)  # (..., 1)
+        normalized = x * torch.rsqrt(mean_square + self.eps)
+        return (self.weight.float() * normalized).to(dtype)
         # <<<
 
 %% hint
-`x.pow(2).mean(-1, keepdim=True)` has the shape `(..., 1)`, so it broadcasts against `x`. `torch.rsqrt(a)` is `1 / sqrt(a)`.
+Each vector has its own RMS, so the RMS is one number for each vector. If you keep the reduced dimension with size 1 (`keepdim=True`), the result has the shape `(..., 1)`. Then it broadcasts against `x` (`(..., d)`), and each vector is divided by its own RMS.
 
 %% hint
-Return `(self.weight.float() * y).to(dtype)`.
+The $\epsilon$ goes inside the square root, because it must prevent a division by zero for a vector of zeros. `torch.rsqrt(a)` computes $1/\sqrt{a}$ in one operation. Multiply by the gain before you convert the dtype, so that all the arithmetic stays in float32. If you convert first, the check in bfloat16 still passes, but the result loses precision.
 
 %% code
 # ✅ Check Exercise 1: compare with PyTorch and with the RMSNorm of Hugging Face Llama
@@ -103,16 +105,22 @@ from transformers.models.llama.modeling_llama import LlamaRMSNorm
 
 torch.manual_seed(0)
 _x = torch.randn(3, 5, 16) * 4 + 2
-_n = RMSNorm(16)
+_norm = RMSNorm(16)
 with torch.no_grad():
-    _n.weight.copy_(torch.randn(16))
-assert torch.allclose(_n(_x), F.rms_norm(_x, (16,), _n.weight, eps=1e-6), atol=1e-5), "does not match F.rms_norm"
-_ref = LlamaRMSNorm(16, eps=1e-6)
-_ref.load_state_dict(_n.state_dict())
-assert torch.allclose(_n(_x), _ref(_x), atol=1e-5), "does not match LlamaRMSNorm"
-assert _n(_x.bfloat16()).dtype == torch.bfloat16, "the output must have the input dtype"
-_u = RMSNorm(16)(_x)
-assert torch.allclose(_u.pow(2).mean(-1), torch.ones(3, 5), atol=1e-4), "with weight = 1, the mean square of the output must be 1"
+    _norm.weight.copy_(torch.randn(16))
+_torch_ref = F.rms_norm(_x, (16,), _norm.weight, eps=1e-6)
+assert torch.allclose(_norm(_x), _torch_ref, atol=1e-5), "does not match F.rms_norm"
+_llama_ref = LlamaRMSNorm(16, eps=1e-6)
+_llama_ref.load_state_dict(_norm.state_dict())
+assert torch.allclose(
+    _norm(_x), _llama_ref(_x), atol=1e-5
+), "does not match LlamaRMSNorm"
+_output_dtype = _norm(_x.bfloat16()).dtype
+assert _output_dtype == torch.bfloat16, "the output must have the input dtype"
+_unit_gain_output = RMSNorm(16)(_x)
+assert torch.allclose(
+    _unit_gain_output.pow(2).mean(-1), torch.ones(3, 5), atol=1e-4
+), "with weight = 1, the mean square of the output must be 1"
 passed(1)
 
 %% md
@@ -132,25 +140,33 @@ The cell times a plain PyTorch version of each norm (several kernels each), and 
 
 %% code
 def layer_norm_eager(x, eps=1e-6):
-    mu = x.mean(-1, keepdim=True)
-    return (x - mu) * torch.rsqrt((x - mu).pow(2).mean(-1, keepdim=True) + eps)
+    centered = x - x.mean(-1, keepdim=True)
+    variance = centered.pow(2).mean(-1, keepdim=True)
+    return centered * torch.rsqrt(variance + eps)
+
 
 def rms_norm_eager(x, eps=1e-6):
-    return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps)
+    mean_square = x.pow(2).mean(-1, keepdim=True)
+    return x * torch.rsqrt(mean_square + eps)
 
-def time_ms(f, reps=50):
-    f()
-    t0 = time.perf_counter()
+
+def time_ms(function, reps=50):
+    """The mean time of one call, in milliseconds. The first call is a warm-up."""
+    function()
+    start = time.perf_counter()
     for _ in range(reps):
-        f()
-    return (time.perf_counter() - t0) / reps * 1e3
+        function()
+    return (time.perf_counter() - start) / reps * 1e3
 
-xb = torch.randn(4096, 1024)
-for name, f in [("LayerNorm, plain PyTorch", lambda: layer_norm_eager(xb)),
-                ("RMSNorm,   plain PyTorch", lambda: rms_norm_eager(xb)),
-                ("F.layer_norm (fused)    ", lambda: F.layer_norm(xb, (1024,))),
-                ("F.rms_norm   (fused)    ", lambda: F.rms_norm(xb, (1024,)))]:
-    print(f"{name}  {time_ms(f):6.2f} ms for a (4096, 1024) tensor")
+
+x_bench = torch.randn(4096, 1024)
+for name, function in [
+    ("LayerNorm, plain PyTorch", lambda: layer_norm_eager(x_bench)),
+    ("RMSNorm,   plain PyTorch", lambda: rms_norm_eager(x_bench)),
+    ("F.layer_norm (fused)    ", lambda: F.layer_norm(x_bench, (1024,))),
+    ("F.rms_norm   (fused)    ", lambda: F.rms_norm(x_bench, (1024,))),
+]:
+    print(f"{name}  {time_ms(function):6.2f} ms for a (4096, 1024) tensor")
 
 %% md
 **Result.** In plain PyTorch, RMSNorm is faster, because it skips the mean and the subtraction. The fused built-ins can show a different order, and on this CPU build `F.layer_norm` is the fastest. The speed of a fused kernel depends on how well it is optimized, not only on the math. On a GPU, frameworks fuse the norm with the next operation, so the norm costs little in both cases. The ablation in Section 8 shows that the choice of norm has almost no effect on the loss of a small model. RMSNorm won because it does less arithmetic and gives the same quality.
@@ -181,27 +197,32 @@ where $\cos(m\boldsymbol\theta)$ is the row `cos[m]` of length $d_k$: the $d_k/2
 
 ### ✍️ Exercise 2a ⭐ — the cos and sin tables
 
-Return `cos` and `sin` of shape `(max_len, head_dim)`. Row `m`, column `j` holds the angle `m * theta_{j mod (head_dim/2)}`.
+Return `cos` and `sin` of shape `(max_len, head_dim)`. Row `m`, column `j` holds the angle `m * theta_{j mod (head_dim/2)}`, where `theta` is the frequency $\theta_i$ of the 📐 Notation table. Use no Python loop.
 
 %% code
 def rope_cache(head_dim, max_len, theta=10000.0):
-    """cos, sin tables (max_len, head_dim) in the half-split layout."""
+    """cos, sin tables (max_len, head_dim) in the half-split layout. theta is the base b."""
     # >>> EXERCISE 2a: the RoPE tables
-    # TODO: inv_freq[i] = theta ** (-2i / head_dim) for i = 0 ... head_dim/2 - 1     -> (head_dim/2,)
-    # TODO: angles = outer product of the positions 0 ... max_len-1 and inv_freq     -> (max_len, head_dim/2)
-    # TODO: write the angles two times along the last dimension, then return cos and sin
+    # TODO: compute the angle m * theta_i for each position m < max_len and each pair
+    #       i < head_dim/2, in float32. Return the cos and sin tables in the half-split
+    #       layout: column j and column j + head_dim/2 hold the same angle.
     # ---
-    inv_freq = 1.0 / theta ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim)
-    angles = torch.arange(max_len, dtype=torch.float32)[:, None] * inv_freq[None, :]
-    emb = torch.cat([angles, angles], dim=-1)
-    return emb.cos(), emb.sin()
+    pair_index = torch.arange(0, head_dim, 2, dtype=torch.float32)  # the values 2i
+    inv_freq = 1.0 / theta ** (pair_index / head_dim)  # theta_i, (head_dim/2,)
+    positions = torch.arange(max_len, dtype=torch.float32)
+    angles = positions[:, None] * inv_freq[None, :]  # (max_len, head_dim/2)
+    angles_both_halves = torch.cat([angles, angles], dim=-1)  # (max_len, head_dim)
+    return angles_both_halves.cos(), angles_both_halves.sin()
     # <<<
 
 %% hint
-`torch.arange(0, head_dim, 2) / head_dim` gives the values `2i / head_dim`. Do the arithmetic in float32.
+The angle table is a product of two vectors: the positions $m$ and the frequencies $\theta_i$. An outer product makes all the pairs $(m, i)$ at once, so you need no loop. If you index one vector as a column (`[:, None]`) and the other as a row (`[None, :]`), broadcasting gives the `(max_len, head_dim/2)` table.
 
 %% hint
-`torch.cat([angles, angles], dim=-1)` writes the angles two times. Pair `i` then uses the columns `i` and `i + head_dim/2`.
+The exponent $-2i/d_k$ uses the values $2i = 0, 2, 4, \dots$. `torch.arange` has a step argument, so it can make these values directly. Use float32 for the positions and the frequencies, because the check compares your tables with the float32 tables of `transformers`.
+
+%% hint
+In the half-split layout, pair $i$ is the columns $i$ and $i + d_k/2$. Both columns need the same angle, because they are the two coordinates of one rotated pair. Thus the `head_dim` columns are the `head_dim/2` angles, written two times one after the other, not interleaved.
 
 %% code
 # ✅ Check Exercise 2a: compare with the rotary embedding of Hugging Face Llama
@@ -209,11 +230,15 @@ from transformers import LlamaConfig
 from transformers.models.llama.modeling_llama import LlamaRotaryEmbedding
 
 for _theta in [10000.0, 100000.0]:
-    _cfg = LlamaConfig(hidden_size=64, num_attention_heads=2, rope_theta=_theta)    # head_dim = 32
-    _cos_ref, _sin_ref = LlamaRotaryEmbedding(_cfg)(torch.zeros(1), torch.arange(50)[None])
+    # head_dim = hidden_size / num_attention_heads = 32
+    _config = LlamaConfig(hidden_size=64, num_attention_heads=2, rope_theta=_theta)
+    _position_ids = torch.arange(50)[None]
+    _cos_ref, _sin_ref = LlamaRotaryEmbedding(_config)(torch.zeros(1), _position_ids)
     _cos, _sin = rope_cache(32, 50, _theta)
     assert _cos.shape == (50, 32), f"wrong shape {_cos.shape}"
-    assert torch.allclose(_cos, _cos_ref[0], atol=1e-5) and torch.allclose(_sin, _sin_ref[0], atol=1e-5), f"tables differ for theta = {_theta}"
+    _cos_ok = torch.allclose(_cos, _cos_ref[0], atol=1e-5)
+    _sin_ok = torch.allclose(_sin, _sin_ref[0], atol=1e-5)
+    assert _cos_ok and _sin_ok, f"tables differ for theta = {_theta}"
 passed("2a")
 
 %% md
@@ -223,20 +248,25 @@ passed("2a")
 
 %% code
 def rotate_half(x):
-    x1, x2 = x.chunk(2, dim=-1)
-    return torch.cat([-x2, x1], dim=-1)
+    """(x_1, x_2) -> (-x_2, x_1) on the two halves of the last dimension."""
+    first_half, second_half = x.chunk(2, dim=-1)
+    return torch.cat([-second_half, first_half], dim=-1)
 
 
 def apply_rope(x, cos, sin):
-    """Rotate pair i of each row of x (..., T, head_dim) by the angle of its position."""
+    """x: (..., T, head_dim), cos and sin: (T, head_dim). Returns RoPE(x), same shape as x."""
     # >>> EXERCISE 2b: apply RoPE
-    # TODO: return x * cos + rotate_half(x) * sin   (cos, sin: (T, head_dim), they broadcast)
+    # TODO: apply the half-split RoPE formula above to each row of x, with rotate_half.
+    #       Use no loop over the pairs or the positions.
     # ---
     return x * cos + rotate_half(x) * sin
     # <<<
 
 %% hint
-Write out one pair $(u, w)$ = (`x[i]`, `x[i + d/2]`) at the angle $\alpha$. The formula gives $(u\cos\alpha - w\sin\alpha,\ w\cos\alpha + u\sin\alpha)$. This is the rotation $(u, w)\,G(\alpha)$.
+The tables already hold one row for each position, in the layout of `x`. Thus you do not need to select pairs or positions: an elementwise product with `cos` and `sin` applies the correct angle to each entry. Broadcasting matches the last two dimensions `(T, head_dim)` and repeats the tables over the batch and the heads.
+
+%% hint
+To see why the formula is a rotation, write out one pair $(u, w)$ = (`x[i]`, `x[i + d/2]`) at the angle $\alpha$. `rotate_half` moves $-w$ into the place of $u$, and $u$ into the place of $w$. Thus the formula gives $(u\cos\alpha - w\sin\alpha,\ w\cos\alpha + u\sin\alpha)$, which is the rotation $(u, w)\,G(\alpha)$. If you swap `cos` and `sin` in the formula, the result is a different map, and the check against `transformers` fails at each position except where the two tables are equal.
 
 %% code
 # ✅ Check Exercise 2b: match transformers, keep the length, and depend only on m - n
@@ -244,22 +274,45 @@ from transformers.models.llama.modeling_llama import apply_rotary_pos_emb
 
 torch.manual_seed(0)
 _cos, _sin = rope_cache(32, 200)
-_q, _k = torch.randn(2, 4, 10, 32), torch.randn(2, 4, 10, 32)        # (B, h, T, head_dim)
-_qr, _kr = apply_rotary_pos_emb(_q, _k, _cos[None, :10], _sin[None, :10])
-assert torch.allclose(apply_rope(_q, _cos[:10], _sin[:10]), _qr, atol=1e-5), "does not match transformers apply_rotary_pos_emb"
-assert torch.allclose(apply_rope(_k, _cos[:10], _sin[:10]), _kr, atol=1e-5), "does not match transformers apply_rotary_pos_emb"
-assert torch.allclose(apply_rope(_q, _cos[:10], _sin[:10]).norm(dim=-1), _q.norm(dim=-1), atol=1e-4), "a rotation must keep the length"
+_q = torch.randn(2, 4, 10, 32)  # (B, h, T, head_dim)
+_k = torch.randn(2, 4, 10, 32)
+_q_ref, _k_ref = apply_rotary_pos_emb(_q, _k, _cos[None, :10], _sin[None, :10])
+_q_rotated = apply_rope(_q, _cos[:10], _sin[:10])
+_k_rotated = apply_rope(_k, _cos[:10], _sin[:10])
+assert torch.allclose(
+    _q_rotated, _q_ref, atol=1e-5
+), "does not match transformers apply_rotary_pos_emb"
+assert torch.allclose(
+    _k_rotated, _k_ref, atol=1e-5
+), "does not match transformers apply_rotary_pos_emb"
+assert torch.allclose(
+    _q_rotated.norm(dim=-1), _q.norm(dim=-1), atol=1e-4
+), "a rotation must keep the length"
 
-def _score(q, k, m, n):                     # the query at position m, the key at position n
-    return (apply_rope(q, _cos[m], _sin[m]) * apply_rope(k, _cos[n], _sin[n])).sum()
 
-_q1, _k1 = torch.randn(32), torch.randn(32)
+def _score(q, k, m, n):
+    """The score of the query q at position m and the key k at position n."""
+    q_rotated = apply_rope(q, _cos[m], _sin[m])
+    k_rotated = apply_rope(k, _cos[n], _sin[n])
+    return (q_rotated * k_rotated).sum()
+
+
+_q_vector, _k_vector = torch.randn(32), torch.randn(32)
 for _m, _n in [(5, 2), (17, 0), (40, 40), (3, 9)]:
     for _shift in [1, 30, 150]:
-        assert abs(_score(_q1, _k1, _m, _n) - _score(_q1, _k1, _m + _shift, _n + _shift)) < 1e-3, \
-            f"the score must depend only on m - n: ({_m}, {_n}) and shift {_shift}"
-assert abs(_score(_q1, _k1, 0, 0) - _q1 @ _k1) < 1e-4, "at m = n the score must be the plain dot product"
-assert torch.allclose(apply_rope(_q, _cos[:10], _sin[:10]), lm.apply_rope(_q, *lm.rope_cache(32, 10)), atol=1e-5)
+        _score_here = _score(_q_vector, _k_vector, _m, _n)
+        _score_shifted = _score(_q_vector, _k_vector, _m + _shift, _n + _shift)
+        assert (
+            abs(_score_here - _score_shifted) < 1e-3
+        ), f"the score must depend only on m - n: ({_m}, {_n}) and shift {_shift}"
+_plain_dot = _q_vector @ _k_vector
+assert (
+    abs(_score(_q_vector, _k_vector, 0, 0) - _plain_dot) < 1e-4
+), "at m = n the score must be the plain dot product"
+_module_cos, _module_sin = modern.rope_cache(32, 10)
+assert torch.allclose(
+    _q_rotated, modern.apply_rope(_q, _module_cos, _module_sin), atol=1e-5
+)
 passed("2b")
 
 %% md
@@ -286,22 +339,45 @@ Sum over the pairs. The full score is $\sum_i \mathbf{q}_i\, G((m-n)\theta_i)\,\
 The cell measures the score of one fixed query and key at many absolute positions with the same distance. Then it plots $2\sum_i\cos(\Delta\theta_i)$, the case $\mathbf{q} = \mathbf{k} = \mathbf{1}$.
 
 %% code
-hd = 64
-cos_t, sin_t = rope_cache(hd, 2200)
-torch.manual_seed(1)
-q1, k1 = torch.randn(hd), torch.randn(hd)
-for dist in [0, 1, 10, 100]:
-    s = torch.stack([(apply_rope(q1, cos_t[m + dist], sin_t[m + dist]) * apply_rope(k1, cos_t[m], sin_t[m])).sum()
-                     for m in range(0, 2000, 7)])
-    print(f"m - n = {dist:3d}: score over {len(s)} absolute positions   mean = {s.mean():7.3f}   spread (max - min) = {s.max() - s.min():.1e}")
+head_dim = 64
+cos_table, sin_table = rope_cache(head_dim, 2200)
 
-ones = torch.ones(hd)
-deltas = torch.arange(0, 1000)
-curve = torch.stack([(apply_rope(ones, cos_t[d], sin_t[d]) * ones).sum() for d in deltas])
+
+def rope_score(q, k, m, n):
+    """The score of the query q at position m and the key k at position n."""
+    q_rotated = apply_rope(q, cos_table[m], sin_table[m])
+    k_rotated = apply_rope(k, cos_table[n], sin_table[n])
+    return (q_rotated * k_rotated).sum()
+
+
+torch.manual_seed(1)
+query, key = torch.randn(head_dim), torch.randn(head_dim)
+for distance in [0, 1, 10, 100]:
+    key_positions = range(0, 2000, 7)
+    scores = torch.stack(
+        [rope_score(query, key, n + distance, n) for n in key_positions]
+    )
+    spread = scores.max() - scores.min()
+    print(
+        f"m - n = {distance:3d}: score over {len(scores)} absolute positions   "
+        f"mean = {scores.mean():7.3f}   spread (max - min) = {spread:.1e}"
+    )
+
+ones = torch.ones(head_dim)
+distances = torch.arange(0, 1000)
+# The score at (m, n) = (d, 0). RoPE at position 0 is the identity, so the key stays.
+curve = torch.stack(
+    [(apply_rope(ones, cos_table[d], sin_table[d]) * ones).sum() for d in distances]
+)
 plt.figure(figsize=(7, 2.6))
-plt.plot(deltas, curve)
-plt.xlabel("distance m - n"); plt.ylabel("score for q = k = 1")
-plt.title("RoPE: 2 Σ cos(Δ θ_i) — the formula of notebook 01, with a decreasing envelope"); plt.tight_layout(); plt.show()
+plt.plot(distances, curve)
+plt.xlabel("distance m - n")
+plt.ylabel("score for q = k = 1")
+plt.title(
+    "RoPE: 2 Σ cos(Δ θ_i) — the formula of notebook 01, with a decreasing envelope"
+)
+plt.tight_layout()
+plt.show()
 
 %% md
 **Result.** For each distance, the spread over 286 absolute positions is less than $3\cdot10^{-4}$. This is the float32 rounding of the angles $m\theta_i$ at positions up to 2,200. The score of a fixed query and key depends only on $m - n$. The curve has its maximum at distance 0 and becomes smaller, with oscillations, at long distances.
@@ -345,26 +421,31 @@ class SwiGLU(nn.Module):
         self.down_proj = nn.Linear(d_ff, d, bias=False)
 
     def forward(self, x):
+        """x: (..., d). Returns FFN_SwiGLU(x), shape (..., d)."""
         # >>> EXERCISE 3: SwiGLU
-        # TODO: gate = SiLU(gate_proj(x)), up = up_proj(x), return down_proj(gate * up)
+        # TODO: compute FFN_SwiGLU(x) from the formula above, with the three layers of
+        #       this module.
         # ---
-        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+        gate = F.silu(self.gate_proj(x))  # (..., d_ff)
+        up = self.up_proj(x)  # (..., d_ff)
+        return self.down_proj(gate * up)
         # <<<
 
 %% hint
-`F.silu(z)` is $z\,\sigma(z)$.
+Only one of the two input projections goes through the activation. This projection is the gate: it decides how much of each hidden unit of the other projection passes. The other projection stays linear, so that each hidden unit is a product of a gate and a linear value. PyTorch has the activation as `F.silu`. If you apply it to both projections, the shape test passes, but the check against `LlamaMLP` fails.
 
 %% code
 # ✅ Check Exercise 3: compare with the MLP of Hugging Face Llama, with the same weights
 from transformers.models.llama.modeling_llama import LlamaMLP
 
 torch.manual_seed(0)
-_m = SwiGLU(32, 80)
-_ref = LlamaMLP(LlamaConfig(hidden_size=32, intermediate_size=80))
-_ref.load_state_dict(_m.state_dict())
+_mlp = SwiGLU(32, 80)
+_llama_mlp = LlamaMLP(LlamaConfig(hidden_size=32, intermediate_size=80))
+_llama_mlp.load_state_dict(_mlp.state_dict())
 _x = torch.randn(4, 7, 32)
-assert torch.allclose(_m(_x), _ref(_x), atol=1e-5), "does not match LlamaMLP"
-assert sum(p.numel() for p in _m.parameters()) == 3 * 32 * 80, "SwiGLU has three matrices and no bias"
+assert torch.allclose(_mlp(_x), _llama_mlp(_x), atol=1e-5), "does not match LlamaMLP"
+_num_params = sum(parameter.numel() for parameter in _mlp.parameters())
+assert _num_params == 3 * 32 * 80, "SwiGLU has three matrices and no bias"
 passed(3)
 
 %% md
@@ -383,25 +464,48 @@ The target is a sum of four products $\sum_{j}(\mathbf{x}\cdot\mathbf{a}_j)(\mat
 %% code
 d_toy = 32
 torch.manual_seed(0)
-A, Bm = torch.randn(4, d_toy) / d_toy**0.5, torch.randn(4, d_toy) / d_toy**0.5
-target = lambda x: ((x @ A.T) * (x @ Bm.T)).sum(-1, keepdim=True)
+directions_a = torch.randn(4, d_toy) / d_toy**0.5  # the 4 vectors a_j
+directions_b = torch.randn(4, d_toy) / d_toy**0.5  # the 4 vectors b_j
 
-def fit(make, seed, steps=1500):
+
+def target(x):
+    """sum_j (x . a_j)(x . b_j), shape (batch, 1)."""
+    products = (x @ directions_a.T) * (x @ directions_b.T)  # (batch, 4)
+    return products.sum(-1, keepdim=True)
+
+
+def fit(make_mlp, seed, steps=1500):
+    """Train make_mlp() + a linear head on the target. Returns (parameters, relative error)."""
     torch.manual_seed(seed)
-    mlp, head = make(), nn.Linear(d_toy, 1, bias=False)
+    mlp = make_mlp()
+    head = nn.Linear(d_toy, 1, bias=False)
     params = list(mlp.parameters()) + list(head.parameters())
-    opt = torch.optim.Adam(params, lr=3e-3)
+    optimizer = torch.optim.Adam(params, lr=3e-3)
     for _ in range(steps):
         x = torch.randn(256, d_toy)
         loss = F.mse_loss(head(mlp(x)), target(x))
-        opt.zero_grad(); loss.backward(); opt.step()
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
     with torch.no_grad():
-        x = torch.randn(4096, d_toy)
-        return sum(p.numel() for p in params), (F.mse_loss(head(mlp(x)), target(x)) / target(x).var()).item()
+        x_test = torch.randn(4096, d_toy)
+        y_test = target(x_test)
+        test_error = F.mse_loss(head(mlp(x_test)), y_test)
+        relative_error = (test_error / y_test.var()).item()
+    num_params = sum(parameter.numel() for parameter in params)
+    return num_params, relative_error
 
-for name, make in [("GELU MLP  ", lambda: lm.GeluMLP(d_toy, 48)), ("SwiGLU MLP", lambda: lm.SwiGLU(d_toy, 32))]:
-    res = [fit(make, s) for s in range(3)]
-    print(f"{name}  parameters = {res[0][0]}   relative test error, 3 seeds = " + "  ".join(f"{r[1]:.4f}" for r in res))
+
+for name, make_mlp in [
+    ("GELU MLP  ", lambda: modern.GeluMLP(d_toy, 48)),
+    ("SwiGLU MLP", lambda: modern.SwiGLU(d_toy, 32)),
+]:
+    results = [fit(make_mlp, seed) for seed in range(3)]
+    num_params = results[0][0]
+    errors = "  ".join(f"{relative_error:.4f}" for _, relative_error in results)
+    print(
+        f"{name}  parameters = {num_params}   relative test error, 3 seeds = {errors}"
+    )
 
 %% md
 **Result.** With the same parameter count, the SwiGLU error is about 50 times smaller than the GELU error, for each seed. Products of input features are easy for a gated unit. Language contains many interactions of this type ("this token AND that context"). This supports the gating argument, but it does not prove it for language. Section 8 measures the effect on a real language model.
@@ -427,7 +531,7 @@ Grouped-query attention (GQA, Ainslie et al., 2023, §2.2) "divides query heads 
 
 ### ✍️ Exercise 4a ⭐⭐ — share the key/value heads
 
-`repeat_kv` turns `(B, h_kv, S, d_k)` into `(B, h_kv * g, S, d_k)`, so that a normal attention kernel can use it. Query head `j` must get key/value head `j // g`.
+`repeat_kv` turns `(B, h_kv, S, d_k)` into `(B, h_kv * g, S, d_k)`, so that a normal attention kernel can use it. Query head `j` must get key/value head `j // g`. Use no Python loop over the heads.
 
 %% code
 def repeat_kv(x, g):
@@ -436,28 +540,42 @@ def repeat_kv(x, g):
         return x
     B, h_kv, S, d = x.shape
     # >>> EXERCISE 4a: repeat each key/value head g times
-    # TODO: insert a new dimension after h_kv, expand it to size g, then reshape to (B, h_kv * g, S, d)
+    # TODO: return the (B, h_kv * g, S, d) tensor in which output head j is input
+    #       head j // g. Do not copy the memory before the final reshape.
     # ---
-    return x[:, :, None].expand(B, h_kv, g, S, d).reshape(B, h_kv * g, S, d)
+    with_group_dim = x[:, :, None]  # (B, h_kv, 1, S, d)
+    copies = with_group_dim.expand(B, h_kv, g, S, d)  # g views, no new memory
+    return copies.reshape(B, h_kv * g, S, d)
     # <<<
 
 %% hint
-`x[:, :, None]` has the shape `(B, h_kv, 1, S, d)`. `.expand(B, h_kv, g, S, d)` makes `g` copies without new memory. The reshape puts the `g` copies of head 0 first, then the copies of head 1.
+The order `j // g` means that the `g` copies of one head must be neighbors: heads 0, 0, 0, 0, 1, 1, 1, 1, and more. A reshape merges two dimensions in row-major order, so the dimension that changes fastest must be the copy index. Thus the copy dimension must come directly after `h_kv`, not before it.
 
 %% hint
-`torch.repeat_interleave(x, g, dim=1)` gives the same result. It always copies the memory.
+`expand` turns a dimension of size 1 into size `g` without a copy, because it only sets the stride of that dimension to 0. Thus first insert a dimension of size 1 at the correct place (indexing with `None` does this), then expand it. `reshape` makes the one copy that the attention kernel needs.
+
+%% hint
+A trap: `x.repeat(1, g, 1, 1)` also gives the correct shape, but the order is 0, 1, 2, 0, 1, 2, and more. The check for query head `j` fails. `torch.repeat_interleave(x, g, dim=1)` gives the correct order, but it always copies the memory.
 
 %% code
 # ✅ Check Exercise 4a: the order of the heads, and attention with PyTorch's built-in GQA
 torch.manual_seed(0)
-_k = torch.randn(2, 3, 5, 8)
-_r = repeat_kv(_k, 4)
-assert _r.shape == (2, 12, 5, 8), f"wrong shape {_r.shape}"
+_k = torch.randn(2, 3, 5, 8)  # (B, h_kv, S, d_k)
+_repeated = repeat_kv(_k, 4)
+assert _repeated.shape == (2, 12, 5, 8), f"wrong shape {_repeated.shape}"
 for _j in range(12):
-    assert torch.equal(_r[:, _j], _k[:, _j // 4]), f"query head {_j} must use key/value head {_j // 4}"
-_q, _v = torch.randn(2, 12, 5, 8), torch.randn(2, 3, 5, 8)
-_out = F.scaled_dot_product_attention(_q, repeat_kv(_k, 4), repeat_kv(_v, 4), is_causal=True)
-assert torch.allclose(_out, F.scaled_dot_product_attention(_q, _k, _v, is_causal=True, enable_gqa=True), atol=1e-5), "does not match enable_gqa=True"
+    assert torch.equal(
+        _repeated[:, _j], _k[:, _j // 4]
+    ), f"query head {_j} must use key/value head {_j // 4}"
+_q = torch.randn(2, 12, 5, 8)
+_v = torch.randn(2, 3, 5, 8)
+_output = F.scaled_dot_product_attention(
+    _q, repeat_kv(_k, 4), repeat_kv(_v, 4), is_causal=True
+)
+_output_ref = F.scaled_dot_product_attention(
+    _q, _k, _v, is_causal=True, enable_gqa=True
+)
+assert torch.allclose(_output, _output_ref, atol=1e-5), "does not match enable_gqa=True"
 passed("4a")
 
 %% md
@@ -467,28 +585,51 @@ passed("4a")
 def kv_cache_bytes(n_layer, n_kv_head, head_dim, seq_len, batch=1, bytes_per_elem=2):
     """Bytes of the keys and values of all layers for seq_len tokens."""
     # >>> EXERCISE 4b: KV cache bytes
-    # TODO: one K and one V for each layer, kv head, head dimension, token, and sequence
+    # TODO: return the size in bytes of the cache, from the formula above.
     # ---
     return 2 * n_layer * n_kv_head * head_dim * seq_len * batch * bytes_per_elem
     # <<<
+
+%% hint
+Each layer stores its own keys and values, because each layer has its own $W_K$ and $W_V$. The cache keeps only the $h_{kv}$ key/value heads, not the $h$ query heads, because `repeat_kv` makes the copies after the cache. If you use `n_head` instead of `n_kv_head`, the result is the MHA size, and the check against the Hugging Face cache fails by the factor $g$.
 
 %% code
 # ✅ Check Exercise 4b: compare with the cache that a Hugging Face Llama model really allocates
 from transformers import DynamicCache, LlamaForCausalLM
 
 torch.manual_seed(0)
-_cfg = LlamaConfig(hidden_size=64, intermediate_size=128, num_attention_heads=8, num_key_value_heads=2,
-                   num_hidden_layers=3, vocab_size=100)
-_hf = LlamaForCausalLM(_cfg).eval()
-_cache = DynamicCache(config=_cfg)
+_config = LlamaConfig(
+    hidden_size=64,
+    intermediate_size=128,
+    num_attention_heads=8,
+    num_key_value_heads=2,
+    num_hidden_layers=3,
+    vocab_size=100,
+)
+_hf_model = LlamaForCausalLM(_config).eval()
+_cache = DynamicCache(config=_config)
 with torch.no_grad():
-    _hf(torch.randint(0, 100, (2, 21)), cache=_cache, use_cache=True)
-_real = sum(l.keys.numel() * l.keys.element_size() + l.values.numel() * l.values.element_size() for l in _cache.layers)
-_mine = kv_cache_bytes(3, 2, 8, 21, batch=2, bytes_per_elem=4)          # float32 = 4 bytes, head_dim = 64 / 8
-assert _mine == _real, f"your formula gives {_mine} bytes, the model stores {_real} bytes"
-assert kv_cache_bytes(32, 8, 128, 1000) == lm.kv_cache_bytes(32, 8, 128, 1000)
+    _hf_model(torch.randint(0, 100, (2, 21)), cache=_cache, use_cache=True)
+
+
+def hf_cache_bytes(cache):
+    """The bytes that a Hugging Face DynamicCache really stores."""
+    total = 0
+    for layer_cache in cache.layers:
+        total += layer_cache.keys.numel() * layer_cache.keys.element_size()
+        total += layer_cache.values.numel() * layer_cache.values.element_size()
+    return total
+
+
+_measured = hf_cache_bytes(_cache)
+# 3 layers, 2 kv heads, head_dim = 64 / 8 = 8, 21 tokens, batch 2, float32 = 4 bytes
+_formula = kv_cache_bytes(3, 2, 8, 21, batch=2, bytes_per_elem=4)
+assert (
+    _formula == _measured
+), f"your formula gives {_formula} bytes, the model stores {_measured} bytes"
+assert kv_cache_bytes(32, 8, 128, 1000) == modern.kv_cache_bytes(32, 8, 128, 1000)
 passed("4b")
-del _hf, _cache
+del _hf_model, _cache
 
 %% md
 ### 🔬 Test the claim: how much memory GQA saves in real models
@@ -496,18 +637,26 @@ del _hf, _cache
 The table uses the values from the `config.json` file of each model on the Hugging Face Hub. It gives the cache for one sequence of 32,768 tokens in bf16, with GQA and with MHA ($h_{kv} = h$).
 
 %% code
-models = {   # name: (layers, query heads, kv heads, head_dim), from config.json on the Hub
-    "SmolLM2-135M":   (30,  9, 3,  64),
-    "SmolLM2-360M":   (32, 15, 5,  64),
-    "Qwen2.5-0.5B":   (24, 14, 2,  64),
-    "Qwen3-0.6B":     (28, 16, 8, 128),
-    "Llama-3-8B":     (32, 32, 8, 128),
+# name: (layers, query heads, kv heads, head_dim), from config.json on the Hub
+models = {
+    "SmolLM2-135M": (30, 9, 3, 64),
+    "SmolLM2-360M": (32, 15, 5, 64),
+    "Qwen2.5-0.5B": (24, 14, 2, 64),
+    "Qwen3-0.6B": (28, 16, 8, 128),
+    "Llama-3-8B": (32, 32, 8, 128),
 }
 T_ctx = 32768
-print(f"{'model':14s} {'h':>3s} {'h_kv':>4s}   {'GQA cache':>10s}   {'MHA cache':>10s}   saving")
-for name, (L, h, hkv, hdim) in models.items():
-    gqa, mha = kv_cache_bytes(L, hkv, hdim, T_ctx), kv_cache_bytes(L, h, hdim, T_ctx)
-    print(f"{name:14s} {h:3d} {hkv:4d}   {gqa / 2**30:7.2f} GiB   {mha / 2**30:7.2f} GiB   {mha / gqa:4.1f}x")
+GIB = 2**30
+print(
+    f"{'model':14s} {'h':>3s} {'h_kv':>4s}   {'GQA cache':>10s}   {'MHA cache':>10s}   saving"
+)
+for name, (n_layer, h, h_kv, d_k) in models.items():
+    gqa_bytes = kv_cache_bytes(n_layer, h_kv, d_k, T_ctx)
+    mha_bytes = kv_cache_bytes(n_layer, h, d_k, T_ctx)  # MHA: h_kv = h
+    print(
+        f"{name:14s} {h:3d} {h_kv:4d}   {gqa_bytes / GIB:7.2f} GiB   "
+        f"{mha_bytes / GIB:7.2f} GiB   {mha_bytes / gqa_bytes:4.1f}x"
+    )
 
 %% md
 **Result.** For Llama-3-8B, one 32k-token sequence needs 4 GiB of cache with GQA. With MHA it needs 16 GiB, which is about the size of its bf16 weights. Qwen2.5-0.5B saves a factor of 7. The saving is exactly $g = h/h_{kv}$, and it applies to each decode step: a decode step reads the full cache, so it reads $g$ times fewer bytes.
@@ -526,21 +675,34 @@ for name, (L, h, hkv, hdim) in models.items():
 
 %% code
 torch.manual_seed(0)
-tiny = lm.ModernGPT(lm.ModernConfig(block_size=512)).eval()
+tiny = modern.ModernGPT(modern.ModernConfig(block_size=512)).eval()
 idx = torch.randint(0, 65, (2, 16))
 with torch.no_grad():
-    full, _ = tiny(idx)
+    full_logits, _ = tiny(idx)
     cache = tiny.new_cache(batch=2, max_len=32)
-    parts = [tiny(idx[:, a:b], kv_cache=cache)[0] for a, b in [(0, 12), (12, 15), (15, 16)]]
-print(f"max |cached logits - full logits| = {(torch.cat(parts, 1) - full).abs().max():.1e}")
-print(f"cache: {cache.pos} tokens, {cache.bytes_used()} bytes = kv_cache_bytes(...) = "
-      f"{kv_cache_bytes(4, 2, 32, 16, batch=2, bytes_per_elem=4)}")
+    chunk_logits = []
+    for chunk_start, chunk_end in [(0, 12), (12, 15), (15, 16)]:
+        logits, _ = tiny(idx[:, chunk_start:chunk_end], kv_cache=cache)
+        chunk_logits.append(logits)
+cached_logits = torch.cat(chunk_logits, dim=1)
+max_difference = (cached_logits - full_logits).abs().max()
+print(f"max |cached logits - full logits| = {max_difference:.1e}")
+# 4 layers, 2 kv heads, head_dim = 128 / 4 = 32, 16 tokens, batch 2, float32
+formula_bytes = kv_cache_bytes(4, 2, 32, 16, batch=2, bytes_per_elem=4)
+print(
+    f"cache: {cache.pos} tokens, {cache.bytes_used()} bytes = kv_cache_bytes(...) = "
+    f"{formula_bytes}"
+)
 
 prompt = idx[:1]
 for use_cache in [False, True]:
-    t0 = time.time()
-    out = tiny.generate(prompt, 300, temperature=0, use_cache=use_cache)
-    print(f"use_cache = {use_cache!s:5s}: 300 tokens in {time.time() - t0:5.2f} s   last tokens {out[0, -6:].tolist()}")
+    start = time.time()
+    generated = tiny.generate(prompt, 300, temperature=0, use_cache=use_cache)
+    seconds = time.time() - start
+    print(
+        f"use_cache = {use_cache!s:5s}: 300 tokens in {seconds:5.2f} s   "
+        f"last tokens {generated[0, -6:].tolist()}"
+    )
 
 %% md
 **Result.** The cached logits match the full pass to float32 rounding, and the greedy outputs are the same. With the cache, each step processes one new token instead of the full prefix. The speed-up grows with the length: the work without a cache is $O(T^2)$ per token for attention and $O(T)$ for the rest.
@@ -579,29 +741,52 @@ text = tiny_shakespeare()
 char_tok = CharTokenizer(text)
 char_data = torch.tensor(char_tok.encode(text), dtype=torch.long)
 
+
 def logit_growth(qk_norm, lr, steps=150):
+    """Train a small model. Returns the largest |logit| at each step and the last loss."""
     torch.manual_seed(0)
-    m = lm.ModernGPT(lm.ModernConfig(n_layer=2, n_embd=64, n_head=4, n_kv_head=4, d_ff=192, block_size=64, qk_norm=qk_norm))
-    for b in m.blocks:
-        b.self_attn.track_logits = True
-    opt = torch.optim.AdamW(m.parameters(), lr=lr, weight_decay=0.0)
-    g = torch.Generator().manual_seed(0)
-    peak = []
+    model = modern.ModernGPT(
+        modern.ModernConfig(
+            n_layer=2,
+            n_embd=64,
+            n_head=4,
+            n_kv_head=4,
+            d_ff=192,
+            block_size=64,
+            qk_norm=qk_norm,
+        )
+    )
+    for block in model.blocks:
+        block.self_attn.track_logits = True
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.0)
+    generator = torch.Generator().manual_seed(0)
+    peak_logits = []
     for _ in range(steps):
-        x, y = get_batch(char_data, 64, 16, generator=g)
-        _, loss = m(x, y)
-        opt.zero_grad(); loss.backward(); opt.step()
-        peak.append(max(b.self_attn.max_logit for b in m.blocks))
-    return peak, loss.item()
+        x, y = get_batch(char_data, 64, 16, generator=generator)
+        _, loss = model(x, y)
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+        peak_logits.append(max(block.self_attn.max_logit for block in model.blocks))
+    return peak_logits, loss.item()
+
 
 plt.figure(figsize=(7, 3))
 for lr in [1e-2, 3e-2, 1e-1]:
-    for qk in [False, True]:
-        peak, last = logit_growth(qk, lr)
-        print(f"lr = {lr:.0e}  QK-norm = {qk!s:5s}  max |logit| at step 1, 50, 150 = "
-              f"{peak[0]:6.1f} {peak[49]:8.1f} {peak[-1]:9.1f}   last train loss = {last:.3f}")
-        plt.semilogy(peak, ("-" if qk else "--"), label=f"lr {lr:.0e}, QK-norm {qk}")
-plt.xlabel("step"); plt.ylabel("max |attention logit|"); plt.legend(fontsize=7, ncol=2); plt.tight_layout(); plt.show()
+    for qk_norm in [False, True]:
+        peak_logits, last_loss = logit_growth(qk_norm, lr)
+        print(
+            f"lr = {lr:.0e}  QK-norm = {qk_norm!s:5s}  max |logit| at step 1, 50, 150 = "
+            f"{peak_logits[0]:6.1f} {peak_logits[49]:8.1f} {peak_logits[-1]:9.1f}   "
+            f"last train loss = {last_loss:.3f}"
+        )
+        line_style = "-" if qk_norm else "--"
+        plt.semilogy(peak_logits, line_style, label=f"lr {lr:.0e}, QK-norm {qk_norm}")
+plt.xlabel("step")
+plt.ylabel("max |attention logit|")
+plt.legend(fontsize=7, ncol=2)
+plt.tight_layout()
+plt.show()
 print(f"bound at initialization with QK-norm: sqrt(d_k) = {math.sqrt(16):.1f}")
 
 %% md
@@ -618,13 +803,19 @@ There is also a simple argument for the **key** bias. Without RoPE, a key bias $
 %% code
 for pos in ["learned", "rope"]:
     torch.manual_seed(0)
-    mb = lm.ModernGPT(lm.ModernConfig(bias=True, pos=pos, n_layer=2, block_size=32))
-    xb_ = torch.randint(0, 65, (8, 32))
-    _, loss = mb(xb_, xb_.roll(-1, 1))
+    config = modern.ModernConfig(bias=True, pos=pos, n_layer=2, block_size=32)
+    bias_model = modern.ModernGPT(config)
+    tokens = torch.randint(0, 65, (8, 32))
+    _, loss = bias_model(tokens, tokens.roll(-1, 1))
     loss.backward()
-    a = mb.blocks[0].self_attn
-    print(f"positions = {pos:7s}  |grad| of the bias: query {a.q_proj.bias.grad.norm():.1e}   "
-          f"key {a.k_proj.bias.grad.norm():.1e}   value {a.v_proj.bias.grad.norm():.1e}")
+    attention = bias_model.blocks[0].self_attn
+    q_grad = attention.q_proj.bias.grad.norm()
+    k_grad = attention.k_proj.bias.grad.norm()
+    v_grad = attention.v_proj.bias.grad.norm()
+    print(
+        f"positions = {pos:7s}  |grad| of the bias: query {q_grad:.1e}   "
+        f"key {k_grad:.1e}   value {v_grad:.1e}"
+    )
 
 %% md
 **Result.** With learned absolute positions, the gradient of the key bias is about $10^{-10}$, which is float32 rounding of zero. The query and value biases get real gradients. With RoPE, the key bias gets a real gradient, as the argument predicts. The main reason to remove the biases is the stability result of PaLM. This experiment only shows that some biases are useless by construction.
@@ -648,45 +839,94 @@ The cell copies the weights of a random `LlamaDecoderLayer` (GQA) and a random `
 %% code
 from transformers import Qwen3Config
 from transformers.models.llama.modeling_llama import LlamaDecoderLayer
-from transformers.models.qwen3.modeling_qwen3 import Qwen3DecoderLayer, Qwen3RotaryEmbedding
+from transformers.models.qwen3.modeling_qwen3 import (
+    Qwen3DecoderLayer,
+    Qwen3RotaryEmbedding,
+)
 
 torch.manual_seed(0)
-xs, pos_ids = torch.randn(2, 10, 64), torch.arange(10)[None]
-for name, cfg_cls, layer_cls, rot_cls, qk in [("Llama", LlamaConfig, LlamaDecoderLayer, LlamaRotaryEmbedding, False),
-                                              ("Qwen3", Qwen3Config, Qwen3DecoderLayer, Qwen3RotaryEmbedding, True)]:
-    hcfg = cfg_cls(hidden_size=64, intermediate_size=128, num_attention_heads=4, num_key_value_heads=2, head_dim=16,
-                   num_hidden_layers=1, vocab_size=100, rope_theta=10000.0, rms_norm_eps=1e-6)
-    hcfg._attn_implementation = "sdpa"
-    ref = layer_cls(hcfg, 0).eval()
+x_layer = torch.randn(2, 10, 64)  # (B, T, d)
+position_ids = torch.arange(10)[None]
+for name, config_class, layer_class, rotary_class, qk_norm in [
+    ("Llama", LlamaConfig, LlamaDecoderLayer, LlamaRotaryEmbedding, False),
+    ("Qwen3", Qwen3Config, Qwen3DecoderLayer, Qwen3RotaryEmbedding, True),
+]:
+    hf_config = config_class(
+        hidden_size=64,
+        intermediate_size=128,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        num_hidden_layers=1,
+        vocab_size=100,
+        rope_theta=10000.0,
+        rms_norm_eps=1e-6,
+    )
+    hf_config._attn_implementation = "sdpa"
+    hf_layer = layer_class(hf_config, 0).eval()
     with torch.no_grad():
-        for p in ref.parameters():
-            p.add_(0.1 * torch.randn_like(p))          # move the norm gains away from 1
-    blk = lm.ModernBlock(lm.ModernConfig(n_embd=64, d_ff=128, n_head=4, n_kv_head=2, head_dim=16, qk_norm=qk, block_size=32))
-    blk.load_state_dict(ref.state_dict())
-    out = ref(xs, position_embeddings=rot_cls(hcfg)(xs, pos_ids), position_ids=pos_ids)
-    out = out[0] if isinstance(out, tuple) else out
-    print(f"{name} decoder layer: max |difference| = {(out - blk(xs, *lm.rope_cache(16, 32))).abs().max():.1e}")
+        for parameter in hf_layer.parameters():
+            parameter.add_(0.1 * torch.randn_like(parameter))  # move gains away from 1
+    our_block = modern.ModernBlock(
+        modern.ModernConfig(
+            n_embd=64,
+            d_ff=128,
+            n_head=4,
+            n_kv_head=2,
+            head_dim=16,
+            qk_norm=qk_norm,
+            block_size=32,
+        )
+    )
+    our_block.load_state_dict(hf_layer.state_dict())
+    hf_rope = rotary_class(hf_config)(x_layer, position_ids)
+    hf_output = hf_layer(
+        x_layer, position_embeddings=hf_rope, position_ids=position_ids
+    )
+    if isinstance(hf_output, tuple):  # older transformers versions return a tuple
+        hf_output = hf_output[0]
+    our_cos, our_sin = modern.rope_cache(16, 32)
+    our_output = our_block(x_layer, our_cos, our_sin)
+    max_difference = (hf_output - our_output).abs().max()
+    print(f"{name} decoder layer: max |difference| = {max_difference:.1e}")
 
 from llmlab.hf import load_small_lm
 
-hf, hf_tok = load_small_lm("smollm2-135m")
-c = hf.config
-print(f"SmolLM2-135M: d = {c.hidden_size}, d_ff = {c.intermediate_size} (= 2/3 * 4d = {2 * 4 * c.hidden_size // 3}), "
-      f"h = {c.num_attention_heads}, h_kv = {c.num_key_value_heads}, rope_theta = {hf.config.rope_parameters['rope_theta']}")
-ours = lm.ModernGPT.from_hf(hf, block_size=256)
-ids = hf_tok("The capital of France is", return_tensors="pt").input_ids
+hf_model, hf_tokenizer = load_small_lm("smollm2-135m")
+hf_config = hf_model.config
+d_ff_rule = 2 * 4 * hf_config.hidden_size // 3
+rope_theta = hf_config.rope_parameters["rope_theta"]
+print(
+    f"SmolLM2-135M: d = {hf_config.hidden_size}, d_ff = {hf_config.intermediate_size} "
+    f"(= 2/3 * 4d = {d_ff_rule}), h = {hf_config.num_attention_heads}, "
+    f"h_kv = {hf_config.num_key_value_heads}, rope_theta = {rope_theta}"
+)
+our_model = modern.ModernGPT.from_hf(hf_model, block_size=256)
+ids = hf_tokenizer("The capital of France is", return_tensors="pt").input_ids
 with torch.no_grad():
-    diff = (hf(ids).logits - ours(ids)[0]).abs().max().item()
-print(f"SmolLM2-135M, full model: max |logit difference| = {diff:.1e}")
-print("ModernGPT greedy text:", repr(hf_tok.decode(ours.generate(ids, 12, temperature=0)[0])))
+    hf_logits = hf_model(ids).logits
+    our_logits, _ = our_model(ids)
+logit_difference = (hf_logits - our_logits).abs().max().item()
+print(f"SmolLM2-135M, full model: max |logit difference| = {logit_difference:.1e}")
+greedy_ids = our_model.generate(ids, 12, temperature=0)
+print("ModernGPT greedy text:", repr(hf_tokenizer.decode(greedy_ids[0])))
 
-cache = DynamicCache(config=hf.config)
+cache = DynamicCache(config=hf_config)
 with torch.no_grad():
-    hf(ids, cache=cache, use_cache=True)
-real = sum(l.keys.numel() * l.keys.element_size() + l.values.numel() * l.values.element_size() for l in cache.layers)
-print(f"KV cache of SmolLM2 for {ids.size(1)} tokens in float32: measured {real} bytes, formula "
-      f"{kv_cache_bytes(c.num_hidden_layers, c.num_key_value_heads, c.head_dim, ids.size(1), bytes_per_elem=4)} bytes")
-del hf, ours, cache
+    hf_model(ids, cache=cache, use_cache=True)
+num_tokens = ids.size(1)
+formula_bytes = kv_cache_bytes(
+    hf_config.num_hidden_layers,
+    hf_config.num_key_value_heads,
+    hf_config.head_dim,
+    num_tokens,
+    bytes_per_elem=4,
+)
+print(
+    f"KV cache of SmolLM2 for {num_tokens} tokens in float32: "
+    f"measured {hf_cache_bytes(cache)} bytes, formula {formula_bytes} bytes"
+)
+del hf_model, our_model, cache
 
 %% md
 **Result.** The logits of our block and of the two reference layers are the same to float32 rounding. The full SmolLM2 model gives the same logits in our code as in `transformers`, and it continues the prompt with sensible text. The KV cache that `transformers` allocates matches the formula of Exercise 4b. Thus each part of this notebook is the part that real models use.
@@ -694,13 +934,18 @@ del hf, ours, cache
 %% code gpu
 # Needs about 3 GB of free memory and a 1.2 GB download. It runs on a GPU (L40) or, slowly, on a CPU.
 # Qwen3-0.6B has QK-norm, GQA (16 query heads, 8 kv heads) and head_dim = 128 != d / h.
-hf, hf_tok = load_small_lm("qwen3-0.6b", device=device)
-ours = lm.ModernGPT.from_hf(hf, block_size=256)
-ids = hf_tok("The capital of France is", return_tensors="pt").input_ids.to(device)
+hf_model, hf_tokenizer = load_small_lm("qwen3-0.6b", device=device)
+our_model = modern.ModernGPT.from_hf(hf_model, block_size=256)
+prompt_ids = hf_tokenizer("The capital of France is", return_tensors="pt").input_ids
+ids = prompt_ids.to(device)
 with torch.no_grad():
-    print("Qwen3-0.6B: max |logit difference| =", (hf(ids).logits - ours(ids)[0]).abs().max().item())
-print(repr(hf_tok.decode(ours.generate(ids, 12, temperature=0)[0])))
-del hf, ours
+    hf_logits = hf_model(ids).logits
+    our_logits, _ = our_model(ids)
+logit_difference = (hf_logits - our_logits).abs().max().item()
+print("Qwen3-0.6B: max |logit difference| =", logit_difference)
+greedy_ids = our_model.generate(ids, 12, temperature=0)
+print(repr(hf_tokenizer.decode(greedy_ids[0])))
+del hf_model, our_model
 
 %% md
 ---
@@ -750,32 +995,51 @@ Start from $M^{(0)} = \exp(\text{logits})$. Then repeat: normalize the columns, 
 
 %% code
 def sinkhorn_knopp(logits, iters=20):
-    """Map logits (..., n, n) to an (almost) doubly stochastic matrix."""
-    M = torch.exp(logits - logits.amax(dim=(-2, -1), keepdim=True))    # the shift changes nothing after normalization
+    """Map logits (..., n, n) to an (almost) doubly stochastic matrix (..., n, n)."""
+    # Subtract the largest logit of each matrix, so that exp cannot overflow.
+    # The shift multiplies M by a constant, and the normalization removes it.
+    largest_logit = logits.amax(dim=(-2, -1), keepdim=True)
+    M = torch.exp(logits - largest_logit)
     # >>> EXERCISE 5: Sinkhorn-Knopp
-    # TODO: repeat iters times: divide each column by its sum (dim=-2), then divide each row by its sum (dim=-1)
+    # TODO: apply iters iterations of mHC Eq. 9 to M, separately for each matrix of
+    #       the batch. After the last iteration, the rows must sum to exactly 1.
     # ---
     for _ in range(iters):
-        M = M / M.sum(dim=-2, keepdim=True)
-        M = M / M.sum(dim=-1, keepdim=True)
+        M = M / M.sum(dim=-2, keepdim=True)  # columns: each sum over the rows is 1
+        M = M / M.sum(dim=-1, keepdim=True)  # rows: each sum over the columns is 1
     # <<<
     return M
 
 %% hint
-`M.sum(dim=-2, keepdim=True)` has the shape `(..., 1, n)`: one sum for each column.
+The normalization of the rows changes the column sums, and the normalization of the columns changes the row sums. Thus one step cannot make both sums equal to 1. The two steps must alternate, and the matrix converges to a doubly stochastic matrix. The last step of each iteration normalizes the rows, so the rows are exact and the columns are only close to 1.
+
+%% hint
+In a matrix `(..., n, n)`, the sum of one column is a sum over the rows, which is `dim=-2`. The sum of one row is a sum over the columns, which is `dim=-1`. If you keep the reduced dimension (`keepdim=True`), the sums broadcast back against `M`. If you swap the two dimensions, then the columns are exact and the check of the rows fails.
 
 %% code
 # ✅ Check Exercise 5
 torch.manual_seed(0)
-_l = torch.randn(5, 4, 4)
-_M = sinkhorn_knopp(_l)
-assert _M.shape == (5, 4, 4) and (_M > 0).all(), "the result must be positive, with the input shape"
-assert torch.allclose(_M.sum(-1), torch.ones(5, 4), atol=1e-5), "after the last step the rows must sum to 1"
-assert torch.allclose(_M.sum(-2), torch.ones(5, 4), atol=1e-2), "the columns must sum to almost 1"
-assert torch.allclose(sinkhorn_knopp(_l, iters=200).sum(-2), torch.ones(5, 4), atol=1e-5), "more iterations must converge"
-_P = 0.7 * torch.eye(4) + 0.3 * torch.eye(4)[[1, 2, 3, 0]]                     # already doubly stochastic
-assert torch.allclose(sinkhorn_knopp(torch.log(_P + 1e-12)), _P, atol=1e-4), "a doubly stochastic input must not change"
-assert torch.allclose(_M, lm.sinkhorn_knopp(_l), atol=1e-6)
+_logits = torch.randn(5, 4, 4)
+_M = sinkhorn_knopp(_logits)
+assert (
+    _M.shape == (5, 4, 4) and (_M > 0).all()
+), "the result must be positive, with the input shape"
+assert torch.allclose(
+    _M.sum(-1), torch.ones(5, 4), atol=1e-5
+), "after the last step the rows must sum to 1"
+assert torch.allclose(
+    _M.sum(-2), torch.ones(5, 4), atol=1e-2
+), "the columns must sum to almost 1"
+_M_converged = sinkhorn_knopp(_logits, iters=200)
+assert torch.allclose(
+    _M_converged.sum(-2), torch.ones(5, 4), atol=1e-5
+), "more iterations must converge"
+_shift_by_one = torch.eye(4)[[1, 2, 3, 0]]  # a permutation matrix
+_P = 0.7 * torch.eye(4) + 0.3 * _shift_by_one  # already doubly stochastic
+assert torch.allclose(
+    sinkhorn_knopp(torch.log(_P + 1e-12)), _P, atol=1e-4
+), "a doubly stochastic input must not change"
+assert torch.allclose(_M, modern.sinkhorn_knopp(_logits), atol=1e-6)
 passed(5)
 
 %% md
@@ -786,38 +1050,58 @@ $$\mathbf{h} = \sum_j H^{\text{pre}}_j\,\mathbf{x}_j, \qquad \mathbf{x}'_i = \su
 
 %% code
 def mhc_update(x, h_pre, h_post, h_res, layer_fn):
+    """x: (..., n, d), h_pre and h_post: (..., n), h_res: (..., n, n).
+
+    Returns the new streams x' (..., n, d). layer_fn runs once, at width d.
+    """
     # >>> EXERCISE 6: one mHC residual step
-    # TODO: h = weighted sum of the streams with h_pre                     -> (..., d)
-    # TODO: out = layer_fn(h)                                               -> (..., d)
-    # TODO: return h_res @ x  +  h_post[..., None] * out[..., None, :]      -> (..., n, d)
+    # TODO: compute h and x' from the two formulas above, for all leading dimensions
+    #       at once. Call layer_fn one time. Use no Python loop over the streams.
     # ---
-    h = torch.einsum("...n,...nd->...d", h_pre, x)
-    out = layer_fn(h)
-    return torch.einsum("...ij,...jd->...id", h_res, x) + h_post[..., None] * out[..., None, :]
+    h = torch.einsum("...n,...nd->...d", h_pre, x)  # (..., d)
+    layer_output = layer_fn(h)  # (..., d)
+    mixed_streams = h_res @ x  # (..., n, d)
+    written_output = h_post[..., None] * layer_output[..., None, :]  # (..., n, d)
+    return mixed_streams + written_output
     # <<<
 
 %% hint
-`torch.einsum("...n,...nd->...d", h_pre, x)` is the weighted sum over the streams. `h_res @ x` also works, because `@` broadcasts over the leading dimensions.
+The layer works at width $d$, not $n d$, so it gets ONE vector $\mathbf{h}$ for each token, and it runs one time. Thus the order is: read (mix the $n$ streams into $\mathbf{h}$), compute $\mathcal{F}(\mathbf{h})$, then write. The write has two terms: the mix of the old streams with $H^{\text{res}}$, and the layer output scaled by $H^{\text{post}}_i$ for each stream $i$.
+
+%% hint
+Both mixes are sums over the stream index $j$. $\sum_j H^{\text{res}}_{ij}\mathbf{x}_j$ is a matrix product of `(..., n, n)` and `(..., n, d)`, and `@` broadcasts over the leading dimensions. $\sum_j H^{\text{pre}}_j\mathbf{x}_j$ is a vector-matrix product. `torch.einsum` can write it with the index names of the formula, so that the code reads like the math.
+
+%% hint
+The last term is an outer product: $n$ weights times one vector of width $d$ gives `(..., n, d)`. Give each operand a new dimension of size 1 at the correct place, so that broadcasting makes the product. If you multiply `h_post` `(..., n)` by the layer output `(..., d)` without new dimensions, broadcasting fails, or it pairs the wrong dimensions when $n = d$.
 
 %% code
 # ✅ Check Exercise 6
 torch.manual_seed(0)
-_f = nn.Sequential(nn.Linear(8, 8), nn.Tanh())
-_x = torch.randn(2, 3, 4, 8)                                    # (B, T, n = 4, d = 8)
-_pre, _post = torch.rand(2, 3, 4), torch.rand(2, 3, 4)
-_res = sinkhorn_knopp(torch.randn(2, 3, 4, 4))
-_y = mhc_update(_x, _pre, _post, _res, _f)
+_layer_fn = nn.Sequential(nn.Linear(8, 8), nn.Tanh())
+_x = torch.randn(2, 3, 4, 8)  # (B, T, n = 4, d = 8)
+_h_pre = torch.rand(2, 3, 4)
+_h_post = torch.rand(2, 3, 4)
+_h_res = sinkhorn_knopp(torch.randn(2, 3, 4, 4))
+_y = mhc_update(_x, _h_pre, _h_post, _h_res, _layer_fn)
 assert _y.shape == _x.shape, "the output keeps the n streams"
-_b, _t = 1, 2
-_h = sum(_pre[_b, _t, j] * _x[_b, _t, j] for j in range(4))
+
+# Compare one token (batch 1, position 2) with the formula, written as loops.
+_streams = _x[1, 2]  # (n, d)
+_h = sum(_h_pre[1, 2, j] * _streams[j] for j in range(4))
 for _i in range(4):
-    _want = sum(_res[_b, _t, _i, j] * _x[_b, _t, j] for j in range(4)) + _post[_b, _t, _i] * _f(_h)
-    assert torch.allclose(_y[_b, _t, _i], _want, atol=1e-5), f"stream {_i} is wrong"
-_x1 = torch.randn(2, 3, 1, 8)                                   # n = 1 with all maps = 1: the normal residual
-_one = torch.ones(2, 3, 1)
-assert torch.allclose(mhc_update(_x1, _one, _one, _one[..., None], _f)[:, :, 0], _x1[:, :, 0] + _f(_x1[:, :, 0]), atol=1e-6), \
-    "with n = 1 and all maps = 1, mHC must be x + F(x)"
-assert torch.allclose(_y, lm.mhc_update(_x, _pre, _post, _res, _f), atol=1e-6)
+    _mixed = sum(_h_res[1, 2, _i, j] * _streams[j] for j in range(4))
+    _want = _mixed + _h_post[1, 2, _i] * _layer_fn(_h)
+    assert torch.allclose(_y[1, 2, _i], _want, atol=1e-5), f"stream {_i} is wrong"
+
+_x_single = torch.randn(2, 3, 1, 8)  # n = 1 with all maps = 1: the normal residual
+_ones = torch.ones(2, 3, 1)
+_y_single = mhc_update(_x_single, _ones, _ones, _ones[..., None], _layer_fn)
+_residual = _x_single[:, :, 0] + _layer_fn(_x_single[:, :, 0])
+assert torch.allclose(
+    _y_single[:, :, 0], _residual, atol=1e-6
+), "with n = 1 and all maps = 1, mHC must be x + F(x)"
+_y_module = modern.mhc_update(_x, _h_pre, _h_post, _h_res, _layer_fn)
+assert torch.allclose(_y, _y_module, atol=1e-6)
 passed(6)
 
 %% md
@@ -827,21 +1111,44 @@ The cell multiplies 60 random mixing matrices, as the identity path of a 60-laye
 
 %% code
 def gains(M):
-    return M.abs().sum(-1).max().item(), M.abs().sum(-2).max().item()
+    """(forward gain, backward gain): the largest absolute row sum and column sum."""
+    forward_gain = M.abs().sum(-1).max().item()
+    backward_gain = M.abs().sum(-2).max().item()
+    return forward_gain, backward_gain
+
 
 torch.manual_seed(0)
-n_s, depth = 4, 60
-prod_hc, prod_mhc, one_hc = torch.eye(n_s), torch.eye(n_s), []
+n_streams, depth = 4, 60
+identity = torch.eye(n_streams)
+near_identity_logits = -4 * (1 - identity)  # 0 on the diagonal, -4 elsewhere
+product_hc = identity.clone()
+product_mhc = identity.clone()
+one_layer_gains = []
 for _ in range(depth):
-    H = torch.eye(n_s) + 0.15 * torch.randn(n_s, n_s)
-    one_hc.append(max(gains(H)))
-    prod_hc = H @ prod_hc
-    prod_mhc = sinkhorn_knopp(-4 * (1 - torch.eye(n_s)) + torch.randn(n_s, n_s)) @ prod_mhc
-print(f"unconstrained: one-layer gain about {sum(one_hc) / depth:.2f}, gain of the 60-layer product (forward, backward) = "
-      f"({gains(prod_hc)[0]:.1f}, {gains(prod_hc)[1]:.1f})")
-print(f"mHC          : gain of the 60-layer product = ({gains(prod_mhc)[0]:.3f}, {gains(prod_mhc)[1]:.3f}), "
-      f"spectral norm = {torch.linalg.matrix_norm(prod_mhc, 2):.3f}")
-print("mHC 60-layer product (it mixes the streams toward their mean 1/n = 0.25):\n", prod_mhc.round(decimals=3))
+    H_hc = identity + 0.15 * torch.randn(n_streams, n_streams)
+    one_layer_gains.append(max(gains(H_hc)))
+    product_hc = H_hc @ product_hc
+    noise = torch.randn(n_streams, n_streams)
+    H_mhc = sinkhorn_knopp(near_identity_logits + noise)
+    product_mhc = H_mhc @ product_mhc
+
+mean_one_layer_gain = sum(one_layer_gains) / depth
+hc_forward, hc_backward = gains(product_hc)
+mhc_forward, mhc_backward = gains(product_mhc)
+spectral_norm = torch.linalg.matrix_norm(product_mhc, 2)
+print(
+    f"unconstrained: one-layer gain about {mean_one_layer_gain:.2f}, "
+    f"gain of the 60-layer product (forward, backward) = "
+    f"({hc_forward:.1f}, {hc_backward:.1f})"
+)
+print(
+    f"mHC          : gain of the 60-layer product = "
+    f"({mhc_forward:.3f}, {mhc_backward:.3f}), spectral norm = {spectral_norm:.3f}"
+)
+print(
+    "mHC 60-layer product (it mixes the streams toward their mean 1/n = 0.25):\n",
+    product_mhc.round(decimals=3),
+)
 
 %% md
 **Result.** One unconstrained matrix has a gain of about 1.7. The product of 60 of them has a gain of about 60 forward and 45 backward, and the gain grows with more layers. The mHC product keeps a gain of 1, up to the small error of 20 Sinkhorn-Knopp iterations, and a spectral norm of 1. It also mixes the streams: after 60 layers, each entry is close to $1/n$. This is the "conservation" property that mHC Eq. 4 and §4.1 describe.
@@ -852,13 +1159,31 @@ print("mHC 60-layer product (it mixes the streams toward their mean 1/n = 0.25):
 
 %% code
 mhc_runs = {}
-for hc in [1, 4]:
+for hc_streams in [1, 4]:
     torch.manual_seed(0)
-    m = lm.ModernGPT(lm.ModernConfig(n_layer=2, n_embd=64, n_head=4, n_kv_head=2, d_ff=192, block_size=64, hc_streams=hc))
-    r = lm.train_char_lm(m, steps=150, batch_size=32, verbose=False)
-    mhc_runs[hc] = r
-    print(f"hc_streams = {hc}: parameters = {m.num_params():,}   val loss = {r['val']:.3f}   time = {r['seconds']:.0f} s")
-print("mean H_res of the attention in layer 1, after training:\n", m.blocks[1].hc_attn.last_h_res.mean((0, 1)).round(decimals=3))
+    mhc_model = modern.ModernGPT(
+        modern.ModernConfig(
+            n_layer=2,
+            n_embd=64,
+            n_head=4,
+            n_kv_head=2,
+            d_ff=192,
+            block_size=64,
+            hc_streams=hc_streams,
+        )
+    )
+    run = modern.train_char_lm(mhc_model, steps=150, batch_size=32, verbose=False)
+    mhc_runs[hc_streams] = run
+    print(
+        f"hc_streams = {hc_streams}: parameters = {mhc_model.num_params():,}   "
+        f"val loss = {run['val']:.3f}   time = {run['seconds']:.0f} s"
+    )
+# The last model of the loop is the mHC model (n = 4).
+last_h_res = mhc_model.blocks[1].hc_attn.last_h_res  # (B, T, n, n)
+print(
+    "mean H_res of the attention in layer 1, after training:\n",
+    last_h_res.mean((0, 1)).round(decimals=3),
+)
 
 %% md
 **Result.** At this size and length, mHC gives no gain: the two validation losses are close, and the mHC model is several times slower on this CPU. The learned $H^{\text{res}}$ is still almost the identity, because the gating factors start at 0.01 and 150 steps are few. This does not contradict the paper. mHC shows its gain on 3B to 27B models with fused kernels (mHC §5). It changes the residual stream, so its benefit grows with depth, and a 2-layer model has almost no depth. The 🖥️ ablation that follows trains a deeper model on a GPU.
@@ -879,32 +1204,51 @@ Thus GQA pays for the wider SwiGLU, and the forward pass has the same number of 
 
 %% code
 variants = {
-    "GPT (notebook 03)":            lambda: GPT(GPTConfig(block_size=64)),
-    "ModernGPT":                    lambda: lm.ModernGPT(lm.ModernConfig(block_size=64)),
-    "ModernGPT, learned positions": lambda: lm.ModernGPT(lm.ModernConfig(block_size=64, pos="learned")),
-    "ModernGPT, GELU MLP":          lambda: lm.ModernGPT(lm.ModernConfig(block_size=64, mlp="gelu", d_ff=576)),
-    "ModernGPT, LayerNorm":         lambda: lm.ModernGPT(lm.ModernConfig(block_size=64, norm="layer")),
+    "GPT (notebook 03)": lambda: GPT(GPTConfig(block_size=64)),
+    "ModernGPT": lambda: modern.ModernGPT(modern.ModernConfig(block_size=64)),
+    "ModernGPT, learned positions": lambda: modern.ModernGPT(
+        modern.ModernConfig(block_size=64, pos="learned")
+    ),
+    "ModernGPT, GELU MLP": lambda: modern.ModernGPT(
+        modern.ModernConfig(block_size=64, mlp="gelu", d_ff=576)
+    ),
+    "ModernGPT, LayerNorm": lambda: modern.ModernGPT(
+        modern.ModernConfig(block_size=64, norm="layer")
+    ),
 }
-ablation = {}
-for name, make in variants.items():
+ablation = {}  # name -> the result dict of train_char_lm
+for name, make_model in variants.items():
     torch.manual_seed(0)
-    model = make()
-    r = lm.train_char_lm(model, steps=250, batch_size=32, seed=0, verbose=False)
-    ablation[name] = (model.num_params(), r)
-    print(f"{name:30s} params = {model.num_params():,}   val loss = {r['val']:.3f}   time = {r['seconds']:4.0f} s")
+    model = make_model()
+    run = modern.train_char_lm(model, steps=250, batch_size=32, seed=0, verbose=False)
+    ablation[name] = run
+    print(
+        f"{name:30s} params = {model.num_params():,}   "
+        f"val loss = {run['val']:.3f}   time = {run['seconds']:4.0f} s"
+    )
 
-base = ablation["ModernGPT"][1]["val"]
-print(f"\nchange of the validation loss when you remove one part from ModernGPT (positive = worse):")
+base_loss = ablation["ModernGPT"]["val"]
+print(
+    "\nchange of the validation loss when you remove one part from ModernGPT "
+    "(positive = worse):"
+)
 for name in list(variants)[2:]:
-    print(f"  {name:30s} {ablation[name][1]['val'] - base:+.3f}")
-print(f"  {'all parts (GPT)':30s} {ablation['GPT (notebook 03)'][1]['val'] - base:+.3f}")
+    print(f"  {name:30s} {ablation[name]['val'] - base_loss:+.3f}")
+gpt_change = ablation["GPT (notebook 03)"]["val"] - base_loss
+print(f"  {'all parts (GPT)':30s} {gpt_change:+.3f}")
 
 plt.figure(figsize=(7, 3))
-for name, (_, r) in ablation.items():
-    tl = torch.tensor(r["train"])
-    plt.plot(torch.arange(10, len(tl) + 1), tl.unfold(0, 10, 1).mean(-1), label=name)
-plt.xlabel("step"); plt.ylabel("train loss (mean of 10 steps)"); plt.ylim(1.9, 3.2); plt.legend(fontsize=7)
-plt.tight_layout(); plt.show()
+for name, run in ablation.items():
+    train_losses = torch.tensor(run["train"])
+    moving_mean = train_losses.unfold(0, 10, 1).mean(-1)  # mean of 10 steps
+    steps = torch.arange(10, len(train_losses) + 1)
+    plt.plot(steps, moving_mean, label=name)
+plt.xlabel("step")
+plt.ylabel("train loss (mean of 10 steps)")
+plt.ylim(1.9, 3.2)
+plt.legend(fontsize=7)
+plt.tight_layout()
+plt.show()
 
 %% md
 **Result.** At the same parameter count and the same multiply-adds, `ModernGPT` reaches a lower validation loss than the GPT of notebook 03 after 250 steps. The ablation shows where the gain comes from in this small character model:
@@ -916,22 +1260,42 @@ plt.tight_layout(); plt.show()
 
 %% code gpu
 # Needs 1 GPU (an L40 is enough, about 30 to 60 minutes: 18 runs of 3000 steps). A larger ablation with 3 seeds, QK-norm, and mHC.
-cfg_kw = dict(block_size=256, n_layer=8, n_head=8, n_embd=384)
-big = {
-    "GPT":            lambda: GPT(GPTConfig(**cfg_kw)),
-    "ModernGPT":      lambda: lm.ModernGPT(lm.ModernConfig(**cfg_kw, n_kv_head=4, d_ff=3 * 384)),
-    "+ QK-norm":      lambda: lm.ModernGPT(lm.ModernConfig(**cfg_kw, n_kv_head=4, d_ff=3 * 384, qk_norm=True)),
-    "+ mHC (n = 4)":  lambda: lm.ModernGPT(lm.ModernConfig(**cfg_kw, n_kv_head=4, d_ff=3 * 384, hc_streams=4)),
-    "learned pos":    lambda: lm.ModernGPT(lm.ModernConfig(**cfg_kw, n_kv_head=4, d_ff=3 * 384, pos="learned")),
-    "GELU MLP":       lambda: lm.ModernGPT(lm.ModernConfig(**cfg_kw, n_kv_head=4, d_ff=int(4.5 * 384), mlp="gelu")),
+shared_config = dict(block_size=256, n_layer=8, n_head=8, n_embd=384)
+modern_config = dict(shared_config, n_kv_head=4, d_ff=3 * 384)
+gelu_config = dict(modern_config, d_ff=int(4.5 * 384), mlp="gelu")
+big_variants = {
+    "GPT": lambda: GPT(GPTConfig(**shared_config)),
+    "ModernGPT": lambda: modern.ModernGPT(modern.ModernConfig(**modern_config)),
+    "+ QK-norm": lambda: modern.ModernGPT(
+        modern.ModernConfig(**modern_config, qk_norm=True)
+    ),
+    "+ mHC (n = 4)": lambda: modern.ModernGPT(
+        modern.ModernConfig(**modern_config, hc_streams=4)
+    ),
+    "learned pos": lambda: modern.ModernGPT(
+        modern.ModernConfig(**modern_config, pos="learned")
+    ),
+    "GELU MLP": lambda: modern.ModernGPT(modern.ModernConfig(**gelu_config)),
 }
-for name, make in big.items():
-    vals = []
+for name, make_model in big_variants.items():
+    val_losses = []
     for seed in range(3):
         torch.manual_seed(seed)
-        vals.append(lm.train_char_lm(make(), steps=3000, batch_size=64, lr=1e-3, seed=seed, device=device, verbose=False)["val"])
-    t = torch.tensor(vals)
-    print(f"{name:15s} val loss = {t.mean():.4f} ± {t.std():.4f}  (3 seeds)")
+        run = modern.train_char_lm(
+            make_model(),
+            steps=3000,
+            batch_size=64,
+            lr=1e-3,
+            seed=seed,
+            device=device,
+            verbose=False,
+        )
+        val_losses.append(run["val"])
+    val_losses = torch.tensor(val_losses)
+    print(
+        f"{name:15s} val loss = {val_losses.mean():.4f} ± {val_losses.std():.4f}"
+        "  (3 seeds)"
+    )
 
 %% md
 ---

@@ -1,12 +1,11 @@
 """Small datasets that the notebooks download into data/."""
+
 import urllib.request
 from pathlib import Path
 
 from .env import set_cache_dirs
 
-TINY_SHAKESPEARE_URL = (
-    "https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt"
-)
+TINY_SHAKESPEARE_URL = "https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt"
 
 
 def download(url: str, name: str) -> Path:
@@ -21,4 +20,6 @@ def download(url: str, name: str) -> Path:
 
 def tiny_shakespeare() -> str:
     """About 1.1 MB of Shakespeare plays (Karpathy's char-rnn dataset)."""
-    return download(TINY_SHAKESPEARE_URL, "tinyshakespeare.txt").read_text(encoding="utf-8")
+    return download(TINY_SHAKESPEARE_URL, "tinyshakespeare.txt").read_text(
+        encoding="utf-8"
+    )

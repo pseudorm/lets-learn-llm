@@ -30,35 +30,35 @@ The reference code is in `llmlab/eval.py` (small helpers) and `llmlab/eval_tasks
 ## 0. Setup
 
 %% code
+import contextlib
+import io
 import math
 import os
 import random
 import re
 import time
-
-import contextlib
-import io
 import warnings
 
-os.environ.setdefault("TQDM_DISABLE", "1")            # no progress bars in the outputs
+# Set this before transformers and datasets are imported: no progress bars in the outputs.
+os.environ.setdefault("TQDM_DISABLE", "1")
 warnings.filterwarnings("ignore", message="IProgress not found")
 
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
 import torch.nn.functional as F
+import transformers
 
-from llmlab.env import passed, setup
 from llmlab import eval as ev
 from llmlab import eval_tasks as et
 from llmlab.data import tiny_shakespeare
-from llmlab.gpt import CharTokenizer, GPTConfig, train_char_gpt
+from llmlab.env import passed, setup
+from llmlab.gpt import GPTConfig, train_char_gpt
 from llmlab.hf import load_small_lm
 
-import transformers
 transformers.logging.set_verbosity_error()
 device = setup(seed=0)
-T0 = time.time()
+NOTEBOOK_START = time.time()
 
 %% md
 ---
@@ -91,42 +91,63 @@ A model has a maximum context. The character GPT of `llmlab.gpt` sees 128 tokens
 %% code
 @torch.no_grad()
 def total_nll(logits_fn, ids, window):
-    """Return (total NLL in nats, number of predicted tokens). ids is a list of ints."""
+    """ids: a list of T token ids. window: W, the most tokens that one forward pass sees.
+
+    Returns (NLL, N_tok): the total NLL in nats (a float) and the number of predicted
+    tokens (an int, T - 1).
+    """
     # >>> EXERCISE 1: total NLL over windows
-    # TODO: for s in range(0, len(ids) - 1, window): chunk = ids[s : s + window + 1]
-    # TODO: logits = logits_fn(chunk[:-1] as a (1, n) tensor, a mask of ones)
-    # TODO: add the summed cross-entropy of logits against chunk[1:] (use .float() for the logits)
+    # TODO: compute NLL from the 📐 table. Predict each token x_1 ... x_{T-1} exactly
+    #       once, and give logits_fn at most W input tokens in each call.
     # ---
-    total, n = 0.0, 0
-    for s in range(0, len(ids) - 1, window):
-        chunk = torch.tensor([ids[s:s + window + 1]])
-        x, y = chunk[:, :-1], chunk[0, 1:]
-        logits = logits_fn(x, torch.ones_like(x))[0].float()
-        total += F.cross_entropy(logits, y, reduction="sum").item()
-        n += len(y)
-    return total, n
+    nll, n_predicted = 0.0, 0
+    for start in range(0, len(ids) - 1, window):
+        chunk = torch.tensor([ids[start : start + window + 1]])  # (1, <= W + 1)
+        inputs = chunk[:, :-1]  # (1, n)
+        targets = chunk[0, 1:]  # (n,): the token after each input position
+        logits = logits_fn(inputs, torch.ones_like(inputs))[0].float()  # (n, V)
+        nll += F.cross_entropy(logits, targets, reduction="sum").item()
+        n_predicted += len(targets)
+    return nll, n_predicted
     # <<<
 
 %% hint
-The window starts at `s` and has `window + 1` tokens. The first `window` tokens are the input. The last `window` tokens are the targets. The next window starts at `s + window`, so its first input token is the last target of the window before it.
+A causal model gives a prediction for the next token at each input position. Thus an input of $n$ tokens gives $n$ predictions, and the targets are the input shifted by one. If the windows of targets touch but do not overlap, then each token is predicted once. For this reason the input windows must overlap by one token: the last target of one window is the first input of the next window.
 
 %% hint
-`F.cross_entropy(logits, targets, reduction="sum")` with logits `(n, V)` and targets `(n,)` gives the summed NLL in nats.
+The NLL in the 📐 table is a sum, not a mean, so that the windows can be added. `F.cross_entropy` takes logits `(n, V)` and targets `(n,)`. Its default reduction is the mean, so ask for the sum. Convert the logits to float32 first, because a bf16 model gives a less exact sum.
+
+%% hint
+The last window is usually shorter than $W + 1$ tokens. A slice in Python stops at the end of the list, so you do not need a special case. Count the targets of each window, and do not use $W$ for the count. The check compares your count with $T - 1$.
 
 %% code
 # ✅ Check Exercise 1: compare with the loss that transformers computes, and with llmlab.eval
 smol, smol_tok = load_small_lm("smollm2-135m")
 smol_fn = et.hf_logits_fn(smol)
-_ids = smol_tok("To be, or not to be, that is the question: whether 'tis nobler in the mind").input_ids
-_tot, _n = total_nll(smol_fn, _ids, window=len(_ids))
-_hf = smol(torch.tensor([_ids]), labels=torch.tensor([_ids])).loss.item()
-assert _n == len(_ids) - 1, "each token after the first must be predicted once"
-assert abs(_tot / _n - _hf) < 1e-4, f"mean NLL {_tot / _n:.5f} != transformers loss {_hf:.5f}"
-_ref = sum(ev.make_hf_scorer(smol)(_ids[:1], _ids[1:]))
-assert abs(_tot + _ref) < 1e-3, "total NLL does not match llmlab.eval.make_hf_scorer"
-_tot5, _n5 = total_nll(smol_fn, _ids, window=5)
-assert _n5 == _n, "with small windows, the number of predicted tokens must not change"
-assert _tot5 > _tot, "with a 5-token window the model has less context, so the NLL must be higher here"
+_ids = smol_tok(
+    "To be, or not to be, that is the question: whether 'tis nobler in the mind"
+).input_ids
+_nll, _n_predicted = total_nll(smol_fn, _ids, window=len(_ids))
+_ids_tensor = torch.tensor([_ids])
+_hf_loss = smol(_ids_tensor, labels=_ids_tensor).loss.item()  # the mean NLL
+assert (
+    _n_predicted == len(_ids) - 1
+), "each token after the first must be predicted once"
+_mean_nll = _nll / _n_predicted
+assert (
+    abs(_mean_nll - _hf_loss) < 1e-4
+), f"mean NLL {_mean_nll:.5f} != transformers loss {_hf_loss:.5f}"
+_ref_loglik = sum(ev.make_hf_scorer(smol)(_ids[:1], _ids[1:]))
+assert (
+    abs(_nll + _ref_loglik) < 1e-3
+), "total NLL does not match llmlab.eval.make_hf_scorer"
+_nll_short, _n_predicted_short = total_nll(smol_fn, _ids, window=5)
+assert (
+    _n_predicted_short == _n_predicted
+), "with small windows, the number of predicted tokens must not change"
+assert (
+    _nll_short > _nll
+), "with a 5-token window the model has less context, so the NLL must be higher here"
 passed(1)
 
 %% md
@@ -138,24 +159,29 @@ Each model gets a start token, so that it predicts all characters of the text. S
 
 %% code
 cfg = GPTConfig(vocab_size=65, block_size=128, n_layer=2, n_head=4, n_embd=64)
-gpt, ctok, val = train_char_gpt(cfg, steps=300, batch_size=32, seed=0, verbose=False)
+gpt, char_tok, val = train_char_gpt(
+    cfg, steps=300, batch_size=32, seed=0, verbose=False
+)
 gpt_fn = et.gpt_logits_fn(gpt)
 
-text = ctok.decode(val[:4000].tolist())
-text = text[text.index("\n") + 1:]                      # start at a line
+text = char_tok.decode(val[:4000].tolist())
+text = text[text.index("\n") + 1 :]  # start at a line
 n_bytes = len(text.encode("utf-8"))
 
-rows = []
-for name, fn, ids, W in [
-    ("char GPT (300 steps)", gpt_fn, [ctok.stoi["\n"]] + ctok.encode(text), cfg.block_size),
-    ("SmolLM2-135M", smol_fn, [smol_tok.bos_token_id] + smol_tok(text).input_ids, 2048),
-]:
-    nll, n_tok = total_nll(fn, ids, W)
-    rows.append((name, n_tok, ev.perplexity(nll, n_tok), ev.bits_per_byte(nll, n_bytes)))
+# The start token goes first, so that the model also predicts the first character.
+gpt_ids = [char_tok.stoi["\n"]] + char_tok.encode(text)
+smol_ids = [smol_tok.bos_token_id] + smol_tok(text).input_ids
+models = [
+    ("char GPT (300 steps)", gpt_fn, gpt_ids, cfg.block_size),
+    ("SmolLM2-135M", smol_fn, smol_ids, 2048),
+]
 print(f"text: {len(text)} characters, {n_bytes} bytes")
 print(f"{'model':22s} {'tokens':>7s} {'PPL/token':>10s} {'bits/byte':>10s}")
-for r in rows:
-    print(f"{r[0]:22s} {r[1]:7d} {r[2]:10.2f} {r[3]:10.3f}")
+for name, logits_fn, ids, window in models:
+    nll, n_tok = total_nll(logits_fn, ids, window)
+    ppl = ev.perplexity(nll, n_tok)
+    bpb = ev.bits_per_byte(nll, n_bytes)
+    print(f"{name:22s} {n_tok:7d} {ppl:10.2f} {bpb:10.3f}")
 
 %% md
 **Result.** Read the table in two directions:
@@ -221,43 +247,58 @@ The four rules of OLMES (Gu et al., 2024, §3.3) are:
 
 %% code
 def choose(lls, n_tokens=None, n_chars=None, lls_uncond=None, norm="none"):
-    """Return the index of the best choice under one scoring rule."""
+    """Return the index (an int) of the best choice under one scoring rule.
+
+    lls: the m values ell_i. n_tokens, n_chars: the m lengths |a_i|_tok and |a_i|_char.
+    lls_uncond: the m values log q(a_i | u). norm: "none", "token", "char", or "pmi".
+    A rule uses only the lists that its formula needs.
+    """
     # >>> EXERCISE 2: four scoring rules
-    # TODO: compute one score per choice from the table above, then return the index of the max
-    # TODO: norm is one of "none", "token", "char", "pmi"
+    # TODO: give each choice its score from the table of the four rules, and return the
+    #       index of the highest score. Raise ValueError for an unknown norm. A length
+    #       of 0 must not divide by zero.
     # ---
     if norm == "none":
-        s = list(lls)
+        scores = list(lls)
     elif norm == "token":
-        s = [l / max(1, n) for l, n in zip(lls, n_tokens)]
+        scores = [ll / max(1, length) for ll, length in zip(lls, n_tokens)]
     elif norm == "char":
-        s = [l / max(1, n) for l, n in zip(lls, n_chars)]
+        scores = [ll / max(1, length) for ll, length in zip(lls, n_chars)]
     elif norm == "pmi":
-        s = [l - u for l, u in zip(lls, lls_uncond)]
+        scores = [ll - ll_uncond for ll, ll_uncond in zip(lls, lls_uncond)]
     else:
         raise ValueError(norm)
-    return int(np.argmax(s))
+    return int(np.argmax(scores))
     # <<<
 
 %% hint
-For "pmi", the log of a ratio is a difference: $\log \frac{p(a\mid q)}{p(a\mid u)} = \ell_i - \log p(a \mid u)$.
+All four rules give each choice one number, and the prediction is the choice with the largest number. Thus only the score changes from rule to rule, and the last step (the argmax) is the same for all rules. Compute a list of $m$ scores first, then select the index of its maximum.
+
+%% hint
+"token" and "char" divide $\ell_i$ by a length, so that a long answer does not lose only because it has more factors less than 1. A length of 0 (an empty choice) gives a division by zero, so use at least 1 for the length. For "pmi", the log of a ratio is a difference: $\log \frac{p(a\mid q)}{p(a\mid u)} = \ell_i - \log p(a \mid u)$.
 
 %% code
 # ✅ Check Exercise 2: one item where each rule picks a different choice
-_lls    = [-4.0, -9.0, -12.0, -6.0]
-_ntok   = [1, 3, 6, 2]
-_nchar  = [3, 20, 22, 6]
-_uncond = [-1.0, -8.5, -12.5, -7.0]
+_lls = [-4.0, -9.0, -12.0, -6.0]
+_n_tokens = [1, 3, 6, 2]
+_n_chars = [3, 20, 22, 6]
+_lls_uncond = [-1.0, -8.5, -12.5, -7.0]
 assert choose(_lls, norm="none") == 0
-assert choose(_lls, _ntok, norm="token") == 2         # -2.0 is the best mean per token
-assert choose(_lls, n_chars=_nchar, norm="char") == 1  # -0.45 per character
-assert choose(_lls, lls_uncond=_uncond, norm="pmi") == 3  # +1.0 is the largest gain over the unconditional prompt
+assert choose(_lls, _n_tokens, norm="token") == 2  # -2.0 is the best mean per token
+assert choose(_lls, n_chars=_n_chars, norm="char") == 1  # -0.45 per character
+# +1.0 is the largest gain over the unconditional prompt
+assert choose(_lls, lls_uncond=_lls_uncond, norm="pmi") == 3
 # lm-evaluation-harness computes acc_norm as np.argmax(lls / completion_len) (lm_eval/api/task.py)
 _rng = np.random.default_rng(0)
 for _ in range(200):
-    _l, _c = -_rng.uniform(1, 30, 4), _rng.integers(1, 40, 4)
-    assert choose(list(_l), n_chars=list(_c), norm="char") == int(np.argmax(_l / _c))
-    assert choose(list(_l), norm="none") == int(np.argmax(_l))
+    _random_lls = -_rng.uniform(1, 30, 4)
+    _random_chars = _rng.integers(1, 40, 4)
+    _harness_choice = int(np.argmax(_random_lls / _random_chars))
+    assert (
+        choose(list(_random_lls), n_chars=list(_random_chars), norm="char")
+        == _harness_choice
+    )
+    assert choose(list(_random_lls), norm="none") == int(np.argmax(_random_lls))
 passed(2)
 
 %% md
@@ -268,23 +309,53 @@ The cell scores 150 HellaSwag validation items with SmolLM2-135M and with the ch
 %% code
 hs = et.load_hellaswag(150)
 smol_enc = lambda s: smol_tok(s, add_special_tokens=False).input_ids
-gpt_enc = et.char_encoder(ctok)
+gpt_enc = et.char_encoder(char_tok)
+NORMS = ["none", "token", "char", "pmi"]
 
-t = time.time()
+start_time = time.time()
 hs_raw = {
-    "SmolLM2-135M": et.mc_loglik(smol_fn, smol_enc, hs, smol_tok.pad_token_id, uncond_prompt="Answer:", batch_size=32),
-    "char GPT": et.mc_loglik(gpt_fn, gpt_enc, hs, 0, uncond_prompt="Answer:", batch_size=64, max_len=cfg.block_size),
+    "SmolLM2-135M": et.mc_loglik(
+        smol_fn,
+        smol_enc,
+        hs,
+        smol_tok.pad_token_id,
+        uncond_prompt="Answer:",
+        batch_size=32,
+    ),
+    "char GPT": et.mc_loglik(
+        gpt_fn,
+        gpt_enc,
+        hs,
+        0,
+        uncond_prompt="Answer:",
+        batch_size=64,
+        max_len=cfg.block_size,
+    ),
 }
+
+# hs_correct[model, norm] is a list of 0/1 scores, one per item.
 hs_correct = {}
-for model_name, res in hs_raw.items():
-    for norm in ["none", "token", "char", "pmi"]:
-        hs_correct[model_name, norm] = [int(choose(r["lls"], r["n_tokens"], r["n_chars"], r["lls_uncond"], norm) == it.gold)
-                                        for r, it in zip(res, hs)]
-print(f"{len(hs)} HellaSwag items, scored in {time.time() - t:.0f} s. Chance = 25%.")
-print(f"{'model':14s}" + "".join(f"{n:>9s}" for n in ["none", "token", "char", "pmi"]))
+for model_name, results in hs_raw.items():
+    for norm in NORMS:
+        hs_correct[model_name, norm] = []
+        for result, item in zip(results, hs):
+            prediction = choose(
+                result["lls"],
+                result["n_tokens"],
+                result["n_chars"],
+                result["lls_uncond"],
+                norm,
+            )
+            hs_correct[model_name, norm].append(int(prediction == item.gold))
+
+elapsed = time.time() - start_time
+print(f"{len(hs)} HellaSwag items, scored in {elapsed:.0f} s. Chance = 25%.")
+print(f"{'model':14s}" + "".join(f"{norm:>9s}" for norm in NORMS))
 for model_name in hs_raw:
-    print(f"{model_name:14s}" + "".join(f"{np.mean(hs_correct[model_name, n]):9.1%}" for n in ["none", "token", "char", "pmi"]))
-print(f"one standard error at p = 0.4 and n = {len(hs)}: ±{math.sqrt(0.4 * 0.6 / len(hs)):.1%}")
+    accuracies = [np.mean(hs_correct[model_name, norm]) for norm in NORMS]
+    print(f"{model_name:14s}" + "".join(f"{acc:9.1%}" for acc in accuracies))
+standard_error = math.sqrt(0.4 * 0.6 / len(hs))
+print(f"one standard error at p = 0.4 and n = {len(hs)}: ±{standard_error:.1%}")
 
 %% md
 **Result.** Read the table with the standard error in mind. With 150 items, one standard error is about 4 points. A difference of 2 points between two rules can be noise. Section 4 gives the correct test for such a difference.
@@ -308,38 +379,51 @@ MCF is cheap: one forward pass scores all choices. It also tests a different ski
 
 ### ✍️ Exercise 3 ⭐⭐ — the MCF prediction
 
-Build the prompt with `et.mcf_prompt(item)`. Then compare the logits of the letter tokens at the last position. The prompt ends with `"Answer:"`, so the letter token starts with a space: `" A"`.
+The API facts:
+
+* `et.mcf_prompt(item)` builds the lettered prompt above. It ends with `"Answer:"`.
+* `item.labels` is the list of letters, for example `["A", "B", "C", "D"]`.
+* `et.encode_pair(tok_encode, context, continuation)` returns `(context_ids, continuation_ids)`. It encodes the full string and then splits it, as `lm-evaluation-harness` does.
+
+The prompt ends with `"Answer:"`, so the answer token of letter `A` is the token of `" A"`, with a space.
 
 %% code
 @torch.no_grad()
 def mcf_choose(logits_fn, tok_encode, item):
-    """Return the index of the letter with the highest next-token logit."""
+    """item: an et.MCItem with labels. Returns the index (an int) of the predicted letter."""
     # >>> EXERCISE 3: MCF prediction
-    # TODO: ids = tok_encode(et.mcf_prompt(item)); get the logits at the last position
-    # TODO: for each label L in item.labels, find the token id of " " + L
-    # TODO:   (use et.encode_pair(tok_encode, prompt, " " + L)[1][0], so that the split is the same as in the harness)
-    # TODO: return the index of the label with the highest logit
+    # TODO: predict the letter that the model gives the highest next-token logit after
+    #       the MCF prompt. Use one forward pass, and tokenize each letter as the
+    #       harness does.
     # ---
     prompt = et.mcf_prompt(item)
-    x = torch.tensor([tok_encode(prompt)])
-    last = logits_fn(x, torch.ones_like(x))[0, -1]
-    letter_ids = [et.encode_pair(tok_encode, prompt, " " + L)[1][0] for L in item.labels]
-    return int(torch.stack([last[i] for i in letter_ids]).argmax())
+    prompt_ids = torch.tensor([tok_encode(prompt)])  # (1, T)
+    logits = logits_fn(prompt_ids, torch.ones_like(prompt_ids))  # (1, T, V)
+    next_token_logits = logits[0, -1]  # (V,)
+    letter_ids = []
+    for label in item.labels:
+        _, answer_ids = et.encode_pair(tok_encode, prompt, " " + label)
+        letter_ids.append(answer_ids[0])
+    letter_logits = next_token_logits[letter_ids]  # (number of choices,)
+    return int(letter_logits.argmax())
     # <<<
 
 %% hint
-`logits_fn(x, mask)` returns `(1, T, V)`. The prediction for the next token is at `[0, -1]`.
+A causal model gives, at each position, a distribution over the next token. The answer comes after the full prompt, so only the logits at the last position matter. All letters are candidates for this one position, so one forward pass scores all choices. This is why MCF is cheap.
 
 %% hint
-Do not call `tok_encode(" A")` alone. A tokenizer can split `"Answer: A"` differently from `"Answer:"` + `" A"`. `et.encode_pair` encodes the full string and then splits it, as `lm-evaluation-harness` does.
+Compare only the logits of the letter tokens, not the full vocabulary. The model can give its highest logit to some other token (a newline, the word " The"), but the prediction must be one of the choices. Collect the $m$ letter ids, take their logits, and select the largest.
+
+%% hint
+Do not call `tok_encode(" A")` alone. A tokenizer can split `"Answer: A"` differently from `"Answer:"` + `" A"`. If you use the wrong id, then the check fails on a few items only, which is hard to find. `et.encode_pair` gives the same split as the harness: the first continuation token is the letter token.
 
 %% code
 # ✅ Check Exercise 3: compare with the batched reference in llmlab.eval_tasks
 arc = et.load_arc(100)
 print(et.mcf_prompt(arc[0]))
-_mine = [mcf_choose(smol_fn, smol_enc, it) for it in arc[:20]]
-_ref = et.mcf_predict(smol_fn, smol_enc, arc[:20], smol_tok.pad_token_id)
-assert _mine == _ref, f"{_mine} != {_ref}"
+_mine = [mcf_choose(smol_fn, smol_enc, item) for item in arc[:20]]
+_reference = et.mcf_predict(smol_fn, smol_enc, arc[:20], smol_tok.pad_token_id)
+assert _mine == _reference, f"{_mine} != {_reference}"
 passed(3)
 
 %% md
@@ -348,22 +432,48 @@ passed(3)
 OLMES (Gu et al., 2024, §3.4) reports that MCF "often results in near-random performance for weaker models", and that CF "lags behind" for strong models. The cell scores 100 ARC-Easy test items in both forms with two models: SmolLM2-135M (a base model) and Qwen2.5-0.5B-Instruct (a chat model, about 4 times larger).
 
 %% code
-def arc_scores(fn, enc, pad, items):
-    cloze_items = [et.MCItem(f"Question: {it.query}\nAnswer:", it.choices, it.gold, it.labels) for it in items]
-    cl = et.evaluate_mc(fn, enc, cloze_items, pad, norms=("none", "char"), batch_size=32)
-    mcf = [int(p == it.gold) for p, it in zip(et.mcf_predict(fn, enc, items, pad), items)]
-    return {"cloze (none)": cl["none"], "cloze (char)": cl["char"], "MCF": mcf}
+def cloze_form(item):
+    """The cloze form of an ARC item: the prompt has the question, not the choices."""
+    return et.MCItem(
+        f"Question: {item.query}\nAnswer:", item.choices, item.gold, item.labels
+    )
 
-t = time.time()
+
+def arc_scores(logits_fn, tok_encode, pad_id, items):
+    """Per-item 0/1 scores in cloze form (two rules) and in MCF."""
+    cloze_items = [cloze_form(item) for item in items]
+    cloze = et.evaluate_mc(
+        logits_fn,
+        tok_encode,
+        cloze_items,
+        pad_id,
+        norms=("none", "char"),
+        batch_size=32,
+    )
+    mcf_predictions = et.mcf_predict(logits_fn, tok_encode, items, pad_id)
+    mcf = [
+        int(prediction == item.gold) for prediction, item in zip(mcf_predictions, items)
+    ]
+    return {"cloze (none)": cloze["none"], "cloze (char)": cloze["char"], "MCF": mcf}
+
+
+start_time = time.time()
 arc_res = {"SmolLM2-135M": arc_scores(smol_fn, smol_enc, smol_tok.pad_token_id, arc)}
 qwen, qwen_tok = load_small_lm("qwen2.5-0.5b-instruct")
 qwen_fn = et.hf_logits_fn(qwen)
 qwen_enc = lambda s: qwen_tok(s, add_special_tokens=False).input_ids
-arc_res["Qwen2.5-0.5B-Instruct"] = arc_scores(qwen_fn, qwen_enc, qwen_tok.pad_token_id, arc)
-print(f"{len(arc)} ARC-Easy items in {time.time() - t:.0f} s. Chance = 25% (a few items have 3 or 5 choices).")
-print(f"{'model':24s}" + "".join(f"{k:>14s}" for k in arc_res["SmolLM2-135M"]))
-for m, r in arc_res.items():
-    print(f"{m:24s}" + "".join(f"{np.mean(v):14.0%}" for v in r.values()))
+arc_res["Qwen2.5-0.5B-Instruct"] = arc_scores(
+    qwen_fn, qwen_enc, qwen_tok.pad_token_id, arc
+)
+elapsed = time.time() - start_time
+print(
+    f"{len(arc)} ARC-Easy items in {elapsed:.0f} s. "
+    "Chance = 25% (a few items have 3 or 5 choices)."
+)
+print(f"{'model':24s}" + "".join(f"{form:>14s}" for form in arc_res["SmolLM2-135M"]))
+for model_name, scores in arc_res.items():
+    accuracies = [np.mean(form_scores) for form_scores in scores.values()]
+    print(f"{model_name:24s}" + "".join(f"{acc:14.0%}" for acc in accuracies))
 
 %% md
 **Result.** The two forms tell two different stories:
@@ -398,41 +508,62 @@ GSM8K (Cobbe et al., 2021) contains grade-school math word problems. Each refere
 
 ### ✍️ Exercise 4 ⭐⭐ — answer extraction
 
-Return the extracted string, or `None` if nothing matches. For the flexible rule, `re.findall` with two groups returns tuples. Take the last match, then its first group that is not empty.
+Return the extracted string without spaces at its ends, or `None` if nothing matches.
 
 %% code
 STRICT = r"#### (\-?[0-9\.\,]+)"
 FLEX = r"(-?[$0-9.,]{2,})|(-?[0-9]+)"
 
+
 def extract(text, mode="strict"):
+    """mode: "strict" or "flexible". Returns the answer string, or None."""
     # >>> EXERCISE 4: answer extraction
-    # TODO: strict: the first match of STRICT, stripped. flexible: the last match of FLEX (first non-empty group), stripped
-    # TODO: return None when there is no match
+    # TODO: apply the rule of `mode` from the table: STRICT takes its first match and
+    #       FLEX takes its last match. Return the text that the regex captured.
     # ---
     if mode == "strict":
-        m = re.findall(STRICT, text)
-        return m[0].strip() if m else None
-    m = re.findall(FLEX, text)
-    if not m:
+        matches = re.findall(STRICT, text)
+        return matches[0].strip() if matches else None
+    matches = re.findall(FLEX, text)  # one (group 1, group 2) tuple per match
+    if not matches:
         return None
-    groups = [g for g in m[-1] if g]
-    return groups[0].strip() if groups else None
+    filled_groups = [group for group in matches[-1] if group]
+    return filled_groups[0].strip() if filled_groups else None
     # <<<
 
 %% hint
-`re.findall(r"(a)|(b)", "a b")` returns `[("a", ""), ("", "b")]`. Thus `[g for g in m[-1] if g][0]` is the text of the last match.
+The two rules differ in which match they trust. A GSM8K reference writes `#### <answer>` once, at the end, so strict takes the first `####` match. Free text writes numbers in the steps of the solution, and the answer usually comes last, so flexible takes the last match. `re.findall` gives all matches in order, so one call serves both rules.
+
+%% hint
+The return type of `re.findall` depends on the number of groups in the regex. With one group (STRICT), you get a list of strings. With two groups (FLEX), you get one tuple per match, and the group that did not match is `""`. For example, `re.findall(r"(a)|(b)", "a b")` returns `[("a", ""), ("", "b")]`. Thus the answer is the group of the last tuple that is not empty.
+
+%% hint
+If you return the tuple, or `""` instead of `None`, then the check against `RegexFilter` fails. `"I do not know"` has no match, and the check expects `None` there.
 
 %% code
 # ✅ Check Exercise 4: compare with the RegexFilter of lm-evaluation-harness
 from lm_eval.filters.extraction import RegexFilter
 
-_cases = ["so the total is 9 * 2 = 18.\n#### 18", "#### 1,200.", "The answer is $18.", "It costs 5, then 7.5 dollars",
-          "#### -3 and later #### 4", "I do not know", "x = 42\n\nQuestion: next", "The answer is 3/4"]
-for _mode, (_pat, _grp) in {"strict": (STRICT, 0), "flexible": (FLEX, -1)}.items():
-    _ref = [r[0] for r in RegexFilter(_pat, _grp).apply([[c] for c in _cases], None)]
-    _got = [extract(c, _mode) or "[invalid]" for c in _cases]
-    assert _got == _ref, f"{_mode}: {_got} != {_ref}"
-assert et.gsm8k_match(extract("#### 1,200.", "strict"), "1200"), "normalization: '1,200.' must match '1200'"
+_cases = [
+    "so the total is 9 * 2 = 18.\n#### 18",
+    "#### 1,200.",
+    "The answer is $18.",
+    "It costs 5, then 7.5 dollars",
+    "#### -3 and later #### 4",
+    "I do not know",
+    "x = 42\n\nQuestion: next",
+    "The answer is 3/4",
+]
+# RegexFilter(pattern, group_select): group_select 0 takes the first match, -1 the last.
+_filters = {"strict": RegexFilter(STRICT, 0), "flexible": RegexFilter(FLEX, -1)}
+for _mode, _filter in _filters.items():
+    _filtered = _filter.apply([[case] for case in _cases], None)
+    _reference = [responses[0] for responses in _filtered]
+    _got = [extract(case, _mode) or "[invalid]" for case in _cases]
+    assert _got == _reference, f"{_mode}: {_got} != {_reference}"
+assert et.gsm8k_match(
+    extract("#### 1,200.", "strict"), "1200"
+), "normalization: '1,200.' must match '1200'"
 passed(4)
 
 %% md
@@ -441,23 +572,50 @@ passed(4)
 The cell runs a GSM8K evaluator on 30 test problems with SmolLM2-135M. The prompt has 3 solved examples from the train split ("3-shot"). The model generates up to 128 new tokens with greedy decoding, and stops at `"Question:"`.
 
 %% code
-gsm_train, gsm_test = et.load_gsm8k(3, "train"), et.load_gsm8k(30)
-shots = "".join(f"Question: {d['question']}\nAnswer: {d['answer']}\n\n" for d in gsm_train)
-t = time.time()
-gsm_out = et.hf_generate(smol, smol_tok, [shots + f"Question: {d['question']}\nAnswer:" for d in gsm_test],
-                         max_new_tokens=128, stop=["Question:"], batch_size=15)
-print(f"generated {len(gsm_out)} solutions in {time.time() - t:.0f} s")
+gsm_train = et.load_gsm8k(3, "train")
+gsm_test = et.load_gsm8k(30)
+shots = "".join(
+    f"Question: {example['question']}\nAnswer: {example['answer']}\n\n"
+    for example in gsm_train
+)
+gsm_prompts = [
+    shots + f"Question: {problem['question']}\nAnswer:" for problem in gsm_test
+]
+start_time = time.time()
+gsm_out = et.hf_generate(
+    smol,
+    smol_tok,
+    gsm_prompts,
+    max_new_tokens=128,
+    stop=["Question:"],
+    batch_size=15,
+)
+print(f"generated {len(gsm_out)} solutions in {time.time() - start_time:.0f} s")
 gsm_correct = {}
 for mode in ["strict", "flexible"]:
-    preds = [extract(o, mode) for o in gsm_out]
-    gsm_correct[mode] = [int(et.gsm8k_match(p, d["target"])) for p, d in zip(preds, gsm_test)]
-    print(f"{mode:9s} exact match = {np.mean(gsm_correct[mode]):5.1%}   no answer found: {sum(p is None for p in preds)}/{len(preds)}")
+    answers = [extract(output, mode) for output in gsm_out]
+    gsm_correct[mode] = [
+        int(et.gsm8k_match(answer, problem["target"]))
+        for answer, problem in zip(answers, gsm_test)
+    ]
+    n_missing = sum(answer is None for answer in answers)
+    print(
+        f"{mode:9s} exact match = {np.mean(gsm_correct[mode]):5.1%}   "
+        f"no answer found: {n_missing}/{len(answers)}"
+    )
 print("\nfirst output:\n" + gsm_out[0].strip()[:400])
 
 # The same correct answer in four formats. Only the extraction rule changes.
 gold = gsm_test[0]["target"]
-for txt in [f"#### {gold}", f"The answer is {gold}.", f"The answer is ${gold}.00", f"{gold} eggs, so #### {gold}"]:
-    print(f"{txt!r:32s} strict: {et.gsm8k_match(extract(txt, 'strict'), gold)!s:5s}  flexible: {et.gsm8k_match(extract(txt, 'flexible'), gold)}")
+for answer_text in [
+    f"#### {gold}",
+    f"The answer is {gold}.",
+    f"The answer is ${gold}.00",
+    f"{gold} eggs, so #### {gold}",
+]:
+    strict_ok = et.gsm8k_match(extract(answer_text, "strict"), gold)
+    flexible_ok = et.gsm8k_match(extract(answer_text, "flexible"), gold)
+    print(f"{answer_text!r:32s} strict: {strict_ok!s:5s}  flexible: {flexible_ok}")
 
 %% md
 **Result.** A 135M base model solves almost no GSM8K problems. That is expected: notebook 23 trains a model to reason with RL. The extraction rule still matters:
@@ -491,34 +649,46 @@ Read the deep dive after the exercise for the proof. Compute the ratio as a prod
 
 %% code
 def pass_at_k(n, c, k):
+    """n samples, c of them correct, 1 <= k <= n. Returns the estimate (a float)."""
     # >>> EXERCISE 5: unbiased pass@k
-    # TODO: if n - c < k, every k-subset contains a correct sample: return 1.0
-    # TODO: else return 1 - prod_{i = n-c+1}^{n} (1 - k / i)
+    # TODO: compute the unbiased estimator with the product form above. No factorials
+    #       and no math.comb, so that n = 200 works with floats. Handle the case
+    #       where C(n - c, k) is 0.
     # ---
     if n - c < k:
-        return 1.0
-    prod = 1.0
+        return 1.0  # fewer than k failures: each k-subset contains a correct sample
+    all_fail = 1.0  # C(n - c, k) / C(n, k)
     for i in range(n - c + 1, n + 1):
-        prod *= 1.0 - k / i
-    return 1.0 - prod
+        all_fail *= 1.0 - k / i
+    return 1.0 - all_fail
     # <<<
 
 %% hint
-`range(n - c + 1, n + 1)` gives the $c$ values of $i$. If $c = 0$, the product is empty and the result is 0.
+The ratio $\binom{n-c}{k} / \binom{n}{k}$ is the probability that $k$ samples, selected without replacement, all fail. Each factor $1 - k/i$ of the product is between 0 and 1, so the running product stays a normal float. Factorials of 200 are too large for a float, so the product form is necessary.
+
+%% hint
+If there are fewer than $k$ failures ($n - c < k$), then a set of $k$ samples cannot contain only failures. $\binom{n-c}{k}$ is 0, and pass@k is exactly 1. Return this value before the product, because the product formula does not give 0 for this case.
+
+%% hint
+The product has exactly $c$ factors: $i$ goes from $n - c + 1$ to $n$, both included. If $c = 0$, the product is empty, it is 1, and pass@k is 0. A Python `range` excludes its end, so an off-by-one error here gives wrong values that are close to the true values. The check compares your values with `math.comb` to $10^{-9}$.
 
 %% code
 # ✅ Check Exercise 5: compare with the numpy code of Chen et al. (Figure 3) and with exact combinatorics
-def _codex_pass_at_k(n, c, k):           # copied from Chen et al., 2021, Figure 3
-    if n - c < k: return 1.0
+def _codex_pass_at_k(n, c, k):  # copied from Chen et al., 2021, Figure 3
+    if n - c < k:
+        return 1.0
     return 1.0 - np.prod(1.0 - k / np.arange(n - c + 1, n + 1))
+
 
 for _n in [1, 5, 10, 20, 200]:
     for _c in range(0, _n + 1, max(1, _n // 7)):
         for _k in [1, 2, 5, 10, 100]:
-            if _k > _n: continue
+            if _k > _n:
+                continue
+            _yours = pass_at_k(_n, _c, _k)
             _exact = 1 - math.comb(_n - _c, _k) / math.comb(_n, _k)
-            assert abs(pass_at_k(_n, _c, _k) - _exact) < 1e-9, (_n, _c, _k)
-            assert abs(pass_at_k(_n, _c, _k) - _codex_pass_at_k(_n, _c, _k)) < 1e-9
+            assert abs(_yours - _exact) < 1e-9, (_n, _c, _k)
+            assert abs(_yours - _codex_pass_at_k(_n, _c, _k)) < 1e-9
 assert abs(pass_at_k(10, 3, 1) - 0.3) < 1e-12, "pass@1 must be c / n"
 passed(5)
 
@@ -546,13 +716,15 @@ The cell simulates 200,000 problems with a known $p$. It draws $n = 10$ samples 
 %% code
 rng = np.random.default_rng(0)
 n_sim, p_true = 10, 0.15
-cs = rng.binomial(n_sim, p_true, size=200_000)
+n_correct = rng.binomial(n_sim, p_true, size=200_000)  # c for each simulated problem
 print(f"p = {p_true}, n = {n_sim}")
 for k in [1, 2, 5, 10]:
     truth = 1 - (1 - p_true) ** k
-    unbiased = np.mean([pass_at_k(n_sim, int(c), k) for c in cs])
-    plugin = np.mean(1 - (1 - cs / n_sim) ** k)
-    print(f"k = {k:2d}   true {truth:.4f}   unbiased {unbiased:.4f}   plug-in {plugin:.4f}")
+    unbiased = np.mean([pass_at_k(n_sim, int(c), k) for c in n_correct])
+    plugin = np.mean(1 - (1 - n_correct / n_sim) ** k)
+    print(
+        f"k = {k:2d}   true {truth:.4f}   unbiased {unbiased:.4f}   plug-in {plugin:.4f}"
+    )
 
 %% md
 **Result.** For $k = 1$ the two estimators are the same ($c/n$). For larger $k$ the unbiased estimator matches the true value, and the plug-in estimate is too low. At $k = n$, the unbiased estimator is "at least one of the 10 samples passed", which is exactly what you observe.
@@ -585,39 +757,72 @@ This sandbox is good enough for HumanEval samples on your laptop. It is not a se
 
 ### ✍️ Exercise 6 ⭐⭐ — score the samples of one problem
 
-The program for one sample is the prompt, then the completion, then the tests, then `check(entry_point)`. `et.humaneval_program(problem, completion)` builds it. Run each program with `et.run_sandboxed`. Return the number of samples `n`, the number of passed samples `c`, and pass@k for each `k` in `ks` (use your `pass_at_k`).
+The API facts:
+
+* `et.humaneval_program(problem, completion)` returns the program for one sample: the prompt, then the completion, then the tests, then `check(entry_point)`.
+* `et.run_sandboxed(program, timeout)` runs a program in the sandbox and returns an `et.RunResult`. Its attribute `passed` is `True` only if the program ended without an error.
 
 %% code
 def score_problem(problem, completions, ks=(1,), timeout=5.0):
+    """problem: a HumanEval row. completions: n strings, the bodies that the model wrote.
+
+    Returns (n, c, scores): the number of samples, the number of samples that pass
+    the tests, and a dict {k: pass@k} for each k in ks with k <= n.
+    """
     # >>> EXERCISE 6: score the samples of one problem
-    # TODO: for each completion: r = et.run_sandboxed(et.humaneval_program(problem, completion), timeout)
-    # TODO: count r.passed. Return n, c, and {k: pass_at_k(n, c, k) for k in ks if k <= n}
+    # TODO: run the tests of each completion in the sandbox, with the timeout for each
+    #       program. Use your pass_at_k for the scores.
     # ---
-    results = [et.run_sandboxed(et.humaneval_program(problem, comp), timeout) for comp in completions]
-    n, c = len(results), sum(r.passed for r in results)
-    return n, c, {k: pass_at_k(n, c, k) for k in ks if k <= n}
+    results = []
+    for completion in completions:
+        program = et.humaneval_program(problem, completion)
+        results.append(et.run_sandboxed(program, timeout))
+    n = len(results)
+    c = sum(result.passed for result in results)
+    scores = {k: pass_at_k(n, c, k) for k in ks if k <= n}
+    return n, c, scores
     # <<<
+
+%% hint
+The tests of HumanEval are plain `assert` lines in a function `check`. A sample passes if the full program ends without an exception. Thus you do not need to read the output of the program: one `passed` flag for each sample is all the information that pass@k uses.
+
+%% hint
+Run each completion in its own program and its own sandbox, so that a crash, an endless loop, or a changed global in one sample cannot affect another sample. Then $c$ is the number of `True` flags, and $n$ is the number of completions.
+
+%% hint
+pass@k is defined only for $k \le n$, because you cannot select $k$ samples from fewer than $k$. Leave out each $k$ that is larger than $n$. The check asks for `ks=(1, 2, 4)` with 4 samples, and later cells ask for `ks=(1,)` with 1 sample.
 
 %% code
 # ✅ Check Exercise 6: correct, wrong, endless, and network-using samples
 humaneval = et.load_humaneval(164)
-_p = humaneval[0]
+_problem = humaneval[0]
+_network_body = (
+    "    import socket\n"
+    "    socket.create_connection(('1.1.1.1', 53), timeout=1)\n"
+    "    return True\n"
+)
 _samples = [
-    _p["canonical_solution"],                                   # the reference body: passes
-    "    return False\n",                                       # wrong
-    "    while True:\n        pass\n",                          # never stops: the timeout kills it
-    "    import socket\n    socket.create_connection(('1.1.1.1', 53), timeout=1)\n    return True\n",  # no network
+    _problem["canonical_solution"],  # the reference body: passes
+    "    return False\n",  # wrong
+    "    while True:\n        pass\n",  # never stops: the timeout kills it
+    _network_body,  # no network: the connection fails
 ]
-_t = time.time()
-_n, _c, _pk = score_problem(_p, _samples, ks=(1, 2, 4), timeout=2.0)
+_start = time.time()
+_n, _c, _scores = score_problem(_problem, _samples, ks=(1, 2, 4), timeout=2.0)
 assert (_n, _c) == (4, 1), f"n = {_n}, c = {_c}: only the canonical solution must pass"
-assert abs(_pk[1] - 0.25) < 1e-9 and abs(_pk[4] - 1.0) < 1e-9
-assert time.time() - _t < 10, "the endless loop must be stopped by the timeout"
-_net = et.run_sandboxed("import socket\nsocket.create_connection(('1.1.1.1', 53), timeout=1)")
-assert not _net.passed, "the sandbox must block network connections"
-_canon = [score_problem(p, [p["canonical_solution"]])[1] for p in humaneval[:20]]
-assert sum(_canon) == 20, "all 20 canonical solutions must pass"
-print("network attempt:", _net.detail)
+assert abs(_scores[1] - 0.25) < 1e-9
+assert abs(_scores[4] - 1.0) < 1e-9
+assert time.time() - _start < 10, "the endless loop must be stopped by the timeout"
+_network = et.run_sandboxed(
+    "import socket\nsocket.create_connection(('1.1.1.1', 53), timeout=1)"
+)
+assert not _network.passed, "the sandbox must block network connections"
+_n_canonical_passed = sum(
+    score_problem(problem, [problem["canonical_solution"]])[1]
+    for problem in humaneval[:20]
+)
+assert _n_canonical_passed == 20, "all 20 canonical solutions must pass"
+print("network attempt:", _network.detail)
 passed(6)
 
 %% md
@@ -626,17 +831,34 @@ passed(6)
 Each HumanEval prompt ends with `"""` and a newline. The SmolLM2 tokenizer joins a newline with the indentation after it, so `'\n    '` is one token. When the prompt ends with a lone `'\n'` token, the model sees a token sequence that is rare in its training data. The cell generates greedy completions for 30 problems with the prompt as it is, and with the final newline removed.
 
 %% code
-he20 = humaneval[:30]
-print("last 3 tokens of the prompt:", smol_tok.convert_ids_to_tokens(smol_tok(he20[0]["prompt"]).input_ids[-3:]))
-t = time.time()
-for label, fix in [("prompt as it is", lambda s: s), ("final newline removed", lambda s: s.rstrip())]:
-    probs = [{**p, "prompt": fix(p["prompt"])} for p in he20]
-    outs = et.hf_generate(smol, smol_tok, [p["prompt"] for p in probs], max_new_tokens=128,
-                          stop=et.HUMANEVAL_STOP, batch_size=20)
-    c = sum(score_problem(p, [o])[1] for p, o in zip(probs, outs))
-    empty = sum(not o.strip() for o in outs)
-    print(f"{label:22s} greedy pass@1 = {c}/{len(probs)}   empty completions = {empty}")
-print(f"({time.time() - t:.0f} s)")
+he30 = humaneval[:30]
+last_prompt_ids = smol_tok(he30[0]["prompt"]).input_ids[-3:]
+print("last 3 tokens of the prompt:", smol_tok.convert_ids_to_tokens(last_prompt_ids))
+start_time = time.time()
+prompt_fixes = [
+    ("prompt as it is", lambda prompt: prompt),
+    ("final newline removed", lambda prompt: prompt.rstrip()),
+]
+for label, fix in prompt_fixes:
+    problems = [{**problem, "prompt": fix(problem["prompt"])} for problem in he30]
+    completions = et.hf_generate(
+        smol,
+        smol_tok,
+        [problem["prompt"] for problem in problems],
+        max_new_tokens=128,
+        stop=et.HUMANEVAL_STOP,
+        batch_size=20,
+    )
+    n_passed = sum(
+        score_problem(problem, [completion])[1]
+        for problem, completion in zip(problems, completions)
+    )
+    n_empty = sum(not completion.strip() for completion in completions)
+    print(
+        f"{label:22s} greedy pass@1 = {n_passed}/{len(problems)}   "
+        f"empty completions = {n_empty}"
+    )
+print(f"({time.time() - start_time:.0f} s)")
 
 %% md
 **Result.** With the prompt as it is, the model writes empty completions, and every test fails. Remove one newline, and the model writes code for each problem. Most of this code is wrong, because the model is small, but it can pass a test. The model did not change, only one token of the prompt. lm-eval runs HumanEval with the prompt as it is (`doc_to_text: "{{prompt}}"`). Thus a harness that strips the prompt and a harness that does not can report different numbers for the same model. This problem has a name: the **token boundary** problem. Some harnesses fix it with "token healing".
@@ -646,15 +868,30 @@ print(f"({time.time() - t:.0f} s)")
 The cell generates $n = 5$ samples for each of 15 problems with temperature 0.8 and top-p 0.95 (the nucleus setting of Chen et al., 2021, §3.2). It uses the fixed prompts.
 
 %% code
-he15 = [{**p, "prompt": p["prompt"].rstrip()} for p in humaneval[:15]]
-t = time.time()
-samples = et.hf_generate(smol, smol_tok, [p["prompt"] for p in he15 for _ in range(5)], max_new_tokens=128,
-                         stop=et.HUMANEVAL_STOP, do_sample=True, temperature=0.8, top_p=0.95, batch_size=25, seed=0)
-he_scores = [score_problem(p, samples[5 * i:5 * i + 5], ks=(1, 5)) for i, p in enumerate(he15)]
-print(f"{len(samples)} samples generated and run in {time.time() - t:.0f} s")
+he15 = [{**problem, "prompt": problem["prompt"].rstrip()} for problem in humaneval[:15]]
+n_samples = 5
+start_time = time.time()
+samples = et.hf_generate(
+    smol,
+    smol_tok,
+    [problem["prompt"] for problem in he15 for _ in range(n_samples)],
+    max_new_tokens=128,
+    stop=et.HUMANEVAL_STOP,
+    do_sample=True,
+    temperature=0.8,
+    top_p=0.95,
+    batch_size=25,
+    seed=0,
+)
+he_scores = []  # one (n, c, {k: pass@k}) tuple per problem
+for index, problem in enumerate(he15):
+    problem_samples = samples[n_samples * index : n_samples * (index + 1)]
+    he_scores.append(score_problem(problem, problem_samples, ks=(1, 5)))
+print(f"{len(samples)} samples generated and run in {time.time() - start_time:.0f} s")
 print("correct samples per problem:", [c for _, c, _ in he_scores])
 for k in (1, 5):
-    print(f"pass@{k} = {np.mean([s[2][k] for s in he_scores]):.1%}")
+    mean_pass_at_k = np.mean([scores[k] for _, _, scores in he_scores])
+    print(f"pass@{k} = {mean_pass_at_k:.1%}")
 
 %% md
 **Result.** pass@5 is larger than pass@1, because more attempts give more chances. With 15 problems and a weak model, both numbers have very large error bars. Do not compare them with published HumanEval scores, which use all 164 problems and larger models. The last `🖥️` cell of Section 8 runs all four evaluators with more items.
@@ -691,39 +928,58 @@ The key term is the covariance. Two models get many of the same questions right 
 %% code
 from statistics import NormalDist
 
+
 def paired_diff(a, b):
-    """Mean of a - b and its standard error. a and b are per-question scores on the same questions."""
+    """a, b: the n per-question scores s_A and s_B, on the same questions (lists or arrays).
+
+    Returns (mean of d, SE of the mean of d) as two floats.
+    """
     # >>> EXERCISE 7a: paired difference
-    # TODO: d = a - b (as numpy arrays); return d.mean() and d.std(ddof=1) / sqrt(n)
+    # TODO: compute the mean of the paired differences d_i and its standard error,
+    #       with the sample variance (n - 1 in the denominator).
     # ---
-    d = np.asarray(a, float) - np.asarray(b, float)
-    return float(d.mean()), float(d.std(ddof=1) / math.sqrt(len(d)))
+    d = np.asarray(a, float) - np.asarray(b, float)  # (n,)
+    standard_error = d.std(ddof=1) / math.sqrt(len(d))
+    return float(d.mean()), float(standard_error)
     # <<<
+
 
 def questions_needed(delta, omega2, alpha=0.05, power=0.8):
-    """Miller (2024) Eq. 9 with K = 1. Round up."""
+    """Miller (2024) Eq. 9 with K = 1. Returns the sample size n, rounded up (an int)."""
     # >>> EXERCISE 7b: sample size
-    # TODO: z = NormalDist().inv_cdf; n = (z(1 - alpha/2) + z(power))**2 * omega2 / delta**2; return ceil(n)
+    # TODO: compute n from the sample-size formula above, for a two-sided test at
+    #       level alpha with the given power.
     # ---
-    z = NormalDist().inv_cdf
-    return math.ceil((z(1 - alpha / 2) + z(power)) ** 2 * omega2 / delta ** 2)
+    z_alpha = NormalDist().inv_cdf(1 - alpha / 2)  # two-sided: alpha / 2 in each tail
+    z_beta = NormalDist().inv_cdf(power)
+    return math.ceil((z_alpha + z_beta) ** 2 * omega2 / delta**2)
     # <<<
 
 %% hint
-The paired standard error is the ordinary standard error of the differences $d_i$. Use `ddof=1` for the sample variance.
+The two models answer the same questions, so treat each question as one measurement of the difference: $d_i = s_{A,i} - s_{B,i}$. Then the paired standard error is the ordinary standard error of the mean of the $d_i$. The covariance term of $\omega^2$ is in the $d_i$ automatically, so you do not compute it.
 
 %% hint
-`NormalDist().inv_cdf(0.975)` is 1.96 and `NormalDist().inv_cdf(0.8)` is 0.84.
+The data is a sample, not the full population, so divide the variance by $n - 1$. NumPy divides by $n$ unless you give `ddof=1`. The check compares your result with `scipy.stats.ttest_rel`, which uses $n - 1$, so a wrong divisor fails the check.
+
+%% hint
+For Exercise 7b, a quantile function converts a probability into a $z$ value. `statistics.NormalDist().inv_cdf` is this function: it gives 1.96 for 0.975 and 0.84 for 0.8. The test is two-sided, so $z_{\alpha/2}$ uses the probability $1 - \alpha/2$. Round up, because a fraction of a question does not exist and fewer questions give less power.
 
 %% code
 # ✅ Check Exercise 7: compare with scipy's paired t-test and with Miller's worked example
 from scipy import stats
-_a = np.random.default_rng(1).integers(0, 2, 300)
-_b = np.where(np.random.default_rng(2).random(300) < 0.8, _a, 1 - _a)
-_m, _se = paired_diff(_a, _b)
-_t = stats.ttest_rel(_a, _b).statistic
-assert abs(_m / _se - _t) < 1e-9, "mean / SE must equal the statistic of scipy.stats.ttest_rel"
-assert questions_needed(0.03, 1 / 9) == 969, "Miller (2024, §5) finds about 969 questions for delta = 3 points"
+
+_scores_a = np.random.default_rng(1).integers(0, 2, 300)
+# Model B agrees with model A on about 80% of the questions.
+_agree = np.random.default_rng(2).random(300) < 0.8
+_scores_b = np.where(_agree, _scores_a, 1 - _scores_a)
+_mean, _se = paired_diff(_scores_a, _scores_b)
+_t_statistic = stats.ttest_rel(_scores_a, _scores_b).statistic
+assert (
+    abs(_mean / _se - _t_statistic) < 1e-9
+), "mean / SE must equal the statistic of scipy.stats.ttest_rel"
+assert (
+    questions_needed(0.03, 1 / 9) == 969
+), "Miller (2024, §5) finds about 969 questions for delta = 3 points"
 assert questions_needed(0.03, 1 / 9) == et.sample_size(0.03, 1 / 9)
 passed(7)
 
@@ -733,20 +989,37 @@ passed(7)
 The cell uses the per-question HellaSwag scores of SmolLM2-135M from Section 2.1. Is the "char" rule better than the "none" rule? The cell computes the 95% bootstrap interval of each accuracy, then the paired and the unpaired test of the difference.
 
 %% code
-S = {n: np.array(hs_correct["SmolLM2-135M", n]) for n in ["none", "token", "char"]}
-for name, v in S.items():
-    m, lo, hi = ev.bootstrap_ci(list(v))
-    print(f"accuracy ({name:5s}) = {m:.1%}   SE = {ev.standard_error(list(v)):.1%}   95% bootstrap CI = [{lo:.1%}, {hi:.1%}]")
+smol_scores = {
+    norm: np.array(hs_correct["SmolLM2-135M", norm])
+    for norm in ["none", "token", "char"]
+}
+for norm, scores in smol_scores.items():
+    mean, low, high = ev.bootstrap_ci(list(scores))
+    standard_error = ev.standard_error(list(scores))
+    print(
+        f"accuracy ({norm:5s}) = {mean:.1%}   SE = {standard_error:.1%}   "
+        f"95% bootstrap CI = [{low:.1%}, {high:.1%}]"
+    )
 
-print(f"\n{'comparison':14s} {'diff':>6s} {'disagree':>9s} {'unpaired SE':>12s} {'z':>6s} {'paired SE':>10s} {'z':>6s}"
-      f" {'n for 1 pt (paired / unpaired)':>32s}")
-for a, b in [("char", "none"), ("token", "none")]:
-    A, B = S[a], S[b]
-    diff, se_paired = paired_diff(A, B)
-    se_unpaired = math.sqrt(A.var(ddof=1) / len(A) + B.var(ddof=1) / len(B))
-    n_p, n_u = questions_needed(0.01, np.var(A - B, ddof=1)), questions_needed(0.01, A.var(ddof=1) + B.var(ddof=1))
-    print(f"{a + ' - ' + b:14s} {diff:+6.1%} {int((A != B).sum()):5d}/{len(A)} {se_unpaired:12.1%} {diff / se_unpaired:6.2f}"
-          f" {se_paired:10.1%} {diff / se_paired:6.2f} {n_p:>20d} / {n_u}")
+print(
+    f"\n{'comparison':14s} {'diff':>6s} {'disagree':>9s} {'unpaired SE':>12s} {'z':>6s} {'paired SE':>10s} {'z':>6s}"
+    f" {'n for 1 pt (paired / unpaired)':>32s}"
+)
+for norm_a, norm_b in [("char", "none"), ("token", "none")]:
+    s_A, s_B = smol_scores[norm_a], smol_scores[norm_b]
+    diff, se_paired = paired_diff(s_A, s_B)
+    # The unpaired test assumes Cov(s_A, s_B) = 0.
+    var_A, var_B = s_A.var(ddof=1), s_B.var(ddof=1)
+    se_unpaired = math.sqrt(var_A / len(s_A) + var_B / len(s_B))
+    omega2_paired = np.var(s_A - s_B, ddof=1)
+    n_paired = questions_needed(0.01, omega2_paired)
+    n_unpaired = questions_needed(0.01, var_A + var_B)
+    n_disagree = int((s_A != s_B).sum())
+    print(
+        f"{norm_a + ' - ' + norm_b:14s} {diff:+6.1%} {n_disagree:5d}/{len(s_A)} "
+        f"{se_unpaired:12.1%} {diff / se_unpaired:6.2f}"
+        f" {se_paired:10.1%} {diff / se_paired:6.2f} {n_paired:>20d} / {n_unpaired}"
+    )
 print("|z| > 1.96 means significant at the 5% level")
 
 %% md
@@ -780,33 +1053,66 @@ The cell trains the character GPT with 3 seeds and evaluates it during training 
 * **ARC-Easy cloze:** 150 ARC questions. The model has never seen science text.
 
 %% code
-sh_items = et.shuffle_cloze(ctok.decode(val[4000:].tolist()), n=150, ctx_len=96, cont_len=32, seed=0)
-arc_cloze = [et.MCItem(f"Question: {it.query}\nAnswer:", it.choices, it.gold) for it in et.load_arc(150)]
-data_all = torch.tensor(ctok.encode(tiny_shakespeare()), dtype=torch.long)
-train_ids = data_all[:int(0.9 * len(data_all))]
+sh_items = et.shuffle_cloze(
+    char_tok.decode(val[4000:].tolist()), n=150, ctx_len=96, cont_len=32, seed=0
+)
+arc_cloze = [cloze_form(item) for item in et.load_arc(150)]
+all_ids = torch.tensor(char_tok.encode(tiny_shakespeare()), dtype=torch.long)
+train_ids = all_ids[: int(0.9 * len(all_ids))]
+TASKS = {"Shakespeare word order": sh_items, "ARC-Easy cloze": arc_cloze}
+
 
 def eval_both(model):
-    fn = et.gpt_logits_fn(model)
-    return {name: np.mean(et.evaluate_mc(fn, gpt_enc, items, 0, norms=("char",), batch_size=150,
-                                         max_len=cfg.block_size)["char"])
-            for name, items in [("Shakespeare word order", sh_items), ("ARC-Easy cloze", arc_cloze)]}
+    """The char-normalized cloze accuracy of the GPT on each task in TASKS."""
+    logits_fn = et.gpt_logits_fn(model)
+    accuracies = {}
+    for task, items in TASKS.items():
+        correct = et.evaluate_mc(
+            logits_fn,
+            gpt_enc,
+            items,
+            0,
+            norms=("char",),
+            batch_size=150,
+            max_len=cfg.block_size,
+        )["char"]
+        accuracies[task] = np.mean(correct)
+    return accuracies
+
 
 steps = [0, 50, 150, 300, 500]
-t = time.time()
-curves = {seed: et.train_gpt_with_evals(cfg, train_ids, eval_both, steps, seed=seed)[1] for seed in [0, 1, 2]}
-print(f"3 seeds x {steps[-1]} steps with {len(steps)} evaluations each: {time.time() - t:.0f} s\n")
+start_time = time.time()
+# curves[seed][step][task] is an accuracy.
+curves = {}
+for seed in [0, 1, 2]:
+    _, curves[seed] = et.train_gpt_with_evals(
+        cfg, train_ids, eval_both, steps, seed=seed
+    )
+elapsed = time.time() - start_time
+print(
+    f"3 seeds x {steps[-1]} steps with {len(steps)} evaluations each: {elapsed:.0f} s\n"
+)
 
 fig, axes = plt.subplots(1, 2, figsize=(10, 3), sharey=True)
-for ax, task in zip(axes, ["Shakespeare word order", "ARC-Easy cloze"]):
-    final = [curves[s][steps[-1]][task] for s in curves]
-    rho = np.mean([stats.spearmanr(steps, [curves[s][st][task] for st in steps]).statistic for s in curves])
-    print(f"{task:22s} final = {np.mean(final):.1%} ± {np.std(final, ddof=1):.1%} (seed std)   "
-          f"chance = 25%   mean Spearman(step, score) = {rho:+.2f}")
-    for s in curves:
-        ax.plot(steps, [curves[s][st][task] for st in steps], "o-", label=f"seed {s}")
+for ax, task in zip(axes, TASKS):
+    final = [curves[seed][steps[-1]][task] for seed in curves]
+    correlations = []
+    for seed in curves:
+        curve = [curves[seed][step][task] for step in steps]
+        correlations.append(stats.spearmanr(steps, curve).statistic)
+        ax.plot(steps, curve, "o-", label=f"seed {seed}")
+    rho = np.mean(correlations)
+    print(
+        f"{task:22s} final = {np.mean(final):.1%} ± {np.std(final, ddof=1):.1%} (seed std)   "
+        f"chance = 25%   mean Spearman(step, score) = {rho:+.2f}"
+    )
     ax.axhline(0.25, color="gray", ls="--", label="chance")
-    ax.set_title(task); ax.set_xlabel("training step")
-axes[0].set_ylabel("accuracy (char norm)"); axes[0].legend(); plt.tight_layout(); plt.show()
+    ax.set_title(task)
+    ax.set_xlabel("training step")
+axes[0].set_ylabel("accuracy (char norm)")
+axes[0].legend()
+plt.tight_layout()
+plt.show()
 
 %% md
 **Result.** The two tasks show the difference between a useful and a useless benchmark for this model:
@@ -837,22 +1143,49 @@ The cell runs `lm_eval.simple_evaluate` on the first 30 ARC-Easy test items with
 import lm_eval
 from lm_eval.models.huggingface import HFLM
 
-t = time.time()
+start_time = time.time()
 lm = HFLM(pretrained=smol, tokenizer=smol_tok, batch_size=16, device="cpu")
-with contextlib.redirect_stderr(io.StringIO()):         # hide the progress bars of lm-eval
-    lme = lm_eval.simple_evaluate(model=lm, tasks=["arc_easy"], limit=30, num_fewshot=0, log_samples=True,
-                                  bootstrap_iters=0, verbosity="ERROR")
-lme_samples = sorted(lme["samples"]["arc_easy"], key=lambda s: s["doc_id"])
-lme_lls = [r[0][0] for s in lme_samples for r in s["resps"]]
-print(f"lm-eval: {time.time() - t:.0f} s   acc = {lme['results']['arc_easy']['acc,none']:.1%}   acc_norm = {lme['results']['arc_easy']['acc_norm,none']:.1%}")
-print("lm-eval prompt of item 0:", repr(lme_samples[0]["arguments"][0][0]), "+", repr(lme_samples[0]["arguments"][0][1]))
+with contextlib.redirect_stderr(io.StringIO()):  # hide the progress bars of lm-eval
+    lme = lm_eval.simple_evaluate(
+        model=lm,
+        tasks=["arc_easy"],
+        limit=30,
+        num_fewshot=0,
+        log_samples=True,
+        bootstrap_iters=0,
+        verbosity="ERROR",
+    )
+lme_samples = sorted(lme["samples"]["arc_easy"], key=lambda sample: sample["doc_id"])
+# Each response of a log-likelihood request is (loglik, is_greedy).
+lme_lls = [response[0][0] for sample in lme_samples for response in sample["resps"]]
+lme_metrics = lme["results"]["arc_easy"]
+print(
+    f"lm-eval: {time.time() - start_time:.0f} s   acc = {lme_metrics['acc,none']:.1%}   "
+    f"acc_norm = {lme_metrics['acc_norm,none']:.1%}"
+)
+first_context, first_continuation = lme_samples[0]["arguments"][0]
+print("lm-eval prompt of item 0:", repr(first_context), "+", repr(first_continuation))
 
-mine = et.mc_loglik(smol_fn, smol_enc, [et.MCItem(f"Question: {it.query}\nAnswer:", it.choices, it.gold) for it in arc[:30]],
-                    smol_tok.pad_token_id, batch_size=32)
-my_lls = [l for r in mine for l in r["lls"]]
-print(f"max |difference| of {len(my_lls)} log-likelihoods: {max(abs(a - b) for a, b in zip(my_lls, lme_lls)):.1e} nats")
-print(f"your harness: acc = {np.mean([choose(r['lls']) == it.gold for r, it in zip(mine, arc)]):.1%}   "
-      f"acc_norm = {np.mean([choose(r['lls'], n_chars=r['n_chars'], norm='char') == it.gold for r, it in zip(mine, arc)]):.1%}")
+mine = et.mc_loglik(
+    smol_fn,
+    smol_enc,
+    [cloze_form(item) for item in arc[:30]],
+    smol_tok.pad_token_id,
+    batch_size=32,
+)
+my_lls = [ll for result in mine for ll in result["lls"]]
+max_difference = max(abs(mine_ll - lme_ll) for mine_ll, lme_ll in zip(my_lls, lme_lls))
+print(f"max |difference| of {len(my_lls)} log-likelihoods: {max_difference:.1e} nats")
+my_acc = np.mean(
+    [choose(result["lls"]) == item.gold for result, item in zip(mine, arc)]
+)
+my_acc_norm = np.mean(
+    [
+        choose(result["lls"], n_chars=result["n_chars"], norm="char") == item.gold
+        for result, item in zip(mine, arc)
+    ]
+)
+print(f"your harness: acc = {my_acc:.1%}   acc_norm = {my_acc_norm:.1%}")
 
 %% md
 ### 🔬 Test the claim: one setting at a time changes the score
@@ -861,24 +1194,41 @@ The cell changes one setting at a time on 100 ARC-Easy items with SmolLM2-135M. 
 
 %% code
 arc_train = et.load_arc(3, split="train")
-fewshot = "".join(f"Question: {d.query}\nAnswer: {d.choices[d.gold]}\n\n" for d in arc_train)
+fewshot = "".join(
+    f"Question: {example.query}\nAnswer: {example.choices[example.gold]}\n\n"
+    for example in arc_train
+)
+# Each variant: (a function that builds the prompt of an item, the scoring rule).
 variants = {
-    "lm-eval default (acc)":        (lambda it: f"Question: {it.query}\nAnswer:", "none"),
-    "normalization: char":          (lambda it: f"Question: {it.query}\nAnswer:", "char"),
-    "template: 'Q: ... A:'":        (lambda it: f"Q: {it.query}\nA:", "none"),
-    "template: no 'Answer:' cue":   (lambda it: it.query, "none"),
-    "3-shot instead of 0-shot":     (lambda it: fewshot + f"Question: {it.query}\nAnswer:", "none"),
+    "lm-eval default (acc)": (lambda item: f"Question: {item.query}\nAnswer:", "none"),
+    "normalization: char": (lambda item: f"Question: {item.query}\nAnswer:", "char"),
+    "template: 'Q: ... A:'": (lambda item: f"Q: {item.query}\nA:", "none"),
+    "template: no 'Answer:' cue": (lambda item: item.query, "none"),
+    "3-shot instead of 0-shot": (
+        lambda item: fewshot + f"Question: {item.query}\nAnswer:",
+        "none",
+    ),
 }
-t = time.time()
-var_scores = {}
-for name, (tmpl, norm) in variants.items():
-    items = [et.MCItem(tmpl(it), it.choices, it.gold) for it in arc]
-    var_scores[name] = et.evaluate_mc(smol_fn, smol_enc, items, smol_tok.pad_token_id, norms=(norm,), batch_size=32)[norm]
-base = var_scores["lm-eval default (acc)"]
-print(f"({time.time() - t:.0f} s)  {len(arc)} items\n{'setting':30s} {'acc':>6s} {'diff':>7s} {'paired SE':>10s} {'z':>6s}")
-for name, v in var_scores.items():
-    d, se = paired_diff(v, base) if v is not base else (0.0, float("nan"))
-    print(f"{name:30s} {np.mean(v):6.1%} {d:+7.1%} {se:10.1%} {d / se if se == se else 0:6.2f}")
+start_time = time.time()
+variant_scores = {}
+for name, (build_prompt, norm) in variants.items():
+    items = [et.MCItem(build_prompt(item), item.choices, item.gold) for item in arc]
+    variant_scores[name] = et.evaluate_mc(
+        smol_fn, smol_enc, items, smol_tok.pad_token_id, norms=(norm,), batch_size=32
+    )[norm]
+baseline_name = "lm-eval default (acc)"
+baseline = variant_scores[baseline_name]
+print(
+    f"({time.time() - start_time:.0f} s)  {len(arc)} items\n"
+    f"{'setting':30s} {'acc':>6s} {'diff':>7s} {'paired SE':>10s} {'z':>6s}"
+)
+for name, scores in variant_scores.items():
+    if name == baseline_name:
+        diff, se, z = 0.0, float("nan"), 0.0  # a setting against itself
+    else:
+        diff, se = paired_diff(scores, baseline)
+        z = diff / se
+    print(f"{name:30s} {np.mean(scores):6.1%} {diff:+7.1%} {se:10.1%} {z:6.2f}")
 
 %% md
 **Result.** The table gives a range of scores for one model on one benchmark. Read the $z$ column before you believe a change: with 100 items, only a change with $|z| > 2$ is more than noise. A difference of a few points between two published scores is easy to get from settings alone.
@@ -918,42 +1268,78 @@ A test item is **contaminated** if the model saw it, or a close copy, during tra
 
 %% code
 def ngrams(text, n=13):
+    """Returns the set of word n-grams of text, each one a tuple of n strings."""
     # >>> EXERCISE 8a: word n-grams
-    # TODO: words = re.findall(r"[a-z0-9]+", text.lower()); return the set of tuples of n consecutive words
+    # TODO: split the lowercased text into words of letters and digits only (the other
+    #       characters separate words), and return each run of n consecutive words.
     # ---
-    w = re.findall(r"[a-z0-9]+", text.lower())
-    return {tuple(w[i:i + n]) for i in range(len(w) - n + 1)}
+    words = re.findall(r"[a-z0-9]+", text.lower())
+    return {tuple(words[i : i + n]) for i in range(len(words) - n + 1)}
     # <<<
 
+
 def overlap(text, corpus_ngrams, n=13):
+    """Returns the fraction (a float in [0, 1]) of the n-grams of text in corpus_ngrams."""
     # >>> EXERCISE 8b: overlap fraction
-    # TODO: g = ngrams(text, n); return len(g & corpus_ngrams) / len(g), or 0.0 if g is empty
+    # TODO: compute the fraction. A text with fewer than n words has no n-grams:
+    #       return 0.0 for it.
     # ---
-    g = ngrams(text, n)
-    return len(g & corpus_ngrams) / len(g) if g else 0.0
+    text_ngrams = ngrams(text, n)
+    if not text_ngrams:
+        return 0.0
+    return len(text_ngrams & corpus_ngrams) / len(text_ngrams)
     # <<<
+
+%% hint
+Contamination is a property of the words, not of the format. If "Janet's" and "janets" are different words, then a copy with other punctuation or case does not match. Thus lowercase the text first, and keep only runs of letters and digits as words. A regular expression that finds all these runs does both jobs in one call.
+
+%% hint
+A set of tuples is the correct data structure, because a tuple is hashable and a list is not. A set also makes the corpus test fast: the intersection `a & b` of two sets costs about one look-up per element. A text of $w$ words has $w - n + 1$ $n$-grams. If $w < n$, this number is 0 or less, and `range` gives no $n$-grams, which is correct.
+
+%% hint
+For Exercise 8b, divide by the number of distinct $n$-grams of the text, because `ngrams` returns a set. A text without $n$-grams gives a division by zero, so return 0.0 before the division.
 
 %% code
 # ✅ Check Exercise 8
 assert ngrams("A b, C d!", 2) == {("a", "b"), ("b", "c"), ("c", "d")}
 assert ngrams("too short", 13) == set()
-_c = ngrams("the quick brown fox jumps over the lazy dog", 3)
-assert abs(overlap("A quick brown fox jumps high", _c, 3) - 2 / 4) < 1e-12
-for _s in ["Janet's ducks lay 16 eggs per day. She eats three for breakfast every morning and bakes muffins.", "x"]:
-    assert ngrams(_s, 5) == et.ngrams(_s, 5)
+_corpus = ngrams("the quick brown fox jumps over the lazy dog", 3)
+assert abs(overlap("A quick brown fox jumps high", _corpus, 3) - 2 / 4) < 1e-12
+assert overlap("too short", _corpus, 3) == 0.0, "a text without n-grams has overlap 0.0"
+for _text in [
+    "Janet's ducks lay 16 eggs per day. She eats three for breakfast every morning and bakes muffins.",
+    "x",
+]:
+    assert ngrams(_text, 5) == et.ngrams(_text, 5)
 passed(8)
 
 %% code
-gsm_tr_all, gsm_te_all = et.load_gsm8k(7473, "train"), et.load_gsm8k(1319, "test")
+gsm_train_all = et.load_gsm8k(7473, "train")
+gsm_test_all = et.load_gsm8k(1319, "test")
+
+
+def corpus_ngrams(problems, n):
+    """The union of the n-grams of all questions."""
+    return set().union(*(ngrams(problem["question"], n) for problem in problems))
+
+
 for n in [8, 13]:
-    corpus = set().union(*(ngrams(d["question"], n) for d in gsm_tr_all))
-    ov = np.array([overlap(d["question"], corpus, n) for d in gsm_te_all])
-    print(f"{n:2d}-grams: {np.sum(ov > 0):4d} of {len(ov)} GSM8K test questions share an n-gram with a train question "
-          f"({np.sum(ov >= 0.5)} share 50% or more)")
-corpus = set().union(*(ngrams(d["question"], 13) for d in gsm_tr_all))
-i = int(np.argmax([overlap(d["question"], corpus) for d in gsm_te_all]))
-twin = next(d for d in gsm_tr_all if ngrams(d["question"]) & ngrams(gsm_te_all[i]["question"]))
-print("\nTEST :", gsm_te_all[i]["question"])
+    corpus = corpus_ngrams(gsm_train_all, n)
+    overlaps = np.array(
+        [overlap(problem["question"], corpus, n) for problem in gsm_test_all]
+    )
+    print(
+        f"{n:2d}-grams: {np.sum(overlaps > 0):4d} of {len(overlaps)} GSM8K test questions share an n-gram with a train question "
+        f"({np.sum(overlaps >= 0.5)} share 50% or more)"
+    )
+corpus = corpus_ngrams(gsm_train_all, 13)
+test_overlaps = [overlap(problem["question"], corpus) for problem in gsm_test_all]
+most_overlapping = gsm_test_all[int(np.argmax(test_overlaps))]
+test_ngrams = ngrams(most_overlapping["question"])
+twin = next(
+    problem for problem in gsm_train_all if ngrams(problem["question"]) & test_ngrams
+)
+print("\nTEST :", most_overlapping["question"])
 print("TRAIN:", twin["question"])
 
 %% md
@@ -970,18 +1356,47 @@ The real problem is the pretraining data, which is the whole web. Benchmarks are
 A chat model is fine-tuned on one exact format of special tokens. If the evaluator sends another format, the model sees text unlike its fine-tuning data. The cell runs the ARC MCF evaluator on 50 items with Qwen2.5-0.5B-Instruct three times: with no template, with its own template, and with the Llama-2 template, which is wrong for Qwen.
 
 %% code
-qwen_tmpl = lambda p: qwen_tok.apply_chat_template([{"role": "user", "content": p.rsplit("Answer:", 1)[0] + "Answer with the letter only."}],
-                                                   tokenize=False, add_generation_prompt=True)
-llama2_tmpl = lambda p: f"[INST] {p.rsplit('Answer:', 1)[0]}Answer with the letter only. [/INST]"
-print("Qwen template:\n" + qwen_tmpl(et.mcf_prompt(arc[0])))
-t = time.time()
-for name, tmpl, prefix in [("no template (plain text)", None, " "), ("Qwen's own chat template", qwen_tmpl, ""),
-                           ("Llama-2 template (wrong)", llama2_tmpl, " ")]:
-    pred = et.mcf_predict(qwen_fn, qwen_enc, arc[:50], qwen_tok.pad_token_id, template=tmpl, letter_prefix=prefix)
-    letters = [arc[j].labels[p] for j, p in enumerate(pred)]
-    print(f"{name:26s} MCF accuracy = {np.mean([p == it.gold for p, it in zip(pred, arc)]):5.1%}   "
-          f"share of answers 'A' = {letters.count('A') / len(letters):5.1%}")
-print(f"({time.time() - t:.0f} s)")
+def without_answer_cue(mcf_prompt):
+    """The MCF prompt without its final "Answer:", plus an instruction for a chat model."""
+    question_and_choices = mcf_prompt.rsplit("Answer:", 1)[0]
+    return question_and_choices + "Answer with the letter only."
+
+
+def qwen_template(mcf_prompt):
+    messages = [{"role": "user", "content": without_answer_cue(mcf_prompt)}]
+    return qwen_tok.apply_chat_template(
+        messages, tokenize=False, add_generation_prompt=True
+    )
+
+
+def llama2_template(mcf_prompt):
+    return f"[INST] {without_answer_cue(mcf_prompt)} [/INST]"
+
+
+print("Qwen template:\n" + qwen_template(et.mcf_prompt(arc[0])))
+start_time = time.time()
+# letter_prefix is "" after a chat template, because the template ends with a newline.
+for name, template, letter_prefix in [
+    ("no template (plain text)", None, " "),
+    ("Qwen's own chat template", qwen_template, ""),
+    ("Llama-2 template (wrong)", llama2_template, " "),
+]:
+    predictions = et.mcf_predict(
+        qwen_fn,
+        qwen_enc,
+        arc[:50],
+        qwen_tok.pad_token_id,
+        template=template,
+        letter_prefix=letter_prefix,
+    )
+    letters = [item.labels[pred] for item, pred in zip(arc, predictions)]
+    accuracy = np.mean([pred == item.gold for pred, item in zip(predictions, arc)])
+    share_a = letters.count("A") / len(letters)
+    print(
+        f"{name:26s} MCF accuracy = {accuracy:5.1%}   "
+        f"share of answers 'A' = {share_a:5.1%}"
+    )
+print(f"({time.time() - start_time:.0f} s)")
 
 %% md
 **Result.** With no template and with its own template, Qwen answers well, and its answers are spread over the four letters. With the wrong template, the accuracy falls to about chance, and most answers are "A". The weights are the same in the three rows. Only the format of the prompt changed.
@@ -1001,24 +1416,45 @@ The cell checks a small judge against labels. Qwen2.5-0.5B-Instruct sees an ARC 
 %% code
 rng = random.Random(0)
 judge_items = arc[:50]
-t = time.time()
-prompts, meta = [], []
-for it in judge_items:
-    wrong = rng.choice([i for i in range(len(it.choices)) if i != it.gold])
-    for order in [(it.gold, wrong), (wrong, it.gold)]:
-        msg = (f"Question: {it.query}\nAnswer 1: {it.choices[order[0]]}\nAnswer 2: {it.choices[order[1]]}\n"
-               "Which answer is correct? Reply with 1 or 2.")
-        prompts.append(qwen_enc(qwen_tok.apply_chat_template([{"role": "user", "content": msg}], tokenize=False,
-                                                             add_generation_prompt=True)))
-        meta.append((it, order))
-logits = et.last_logits(qwen_fn, prompts, qwen_tok.pad_token_id, batch_size=20)
-one, two = qwen_enc("1")[0], qwen_enc("2")[0]
-picks = [order[int(lg[two] > lg[one])] for lg, (it, order) in zip(logits, meta)]
-first = np.mean([p == order[0] for p, (it, order) in zip(picks, meta)])
-correct = np.mean([p == it.gold for p, (it, order) in zip(picks, meta)])
-consistent = np.mean([picks[2 * j] == picks[2 * j + 1] for j in range(len(judge_items))])
-longer = np.mean([len(it.choices[p]) >= max(len(it.choices[o]) for o in order) for p, (it, order) in zip(picks, meta)])
-print(f"{len(judge_items)} pairs x 2 orders in {time.time() - t:.0f} s")
+start_time = time.time()
+prompts = []
+shown_orders = []  # (item, (index of answer 1, index of answer 2)) for each prompt
+for item in judge_items:
+    wrong = rng.choice([i for i in range(len(item.choices)) if i != item.gold])
+    for order in [(item.gold, wrong), (wrong, item.gold)]:
+        first_answer = item.choices[order[0]]
+        second_answer = item.choices[order[1]]
+        message = (
+            f"Question: {item.query}\nAnswer 1: {first_answer}\nAnswer 2: {second_answer}\n"
+            "Which answer is correct? Reply with 1 or 2."
+        )
+        chat_text = qwen_tok.apply_chat_template(
+            [{"role": "user", "content": message}],
+            tokenize=False,
+            add_generation_prompt=True,
+        )
+        prompts.append(qwen_enc(chat_text))
+        shown_orders.append((item, order))
+next_logits = et.last_logits(qwen_fn, prompts, qwen_tok.pad_token_id, batch_size=20)
+id_one = qwen_enc("1")[0]
+id_two = qwen_enc("2")[0]
+picks = []  # the index of the choice that the judge selects
+for logits, (_, order) in zip(next_logits, shown_orders):
+    picks_second = logits[id_two] > logits[id_one]
+    picks.append(order[int(picks_second)])
+first = np.mean([pick == order[0] for pick, (_, order) in zip(picks, shown_orders)])
+correct = np.mean([pick == item.gold for pick, (item, _) in zip(picks, shown_orders)])
+# The two prompts of one pair are neighbors in the list.
+consistent = np.mean(
+    [picks[2 * pair] == picks[2 * pair + 1] for pair in range(len(judge_items))]
+)
+longer = np.mean(
+    [
+        len(item.choices[pick]) >= max(len(item.choices[index]) for index in order)
+        for pick, (item, order) in zip(picks, shown_orders)
+    ]
+)
+print(f"{len(judge_items)} pairs x 2 orders in {time.time() - start_time:.0f} s")
 print(f"agreement with the labels      = {correct:.0%}   (a random judge gets 50%)")
 print(f"picks the answer shown first   = {first:.0%}   (an unbiased judge gets 50%)")
 print(f"same verdict in both orders    = {consistent:.0%}")
@@ -1078,17 +1514,38 @@ This notebook measures the **quality** of the answers. Notebook 20 measures the 
 %% code
 server, url = et.serve_completions(smol, smol_tok, "HuggingFaceTB/SmolLM2-135M")
 try:
-    t = time.time()
+    start_time = time.time()
     with contextlib.redirect_stderr(io.StringIO()):
         api = lm_eval.simple_evaluate(
             model="local-completions",
             model_args=f"model=HuggingFaceTB/SmolLM2-135M,base_url={url},tokenizer_backend=huggingface,num_concurrent=1,max_retries=1,batch_size=8",
-            tasks=["arc_easy"], limit=30, num_fewshot=0, log_samples=True, bootstrap_iters=0, verbosity="ERROR")
-    api_lls = [r[0][0] for s in sorted(api["samples"]["arc_easy"], key=lambda s: s["doc_id"]) for r in s["resps"]]
-    print(f"server: {url}   ({time.time() - t:.0f} s)")
-    print(f"API path:    acc = {api['results']['arc_easy']['acc,none']:.1%}   acc_norm = {api['results']['arc_easy']['acc_norm,none']:.1%}")
-    print(f"direct path: acc = {lme['results']['arc_easy']['acc,none']:.1%}   acc_norm = {lme['results']['arc_easy']['acc_norm,none']:.1%}")
-    print(f"max |difference| of {len(api_lls)} log-likelihoods: {max(abs(a - b) for a, b in zip(api_lls, lme_lls)):.1e} nats")
+            tasks=["arc_easy"],
+            limit=30,
+            num_fewshot=0,
+            log_samples=True,
+            bootstrap_iters=0,
+            verbosity="ERROR",
+        )
+    api_samples = sorted(
+        api["samples"]["arc_easy"], key=lambda sample: sample["doc_id"]
+    )
+    api_lls = [response[0][0] for sample in api_samples for response in sample["resps"]]
+    api_metrics = api["results"]["arc_easy"]
+    max_difference = max(
+        abs(api_ll - lme_ll) for api_ll, lme_ll in zip(api_lls, lme_lls)
+    )
+    print(f"server: {url}   ({time.time() - start_time:.0f} s)")
+    print(
+        f"API path:    acc = {api_metrics['acc,none']:.1%}   "
+        f"acc_norm = {api_metrics['acc_norm,none']:.1%}"
+    )
+    print(
+        f"direct path: acc = {lme_metrics['acc,none']:.1%}   "
+        f"acc_norm = {lme_metrics['acc_norm,none']:.1%}"
+    )
+    print(
+        f"max |difference| of {len(api_lls)} log-likelihoods: {max_difference:.1e} nats"
+    )
 finally:
     server.shutdown()
 
@@ -1101,22 +1558,27 @@ The `🖥️` cell starts vLLM on one GPU, waits until it is ready, and runs thr
 
 %% code gpu
 # Needs: 1 NVIDIA GPU (L40, 48 GB), pip install vllm "lm-eval[api]". About 5 minutes.
-import subprocess, time, urllib.request
+import subprocess
+import urllib.request
+
 MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
-server = subprocess.Popen(["vllm", "serve", MODEL, "--host", "127.0.0.1", "--port", "8000",
-                           "--max-model-len", "4096", "--gpu-memory-utilization", "0.5"])
+vllm_cmd = ["vllm", "serve", MODEL, "--host", "127.0.0.1", "--port", "8000"]
+vllm_cmd += ["--max-model-len", "4096", "--gpu-memory-utilization", "0.5"]
+server = subprocess.Popen(vllm_cmd)
 try:
-    for _ in range(120):                                    # wait for the server, at most 10 minutes
+    for _ in range(120):  # wait for the server, at most 10 minutes
         try:
-            urllib.request.urlopen("http://127.0.0.1:8000/v1/models", timeout=2); break
-        except Exception:
+            urllib.request.urlopen("http://127.0.0.1:8000/v1/models", timeout=2)
+            break
+        except Exception:  # the server is not ready yet
             time.sleep(5)
     # Log-likelihood tasks (hellaswag, arc_easy) need prompt logprobs (echo=True). gsm8k needs generation only.
     !lm_eval --model local-completions --tasks gsm8k,arc_easy,hellaswag --limit 500 --output_path data/04_runs/vllm --model_args model={MODEL},base_url=http://127.0.0.1:8000/v1/completions,num_concurrent=16,max_retries=3,tokenized_requests=False
     # The same server with the chat API and the model's chat template (generation tasks only):
     !lm_eval --model local-chat-completions --tasks gsm8k --limit 500 --apply_chat_template --output_path data/04_runs/vllm_chat --model_args model={MODEL},base_url=http://127.0.0.1:8000/v1/chat/completions,num_concurrent=16,max_retries=3
 finally:
-    server.terminate(); server.wait()
+    server.terminate()
+    server.wait()
 
 %% md
 ### The four evaluators at a larger scale
@@ -1125,29 +1587,92 @@ The CPU cells used small samples. The `🖥️` cell runs the four evaluators of
 
 %% code gpu
 # Needs: 1 NVIDIA GPU (an L40 is enough). About 15 minutes. Uses only llmlab code.
-dev = "cuda"
+gpu = "cuda"
+
+
+def make_encoder(tokenizer):
+    """tok_encode for one tokenizer, without special tokens (as the harness does)."""
+    return lambda text: tokenizer(text, add_special_tokens=False).input_ids
+
+
 for name in ["smollm2-135m", "qwen2.5-0.5b-instruct"]:
-    m, tk = load_small_lm(name, device=dev, dtype=torch.bfloat16)
-    fn, enc = et.hf_logits_fn(m), (lambda tk: (lambda s: tk(s, add_special_tokens=False).input_ids))(tk)
-    hsw = et.load_hellaswag(2000)
-    acc = et.evaluate_mc(fn, enc, hsw, tk.pad_token_id, norms=("none", "char"), batch_size=64, device=dev)
-    arcs = et.load_arc(2376)
-    mcf = np.mean([p == it.gold for p, it in zip(et.mcf_predict(fn, enc, arcs, tk.pad_token_id, batch_size=64, device=dev), arcs)])
-    gs = et.load_gsm8k(1319)
-    outs = et.hf_generate(m, tk, [shots + f"Question: {d['question']}\nAnswer:" for d in gs], max_new_tokens=256,
-                          stop=["Question:"], batch_size=64)
-    em = np.mean([et.gsm8k_match(extract(o, "flexible"), d["target"]) for o, d in zip(outs, gs)])
-    he = [{**p, "prompt": p["prompt"].rstrip()} for p in humaneval]
-    smp = et.hf_generate(m, tk, [p["prompt"] for p in he for _ in range(10)], max_new_tokens=384, stop=et.HUMANEVAL_STOP,
-                         do_sample=True, temperature=0.8, top_p=0.95, batch_size=80)
-    sc = [score_problem(p, smp[10 * i:10 * i + 10], ks=(1, 10)) for i, p in enumerate(he)]
-    print(f"{name}: HellaSwag acc {np.mean(acc['none']):.1%} acc_norm {np.mean(acc['char']):.1%} | ARC MCF {mcf:.1%} | "
-          f"GSM8K flexible EM {em:.1%} | HumanEval pass@1 {np.mean([s[2][1] for s in sc]):.1%} pass@10 {np.mean([s[2][10] for s in sc]):.1%}")
-    del m; torch.cuda.empty_cache()
+    model, tokenizer = load_small_lm(name, device=gpu, dtype=torch.bfloat16)
+    logits_fn = et.hf_logits_fn(model)
+    tok_encode = make_encoder(tokenizer)
+    pad_id = tokenizer.pad_token_id
+
+    hellaswag_items = et.load_hellaswag(2000)
+    hellaswag_correct = et.evaluate_mc(
+        logits_fn,
+        tok_encode,
+        hellaswag_items,
+        pad_id,
+        norms=("none", "char"),
+        batch_size=64,
+        device=gpu,
+    )
+
+    arc_items = et.load_arc(2376)
+    arc_predictions = et.mcf_predict(
+        logits_fn, tok_encode, arc_items, pad_id, batch_size=64, device=gpu
+    )
+    arc_mcf = np.mean(
+        [pred == item.gold for pred, item in zip(arc_predictions, arc_items)]
+    )
+
+    gsm_problems = et.load_gsm8k(1319)
+    gsm_outputs = et.hf_generate(
+        model,
+        tokenizer,
+        [
+            shots + f"Question: {problem['question']}\nAnswer:"
+            for problem in gsm_problems
+        ],
+        max_new_tokens=256,
+        stop=["Question:"],
+        batch_size=64,
+    )
+    gsm_exact_match = np.mean(
+        [
+            et.gsm8k_match(extract(output, "flexible"), problem["target"])
+            for output, problem in zip(gsm_outputs, gsm_problems)
+        ]
+    )
+
+    n_he_samples = 10
+    he_problems = [
+        {**problem, "prompt": problem["prompt"].rstrip()} for problem in humaneval
+    ]
+    he_samples = et.hf_generate(
+        model,
+        tokenizer,
+        [problem["prompt"] for problem in he_problems for _ in range(n_he_samples)],
+        max_new_tokens=384,
+        stop=et.HUMANEVAL_STOP,
+        do_sample=True,
+        temperature=0.8,
+        top_p=0.95,
+        batch_size=80,
+    )
+    he_scores = []
+    for index, problem in enumerate(he_problems):
+        problem_samples = he_samples[n_he_samples * index : n_he_samples * (index + 1)]
+        he_scores.append(score_problem(problem, problem_samples, ks=(1, 10)))
+    pass_at_1 = np.mean([scores[1] for _, _, scores in he_scores])
+    pass_at_10 = np.mean([scores[10] for _, _, scores in he_scores])
+
+    print(
+        f"{name}: HellaSwag acc {np.mean(hellaswag_correct['none']):.1%} "
+        f"acc_norm {np.mean(hellaswag_correct['char']):.1%} | ARC MCF {arc_mcf:.1%} | "
+        f"GSM8K flexible EM {gsm_exact_match:.1%} | "
+        f"HumanEval pass@1 {pass_at_1:.1%} pass@10 {pass_at_10:.1%}"
+    )
+    del model
+    torch.cuda.empty_cache()
 
 %% code
 del qwen, smol, lm
-print(f"total notebook time: {time.time() - T0:.0f} s")
+print(f"total notebook time: {time.time() - NOTEBOOK_START:.0f} s")
 
 %% md
 ---

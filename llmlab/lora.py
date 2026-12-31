@@ -25,13 +25,14 @@ Conventions: ``nn.Linear`` stores ``weight`` as ``(d_out, d_in)``. LoRA uses
 ``A`` with shape ``(r, d_in)`` and ``B`` with shape ``(d_out, r)``, so
 ``delta_W = scale * B @ A`` has the shape of ``weight``. ``scale = alpha / r``.
 """
+
 from __future__ import annotations
 
 import json
 import math
 import re
 import time
-from typing import Callable, Sequence
+from collections.abc import Callable, Sequence
 
 import torch
 import torch.nn as nn
@@ -48,12 +49,14 @@ SMOLLM2_SYSTEM = "You are a helpful AI assistant named SmolLM, trained by Huggin
 
 
 def _data_dir():
-    d = repo_root() / "data" / "21_sft"
-    d.mkdir(parents=True, exist_ok=True)
-    return d
+    directory = repo_root() / "data" / "21_sft"
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory
 
 
-def load_smoltalk(n: int = 2000, split: str = "train", repo: str = "HuggingFaceTB/smol-smoltalk") -> list[dict]:
+def load_smoltalk(
+    n: int = 2000, split: str = "train", repo: str = "HuggingFaceTB/smol-smoltalk"
+) -> list[dict]:
     """The first n rows of smol-smoltalk (streaming). Each row has 'messages' and 'source'.
 
     The rows cache in data/21_sft/smoltalk_<split>_<n>.json.
@@ -68,23 +71,23 @@ def load_smoltalk(n: int = 2000, split: str = "train", repo: str = "HuggingFaceT
     for attempt in range(4):
         try:
             rows = []
-            for r in load_dataset(repo, split=split, streaming=True):
-                rows.append({"messages": r["messages"], "source": r["source"]})
+            for row in load_dataset(repo, split=split, streaming=True):
+                rows.append({"messages": row["messages"], "source": row["source"]})
                 if len(rows) >= n:
                     break
             break
-        except Exception:                       # a network error or HTTP 429: wait and retry
+        except Exception:  # a network error or HTTP 429: wait and retry
             if attempt == 3:
                 raise
-            time.sleep(10 * 2 ** attempt)
+            time.sleep(10 * 2**attempt)
     path.write_text(json.dumps(rows))
     return rows
 
 
 def first_exchange(messages: list[dict]) -> list[dict]:
     """The optional system message, the first user turn, and the first assistant turn."""
-    k = 3 if messages[0]["role"] == "system" else 2
-    return messages[:k]
+    n_messages = 3 if messages[0]["role"] == "system" else 2
+    return messages[:n_messages]
 
 
 # ---------------------------------------------------------------------------
@@ -92,21 +95,24 @@ def first_exchange(messages: list[dict]) -> list[dict]:
 # ---------------------------------------------------------------------------
 
 
-def render_chatml(messages: list[dict], add_generation_prompt: bool = False,
-                  default_system: str | None = SMOLLM2_SYSTEM) -> str:
+def render_chatml(
+    messages: list[dict],
+    add_generation_prompt: bool = False,
+    default_system: str | None = SMOLLM2_SYSTEM,
+) -> str:
     """The ChatML text of SmolLM2-Instruct, written by hand.
 
     <|im_start|>{role}\\n{content}<|im_end|>\\n for each message. If the first message
     is not a system message, a default system message comes first.
     """
-    out = []
+    parts = []
     if default_system is not None and messages and messages[0]["role"] != "system":
-        out.append(f"<|im_start|>system\n{default_system}<|im_end|>\n")
-    for m in messages:
-        out.append(f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n")
+        parts.append(f"<|im_start|>system\n{default_system}<|im_end|>\n")
+    for message in messages:
+        parts.append(f"<|im_start|>{message['role']}\n{message['content']}<|im_end|>\n")
     if add_generation_prompt:
-        out.append("<|im_start|>assistant\n")
-    return "".join(out)
+        parts.append("<|im_start|>assistant\n")
+    return "".join(parts)
 
 
 # The template of SmolLM2-135M-Instruct, with {% generation %} around the tokens
@@ -128,8 +134,12 @@ GENERATION_TEMPLATE = (
 # ---------------------------------------------------------------------------
 
 
-def tokenize_chat(tok, messages: list[dict], default_system: str | None = SMOLLM2_SYSTEM,
-                  max_len: int | None = None) -> tuple[list[int], list[int]]:
+def tokenize_chat(
+    tok,
+    messages: list[dict],
+    default_system: str | None = SMOLLM2_SYSTEM,
+    max_len: int | None = None,
+) -> tuple[list[int], list[int]]:
     """Token ids of the ChatML text and labels with IGNORE on each non-assistant token.
 
     Each message is tokenized in three parts: the header '<|im_start|>role\\n',
@@ -140,13 +150,22 @@ def tokenize_chat(tok, messages: list[dict], default_system: str | None = SMOLLM
     if default_system is not None and messages[0]["role"] != "system":
         messages = [{"role": "system", "content": default_system}, *messages]
     ids, labels = [], []
-    for m in messages:
-        head = tok.encode(f"<|im_start|>{m['role']}\n", add_special_tokens=False)
-        body = tok.encode(m["content"] + "<|im_end|>", add_special_tokens=False)
-        nl = tok.encode("\n", add_special_tokens=False)
-        ids += head + body + nl
-        train = m["role"] == "assistant"
-        labels += [IGNORE] * len(head) + (body if train else [IGNORE] * len(body)) + [IGNORE] * len(nl)
+    for message in messages:
+        header = f"<|im_start|>{message['role']}\n"
+        header_ids = tok.encode(header, add_special_tokens=False)
+        body_ids = tok.encode(
+            message["content"] + "<|im_end|>", add_special_tokens=False
+        )
+        newline_ids = tok.encode("\n", add_special_tokens=False)
+        ids += header_ids + body_ids + newline_ids
+
+        if message["role"] == "assistant":
+            body_labels = body_ids
+        else:
+            body_labels = [IGNORE] * len(body_ids)
+        labels += [IGNORE] * len(header_ids)
+        labels += body_labels
+        labels += [IGNORE] * len(newline_ids)
     if max_len is not None:
         ids, labels = ids[:max_len], labels[:max_len]
     return ids, labels
@@ -154,15 +173,16 @@ def tokenize_chat(tok, messages: list[dict], default_system: str | None = SMOLLM
 
 def collate(batch: Sequence[tuple[list[int], list[int]]], pad_id: int):
     """Right-pad a list of (ids, labels). Returns input_ids, attention_mask, labels (B, T)."""
-    T = max(len(x) for x, _ in batch)
-    ids = torch.full((len(batch), T), pad_id, dtype=torch.long)
-    lab = torch.full((len(batch), T), IGNORE, dtype=torch.long)
-    att = torch.zeros((len(batch), T), dtype=torch.long)
-    for i, (x, y) in enumerate(batch):
-        ids[i, :len(x)] = torch.tensor(x)
-        lab[i, :len(y)] = torch.tensor(y)
-        att[i, :len(x)] = 1
-    return ids, att, lab
+    B = len(batch)
+    T = max(len(ids) for ids, _ in batch)
+    input_ids = torch.full((B, T), pad_id, dtype=torch.long)
+    labels = torch.full((B, T), IGNORE, dtype=torch.long)
+    attention_mask = torch.zeros((B, T), dtype=torch.long)
+    for row, (ids, row_labels) in enumerate(batch):
+        input_ids[row, : len(ids)] = torch.tensor(ids)
+        labels[row, : len(row_labels)] = torch.tensor(row_labels)
+        attention_mask[row, : len(ids)] = 1
+    return input_ids, attention_mask, labels
 
 
 def sft_loss(logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
@@ -170,8 +190,14 @@ def sft_loss(logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
 
     The logits at position t predict the token at position t + 1.
     """
-    return F.cross_entropy(logits[:, :-1].reshape(-1, logits.size(-1)).float(),
-                           labels[:, 1:].reshape(-1), ignore_index=IGNORE)
+    vocab_size = logits.size(-1)
+    predictions = logits[:, :-1]  # position t predicts token t + 1
+    targets = labels[:, 1:]
+    return F.cross_entropy(
+        predictions.reshape(-1, vocab_size).float(),
+        targets.reshape(-1),
+        ignore_index=IGNORE,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -182,12 +208,15 @@ _WORD = re.compile(r"[a-z0-9]+")
 
 
 def words(text: str) -> list[str]:
+    """The lowercase words (runs of letters and digits) of text."""
     return _WORD.findall(text.lower())
 
 
 def word_ngrams(text: str, n: int) -> set[tuple[str, ...]]:
-    w = words(text)
-    return {tuple(w[i:i + n]) for i in range(len(w) - n + 1)}
+    """The set of word n-grams of text, each as a tuple of n words."""
+    text_words = words(text)
+    n_starts = len(text_words) - n + 1
+    return {tuple(text_words[start : start + n]) for start in range(n_starts)}
 
 
 def ngram_coverage(test_text: str, train_text: str, n: int = 8) -> float:
@@ -196,70 +225,98 @@ def ngram_coverage(test_text: str, train_text: str, n: int = 8) -> float:
     Tulu 3 (Section 3.2) calls a test item contaminated by a training item when this
     fraction is above 0.5 (with model tokens; this version uses words).
     """
-    w = words(test_text)
-    if len(w) < n:
+    test_words = words(test_text)
+    if len(test_words) < n:
         return 0.0
-    grams = word_ngrams(train_text, n)
-    hit = [False] * len(w)
-    for i in range(len(w) - n + 1):
-        if tuple(w[i:i + n]) in grams:
-            for j in range(i, i + n):
-                hit[j] = True
-    return sum(hit) / len(w)
+    train_ngrams = word_ngrams(train_text, n)
+    covered = [False] * len(test_words)
+    for start in range(len(test_words) - n + 1):
+        if tuple(test_words[start : start + n]) in train_ngrams:
+            covered[start : start + n] = [True] * n
+    return sum(covered) / len(test_words)
 
 
-def decontaminate(train_texts: Sequence[str], test_texts: Sequence[str], n: int = 8,
-                  threshold: float = 0.5) -> list[int]:
+def decontaminate(
+    train_texts: Sequence[str],
+    test_texts: Sequence[str],
+    n: int = 8,
+    threshold: float = 0.5,
+) -> list[int]:
     """Indices of the training texts that contaminate at least one test text."""
+    # An inverted index: n-gram -> the training texts that contain it.
     index: dict[tuple[str, ...], set[int]] = {}
-    for i, t in enumerate(train_texts):
-        for g in word_ngrams(t, n):
-            index.setdefault(g, set()).add(i)
-    bad = set()
-    for t in test_texts:
-        cand = set().union(*[index.get(g, set()) for g in word_ngrams(t, n)]) if word_ngrams(t, n) else set()
-        for i in cand:
-            if ngram_coverage(t, train_texts[i], n) > threshold:
-                bad.add(i)
-    return sorted(bad)
+    for train_index, train_text in enumerate(train_texts):
+        for ngram in word_ngrams(train_text, n):
+            index.setdefault(ngram, set()).add(train_index)
+    contaminated = set()
+    for test_text in test_texts:
+        # Only the training texts that share at least one n-gram can match.
+        candidates = set()
+        for ngram in word_ngrams(test_text, n):
+            candidates |= index.get(ngram, set())
+        for train_index in candidates:
+            coverage = ngram_coverage(test_text, train_texts[train_index], n)
+            if coverage > threshold:
+                contaminated.add(train_index)
+    return sorted(contaminated)
 
 
 def jaccard(a: set, b: set) -> float:
     return len(a & b) / max(1, len(a | b))
 
 
-def near_duplicates(texts: Sequence[str], n: int = 5, threshold: float = 0.7) -> list[int]:
+def near_duplicates(
+    texts: Sequence[str], n: int = 5, threshold: float = 0.7
+) -> list[int]:
     """Indices of texts whose word n-gram Jaccard similarity to an earlier text is above threshold.
 
     This is the exact O(N^2) version. Large pipelines use MinHash (notebook 05).
     """
-    sets = [word_ngrams(t, n) for t in texts]
-    drop = []
-    for i in range(len(texts)):
-        if any(jaccard(sets[i], sets[j]) > threshold for j in range(i) if j not in drop):
-            drop.append(i)
-    return drop
+    ngram_sets = [word_ngrams(text, n) for text in texts]
+    dropped = []
+    for index in range(len(texts)):
+        # Compare with the earlier texts that are kept.
+        for earlier in range(index):
+            if earlier in dropped:
+                continue
+            if jaccard(ngram_sets[index], ngram_sets[earlier]) > threshold:
+                dropped.append(index)
+                break
+    return dropped
 
 
-REFUSAL_PATTERNS = ("as an ai", "i'm sorry, but i can", "i cannot assist", "as a language model")
+REFUSAL_PATTERNS = (
+    "as an ai",
+    "i'm sorry, but i can",
+    "i cannot assist",
+    "as a language model",
+)
 
 
-def quality_filter(messages: list[dict], min_chars: int = 20, max_chars: int = 4000) -> str | None:
+def quality_filter(
+    messages: list[dict], min_chars: int = 20, max_chars: int = 4000
+) -> str | None:
     """The reason to drop a conversation, or None to keep it. Simple rule-based filters."""
-    user = " ".join(m["content"] for m in messages if m["role"] == "user")
-    asst = " ".join(m["content"] for m in messages if m["role"] == "assistant")
-    if not asst.strip() or not user.strip():
+    user = " ".join(
+        message["content"] for message in messages if message["role"] == "user"
+    )
+    answer = " ".join(
+        message["content"] for message in messages if message["role"] == "assistant"
+    )
+    if not answer.strip() or not user.strip():
         return "empty turn"
-    if len(asst) < min_chars:
+    if len(answer) < min_chars:
         return "answer too short"
-    if len(user) + len(asst) > max_chars:
+    if len(user) + len(answer) > max_chars:
         return "too long"
-    low = asst.lower()
-    if any(p in low for p in REFUSAL_PATTERNS):
+    answer_lower = answer.lower()
+    if any(pattern in answer_lower for pattern in REFUSAL_PATTERNS):
         return "refusal or AI disclaimer"
-    w = words(asst)
-    if len(w) >= 20 and len(set(w)) / len(w) < 0.3:
-        return "repetitive answer"
+    answer_words = words(answer)
+    if len(answer_words) >= 20:
+        distinct_fraction = len(set(answer_words)) / len(answer_words)
+        if distinct_fraction < 0.3:
+            return "repetitive answer"
     return None
 
 
@@ -275,17 +332,22 @@ class LoRALinear(nn.Module):
     starts as the base layer. merge() adds scale * B A into the base weight.
     """
 
-    def __init__(self, base: nn.Module, r: int = 8, alpha: float = 16.0, dropout: float = 0.0):
+    def __init__(
+        self, base: nn.Module, r: int = 8, alpha: float = 16.0, dropout: float = 0.0
+    ):
         super().__init__()
-        self.base, self.r, self.scale = base, r, alpha / r
-        for p in self.base.parameters():
-            p.requires_grad_(False)
-        d_in, d_out = base.in_features, base.out_features
-        w = base.weight if isinstance(base, nn.Linear) else None
-        dev = w.device if w is not None else None
-        self.A = nn.Parameter(torch.empty(r, d_in, device=dev))
-        self.B = nn.Parameter(torch.zeros(d_out, r, device=dev))
-        nn.init.kaiming_uniform_(self.A, a=math.sqrt(5))     # as nn.Linear and peft
+        self.base = base
+        self.r = r
+        self.scale = alpha / r
+        for param in self.base.parameters():
+            param.requires_grad_(False)
+        d_in = base.in_features
+        d_out = base.out_features
+        # An NF4Linear base has no weight: then A and B start on the default device.
+        device = base.weight.device if isinstance(base, nn.Linear) else None
+        self.A = nn.Parameter(torch.empty(r, d_in, device=device))
+        self.B = nn.Parameter(torch.zeros(d_out, r, device=device))
+        nn.init.kaiming_uniform_(self.A, a=math.sqrt(5))  # as nn.Linear and peft
         self.dropout = nn.Dropout(dropout)
         self.merged = False
 
@@ -298,13 +360,16 @@ class LoRALinear(nn.Module):
         return self.base.out_features
 
     def delta_weight(self) -> torch.Tensor:
+        """delta_W = scale * B A, with the shape (d_out, d_in) of base.weight."""
         return self.scale * self.B @ self.A
 
     def forward(self, x):
-        y = self.base(x)
-        if self.merged:
-            return y
-        return y + (self.dropout(x) @ self.A.T @ self.B.T) * self.scale
+        base_output = self.base(x)
+        if self.merged:  # delta_W is already inside base.weight
+            return base_output
+        low_rank = self.dropout(x) @ self.A.T  # (..., r)
+        update = low_rank @ self.B.T  # (..., d_out)
+        return base_output + update * self.scale
 
     @torch.no_grad()
     def merge(self):
@@ -319,43 +384,71 @@ class LoRALinear(nn.Module):
             self.merged = False
 
 
-LINEAR_TARGETS = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
+LINEAR_TARGETS = (
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "o_proj",
+    "gate_proj",
+    "up_proj",
+    "down_proj",
+)
 
 
-def add_lora(model: nn.Module, targets: Sequence[str] = LINEAR_TARGETS, r: int = 8, alpha: float = 16.0,
-             dropout: float = 0.0, cls: type = LoRALinear, seed: int = 0) -> list[nn.Parameter]:
+def add_lora(
+    model: nn.Module,
+    targets: Sequence[str] = LINEAR_TARGETS,
+    r: int = 8,
+    alpha: float = 16.0,
+    dropout: float = 0.0,
+    cls: type = LoRALinear,
+    seed: int = 0,
+) -> list[nn.Parameter]:
     """Freeze the model, wrap each child module whose name is in targets, return the LoRA parameters."""
     torch.manual_seed(seed)
-    for p in model.parameters():
-        p.requires_grad_(False)
+    for param in model.parameters():
+        param.requires_grad_(False)
     params = []
-    for mod in list(model.modules()):
-        for name, child in list(mod.named_children()):
-            if name in targets and hasattr(child, "in_features"):
-                lora = cls(child, r=r, alpha=alpha, dropout=dropout) if dropout else cls(child, r=r, alpha=alpha)
-                setattr(mod, name, lora)
-                params += [lora.A, lora.B]
+    for parent in list(model.modules()):
+        for name, child in list(parent.named_children()):
+            if name not in targets or not hasattr(child, "in_features"):
+                continue
+            # The LoRALinear of the notebook has no dropout argument.
+            if dropout:
+                lora = cls(child, r=r, alpha=alpha, dropout=dropout)
+            else:
+                lora = cls(child, r=r, alpha=alpha)
+            setattr(parent, name, lora)
+            params += [lora.A, lora.B]
     return params
 
 
+def _is_lora(module: nn.Module) -> bool:
+    return hasattr(module, "A") and hasattr(module, "B") and hasattr(module, "base")
+
+
 def lora_modules(model: nn.Module) -> list[nn.Module]:
-    return [m for m in model.modules() if hasattr(m, "A") and hasattr(m, "B") and hasattr(m, "base")]
+    """The LoRA layers of model (any module with A, B, and base)."""
+    return [module for module in model.modules() if _is_lora(module)]
 
 
 def merge_lora(model: nn.Module) -> nn.Module:
     """Merge each LoRA module into its base weight and put the plain base layer back."""
-    for mod in list(model.modules()):
-        for name, child in list(mod.named_children()):
+    for parent in list(model.modules()):
+        for name, child in list(parent.named_children()):
             if hasattr(child, "base") and hasattr(child, "merge"):
                 child.merge()
-                setattr(mod, name, child.base)
+                setattr(parent, name, child.base)
     return model
 
 
 def count_params(model: nn.Module) -> tuple[int, int]:
     """(trainable, total) parameter counts."""
-    tr = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    return tr, sum(p.numel() for p in model.parameters())
+    n_trainable = sum(
+        param.numel() for param in model.parameters() if param.requires_grad
+    )
+    n_total = sum(param.numel() for param in model.parameters())
+    return n_trainable, n_total
 
 
 # ---------------------------------------------------------------------------
@@ -363,10 +456,24 @@ def count_params(model: nn.Module) -> tuple[int, int]:
 # ---------------------------------------------------------------------------
 
 # Appendix E of Dettmers et al. 2023 (QLoRA).
-NF4_PAPER = [-1.0, -0.6961928009986877, -0.5250730514526367, -0.39491748809814453,
-             -0.28444138169288635, -0.18477343022823334, -0.09105003625154495, 0.0,
-             0.07958029955625534, 0.16093020141124725, 0.24611230194568634, 0.33791524171829224,
-             0.44070982933044434, 0.5626170039176941, 0.7229568362236023, 1.0]
+NF4_PAPER = [
+    -1.0,
+    -0.6961928009986877,
+    -0.5250730514526367,
+    -0.39491748809814453,
+    -0.28444138169288635,
+    -0.18477343022823334,
+    -0.09105003625154495,
+    0.0,
+    0.07958029955625534,
+    0.16093020141124725,
+    0.24611230194568634,
+    0.33791524171829224,
+    0.44070982933044434,
+    0.5626170039176941,
+    0.7229568362236023,
+    1.0,
+]
 
 
 def nf4_levels(offset: float = 0.9677083) -> torch.Tensor:
@@ -375,11 +482,15 @@ def nf4_levels(offset: float = 0.9677083) -> torch.Tensor:
     offset = (1 - 1/32 + 1 - 1/30) / 2 is the outermost probability. This is the
     construction of bitsandbytes (create_normal_map), which gives Appendix E.
     """
-    N = torch.distributions.Normal(0.0, 1.0)
-    pos = N.icdf(torch.linspace(offset, 0.5, 9, dtype=torch.float64)[:-1])     # 8 positive values
-    neg = -N.icdf(torch.linspace(offset, 0.5, 8, dtype=torch.float64)[:-1])    # 7 negative values
-    v = torch.cat([neg, torch.zeros(1, dtype=torch.float64), pos]).sort().values
-    return (v / v.max()).float()
+    normal = torch.distributions.Normal(0.0, 1.0)
+    # The last probability of each list is 0.5, the zero: drop it, add one zero.
+    positive_probs = torch.linspace(offset, 0.5, 9, dtype=torch.float64)[:-1]
+    negative_probs = torch.linspace(offset, 0.5, 8, dtype=torch.float64)[:-1]
+    positive = normal.icdf(positive_probs)  # 8 values
+    negative = -normal.icdf(negative_probs)  # 7 values
+    zero = torch.zeros(1, dtype=torch.float64)
+    levels = torch.cat([negative, zero, positive]).sort().values
+    return (levels / levels.max()).float()
 
 
 def nf4_quantize(w: torch.Tensor, block: int = 64, levels: torch.Tensor | None = None):
@@ -388,16 +499,25 @@ def nf4_quantize(w: torch.Tensor, block: int = 64, levels: torch.Tensor | None =
     w.numel() must be a multiple of block. Each value maps to the nearest level.
     """
     levels = nf4_levels() if levels is None else levels
-    x = w.detach().float().reshape(-1, block)
-    absmax = x.abs().amax(dim=1).clamp_min(1e-12)
-    xn = x / absmax[:, None]                                         # in [-1, 1]
-    codes = (xn[..., None] - levels.to(x.device)).abs().argmin(dim=-1).to(torch.uint8)
+    blocks = w.detach().float().reshape(-1, block)  # (n_blocks, block)
+    absmax = blocks.abs().amax(dim=1).clamp_min(1e-12)
+    normalized = blocks / absmax[:, None]  # in [-1, 1]
+    # (n_blocks, block, 1) - (16,) -> (n_blocks, block, 16)
+    distances = (normalized[..., None] - levels.to(blocks.device)).abs()
+    codes = distances.argmin(dim=-1).to(torch.uint8)
     return codes, absmax
 
 
-def nf4_dequantize(codes: torch.Tensor, absmax: torch.Tensor, shape, levels: torch.Tensor | None = None):
+def nf4_dequantize(
+    codes: torch.Tensor, absmax: torch.Tensor, shape, levels: torch.Tensor | None = None
+):
+    """The inverse of nf4_quantize: level value times the absmax of the block."""
     levels = nf4_levels() if levels is None else levels
-    return (levels.to(absmax.device)[codes.long()] * absmax[:, None]).reshape(shape)
+    values = levels.to(absmax.device)[codes.long()]  # (n_blocks, block)
+    return (values * absmax[:, None]).reshape(shape)
+
+
+_FP8_E4M3_MAX = 448.0  # the largest finite value of torch.float8_e4m3fn
 
 
 def double_quantize(absmax: torch.Tensor, block: int = 256):
@@ -407,16 +527,18 @@ def double_quantize(absmax: torch.Tensor, block: int = 256):
     to FP8 (e4m3) with one float32 scale per block. Returns (c2 fp8, c1 fp32, mean).
     """
     mean = absmax.mean()
-    c = absmax - mean
-    pad = (-c.numel()) % block
-    c = F.pad(c, (0, pad)).reshape(-1, block)
-    c1 = (c.abs().amax(dim=1) / 448.0).clamp_min(1e-12)              # 448 = largest e4m3 value
-    c2 = (c / c1[:, None]).to(torch.float8_e4m3fn)
+    centered = absmax - mean
+    n_padding = (-centered.numel()) % block  # zeros to reach a multiple of block
+    groups = F.pad(centered, (0, n_padding)).reshape(-1, block)
+    c1 = (groups.abs().amax(dim=1) / _FP8_E4M3_MAX).clamp_min(1e-12)
+    c2 = (groups / c1[:, None]).to(torch.float8_e4m3fn)
     return c2, c1, mean
 
 
 def double_dequantize(c2: torch.Tensor, c1: torch.Tensor, mean: torch.Tensor, n: int):
-    return (c2.float() * c1[:, None]).reshape(-1)[:n] + mean
+    """The inverse of double_quantize. n is the number of constants (no padding)."""
+    centered = (c2.float() * c1[:, None]).reshape(-1)[:n]
+    return centered + mean
 
 
 def storage_bits(n_weights: int, block: int = 64, block2: int | None = 256) -> float:
@@ -434,7 +556,9 @@ class NF4Linear(nn.Module):
 
     def __init__(self, lin: nn.Linear, block: int = 64, block2: int = 256):
         super().__init__()
-        self.in_features, self.out_features, self.shape = lin.in_features, lin.out_features, lin.weight.shape
+        self.in_features = lin.in_features
+        self.out_features = lin.out_features
+        self.shape = lin.weight.shape
         codes, absmax = nf4_quantize(lin.weight, block)
         c2, c1, mean = double_quantize(absmax, block2)
         self.register_buffer("codes", codes)
@@ -442,7 +566,10 @@ class NF4Linear(nn.Module):
         self.register_buffer("c1", c1)
         self.register_buffer("mean", mean)
         self.n_blocks = absmax.numel()
-        self.bias = None if lin.bias is None else nn.Parameter(lin.bias.detach().clone(), requires_grad=False)
+        if lin.bias is None:
+            self.bias = None
+        else:
+            self.bias = nn.Parameter(lin.bias.detach().clone(), requires_grad=False)
 
     def weight_fp(self, dtype=torch.float32):
         absmax = double_dequantize(self.c2, self.c1, self.mean, self.n_blocks)
@@ -452,21 +579,26 @@ class NF4Linear(nn.Module):
         return F.linear(x, self.weight_fp(x.dtype), self.bias)
 
 
-def quantize_linears(model: nn.Module, targets: Sequence[str] = LINEAR_TARGETS) -> nn.Module:
+def quantize_linears(
+    model: nn.Module, targets: Sequence[str] = LINEAR_TARGETS
+) -> nn.Module:
     """Replace each target nn.Linear with an NF4Linear (in place)."""
-    for mod in list(model.modules()):
-        for name, child in list(mod.named_children()):
+    for parent in list(model.modules()):
+        for name, child in list(parent.named_children()):
             if name in targets and isinstance(child, nn.Linear):
-                setattr(mod, name, NF4Linear(child))
+                setattr(parent, name, NF4Linear(child))
     return model
 
 
-def fake_quant_linears(model: nn.Module, fn: Callable[[torch.Tensor], torch.Tensor],
-                       targets: Sequence[str] = LINEAR_TARGETS) -> nn.Module:
+def fake_quant_linears(
+    model: nn.Module,
+    fn: Callable[[torch.Tensor], torch.Tensor],
+    targets: Sequence[str] = LINEAR_TARGETS,
+) -> nn.Module:
     """Replace each target weight W by fn(W) (quantize and dequantize), in place."""
     with torch.no_grad():
-        for mod in model.modules():
-            for name, child in mod.named_children():
+        for parent in model.modules():
+            for name, child in parent.named_children():
                 if name in targets and isinstance(child, nn.Linear):
                     child.weight.copy_(fn(child.weight))
     return model
@@ -474,12 +606,14 @@ def fake_quant_linears(model: nn.Module, fn: Callable[[torch.Tensor], torch.Tens
 
 def int4_absmax(w: torch.Tensor, block: int = 64) -> torch.Tensor:
     """Symmetric uniform 4-bit quantization (levels -7..7) with one absmax per block, dequantized."""
-    x = w.detach().float().reshape(-1, block)
-    s = x.abs().amax(dim=1, keepdim=True).clamp_min(1e-12) / 7
-    return ((x / s).round().clamp(-7, 7) * s).reshape(w.shape)
+    blocks = w.detach().float().reshape(-1, block)
+    step = blocks.abs().amax(dim=1, keepdim=True).clamp_min(1e-12) / 7
+    integers = (blocks / step).round().clamp(-7, 7)
+    return (integers * step).reshape(w.shape)
 
 
 def nf4_roundtrip(w: torch.Tensor, block: int = 64) -> torch.Tensor:
+    """Quantize w to NF4 and dequantize it again (the weight that the model sees)."""
     codes, absmax = nf4_quantize(w, block)
     return nf4_dequantize(codes, absmax, w.shape).to(w.dtype)
 
@@ -489,79 +623,147 @@ def nf4_roundtrip(w: torch.Tensor, block: int = 64) -> torch.Tensor:
 # ---------------------------------------------------------------------------
 
 
-def train_sft(model, examples: Sequence[tuple[list[int], list[int]]], params: Sequence[nn.Parameter],
-              pad_id: int, epochs: int = 1, batch_size: int = 8, lr: float = 1e-3, warmup: int = 5,
-              seed: int = 0, log_every: int = 10, device="cpu", verbose: bool = True,
-              loss_fn: Callable = None) -> list[float]:
+def train_sft(
+    model,
+    examples: Sequence[tuple[list[int], list[int]]],
+    params: Sequence[nn.Parameter],
+    pad_id: int,
+    epochs: int = 1,
+    batch_size: int = 8,
+    lr: float = 1e-3,
+    warmup: int = 5,
+    seed: int = 0,
+    log_every: int = 10,
+    device="cpu",
+    verbose: bool = True,
+    loss_fn: Callable = None,
+) -> list[float]:
     """Train the given parameters with AdamW on the masked SFT loss. Returns the loss of each step.
 
     Linear warmup, then cosine decay to 10% of lr. Examples are sorted into batches of
     similar length to save padding, and the batch order is shuffled.
     """
     loss_fn = loss_fn or sft_loss
-    g = torch.Generator().manual_seed(seed)
-    order = sorted(range(len(examples)), key=lambda i: len(examples[i][0]))
-    batches = [order[i:i + batch_size] for i in range(0, len(order), batch_size)]
-    steps = epochs * len(batches)
-    opt = torch.optim.AdamW(params, lr=lr, weight_decay=0.0)
-    sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: min(1.0, (s + 1) / warmup) * (
-        0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * min(1.0, s / max(1, steps - 1))))))
+    generator = torch.Generator().manual_seed(seed)
+    by_length = sorted(range(len(examples)), key=lambda index: len(examples[index][0]))
+    batches = [
+        by_length[start : start + batch_size]
+        for start in range(0, len(by_length), batch_size)
+    ]
+    total_steps = epochs * len(batches)
+    optimizer = torch.optim.AdamW(params, lr=lr, weight_decay=0.0)
+
+    def lr_factor(step_index: int) -> float:
+        warmup_factor = min(1.0, (step_index + 1) / warmup)
+        progress = min(1.0, step_index / max(1, total_steps - 1))
+        cosine = 0.5 * (1 + math.cos(math.pi * progress))  # 1 -> 0
+        return warmup_factor * (0.1 + 0.9 * cosine)
+
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_factor)
     model.train()
-    hist, t0, step = [], time.time(), 0
+    history = []
+    start_time = time.time()
+    step = 0
     for _ in range(epochs):
-        for bi in torch.randperm(len(batches), generator=g).tolist():
-            ids, att, lab = (t.to(device) for t in collate([examples[i] for i in batches[bi]], pad_id))
-            loss = loss_fn(model(input_ids=ids, attention_mask=att).logits, lab)
-            opt.zero_grad(set_to_none=True)
+        for batch_index in torch.randperm(len(batches), generator=generator).tolist():
+            batch = [examples[index] for index in batches[batch_index]]
+            input_ids, attention_mask, labels = collate(batch, pad_id)
+            input_ids = input_ids.to(device)
+            attention_mask = attention_mask.to(device)
+            labels = labels.to(device)
+            logits = model(input_ids=input_ids, attention_mask=attention_mask).logits
+            loss = loss_fn(logits, labels)
+            optimizer.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(params, 1.0)
-            opt.step()
-            sched.step()
-            hist.append(loss.item())
+            optimizer.step()
+            scheduler.step()
+            history.append(loss.item())
             step += 1
-            if verbose and (step % log_every == 0 or step == steps):
-                print(f"step {step:4d}/{steps} | loss {sum(hist[-log_every:]) / len(hist[-log_every:]):.3f} | {time.time() - t0:.0f}s")
+            if verbose and (step % log_every == 0 or step == total_steps):
+                recent = history[-log_every:]
+                print(
+                    f"step {step:4d}/{total_steps}"
+                    f" | loss {sum(recent) / len(recent):.3f}"
+                    f" | {time.time() - start_time:.0f}s"
+                )
     model.eval()
-    return hist
+    return history
 
 
 @torch.no_grad()
-def answer_nll(model, examples: Sequence[tuple[list[int], list[int]]], pad_id: int, batch_size: int = 8,
-               device="cpu") -> list[tuple[float, int]]:
+def answer_nll(
+    model,
+    examples: Sequence[tuple[list[int], list[int]]],
+    pad_id: int,
+    batch_size: int = 8,
+    device="cpu",
+) -> list[tuple[float, int]]:
     """(sum of NLL in nats, number of trained tokens) for each example."""
     model.eval()
-    out = []
-    for s in range(0, len(examples), batch_size):
-        ids, att, lab = (t.to(device) for t in collate(examples[s:s + batch_size], pad_id))
-        logits = model(input_ids=ids, attention_mask=att).logits[:, :-1].float()
-        y = lab[:, 1:]
-        nll = F.cross_entropy(logits.transpose(1, 2), y, ignore_index=IGNORE, reduction="none")
-        m = (y != IGNORE)
-        out += [(nll[i][m[i]].sum().item(), int(m[i].sum())) for i in range(len(y))]
-    return out
+    results = []
+    for start in range(0, len(examples), batch_size):
+        batch = examples[start : start + batch_size]
+        input_ids, attention_mask, labels = collate(batch, pad_id)
+        input_ids = input_ids.to(device)
+        attention_mask = attention_mask.to(device)
+        labels = labels.to(device)
+        logits = model(input_ids=input_ids, attention_mask=attention_mask).logits
+        predictions = logits[:, :-1].float()  # position t predicts token t + 1
+        targets = labels[:, 1:]
+        # cross_entropy wants the classes in dimension 1: (B, V, T - 1).
+        token_nll = F.cross_entropy(
+            predictions.transpose(1, 2), targets, ignore_index=IGNORE, reduction="none"
+        )
+        trained = targets != IGNORE
+        for row in range(len(targets)):
+            row_nll = token_nll[row][trained[row]].sum().item()
+            results.append((row_nll, int(trained[row].sum())))
+    return results
 
 
 @torch.no_grad()
-def chat_generate(model, tok, prompts: Sequence[str], max_new_tokens: int = 64, stop: str = "<|im_end|>",
-                  batch_size: int = 8, device="cpu") -> list[tuple[str, bool]]:
+def chat_generate(
+    model,
+    tok,
+    prompts: Sequence[str],
+    max_new_tokens: int = 64,
+    stop: str = "<|im_end|>",
+    batch_size: int = 8,
+    device="cpu",
+) -> list[tuple[str, bool]]:
     """Greedy answers for prompts that end with the generation prompt. Returns (text, stopped)."""
     tok.padding_side = "left"
     stop_id = tok.convert_tokens_to_ids(stop)
-    out = []
-    for s in range(0, len(prompts), batch_size):
-        enc = tok(list(prompts[s:s + batch_size]), return_tensors="pt", padding=True,
-                  add_special_tokens=False).to(device)
-        g = model.generate(**enc, do_sample=False, max_new_tokens=max_new_tokens,
-                           eos_token_id=stop_id, pad_token_id=tok.pad_token_id)
-        for row in g[:, enc.input_ids.shape[1]:].tolist():
-            stopped = stop_id in row
-            row = row[:row.index(stop_id)] if stopped else row
-            out.append((tok.decode(row, skip_special_tokens=True), stopped))
+    answers = []
+    for start in range(0, len(prompts), batch_size):
+        encoded = tok(
+            list(prompts[start : start + batch_size]),
+            return_tensors="pt",
+            padding=True,
+            add_special_tokens=False,
+        ).to(device)
+        generated = model.generate(
+            **encoded,
+            do_sample=False,
+            max_new_tokens=max_new_tokens,
+            eos_token_id=stop_id,
+            pad_token_id=tok.pad_token_id,
+        )
+        prompt_length = encoded.input_ids.shape[1]
+        for new_tokens in generated[:, prompt_length:].tolist():
+            stopped = stop_id in new_tokens
+            if stopped:
+                new_tokens = new_tokens[: new_tokens.index(stop_id)]
+            text = tok.decode(new_tokens, skip_special_tokens=True)
+            answers.append((text, stopped))
     tok.padding_side = "right"
-    return out
+    return answers
 
 
-def memory_gb(n_params: float, method: str, lora_fraction: float = 0.005) -> dict[str, float]:
+def memory_gb(
+    n_params: float, method: str, lora_fraction: float = 0.005
+) -> dict[str, float]:
     """A cost model of training memory in GB (10^9 bytes), without activations.
 
     full:  bf16 weights (2) + bf16 grads (2) + fp32 master weights (4) + Adam m, v (8) = 16 B/param
@@ -574,9 +776,12 @@ def memory_gb(n_params: float, method: str, lora_fraction: float = 0.005) -> dic
     elif method == "lora":
         parts = {"weights": 2 * n_params, "grads+optimizer": 16 * n_lora}
     elif method == "qlora":
-        parts = {"weights": storage_bits(int(n_params)) / 8 * n_params, "grads+optimizer": 16 * n_lora}
+        parts = {
+            "weights": storage_bits(int(n_params)) / 8 * n_params,
+            "grads+optimizer": 16 * n_lora,
+        }
     else:
         raise ValueError(method)
-    parts = {k: v / 1e9 for k, v in parts.items()}
+    parts = {name: n_bytes / 1e9 for name, n_bytes in parts.items()}
     parts["total"] = sum(parts.values())
     return parts

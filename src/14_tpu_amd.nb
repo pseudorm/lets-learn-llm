@@ -38,7 +38,9 @@ import math
 import os
 import time
 
-os.environ["XLA_FLAGS"] = os.environ.get("XLA_FLAGS", "") + " --xla_force_host_platform_device_count=8"
+os.environ["XLA_FLAGS"] = (
+    os.environ.get("XLA_FLAGS", "") + " --xla_force_host_platform_device_count=8"
+)
 
 import jax
 import jax.numpy as jnp
@@ -46,13 +48,16 @@ import matplotlib.pyplot as plt
 import numpy as np
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
-from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
+from jax.sharding import AxisType, NamedSharding
+from jax.sharding import PartitionSpec as P
 
 from llmlab import pallas_kernels as ref
 from llmlab.env import passed, setup
 
 device = setup(seed=0)
-print(f"JAX {jax.__version__} | backend: {jax.default_backend()} | devices: {len(jax.devices())}")
+print(
+    f"JAX {jax.__version__} | backend: {jax.default_backend()} | devices: {len(jax.devices())}"
+)
 
 %% md
 ---
@@ -128,13 +133,17 @@ def systolic_step(x_reg, p_reg, W, x_left):
     """x_reg, p_reg, W: (n, n). x_left: (n,), the values that enter column 0 this cycle."""
     n = W.shape[0]
     # >>> EXERCISE 1: one cycle of a weight-stationary systolic array
-    # TODO 1: x_new = x_reg shifted right by one column; column 0 gets x_left
-    # TODO 2: above = p_reg shifted down by one row; row 0 gets zeros (no PE above it)
-    # TODO 3: p_new = above + x_new * W   (each PE adds its own product)
+    # TODO: compute the registers after this cycle with the three PE rules above:
+    #       x_new and p_new, both (n, n). Use whole-array NumPy operations, with no
+    #       Python loop over the PEs.
     # ---
+    # Each input moves one PE to the right. x_left enters column 0.
     x_new = np.concatenate([x_left[:, None], x_reg[:, :-1]], axis=1)
-    above = np.vstack([np.zeros((1, n)), p_reg[:-1]])
-    p_new = above + x_new * W
+    # Each partial sum moves one PE down. Row 0 has no PE above it, so it gets 0.
+    zero_row = np.zeros((1, n))
+    p_above = np.vstack([zero_row, p_reg[:-1]])
+    # Each PE adds the product of its weight and the input that is in it now.
+    p_new = p_above + x_new * W
     # <<<
     return x_new, p_new
 
@@ -142,40 +151,56 @@ def systolic_step(x_reg, p_reg, W, x_left):
 def run_systolic(X, W):
     """Y = X @ W on the array. Returns Y and the number of cycles."""
     M, n = X.shape
-    x_reg, p_reg = np.zeros((n, n)), np.zeros((n, n))
+    x_reg = np.zeros((n, n))
+    p_reg = np.zeros((n, n))
     Y = np.zeros((M, n))
     rows = np.arange(n)
-    T = ref.systolic_cycles(M, n)                    # M + 2n - 2
-    for t in range(T):
-        m_in = t - rows                              # row i is delayed by i cycles (the skew)
-        ok = (m_in >= 0) & (m_in < M)
-        x_left = np.where(ok, X[np.clip(m_in, 0, M - 1), rows], 0.0)
+    num_cycles = ref.systolic_cycles(M, n)  # M + 2n - 2
+    for t in range(num_cycles):
+        # Array row i gets input row m = t - i: row i is i cycles late (the skew).
+        row_entering = t - rows
+        is_entering = (row_entering >= 0) & (row_entering < M)
+        safe_rows = np.clip(row_entering, 0, M - 1)  # a valid index, also when masked
+        x_left = np.where(is_entering, X[safe_rows, rows], 0.0)
         x_reg, p_reg = systolic_step(x_reg, p_reg, W, x_left)
-        m_out = t - (n - 1) - rows                   # output (m, j) leaves column j at t = m + (n-1) + j
-        done = (m_out >= 0) & (m_out < M)
-        Y[m_out[done], rows[done]] = p_reg[n - 1, done]
-    return Y, T
+        # Output (m, j) leaves the bottom of column j at t = m + (n - 1) + j.
+        row_leaving = t - (n - 1) - rows
+        is_leaving = (row_leaving >= 0) & (row_leaving < M)
+        Y[row_leaving[is_leaving], rows[is_leaving]] = p_reg[n - 1, is_leaving]
+    return Y, num_cycles
 
 %% hint
-`np.concatenate([x_left[:, None], x_reg[:, :-1]], axis=1)` drops the last column (its values leave the array) and puts the new inputs in column 0.
+All PEs work at the same time, and each value moves exactly one PE per cycle. Thus the new input of PE $(i, j)$ is the old input of PE $(i, j-1)$, and the new partial sum from above is the old output of PE $(i-1, j)$. A "move by one PE" for all PEs is a shift of the whole register array by one column or by one row. Thus you need no loop over the PEs.
 
 %% hint
-For the partial sums, the row above row 0 does not exist, so row 0 gets zeros: `np.vstack([np.zeros((1, n)), p_reg[:-1]])`.
+A shift drops one edge and adds a new edge on the other side. For the inputs, the last column leaves the array, and `x_left` becomes the new column 0. For the partial sums, the last row leaves the array (`run_systolic` reads it), and row 0 gets zeros, because no PE is above it. Slicing (`x_reg[:, :-1]`) removes the edge that leaves. `np.concatenate` or `np.vstack` adds the new edge.
+
+%% hint
+Use the inputs of THIS cycle in the product: `x_new`, not `x_reg`. Rule 3 says that a PE multiplies the value that it takes in this cycle. If you use the old inputs, then each product is one cycle late. The shape is correct, but the check "a partial sum must come from the PE above" fails.
 
 %% code
 # ✅ Check Exercise 1
 _rng = np.random.default_rng(0)
-_x, _p, _W = _rng.normal(size=(3, 3)), _rng.normal(size=(3, 3)), _rng.normal(size=(3, 3))
-_xn, _pn = systolic_step(_x, _p, _W, np.array([1.0, 2.0, 3.0]))
-assert np.allclose(_xn[:, 0], [1, 2, 3]) and np.allclose(_xn[:, 1:], _x[:, :-1]), "inputs must move one PE to the right"
-assert np.allclose(_pn[0], _xn[0] * _W[0]), "row 0 has no PE above it"
-assert np.allclose(_pn[1:], _p[:-1] + _xn[1:] * _W[1:]), "a partial sum must come from the PE above"
+_x_reg = _rng.normal(size=(3, 3))
+_p_reg = _rng.normal(size=(3, 3))
+_W = _rng.normal(size=(3, 3))
+_x_new, _p_new = systolic_step(_x_reg, _p_reg, _W, np.array([1.0, 2.0, 3.0]))
+assert np.allclose(_x_new[:, 0], [1, 2, 3]), "x_left must enter column 0"
+assert np.allclose(
+    _x_new[:, 1:], _x_reg[:, :-1]
+), "inputs must move one PE to the right"
+assert np.allclose(_p_new[0], _x_new[0] * _W[0]), "row 0 has no PE above it"
+_expected_rows = _p_reg[:-1] + _x_new[1:] * _W[1:]
+assert np.allclose(
+    _p_new[1:], _expected_rows
+), "a partial sum must come from the PE above"
 for _M, _n in [(1, 4), (10, 4), (7, 5)]:
-    _X, _W = _rng.normal(size=(_M, _n)), _rng.normal(size=(_n, _n))
-    _Y, _T = run_systolic(_X, _W)
+    _X = _rng.normal(size=(_M, _n))
+    _W = _rng.normal(size=(_n, _n))
+    _Y, _num_cycles = run_systolic(_X, _W)
     assert np.allclose(_Y, _X @ _W), f"wrong result for M={_M}, n={_n}"
     assert np.allclose(_Y, ref.systolic_matmul(_X, _W)[0])
-    assert _T == _M + 2 * _n - 2
+    assert _num_cycles == _M + 2 * _n - 2
 passed(1)
 
 %% md
@@ -188,12 +213,19 @@ $$U(M, n) = \frac{M\,n^2}{n^2\,(M + 2n - 2)} = \frac{M}{M + 2n - 2}.$$
 The cell counts the busy PEs in each cycle of the simulation. Then it prints $U$ for real MXU sizes.
 
 %% code
-_, _, busy = ref.systolic_matmul(np.ones((12, 4)), np.ones((4, 4)), return_trace=True)
+_, _, busy_per_cycle = ref.systolic_matmul(
+    np.ones((12, 4)), np.ones((4, 4)), return_trace=True
+)
 plt.figure(figsize=(6, 2.5))
-plt.bar(range(len(busy)), busy)
-plt.xlabel("cycle t"); plt.ylabel("busy PEs (of 16)"); plt.title("M = 12 rows on a 4 x 4 array: fill, full, drain")
-plt.tight_layout(); plt.show()
-print(f"simulated utilization = {sum(busy) / (16 * len(busy)):.3f}   formula M/(M+2n-2) = {12 / (12 + 6):.3f}\n")
+plt.bar(range(len(busy_per_cycle)), busy_per_cycle)
+plt.xlabel("cycle t")
+plt.ylabel("busy PEs (of 16)")
+plt.title("M = 12 rows on a 4 x 4 array: fill, full, drain")
+plt.tight_layout()
+plt.show()
+simulated = sum(busy_per_cycle) / (16 * len(busy_per_cycle))  # 16 PEs in the array
+formula = 12 / (12 + 2 * 4 - 2)
+print(f"simulated utilization = {simulated:.3f}   formula M/(M+2n-2) = {formula:.3f}\n")
 
 print(f"{'M (rows)':>9} {'n = 128':>9} {'n = 256':>9}")
 for M in [8, 64, 256, 1024, 8192]:
@@ -210,8 +242,13 @@ A matmul with $K \times N$ weights uses $\lceil K/n \rceil \cdot \lceil N/n \rce
 print(f"{'MXU n':>6} {'tiles':>6} {'useful fraction':>16} {'relative time':>14}")
 for n in [128, 256, 512]:
     tiles = math.ceil(600 / n) ** 2
-    print(f"{n:6d} {tiles:6d} {ref.mxu_utilization(4096, 600, 600, n):16.1%} {tiles * (n / 256) ** 2:14.2f}")
-print("TPU paper, 600 x 600: 18 us on 256 x 256, 32 us on 512 x 512 -> ratio", round(32 / 18, 2))
+    useful = ref.mxu_utilization(4096, 600, 600, n)
+    relative_time = tiles * (n / 256) ** 2  # one tile on n x n costs (n/256)^2 units
+    print(f"{n:6d} {tiles:6d} {useful:16.1%} {relative_time:14.2f}")
+print(
+    "TPU paper, 600 x 600: 18 us on 256 x 256, 32 us on 512 x 512 -> ratio",
+    round(32 / 18, 2),
+)
 
 %% md
 **Result.** With 512 × 512, only 34% of the multiply-adds are useful. The time model ($\text{tiles} \times n^2$) gives a ratio of 16/9 = 1.78 between 512 and 256. The paper measured 32 µs against 18 µs, the same ratio. This is one reason why the MXU stayed at 128 × 128 for several generations. v6e and TPU7x moved to 256 × 256, so a weight dimension that is a multiple of 256 is best on them.
@@ -249,11 +286,14 @@ Two results follow:
 2. **Each new shape costs a compile.** A server that gets requests of every length compiles for every length.
 
 %% code
+values = jnp.array([0, 3, 0, 5])
 try:
-    jax.jit(lambda x: jnp.nonzero(x))(jnp.array([0, 3, 0, 5]))
-except Exception as e:
-    print(type(e).__name__, ":", str(e).splitlines()[0][:110])
-print("with size=4:", jax.jit(lambda x: jnp.nonzero(x, size=4, fill_value=-1))(jnp.array([0, 3, 0, 5]))[0])
+    jax.jit(lambda x: jnp.nonzero(x))(values)
+except Exception as error:
+    first_line = str(error).splitlines()[0]
+    print(type(error).__name__, ":", first_line[:110])
+nonzero_fixed_size = jax.jit(lambda x: jnp.nonzero(x, size=4, fill_value=-1))
+print("with size=4:", nonzero_fixed_size(values)[0])
 
 %% md
 ### 🔬 Test the claim: each new length compiles again
@@ -263,74 +303,99 @@ The cell counts the traces of a small attention function. A Python side effect (
 %% code
 traces = 0
 
+
 @jax.jit
 def tiny_attention(x, mask):
     global traces
     traces += 1
-    s = x @ x.T / math.sqrt(x.shape[-1])
-    s = jnp.where(mask[None, :], s, -1e30)
-    return ((jax.nn.softmax(s, axis=-1) @ x) * mask[:, None]).sum()     # padded rows do not count
+    scores = x @ x.T / math.sqrt(x.shape[-1])
+    scores = jnp.where(mask[None, :], scores, -1e30)  # padded keys get no weight
+    out = jax.nn.softmax(scores, axis=-1) @ x
+    return (out * mask[:, None]).sum()  # padded rows do not count
+
 
 _rng = np.random.default_rng(0)
 lengths = _rng.integers(5, 120, size=40)
 t0 = time.perf_counter()
-for L in lengths:
-    tiny_attention(jnp.ones((int(L), 64)), jnp.ones(int(L), bool)).block_until_ready()
+for length in lengths:
+    inputs = jnp.ones((int(length), 64))
+    all_real = jnp.ones(int(length), bool)  # no padding: every position is real
+    tiny_attention(inputs, all_real).block_until_ready()
 t_exact = time.perf_counter() - t0
-print(f"40 requests, {len(set(lengths.tolist()))} different lengths -> {traces} traces, {t_exact:.2f} s")
+num_lengths = len(set(lengths.tolist()))
+print(
+    f"40 requests, {num_lengths} different lengths -> {traces} traces, {t_exact:.2f} s"
+)
 
 %% md
 ### ✍️ Exercise 2 ⭐ — shape buckets
 
 The usual fix is **bucketing**: pad each input to the next size from a short list. A mask tells the model which positions are real. Then the number of compiles is at most the number of buckets.
 
-Write `pad_to_bucket(x, buckets)`. `x` is a NumPy array of shape `(L, d)`. Return the padded array of shape `(b, d)`, where `b` is the smallest bucket that is at least `L`, and a boolean mask of shape `(b,)`.
+Write `pad_to_bucket(x, buckets)`. `x` is a NumPy array of shape `(length, d)`. Return the padded array of shape `(bucket, d)`, where `bucket` is the smallest bucket that is at least `length`, and a boolean mask of shape `(bucket,)`. The mask is `True` for the real rows. If no bucket is large enough, raise `ValueError`.
 
 %% code
 def pad_to_bucket(x, buckets=(16, 32, 64, 128)):
-    # >>> EXERCISE 2: pad the first axis to the smallest bucket that is >= L
-    # TODO 1: b = the first bucket with b >= L (raise ValueError if there is none)
-    # TODO 2: pad x with zero rows to shape (b, d) (np.pad), mask = True for the first L positions
+    """x: (length, d). Returns (padded, mask): padded (bucket, d), mask (bucket,) bool."""
+    # >>> EXERCISE 2: pad the first axis to the smallest bucket that is >= length
+    # TODO: add zero rows after the real rows of x, up to the smallest bucket that is
+    #       at least `length`. Raise ValueError if no bucket is large enough.
     # ---
-    L = x.shape[0]
-    b = next((b for b in buckets if b >= L), None)
-    if b is None:
-        raise ValueError(f"length {L} is larger than the largest bucket")
-    mask = np.arange(b) < L
-    return np.pad(x, [(0, b - L), (0, 0)]), mask
+    length = x.shape[0]
+    large_enough = [bucket for bucket in buckets if bucket >= length]
+    if not large_enough:
+        raise ValueError(f"length {length} is larger than the largest bucket")
+    bucket = min(large_enough)
+    pad_widths = [(0, bucket - length), (0, 0)]  # rows at the end, no columns
+    mask = np.arange(bucket) < length
+    return np.pad(x, pad_widths), mask
     # <<<
 
 %% hint
-`next((b for b in buckets if b >= L), None)` gives the first bucket that is large enough, or `None`.
+The padded rows must go AFTER the real rows, so that real row $m$ keeps index $m$. Then the mask is a simple "position < length" test, and the padded output rows are easy to remove. Choose the smallest bucket that fits, because each extra row costs compute in every matmul.
 
 %% hint
-`np.pad(x, [(0, b - L), (0, 0)])` adds `b - L` zero rows at the end and no columns.
+`np.pad` takes one `(before, after)` pair for each axis of the array. Thus it can add rows at the end of axis 0 and nothing on axis 1. To make the mask without a loop, compare a range of positions with `length`: the result is `True` exactly for the real rows.
 
 %% code
 # ✅ Check Exercise 2
 _x = np.arange(20 * 3, dtype=float).reshape(20, 3)
-_xp, _m = pad_to_bucket(_x)
-assert _xp.shape == (32, 3) and _m.shape == (32,), f"shape {_xp.shape}: 20 rows go to the bucket 32"
-assert np.array_equal(_xp[:20], _x) and not _xp[20:].any(), "real rows first, then zero rows"
-assert _m[:20].all() and not _m[20:].any(), "the mask must be True only for real rows"
-assert pad_to_bucket(np.ones((16, 2)))[0].shape == (16, 2), "16 fits the bucket 16 exactly"
+_padded, _mask = pad_to_bucket(_x)
+assert _padded.shape == (32, 3), f"shape {_padded.shape}: 20 rows go to the bucket 32"
+assert _mask.shape == (32,), f"mask shape {_mask.shape}: it must be (32,)"
+assert np.array_equal(_padded[:20], _x), "real rows first, then zero rows"
+assert not _padded[20:].any(), "real rows first, then zero rows"
+assert (
+    _mask[:20].all() and not _mask[20:].any()
+), "the mask must be True only for real rows"
+_exact_fit = pad_to_bucket(np.ones((16, 2)))[0]
+assert _exact_fit.shape == (16, 2), "16 fits the bucket 16 exactly"
 try:
-    pad_to_bucket(np.ones((129, 2))); raise AssertionError("129 rows must raise ValueError")
+    pad_to_bucket(np.ones((129, 2)))
+    raise AssertionError("129 rows must raise ValueError")
 except ValueError:
     pass
 
 traces = 0
 t0 = time.perf_counter()
-outs = []
-for L in lengths:
-    xp, m = pad_to_bucket(np.ones((int(L), 64)))
-    outs.append(float(tiny_attention(jnp.asarray(xp), jnp.asarray(m))))
+bucket_results = []
+for length in lengths:
+    padded, mask = pad_to_bucket(np.ones((int(length), 64)))
+    result = tiny_attention(jnp.asarray(padded), jnp.asarray(mask))
+    bucket_results.append(float(result))
 t_bucket = time.perf_counter() - t0
-_exact = [float(tiny_attention(jnp.ones((int(L), 64)), jnp.ones(int(L), bool))) for L in lengths[:5]]
-assert np.allclose(outs[:5], _exact, rtol=1e-5), "the padded rows must not change the result"
+_exact_results = []
+for _length in lengths[:5]:
+    _result = tiny_attention(jnp.ones((int(_length), 64)), jnp.ones(int(_length), bool))
+    _exact_results.append(float(_result))
+assert np.allclose(
+    bucket_results[:5], _exact_results, rtol=1e-5
+), "the padded rows must not change the result"
 assert traces <= 4, f"{traces} traces: there are only 4 buckets"
 passed(2)
-print(f"with buckets: {traces} traces, {t_bucket:.2f} s   (exact lengths: {t_exact:.2f} s)")
+print(
+    f"with buckets: {traces} traces, {t_bucket:.2f} s   (exact lengths: {t_exact:.2f} s)"
+)
 
 %% md
 **Result.** The buckets cut the traces from one for each length to at most four, and the total time goes down by a large factor. The padded rows cost compute, but they do not change the result. The mask removes the padded keys from the softmax and the padded queries from the output. The same trade appears on GPUs: vLLM records CUDA graphs only for a list of batch sizes and pads each batch to the next size (notebook 16).
@@ -375,49 +440,70 @@ $$C_{ij} = \sum_{k} A_{ik}\, B_{kj}$$
 
 RMSNorm (notebook 06) normalizes each row: $y = x / \sqrt{\operatorname{mean}(x^2) + \varepsilon} \cdot w$. One program gets `block_rows` full rows. Write the kernel body. The `pallas_call` is complete.
 
+A Pallas kernel does not return a value. It reads its input blocks from the `Ref`s, and it writes its output block into `o_ref`.
+
 %% code
 import functools
 
+
 def rmsnorm_kernel(x_ref, w_ref, o_ref, *, eps):
-    # x_ref: (block_rows, d), w_ref: (1, d), o_ref: (block_rows, d)
+    """x_ref: (block_rows, d), w_ref: (1, d), o_ref: (block_rows, d).
+
+    Writes RMSNorm(x) * w of each row into o_ref, in the dtype of o_ref.
+    """
     # >>> EXERCISE 3a: the RMSNorm kernel body
-    # TODO: read the blocks with x_ref[...] and w_ref[...], compute in float32,
-    # TODO: and write the result with o_ref[...] = ... (cast to o_ref.dtype)
+    # TODO: write RMSNorm of each row of the x block, times w, into o_ref. Compute in
+    #       float32 for all input dtypes, and give the output the dtype of o_ref.
     # ---
     x = x_ref[...].astype(jnp.float32)
-    inv = jax.lax.rsqrt(jnp.mean(x * x, axis=-1, keepdims=True) + eps)
-    o_ref[...] = (x * inv * w_ref[...].astype(jnp.float32)).astype(o_ref.dtype)
+    mean_square = jnp.mean(x * x, axis=-1, keepdims=True)  # (block_rows, 1)
+    inv_rms = jax.lax.rsqrt(mean_square + eps)
+    w = w_ref[...].astype(jnp.float32)
+    o_ref[...] = (x * inv_rms * w).astype(o_ref.dtype)
     # <<<
 
 
 def rmsnorm(x, w, eps=1e-6, block_rows=8, interpret=True):
-    R, d = x.shape
+    num_rows, d = x.shape
+    # Program i gets rows i*block_rows ... (i+1)*block_rows - 1.
+    row_block = pl.BlockSpec((block_rows, d), lambda i: (i, 0))
+    # Each program gets the same (and the only) block of the weights.
+    weight_block = pl.BlockSpec((1, d), lambda i: (0, 0))
     return pl.pallas_call(
         functools.partial(rmsnorm_kernel, eps=eps),
         out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype),
-        grid=(R // block_rows,),
-        in_specs=[pl.BlockSpec((block_rows, d), lambda i: (i, 0)),    # rows i*block_rows ... (i+1)*block_rows - 1
-                  pl.BlockSpec((1, d), lambda i: (0, 0))],            # the same weight block for each program
-        out_specs=pl.BlockSpec((block_rows, d), lambda i: (i, 0)),
+        grid=(num_rows // block_rows,),
+        in_specs=[row_block, weight_block],
+        out_specs=row_block,
         interpret=interpret,
     )(x, w)
 
 %% hint
-A `Ref` is like a NumPy view of the block in VMEM. `x_ref[...]` reads the whole block as a JAX array. Inside the kernel, the normal `jnp` functions work.
+A `Ref` is like a NumPy view of the block in VMEM. `x_ref[...]` reads the whole block as a JAX array, and an assignment to `o_ref[...]` writes the whole output block. Between the read and the write, the normal `jnp` functions work. Each program has full rows, so the mean of a row needs no data from other programs.
 
 %% hint
-`jax.lax.rsqrt(v)` is `1 / sqrt(v)`. Use `keepdims=True` in the mean, so that the result of shape `(block_rows, 1)` broadcasts against the block.
+Compute in float32, because a bf16 sum of the squares of many values loses precision. Then convert the result to `o_ref.dtype` before you write it, because the check calls the kernel with bf16 inputs and needs a bf16 output.
+
+%% hint
+The mean of each row has one value for each row. If you keep the reduced axis (`keepdims=True`), then the mean has the shape `(block_rows, 1)` and broadcasts against the `(block_rows, d)` block. Without it, the shape is `(block_rows,)`, and NumPy broadcasting aligns it with the LAST axis. This gives a shape error, or wrong values when `block_rows == d`. `jax.lax.rsqrt` computes $1/\sqrt{v}$ in one operation.
 
 %% code
 # ✅ Check Exercise 3a
 _x = jax.random.normal(jax.random.key(0), (64, 256))
 _w = jax.random.normal(jax.random.key(1), (1, 256))
-_ref_out = _x / jnp.sqrt(jnp.mean(_x * _x, axis=-1, keepdims=True) + 1e-6) * _w
-assert jnp.allclose(rmsnorm(_x, _w), _ref_out, atol=1e-5), "wrong values (generic interpreter)"
-assert jnp.allclose(rmsnorm(_x, _w, interpret=pltpu.InterpretParams()), _ref_out, atol=1e-5), "wrong values (TPU interpreter)"
-assert jnp.allclose(rmsnorm(_x, _w, block_rows=32), _ref_out, atol=1e-5), "the result must not depend on block_rows"
-_xb = _x.astype(jnp.bfloat16)
-assert rmsnorm(_xb, _w).dtype == jnp.bfloat16, "the output must have the dtype of x"
+_rms = jnp.sqrt(jnp.mean(_x * _x, axis=-1, keepdims=True) + 1e-6)
+_ref_out = _x / _rms * _w
+assert jnp.allclose(
+    rmsnorm(_x, _w), _ref_out, atol=1e-5
+), "wrong values (generic interpreter)"
+assert jnp.allclose(
+    rmsnorm(_x, _w, interpret=pltpu.InterpretParams()), _ref_out, atol=1e-5
+), "wrong values (TPU interpreter)"
+assert jnp.allclose(
+    rmsnorm(_x, _w, block_rows=32), _ref_out, atol=1e-5
+), "the result must not depend on block_rows"
+_x_bf16 = _x.astype(jnp.bfloat16)
+assert rmsnorm(_x_bf16, _w).dtype == jnp.bfloat16, "the output must have the dtype of x"
 passed("3a")
 
 %% md
@@ -426,28 +512,41 @@ passed("3a")
 The grid is `(M // bm, N // bn, K // bk)`. Program $(i, j, k)$ adds $A_{ik} B_{kj}$ to an accumulator for $C_{ij}$. The accumulator is a scratch buffer in VMEM: `pltpu.VMEM((bm, bn), jnp.float32)`. Pallas gives it to the kernel as an extra `Ref` after the outputs.
 
 The kernel has three steps:
-1. When $k = 0$, set the accumulator to zero (`@pl.when(pl.program_id(2) == 0)`).
-2. Add the block product. Use `preferred_element_type=jnp.float32`: the MXU always accumulates in float32.
+1. When $k = 0$, set the accumulator to zero.
+2. Add the block product $A_{ik} B_{kj}$ in float32. The MXU always accumulates in float32.
 3. When $k$ is the last step, write the accumulator to `o_ref`.
+
+The API facts that you need:
+* `pl.program_id(axis)` is the grid index of this program on `axis`. `pl.num_programs(axis)` is the size of that grid axis.
+* `pl.when(condition)` is a decorator. The function under it runs only when the condition is true. A Python `if` does not work, because the grid index is a traced value, not a Python number.
+* `jnp.dot(a, b, preferred_element_type=jnp.float32)` gives a float32 result for bf16 inputs.
 
 Then fill in the three `index_map` functions.
 
 %% code
 def matmul_kernel(a_ref, b_ref, o_ref, acc_ref):
+    """Program (i, j, k). a_ref: (bm, bk), b_ref: (bk, bn), o_ref: (bm, bn).
+
+    acc_ref: a (bm, bn) float32 VMEM buffer that keeps its value between the k steps.
+    """
     # >>> EXERCISE 3b-kernel: zero, accumulate, write
-    # TODO 1: @pl.when(pl.program_id(2) == 0) -> acc_ref[...] = zeros
-    # TODO 2: acc_ref[...] += jnp.dot(a_ref[...], b_ref[...], preferred_element_type=jnp.float32)
-    # TODO 3: @pl.when(pl.program_id(2) == pl.num_programs(2) - 1) -> o_ref[...] = acc (cast to o_ref.dtype)
+    # TODO: do the three steps above. Grid axis 2 is k. The accumulator is float32,
+    #       and the output block has the dtype of o_ref.
     # ---
-    @pl.when(pl.program_id(2) == 0)
+    k = pl.program_id(2)
+    is_first_k = k == 0
+    is_last_k = k == pl.num_programs(2) - 1
+
+    @pl.when(is_first_k)
     def _():
         acc_ref[...] = jnp.zeros_like(acc_ref)
 
     acc_ref[...] += jnp.dot(a_ref[...], b_ref[...], preferred_element_type=jnp.float32)
 
-    @pl.when(pl.program_id(2) == pl.num_programs(2) - 1)
+    @pl.when(is_last_k)
     def _():
         o_ref[...] = acc_ref[...].astype(o_ref.dtype)
+
     # <<<
 
 
@@ -455,11 +554,12 @@ def matmul(a, b, bm=128, bn=128, bk=128, interpret=True):
     M, K = a.shape
     _, N = b.shape
     # >>> EXERCISE 3b-specs: the block index of each array for program (i, j, k)
-    # TODO: a_map, b_map, o_map, each a function (i, j, k) -> (block row, block column)
+    # TODO: define a_map, b_map, and o_map. Each maps the grid indices (i, j, k) to the
+    #       (block row, block column) of its array that program (i, j, k) uses.
     # ---
-    a_map = lambda i, j, k: (i, k)
-    b_map = lambda i, j, k: (k, j)
-    o_map = lambda i, j, k: (i, j)
+    a_map = lambda i, j, k: (i, k)  # A_ik
+    b_map = lambda i, j, k: (k, j)  # B_kj
+    o_map = lambda i, j, k: (i, j)  # C_ij: the same block for all k
     # <<<
     return pl.pallas_call(
         matmul_kernel,
@@ -468,28 +568,41 @@ def matmul(a, b, bm=128, bn=128, bk=128, interpret=True):
         in_specs=[pl.BlockSpec((bm, bk), a_map), pl.BlockSpec((bk, bn), b_map)],
         out_specs=pl.BlockSpec((bm, bn), o_map),
         scratch_shapes=[pltpu.VMEM((bm, bn), jnp.float32)],
-        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel", "parallel", "arbitrary")),
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("parallel", "parallel", "arbitrary")
+        ),
         interpret=interpret,
     )(a, b)
 
 %% hint
-`index_map` returns **block** indices, not element offsets. $A_{ik}$ is block row `i` and block column `k` of `A`, so `a_map` returns `(i, k)`.
+The accumulator lives in VMEM for the whole run, and it is not reset between programs. Thus program $k = 0$ must clear it, or it starts with the sum of the previous output block. The output block must be written only when the sum over $k$ is complete, so only the last $k$ writes `o_ref`. Each condition depends on `pl.program_id(2)`, so each step that runs only sometimes goes under its own `pl.when`.
 
 %% hint
-`pl.when(cond)` is a decorator: the function under it runs only when `cond` is true. `pl.num_programs(2)` is the size of grid axis 2.
+Read the formula $C_{ij} = \sum_k A_{ik} B_{kj}$ to get the index maps. Each map returns the indices of the block that the program needs, in the order (block row, block column) of that array. Program $(i, j, k)$ needs $A_{ik}$, $B_{kj}$, and $C_{ij}$. The output map does not use $k$, so all $k$ steps of one $(i, j)$ write the same output block.
+
+%% hint
+`index_map` returns **block** indices, not element offsets. Pallas multiplies them by the block shape. If you return `(i * bm, k * bk)`, then most programs ask for blocks outside the array, and the result is wrong. The trap with the dtype: without `preferred_element_type=jnp.float32`, a bf16 dot gives a bf16 result, so each step rounds the sum. The bf16 check then fails.
 
 %% code
 # ✅ Check Exercise 3b
 _a = jax.random.normal(jax.random.key(0), (256, 384))
 _b = jax.random.normal(jax.random.key(1), (384, 512))
 _c = _a @ _b
-for _blk in [(128, 128, 128), (64, 256, 128), (256, 128, 384)]:
-    assert jnp.allclose(matmul(_a, _b, *_blk), _c, rtol=1e-4, atol=1e-3), f"wrong result for blocks {_blk}"
-assert jnp.allclose(matmul(_a, _b, interpret=pltpu.InterpretParams()), _c, rtol=1e-4, atol=1e-3), "wrong in the TPU interpreter"
+for _blocks in [(128, 128, 128), (64, 256, 128), (256, 128, 384)]:
+    assert jnp.allclose(
+        matmul(_a, _b, *_blocks), _c, rtol=1e-4, atol=1e-3
+    ), f"wrong result for blocks {_blocks}"
+assert jnp.allclose(
+    matmul(_a, _b, interpret=pltpu.InterpretParams()), _c, rtol=1e-4, atol=1e-3
+), "wrong in the TPU interpreter"
 assert jnp.allclose(matmul(_a, _b), ref.pallas_matmul(_a, _b), rtol=1e-5, atol=1e-4)
-_ab, _bb = _a.astype(jnp.bfloat16), _b.astype(jnp.bfloat16)
-_cb = matmul(_ab, _bb)
-assert _cb.dtype == jnp.bfloat16 and jnp.allclose(_cb.astype(jnp.float32), _c, rtol=2e-2, atol=1.0), "bf16 inputs, f32 accumulation"
+_a_bf16 = _a.astype(jnp.bfloat16)
+_b_bf16 = _b.astype(jnp.bfloat16)
+_c_bf16 = matmul(_a_bf16, _b_bf16)
+assert _c_bf16.dtype == jnp.bfloat16, "the output must have the dtype of the inputs"
+assert jnp.allclose(
+    _c_bf16.astype(jnp.float32), _c, rtol=2e-2, atol=1.0
+), "bf16 inputs, f32 accumulation"
 passed("3b")
 
 %% md
@@ -500,30 +613,48 @@ The JAX docs say: "The grid axis corresponding to the reduction dimension has to
 The cell runs a kernel that breaks this rule. The reduction axis is first, and the kernel adds into `o_ref` directly. The generic interpreter keeps every output in one array, so it gives the correct answer. The TPU interpreter (`pltpu.InterpretParams()`) models the TPU pipeline and stops with an error.
 
 %% code
-def bad_kernel(a_ref, b_ref, o_ref):            # grid (k, i, j): the reduction axis is FIRST
+def bad_kernel(a_ref, b_ref, o_ref):  # grid (k, i, j): the reduction axis is FIRST
     @pl.when(pl.program_id(0) == 0)
     def _():
         o_ref[...] = jnp.zeros_like(o_ref)
+
     o_ref[...] += jnp.dot(a_ref[...], b_ref[...], preferred_element_type=jnp.float32)
 
-def bad_matmul(a, b, interpret, blk=128):
+
+def bad_matmul(a, b, interpret, block=128):
     M, K = a.shape
     N = b.shape[1]
-    return pl.pallas_call(bad_kernel, out_shape=jax.ShapeDtypeStruct((M, N), jnp.float32), grid=(K // blk, M // blk, N // blk),
-                          in_specs=[pl.BlockSpec((blk, blk), lambda k, i, j: (i, k)), pl.BlockSpec((blk, blk), lambda k, i, j: (k, j))],
-                          out_specs=pl.BlockSpec((blk, blk), lambda k, i, j: (i, j)), interpret=interpret)(a, b)
+    return pl.pallas_call(
+        bad_kernel,
+        out_shape=jax.ShapeDtypeStruct((M, N), jnp.float32),
+        grid=(K // block, M // block, N // block),
+        in_specs=[
+            pl.BlockSpec((block, block), lambda k, i, j: (i, k)),
+            pl.BlockSpec((block, block), lambda k, i, j: (k, j)),
+        ],
+        out_specs=pl.BlockSpec((block, block), lambda k, i, j: (i, j)),
+        interpret=interpret,
+    )(a, b)
 
-_a2, _b2 = _a[:, :256], _b[:256, :256]
-print("generic interpreter: max error =", float(jnp.abs(bad_matmul(_a2, _b2, True) - _a2 @ _b2).max()))
+
+_a_small = _a[:, :256]
+_b_small = _b[:256, :256]
+_error = jnp.abs(bad_matmul(_a_small, _b_small, True) - _a_small @ _b_small)
+print("generic interpreter: max error =", float(_error.max()))
 import logging
-logging.getLogger("jax._src.callback").setLevel(logging.CRITICAL)   # hide the long traceback that JAX logs
+
+# Hide the long traceback that JAX logs.
+logging.getLogger("jax._src.callback").setLevel(logging.CRITICAL)
 try:
-    bad_matmul(_a2, _b2, pltpu.InterpretParams()).block_until_ready()
+    bad_matmul(_a_small, _b_small, pltpu.InterpretParams()).block_until_ready()
     print("TPU interpreter: no error")
-except Exception as e:
-    msg = [line for line in str(e).splitlines() if "Revisited" in line]
-    print("TPU interpreter:", msg[-1].strip() if msg else type(e).__name__)
-    pltpu.reset_tpu_interpret_mode_state()      # the docs require this after an error
+except Exception as error:
+    revisit_lines = [line for line in str(error).splitlines() if "Revisited" in line]
+    if revisit_lines:
+        print("TPU interpreter:", revisit_lines[-1].strip())
+    else:
+        print("TPU interpreter:", type(error).__name__)
+    pltpu.reset_tpu_interpret_mode_state()  # the docs require this after an error
 
 %% md
 **Result.** The generic interpreter gives an error of about $4 \times 10^{-5}$ (float32 rounding), so the kernel looks correct. The TPU interpreter finds that output block (0, 0) was visited at grid step (0, 0, 0) and again at step (1, 0, 0). On a real TPU, the second visit starts from a new buffer, and the answer is wrong. Test Pallas TPU kernels with `pltpu.InterpretParams()`, not only with `interpret=True`.
@@ -536,15 +667,22 @@ The vector unit has 8 sublanes and 128 lanes. A block must fit this tiling. You 
 def add_one(x_ref, o_ref):
     o_ref[...] = x_ref[...] + 1
 
-for blk in [(8, 128), (16, 256), (64, 512), (8, 100), (8, 64)]:
-    call = pl.pallas_call(add_one, out_shape=jax.ShapeDtypeStruct((64, 512), jnp.float32),
-                          grid=(pl.cdiv(64, blk[0]), pl.cdiv(512, blk[1])),
-                          in_specs=[pl.BlockSpec(blk, lambda i, j: (i, j))], out_specs=pl.BlockSpec(blk, lambda i, j: (i, j)))
+
+for block_shape in [(8, 128), (16, 256), (64, 512), (8, 100), (8, 64)]:
+    block_spec = pl.BlockSpec(block_shape, lambda i, j: (i, j))
+    call = pl.pallas_call(
+        add_one,
+        out_shape=jax.ShapeDtypeStruct((64, 512), jnp.float32),
+        grid=(pl.cdiv(64, block_shape[0]), pl.cdiv(512, block_shape[1])),
+        in_specs=[block_spec],
+        out_specs=block_spec,
+    )
+    label = f"block {str(block_shape):10s}"
     try:
         jax.jit(call).trace(jnp.zeros((64, 512))).lower(lowering_platforms=("tpu",))
-        print(f"block {str(blk):10s} lowers for TPU")
-    except ValueError as e:
-        print(f"block {str(blk):10s} rejected: {str(e)[:130]}...")
+        print(f"{label} lowers for TPU")
+    except ValueError as error:
+        print(f"{label} rejected: {str(error)[:130]}...")
 
 %% md
 **Result.** The blocks `(8, 128)`, `(16, 256)`, and the full array lower. The blocks `(8, 100)` and `(8, 64)` are rejected: "the last two dimensions of your block shape [must be] divisible by 8 and 128 respectively, or be equal to the respective dimensions of the overall array". An NVIDIA or AMD GPU accepts these blocks (a Triton block size only must be a power of two). The rule comes from the VPU shape `(8, 128)`.
@@ -553,52 +691,82 @@ for blk in [(8, 128), (16, 256), (64, 512), (8, 100), (8, 64)]:
 
 The pipeline copies a block only when its block index changes between two consecutive grid steps: "if the data slices between two consecutive iterations are the same", "the pipeline will not issue a `copy_in`/`copy_out` on that buffer" (Pallas software pipelining). Thus the order of the grid and the block sizes decide the HBM traffic.
 
-Write `hbm_bytes(grid, operands)`. Each operand is `(index_map, block_shape, itemsize)`. Walk the grid in lexicographic order (the last axis is the inner loop). For each step and each operand, add the bytes of one block when its index is different from the index at the step before. Count outputs in the same way as inputs: an output block is written to HBM once each time its index changes.
+Write `hbm_bytes(grid, operands)`. `grid` is a tuple of grid sizes. Each operand is `(index_map, block_shape, itemsize)`. Walk the grid in lexicographic order (the last axis is the inner loop). For each step and each operand, add the bytes of one block when its index is different from the index at the step before. At the first step, each operand is copied. Count outputs in the same way as inputs: an output block is written to HBM once each time its index changes.
 
 %% code
 import itertools
 
+
 def hbm_bytes(grid, operands):
+    """grid: a tuple of sizes. operands: a list of (index_map, block_shape, itemsize).
+
+    Returns the total bytes that the pipeline copies between HBM and VMEM (an int).
+    """
     # >>> EXERCISE 4: count the bytes that the pipeline moves between HBM and VMEM
-    # TODO 1: last = [None] * len(operands)
-    # TODO 2: for g in itertools.product(*(range(s) for s in grid)): for each operand, idx = tuple(index_map(*g))
-    # TODO 3: if idx != last[o]: add math.prod(block_shape) * itemsize, then set last[o] = idx
+    # TODO: visit every grid step in lexicographic order. For each operand, count one
+    #       block (in bytes) when its block index differs from its index at the step
+    #       before. Any number of grid axes must work.
     # ---
-    total, last = 0, [None] * len(operands)
-    for g in itertools.product(*(range(s) for s in grid)):
-        for o, (index_map, block, itemsize) in enumerate(operands):
-            idx = tuple(index_map(*g))
-            if idx != last[o]:
-                total += math.prod(block) * itemsize
-                last[o] = idx
-    return total
+    total_bytes = 0
+    last_index = [None] * len(operands)  # None: no block of this operand is in VMEM
+    all_steps = itertools.product(*[range(size) for size in grid])
+    for step in all_steps:
+        for op_index, (index_map, block_shape, itemsize) in enumerate(operands):
+            block_index = tuple(index_map(*step))
+            if block_index != last_index[op_index]:
+                total_bytes += math.prod(block_shape) * itemsize
+                last_index[op_index] = block_index
+    return total_bytes
     # <<<
 
 
 def matmul_traffic(M, N, K, bm, bn, bk, itemsize=2):
-    ops = [(lambda i, j, k: (i, k), (bm, bk), itemsize),
-           (lambda i, j, k: (k, j), (bk, bn), itemsize),
-           (lambda i, j, k: (i, j), (bm, bn), itemsize)]
-    return hbm_bytes((M // bm, N // bn, K // bk), ops)
+    operands = [
+        (lambda i, j, k: (i, k), (bm, bk), itemsize),  # A
+        (lambda i, j, k: (k, j), (bk, bn), itemsize),  # B
+        (lambda i, j, k: (i, j), (bm, bn), itemsize),  # C
+    ]
+    return hbm_bytes((M // bm, N // bn, K // bk), operands)
 
 %% hint
-`itertools.product(range(2), range(3))` gives `(0, 0), (0, 1), (0, 2), (1, 0), ...`: the last axis changes fastest, as in the TPU loop.
+The pipeline compares each block index only with the index at the step BEFORE, not with all earlier indices. Thus each operand needs one piece of memory: the last block index that it saw. A block that comes back later after a different block is copied again, because VMEM keeps only the current block of each operand.
 
 %% hint
-For the matmul, the block of `A` changes at every step (`k` is the inner loop), so `A` is read `N / bn` times in total. The output block changes only when `j` changes, so `C` is written once.
+You need the grid steps in the same order as the TPU loop, for any number of axes. `itertools.product` over one `range` for each axis gives this order, because its last argument changes fastest: `itertools.product(range(2), range(3))` gives `(0, 0), (0, 1), (0, 2), (1, 0), ...`. Unpack each step into `index_map`, because a map takes one argument for each grid axis.
+
+%% hint
+Convert the result of `index_map` to a tuple before you compare it, because a map can return a list. Start with a "no block yet" value that is different from every real index, so that the first step counts each operand once. If you start with `(0, 0)`, then the first block is not counted, and the constant-index check fails. You can test your function by hand on the matmul: `A` changes at every step, so `A` is read $N / b_n$ times, and `C` is written once.
 
 %% code
 # ✅ Check Exercise 4
-for _M, _N, _K, _bm, _bn, _bk in [(512, 512, 512, 128, 128, 128), (1024, 512, 256, 256, 128, 64), (256, 256, 256, 256, 256, 256)]:
-    _closed = 2 * (_M * _K * (_N // _bn) + _K * _N * (_M // _bm) + _M * _N)
-    assert matmul_traffic(_M, _N, _K, _bm, _bn, _bk) == _closed, f"{matmul_traffic(_M, _N, _K, _bm, _bn, _bk)} != closed form {_closed}"
-_ops = [(lambda i, j: (0, 0), (8, 128), 4)]
-assert hbm_bytes((4, 5), _ops) == 8 * 128 * 4, "a block with a constant index is copied once"
-_ops = [(lambda i, j: (j, 0), (8, 128), 4)]
-assert hbm_bytes((3, 2), _ops) == 6 * 8 * 128 * 4, "j is the inner loop: the index changes at every step"
-assert hbm_bytes((3, 2), [(lambda i, j: (i, 0), (8, 128), 4)]) == 3 * 8 * 128 * 4
+for _M, _N, _K, _bm, _bn, _bk in [
+    (512, 512, 512, 128, 128, 128),
+    (1024, 512, 256, 256, 128, 64),
+    (256, 256, 256, 256, 256, 256),
+]:
+    # A is read N/bn times, B is read M/bm times, C is written once (2 bytes each).
+    _closed_form = 2 * (_M * _K * (_N // _bn) + _K * _N * (_M // _bm) + _M * _N)
+    _traffic = matmul_traffic(_M, _N, _K, _bm, _bn, _bk)
+    assert _traffic == _closed_form, f"{_traffic} != closed form {_closed_form}"
+_block_bytes = 8 * 128 * 4
+_constant = [(lambda i, j: (0, 0), (8, 128), 4)]
+assert (
+    hbm_bytes((4, 5), _constant) == _block_bytes
+), "a block with a constant index is copied once"
+_inner = [(lambda i, j: (j, 0), (8, 128), 4)]
+assert (
+    hbm_bytes((3, 2), _inner) == 6 * _block_bytes
+), "j is the inner loop: the index changes at every step"
+_outer = [(lambda i, j: (i, 0), (8, 128), 4)]
+assert hbm_bytes((3, 2), _outer) == 3 * _block_bytes, "i changes only 3 times"
 assert matmul_traffic(512, 512, 512, 128, 128, 64) == ref.simulate_hbm_bytes(
-    (4, 4, 8), [(lambda i, j, k: (i, k), (128, 64), 2), (lambda i, j, k: (k, j), (64, 128), 2), (lambda i, j, k: (i, j), (128, 128), 2)])
+    (4, 4, 8),
+    [
+        (lambda i, j, k: (i, k), (128, 64), 2),
+        (lambda i, j, k: (k, j), (64, 128), 2),
+        (lambda i, j, k: (i, j), (128, 128), 2),
+    ],
+)
 passed(4)
 
 %% md
@@ -611,15 +779,36 @@ The cell computes the traffic of a 4096 × 4096 × 4096 bf16 matmul for some blo
 %% code
 M = N = K = 4096
 flops = 2 * M * N * K
-ridge = {"v5e": 197e12 / 819e9, "v5p": 459e12 / 2765e9, "v6e": 918e12 / 1638e9, "TPU7x": 2307e12 / 7380e9}
-print("ridge points (FLOP/byte):", {k: round(v) for k, v in ridge.items()}, "\n")
-print(f"{'bm=bn':>6} {'bk':>5} {'HBM traffic':>12} {'FLOP/byte':>10} {'VMEM/step':>10}  compute-bound on")
-for b, bk in [(128, 128), (256, 256), (512, 128), (512, 512), (1024, 256), (1024, 512)]:
-    traffic = matmul_traffic(M, N, K, b, b, bk)
-    ai = flops / traffic
-    vmem = ref.matmul_vmem_bytes(b, b, bk)
-    fast = [k for k, v in ridge.items() if ai >= v]
-    print(f"{b:6d} {bk:5d} {traffic / 2**20:9.0f} MiB {ai:10.0f} {vmem / 2**20:7.1f} MiB  {', '.join(fast) or '-'}")
+ridge = {
+    "v5e": 197e12 / 819e9,
+    "v5p": 459e12 / 2765e9,
+    "v6e": 918e12 / 1638e9,
+    "TPU7x": 2307e12 / 7380e9,
+}
+rounded_ridge = {chip: round(value) for chip, value in ridge.items()}
+print("ridge points (FLOP/byte):", rounded_ridge, "\n")
+header = (
+    f"{'bm=bn':>6} {'bk':>5} {'HBM traffic':>12} {'FLOP/byte':>10} {'VMEM/step':>10}"
+)
+print(header + "  compute-bound on")
+for block, bk in [
+    (128, 128),
+    (256, 256),
+    (512, 128),
+    (512, 512),
+    (1024, 256),
+    (1024, 512),
+]:
+    traffic = matmul_traffic(M, N, K, block, block, bk)
+    intensity = flops / traffic
+    vmem = ref.matmul_vmem_bytes(block, block, bk)
+    compute_bound = [chip for chip, value in ridge.items() if intensity >= value]
+    chips = ", ".join(compute_bound) or "-"
+    traffic_mib = traffic / 2**20
+    vmem_mib = vmem / 2**20
+    print(
+        f"{block:6d} {bk:5d} {traffic_mib:9.0f} MiB {intensity:10.0f} {vmem_mib:7.1f} MiB  {chips}"
+    )
 
 %% md
 **Result.** With square blocks of side $b$, the intensity is about $b/2$ FLOP per byte for bf16 (the deep dive derives it). The size $b_k$ does not change the traffic. It changes only the VMEM. Blocks of 128 give 63 FLOP/byte, which is memory-bound on each TPU in the table. Blocks of 1024 give 455 FLOP/byte in 12 MiB of VMEM. This fits the "16 MiB+ per TensorCore" that the Pallas docs give. It passes the ridge of v5e, v5p, and TPU7x, but not the ridge of v6e (560). v6e has a high peak for its HBM bandwidth, so it needs even larger blocks, or a loop order that keeps a block of $A$ in VMEM for several $j$ (the deep dive).
@@ -660,24 +849,32 @@ You give the shardings of the inputs. XLA (the GSPMD partitioner, Xu et al., 202
 `jax.make_mesh` also orders the devices for the physical links. Its docstring says, for TPU v3: "It orders the devices into a ring, which yields efficient all-reduces".
 
 %% code
-mesh = jax.make_mesh((2, 4), ("data", "model"), axis_types=(AxisType.Auto, AxisType.Auto))
+mesh = jax.make_mesh(
+    (2, 4), ("data", "model"), axis_types=(AxisType.Auto, AxisType.Auto)
+)
 print(mesh)
 print(np.array([d.id for d in mesh.devices.flat]).reshape(2, 4))
+
 
 def mlp(x, w1, w2):
     return jax.nn.gelu(x @ w1) @ w2
 
-kx, k1, k2 = jax.random.split(jax.random.key(0), 3)
-x = jax.random.normal(kx, (16, 64))
-w1 = jax.random.normal(k1, (64, 256)) / 8
-w2 = jax.random.normal(k2, (256, 64)) / 16
+
+key_x, key_w1, key_w2 = jax.random.split(jax.random.key(0), 3)
+x = jax.random.normal(key_x, (16, 64))
+w1 = jax.random.normal(key_w1, (64, 256)) / 8
+w2 = jax.random.normal(key_w2, (256, 64)) / 16
 y_ref = mlp(x, w1, w2)
+
 
 def compile_sharded(fn, specs, *arrays):
     """Put each array on the mesh with its spec. Returns (output, compiled HLO text)."""
-    placed = [jax.device_put(a, NamedSharding(mesh, s)) for a, s in zip(arrays, specs)]
-    f = jax.jit(fn)
-    return f(*placed), f.lower(*placed).compile().as_text()
+    placed = []
+    for array, spec in zip(arrays, specs):
+        placed.append(jax.device_put(array, NamedSharding(mesh, spec)))
+    jitted = jax.jit(fn)
+    hlo_text = jitted.lower(*placed).compile().as_text()
+    return jitted(*placed), hlo_text
 
 %% md
 ### ✍️ Exercise 5a ⭐⭐ — the Megatron layout
@@ -690,22 +887,30 @@ Give the three `PartitionSpec`s: `x` split by batch over `data`, `w1` by columns
 
 %% code
 # >>> EXERCISE 5a: Megatron specs for (x, w1, w2)
-# TODO: MEGATRON = (spec of x, spec of w1, spec of w2), each a P(...) with "data", "model", or None
+# TODO: MEGATRON = (spec of x, spec of w1, spec of w2), a tuple of three P(...) for the
+#       Megatron layout above. x: (16, 64), w1: (64, 256), w2: (256, 64).
 # ---
 MEGATRON = (P("data", None), P(None, "model"), P("model", None))
 # <<<
 
 %% hint
-`w1` has the shape `(d_in, d_hidden)`. "Split by columns" means that dimension 1 is split: `P(None, "model")`.
+A `PartitionSpec` has one entry for each dimension of the array, in order. Each entry names the mesh axis that splits that dimension, or `None` if each device keeps the full dimension. Thus you translate each sentence of the layout ("`x` by batch over `data`") into "which dimension, which axis".
 
 %% hint
-`w2` has the shape `(d_hidden, d_out)`. Its rows are dimension 0.
+`w1` has the shape `(d_in, d_hidden)`, so its columns are the hidden units. Split them over `model`, so that each device computes its own hidden units. `w2` has the shape `(d_hidden, d_out)`, so its rows are the hidden units. Split the rows over the same axis, so that each device holds the rows that match its own hidden units. Then no data must move between the two matmuls.
+
+%% hint
+If you split the other dimension of `w2`, then each device needs ALL hidden units for its columns, and XLA inserts an all-gather. The output is still correct, but the collectives check fails. The experiment below shows the cost of each layout.
 
 %% code
 # ✅ Check Exercise 5a
 _y, _hlo = compile_sharded(mlp, MEGATRON, x, w1, w2)
-assert jnp.allclose(_y, y_ref, atol=1e-4), "the sharded program must give the same output"
-assert ref.hlo_collectives(_hlo) == ["all-reduce"], f"collectives: {ref.hlo_collectives(_hlo)}"
+assert jnp.allclose(
+    _y, y_ref, atol=1e-4
+), "the sharded program must give the same output"
+assert ref.hlo_collectives(_hlo) == [
+    "all-reduce"
+], f"collectives: {ref.hlo_collectives(_hlo)}"
 assert MEGATRON[0] == P("data", None), "x is split by batch over 'data'"
 passed("5a")
 
@@ -721,12 +926,25 @@ layouts = {
     "both by columns": (P("data", None), P(None, "model"), P(None, "model")),
     "row, then column": (P("data", None), P("model", None), P(None, "model")),
 }
+
+
+def bytes_per_device(array, spec):
+    """Bytes of the local block of a float32 array that is sharded with spec."""
+    split_axes = [axis for axis in spec if axis]  # the mesh axes that split a dimension
+    num_shards = np.prod([mesh.shape[axis] for axis in split_axes])
+    return np.prod(array.shape) * 4 // num_shards
+
+
 for name, specs in layouts.items():
     y, hlo = compile_sharded(mlp, specs, x, w1, w2)
     assert jnp.allclose(y, y_ref, atol=1e-4)
-    coll = ref.hlo_collective_bytes(hlo)
-    wbytes = sum(np.prod(a.shape) * 4 // np.prod([mesh.shape[ax] for ax in s if ax]) for a, s in zip((w1, w2), specs[1:]))
-    print(f"{name:30s} weights/device = {wbytes / 1024:5.0f} KiB   collectives: {coll or 'none'}")
+    collectives = ref.hlo_collective_bytes(hlo)
+    _, w1_spec, w2_spec = specs
+    weight_bytes = bytes_per_device(w1, w1_spec) + bytes_per_device(w2, w2_spec)
+    weight_kib = weight_bytes / 1024
+    print(
+        f"{name:30s} weights/device = {weight_kib:5.0f} KiB   collectives: {collectives or 'none'}"
+    )
 
 %% md
 **Result.** All four layouts give the correct output. XLA adds the collectives that each layout needs:
@@ -744,22 +962,34 @@ Write `local_mlp`. Its inputs are the local blocks of the Megatron layout. Its o
 %% code
 from jax import shard_map
 
+
 def local_mlp(x_blk, w1_blk, w2_blk):
-    # x_blk: (16/2, 64), w1_blk: (64, 256/4), w2_blk: (256/4, 64)
+    """The program of one device. x_blk: (16/2, 64), w1_blk: (64, 256/4), w2_blk: (256/4, 64).
+
+    Returns the complete MLP output (16/2, 64) for the local rows of x.
+    """
     # >>> EXERCISE 5b: the per-device Megatron MLP
-    # TODO: compute the local partial output, then add it over the "model" axis with jax.lax.psum
+    # TODO: return mlp(x) for the local rows. Use only the local blocks, and exactly one
+    #       collective over the "model" axis.
     # ---
-    partial = jax.nn.gelu(x_blk @ w1_blk) @ w2_blk
-    return jax.lax.psum(partial, "model")
+    hidden_blk = jax.nn.gelu(x_blk @ w1_blk)  # (8, 64): this device's hidden units
+    partial_out = hidden_blk @ w2_blk  # (8, 64): this device's term of the sum
+    return jax.lax.psum(partial_out, "model")
     # <<<
 
-mlp_by_hand = jax.jit(shard_map(local_mlp, mesh=mesh, in_specs=MEGATRON, out_specs=P("data", None)))
+
+mlp_by_hand = jax.jit(
+    shard_map(local_mlp, mesh=mesh, in_specs=MEGATRON, out_specs=P("data", None))
+)
 
 %% hint
-`x_blk @ w1_blk` gives 64 of the 256 hidden units for each local row. GELU works on each unit alone, so you can apply it to the local part.
+The local blocks give 64 of the 256 hidden units for each local row. GELU works on each unit alone, so you can apply it to the local hidden units before any communication. This is the reason why Megatron splits `w1` by columns.
 
 %% hint
-`jax.nn.gelu(h_blk) @ w2_blk` is this device's term of the sum over the hidden units. The other devices have the other terms.
+The second matmul is a sum over the 256 hidden units. Each device has 64 of them and the matching 64 rows of `w2`, so its product is one term of that sum, with the full output shape. The four devices of the `model` axis have the four terms. `jax.lax.psum` adds them, and each device gets the full result.
+
+%% hint
+Use the axis name `"model"`, not `"data"`. The devices on the `data` axis have DIFFERENT rows of `x`. If you add over them, then the shape stays correct, but each output row is the sum of two different rows, and the value check fails.
 
 %% code
 # ✅ Check Exercise 5b
@@ -767,7 +997,9 @@ _y = mlp_by_hand(x, w1, w2)
 assert _y.shape == (16, 64), f"wrong shape {_y.shape}"
 assert jnp.allclose(_y, y_ref, atol=1e-4), "missing psum, or psum over the wrong axis"
 _hlo = mlp_by_hand.lower(x, w1, w2).compile().as_text()
-assert ref.hlo_collectives(_hlo) == ["all-reduce"], f"collectives: {ref.hlo_collectives(_hlo)}"
+assert ref.hlo_collectives(_hlo) == [
+    "all-reduce"
+], f"collectives: {ref.hlo_collectives(_hlo)}"
 passed("5b")
 
 %% md
@@ -831,16 +1063,33 @@ Triton has a backend for AMD GPUs. `triton.compile` can compile a kernel for a t
 
 %% code linux
 import torch
+
 from llmlab.pallas_kernels_triton import compile_for, triton_matmul
 
 _A, _B = torch.randn(70, 50), torch.randn(50, 90)
-print("Triton interpreter, max error vs torch:", float((triton_matmul(_A, _B) - _A @ _B).abs().max()))
+print(
+    "Triton interpreter, max error vs torch:",
+    float((triton_matmul(_A, _B) - _A @ _B).abs().max()),
+)
 
-compiled = {name: compile_for(*target) for name, target in
-            {"MI300X": ("hip", "gfx942", 64), "MI355X": ("hip", "gfx950", 64), "L40S": ("cuda", 89, 32)}.items()}
-print(f"\n{'':7} {'threads/warp':>12} {'warps':>6} {'shared/LDS':>11} {'VGPR':>5}  matrix instruction")
-for name, r in compiled.items():
-    print(f"{name:7} {r['threads_per_warp']:12d} {r['num_warps']:6d} {r['shared_bytes']:9d} B {str(r['vgpr']):>5}  {r['mma_instructions']}")
+targets = {  # (backend, arch, warp size)
+    "MI300X": ("hip", "gfx942", 64),
+    "MI355X": ("hip", "gfx950", 64),
+    "L40S": ("cuda", 89, 32),
+}
+compiled = {}
+for name, (backend, arch, warp_size) in targets.items():
+    compiled[name] = compile_for(backend, arch, warp_size)
+header = f"{'':7} {'threads/warp':>12} {'warps':>6} {'shared/LDS':>11} {'VGPR':>5}"
+print("\n" + header + "  matrix instruction")
+for name, facts in compiled.items():
+    threads = facts["threads_per_warp"]
+    warps = facts["num_warps"]
+    shared = facts["shared_bytes"]
+    vgpr = str(facts["vgpr"])  # None on NVIDIA
+    print(
+        f"{name:7} {threads:12d} {warps:6d} {shared:9d} B {vgpr:>5}  {facts['mma_instructions']}"
+    )
 
 %% md
 **Result (from a run in the Linux container).** The interpreter gives an error of about $10^{-5}$. The same source compiles for all three targets with no change:
@@ -862,34 +1111,55 @@ The "4" is the number of SIMDs in a CU. Write `occupancy`. The architecture data
 
 %% code
 def occupancy(vgpr, lds_bytes, num_warps, arch="gfx942"):
-    a = ref.AMD_ARCH[arch]          # vgprs=512, granule, lds (bytes per CU), simds=4, max_waves=8
+    """Waves per SIMD (a float) for a kernel with vgpr VGPRs per wave, lds_bytes of LDS
+    per workgroup, and num_warps waves per workgroup."""
+    # keys: vgprs (512), granule, lds (bytes per CU), simds (4), max_waves (8)
+    arch_data = ref.AMD_ARCH[arch]
     # >>> EXERCISE 6: waves per SIMD
-    # TODO 1: used = vgpr rounded UP to a multiple of a["granule"]; occ_vgpr = min(a["max_waves"], a["vgprs"] // used)
-    # TODO 2: occ_lds = a["lds"] // lds_bytes (no LDS limit if lds_bytes == 0)
-    # TODO 3: workgroups per CU = min(occ_vgpr * a["simds"] // num_warps, occ_lds); return it * num_warps / a["simds"]
+    # TODO: compute occ with the three steps of the ROCm procedure above, from the
+    #       values in arch_data. If lds_bytes is 0, the LDS sets no limit.
     # ---
-    used = math.ceil(vgpr / a["granule"]) * a["granule"]
-    occ_vgpr = min(a["max_waves"], a["vgprs"] // used)
-    occ_lds = a["lds"] // lds_bytes if lds_bytes > 0 else 10**9
-    return min(occ_vgpr * a["simds"] // num_warps, occ_lds) * num_warps / a["simds"]
+    granule = arch_data["granule"]
+    vgpr_rounded = math.ceil(vgpr / granule) * granule
+    occ_vgpr = min(arch_data["max_waves"], arch_data["vgprs"] // vgpr_rounded)
+    # A kernel that uses no LDS gets no limit from the LDS.
+    occ_lds = arch_data["lds"] // lds_bytes if lds_bytes > 0 else math.inf
+    workgroups_by_vgpr = occ_vgpr * arch_data["simds"] // num_warps
+    workgroups_per_cu = min(workgroups_by_vgpr, occ_lds)
+    return workgroups_per_cu * num_warps / arch_data["simds"]
     # <<<
 
 %% hint
-`math.ceil(170 / 16) * 16` is 176. The ROCm guide uses this example: 176 VGPRs give 2 waves per SIMD, because 176 × 3 > 512.
+The hardware gives registers in groups of `granule` VGPRs, so a kernel that asks for 170 VGPRs gets 176 on CDNA 3. Round UP, because a wave cannot run with fewer registers than it needs. The ROCm guide uses this example: 176 VGPRs give 2 waves per SIMD, because 176 × 3 > 512.
 
 %% hint
-A workgroup with `num_warps` waves is spread over the 4 SIMDs. Thus `occ_vgpr * 4 // num_warps` is the number of workgroups per CU that the registers allow.
+The two limits have different units. `occ_vgpr` counts waves on ONE SIMD, and `occ_lds` counts workgroups on one CU (4 SIMDs). A workgroup with `num_warps` waves is spread over the 4 SIMDs. Thus step 3 first converts `occ_vgpr` to workgroups per CU, takes the smaller limit, and then converts back to waves per SIMD.
+
+%% hint
+Use integer division (`//`) in steps 1 to 3 before the last multiplication, because only whole waves and whole workgroups fit. If you use `/`, then the check `occupancy(170, 0, 4) == 2` fails with a fraction. For `lds_bytes == 0`, do not divide: use a value that is larger than every real limit, so that `min` ignores it.
 
 %% code
 # ✅ Check Exercise 6
-assert occupancy(170, 0, 4) == 2, "the ROCm example: 170 VGPRs -> 176 -> 2 waves per SIMD"
-assert occupancy(128, 0, 4, "gfx950") == 4, "the ROCm blog example: floor(512 / 128) = 4 waves"
-assert occupancy(100, 0, 4, "gfx950") == 4, "100 VGPRs round up to 104 on CDNA 4 -> floor(512/104) = 4"
+assert (
+    occupancy(170, 0, 4) == 2
+), "the ROCm example: 170 VGPRs -> 176 -> 2 waves per SIMD"
+assert (
+    occupancy(128, 0, 4, "gfx950") == 4
+), "the ROCm blog example: floor(512 / 128) = 4 waves"
+assert (
+    occupancy(100, 0, 4, "gfx950") == 4
+), "100 VGPRs round up to 104 on CDNA 4 -> floor(512/104) = 4"
 assert occupancy(96, 0, 4, "gfx950") == 5, "floor(512 / 96) = 5"
 assert occupancy(40, 0, 4) == 8, "the hardware limit is 8 waves per SIMD"
-assert occupancy(64, 65536, 4) == 1, "a 64 KiB workgroup fills the LDS of a CDNA 3 CU: 1 workgroup = 1 wave per SIMD"
+assert (
+    occupancy(64, 65536, 4) == 1
+), "a 64 KiB workgroup fills the LDS of a CDNA 3 CU: 1 workgroup = 1 wave per SIMD"
 assert occupancy(64, 65536, 4, "gfx950") == 2, "160 KiB of LDS holds 2 such workgroups"
-for _args in [(166, 16384, 4, "gfx942"), (223, 65536, 4, "gfx950"), (508, 32768, 8, "gfx942")]:
+for _args in [
+    (166, 16384, 4, "gfx942"),
+    (223, 65536, 4, "gfx950"),
+    (508, 32768, 8, "gfx942"),
+]:
     assert occupancy(*_args) == ref.amd_occupancy(*_args)
 passed(6)
 
@@ -899,11 +1169,23 @@ passed(6)
 The cell compiles the matmul with two tile sizes for both AMD targets. It reads the VGPR count and the LDS bytes from the compiled code and computes the occupancy with your function.
 
 %% code linux
-print(f"{'target':7} {'tile':>11} {'stages':>6} {'VGPR':>5} {'LDS':>9} {'waves/SIMD':>10}")
+print(
+    f"{'target':7} {'tile':>11} {'stages':>6} {'VGPR':>5} {'LDS':>9} {'waves/SIMD':>10}"
+)
 for name, arch in [("MI300X", "gfx942"), ("MI355X", "gfx950")]:
-    for blocks, stages in [((128, 128, 64), 2), ((256, 256, 64), 2), ((128, 128, 64), 3)]:
-        r = compile_for("hip", arch, 64, num_warps=4, num_stages=stages, blocks=blocks)
-        print(f"{name:7} {str(blocks[:2]):>11} {stages:6d} {r['vgpr']:5d} {r['shared_bytes']:7d} B {occupancy(r['vgpr'], r['shared_bytes'], 4, arch):10.2f}")
+    for blocks, stages in [
+        ((128, 128, 64), 2),
+        ((256, 256, 64), 2),
+        ((128, 128, 64), 3),
+    ]:
+        facts = compile_for(
+            "hip", arch, 64, num_warps=4, num_stages=stages, blocks=blocks
+        )
+        vgpr = facts["vgpr"]
+        lds = facts["shared_bytes"]
+        waves = occupancy(vgpr, lds, 4, arch)
+        tile = str(blocks[:2])
+        print(f"{name:7} {tile:>11} {stages:6d} {vgpr:5d} {lds:7d} B {waves:10.2f}")
 
 %% md
 **Result (from a run in the Linux container).** The 128 × 128 tile uses about 170 to 220 VGPRs, so 2 waves fit on each SIMD. The 256 × 256 tile with 4 waves needs about 500 VGPRs, so only 1 wave fits. Then the SIMD has no other wave to run while it waits for memory. On MI355X, a third pipeline stage (`num_stages=3`) raises the LDS of one workgroup to 96 KiB. Only one such workgroup fits in 160 KiB, so the occupancy also drops to 1. On MI300X, the compiler did not add LDS for the third stage in this test. A larger tile has a higher arithmetic intensity (Section 4) but a lower occupancy. The autotuner of notebook 12 finds the balance by measurement. The same trade exists on NVIDIA GPUs, with registers per SM instead of VGPRs per SIMD.
@@ -923,26 +1205,38 @@ The two cells that follow need real hardware. On the L40S of this series, the fi
 %% code gpu
 # Needs: 1 GPU. An NVIDIA GPU (L40S) runs it on CUDA. An AMD Instinct GPU with ROCm PyTorch runs it on HIP.
 import torch
+
 from llmlab.pallas_kernels_triton import triton_matmul
 
-print("GPU:", torch.cuda.get_device_name(0), "| HIP" if torch.version.hip else "| CUDA", torch.version.hip or torch.version.cuda)
+print(
+    "GPU:",
+    torch.cuda.get_device_name(0),
+    "| HIP" if torch.version.hip else "| CUDA",
+    torch.version.hip or torch.version.cuda,
+)
 a = torch.randn(4096, 4096, device="cuda", dtype=torch.float16)
 b = torch.randn(4096, 4096, device="cuda", dtype=torch.float16)
 c = triton_matmul(a, b, BLOCK_M=128, BLOCK_N=128, BLOCK_K=32)
 print("max error vs torch:", float((c - (a @ b).float()).abs().max()))
-for fn, name in [(lambda: triton_matmul(a, b, 128, 128, 32), "Triton (not tuned)"), (lambda: a @ b, "torch (vendor BLAS)")]:
-    fn(); torch.cuda.synchronize()
+for run, name in [
+    (lambda: triton_matmul(a, b, 128, 128, 32), "Triton (not tuned)"),
+    (lambda: a @ b, "torch (vendor BLAS)"),
+]:
+    run()  # warm-up: compile and cache the kernel
+    torch.cuda.synchronize()
     t0 = time.perf_counter()
     for _ in range(10):
-        fn()
+        run()
     torch.cuda.synchronize()
-    dt = (time.perf_counter() - t0) / 10
-    print(f"{name:22s} {dt * 1e3:7.2f} ms  {2 * 4096**3 / dt / 1e12:6.1f} TFLOP/s")
+    seconds = (time.perf_counter() - t0) / 10
+    tflops = 2 * 4096**3 / seconds / 1e12
+    print(f"{name:22s} {seconds * 1e3:7.2f} ms  {tflops:6.1f} TFLOP/s")
 
 %% code gpu
 # Needs: a Cloud TPU VM with jax[tpu]. On another machine the cell only prints a message.
 try:
     import jax as _jax
+
     on_tpu = _jax.default_backend() == "tpu"
 except ImportError:
     on_tpu = False
@@ -952,15 +1246,18 @@ else:
     print(pltpu.get_tpu_info())
     a = jax.random.normal(jax.random.key(0), (4096, 4096), jnp.bfloat16)
     b = jax.random.normal(jax.random.key(1), (4096, 4096), jnp.bfloat16)
-    for blk in [(128, 128, 128), (512, 512, 512), (1024, 1024, 512)]:
-        f = jax.jit(functools.partial(ref.pallas_matmul, bm=blk[0], bn=blk[1], bk=blk[2], interpret=False))
-        f(a, b).block_until_ready()
+    for bm, bn, bk in [(128, 128, 128), (512, 512, 512), (1024, 1024, 512)]:
+        tiled_matmul = jax.jit(
+            functools.partial(ref.pallas_matmul, bm=bm, bn=bn, bk=bk, interpret=False)
+        )
+        tiled_matmul(a, b).block_until_ready()  # warm-up: compile
         t0 = time.perf_counter()
         for _ in range(10):
-            out = f(a, b)
+            out = tiled_matmul(a, b)
         out.block_until_ready()
-        dt = (time.perf_counter() - t0) / 10
-        print(f"blocks {blk}: {dt * 1e3:.2f} ms, {2 * 4096**3 / dt / 1e12:.0f} TFLOP/s")
+        seconds = (time.perf_counter() - t0) / 10
+        tflops = 2 * 4096**3 / seconds / 1e12
+        print(f"blocks {(bm, bn, bk)}: {seconds * 1e3:.2f} ms, {tflops:.0f} TFLOP/s")
 
 %% md
 ---

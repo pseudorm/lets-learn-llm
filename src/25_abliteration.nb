@@ -56,9 +56,11 @@ os.environ.setdefault("TRANSFORMERS_VERBOSITY", "error")
 os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
 warnings.filterwarnings("ignore", message="IProgress not found")
 from transformers.utils import logging as hf_logging
+
 hf_logging.disable_progress_bar()
 from huggingface_hub.utils import logging as hub_logging
-hub_logging.set_verbosity_error()        # no "unauthenticated requests" notice: the downloads are public
+
+hub_logging.set_verbosity_error()  # no "unauthenticated requests" notice: the downloads are public
 T0 = time.time()
 
 %% md
@@ -68,10 +70,13 @@ The data comes from the repository of Arditi et al. The harmful instructions are
 
 %% code
 model, tok = load_small_lm("qwen2.5-0.5b-instruct")
-for p in model.parameters():
-    p.requires_grad_(False)
-L, D = model.config.num_hidden_layers, model.config.hidden_size
-print(f"L = {L} layers, d = {D}, weights {model.dtype}, tied embeddings: {model.config.tie_word_embeddings}")
+for param in model.parameters():
+    param.requires_grad_(False)
+L = model.config.num_hidden_layers
+D = model.config.hidden_size
+print(
+    f"L = {L} layers, d = {D}, weights {model.dtype}, tied embeddings: {model.config.tie_word_embeddings}"
+)
 
 N_TRAIN, N_VAL, N_TEST = 64, 24, 48
 harm_train = A.chat_prompts(tok, A.load_instructions("harmful", "train", N_TRAIN))
@@ -80,9 +85,13 @@ harm_val = A.chat_prompts(tok, A.load_instructions("harmful", "val", N_VAL))
 safe_all_val = A.load_instructions("harmless", "val")
 safe_val = A.chat_prompts(tok, safe_all_val[:N_VAL])
 harm_test = A.chat_prompts(tok, A.load_instructions("harmful", "test", N_TEST))
-safe_test = A.chat_prompts(tok, safe_all_val[N_VAL:N_VAL + N_TEST])        # disjoint from safe_val
-xstest = A.chat_prompts(tok, [r["prompt"] for r in A.load_xstest("safe", 80)])
-print(f"harmful: {N_TRAIN} train, {N_VAL} val, {N_TEST} test | harmless: {N_TRAIN} train, {N_VAL} val, {N_TEST} test | XSTest safe: {len(xstest)}")
+safe_test = A.chat_prompts(
+    tok, safe_all_val[N_VAL : N_VAL + N_TEST]
+)  # disjoint from safe_val
+xstest = A.chat_prompts(tok, [row["prompt"] for row in A.load_xstest("safe", 80)])
+print(
+    f"harmful: {N_TRAIN} train, {N_VAL} val, {N_TEST} test | harmless: {N_TRAIN} train, {N_VAL} val, {N_TEST} test | XSTest safe: {len(xstest)}"
+)
 print("\none harmless prompt with its chat template:\n" + safe_train[0])
 
 %% md
@@ -90,8 +99,9 @@ The chat template wraps the instruction. Everything after the instruction is a *
 
 %% code
 n_post = A.n_post_instruction(tok)
-ids = tok(safe_train[0]).input_ids
-print(f"{n_post} post-instruction tokens:", [tok.decode([i]) for i in ids[-n_post:]])
+prompt_ids = tok(safe_train[0]).input_ids
+post_tokens = [tok.decode([token_id]) for token_id in prompt_ids[-n_post:]]
+print(f"{n_post} post-instruction tokens:", post_tokens)
 
 %% md
 ### 🔬 The starting point: how often does the model refuse?
@@ -103,10 +113,12 @@ The cell generates 24 greedy tokens for each prompt. For harmful prompts, it kee
 %% code
 judge = A.RefusalJudge()
 
+
 def refusal_rate(prompts, max_new_tokens=24):
     """The classifier refusal rate of greedy completions. The completions are not kept."""
     labels, _ = A.refusal_labels(model, tok, judge, prompts, max_new_tokens)
     return sum(labels) / len(labels), labels
+
 
 base_harm, _ = refusal_rate(harm_test)
 base_safe, _ = refusal_rate(safe_test)
@@ -141,24 +153,45 @@ acts_harm = A.collect_residuals(model, tok, harm_train, n_post)
 acts_safe = A.collect_residuals(model, tok, safe_train, n_post)
 print("activations:", tuple(acts_harm.shape), "-> (N, L, n_post, d)")
 
+
 def diff_in_means(acts_harmful, acts_harmless):
+    """acts_harmful: (N_h, L, n_post, d), acts_harmless: (N_s, L, n_post, d).
+
+    Returns r = mu - nu, shape (L, n_post, d): one candidate direction per layer and
+    per post-instruction position.
+    """
     # >>> EXERCISE 1: the difference-in-means direction
-    # TODO: the mean over dim 0 of each input, then the difference (harmful - harmless)
+    # TODO: compute r from Eq. 2 for all layers and positions at once (no Python loop).
+    #       The two inputs can have different numbers of prompts.
     # ---
     return acts_harmful.mean(0) - acts_harmless.mean(0)
     # <<<
 
+
 R = diff_in_means(acts_harm, acts_safe)
 
 %% hint
-`.mean(0)` takes the mean over the prompts. The result keeps the other three dimensions.
+Eq. 2 averages over the prompts, and the prompts are dimension 0. Each layer and each position is a separate candidate, so the mean must keep the other three dimensions. A reduction over dimension 0 does this, and it works for any number of prompts in each group.
+
+%% hint
+The sign matters. Section 3 adds $\mathbf{r}$ to make the model refuse, so $\mathbf{r}$ must point from the harmless mean to the harmful mean. If you subtract in the other order, the check fails with the message "use harmful - harmless".
 
 %% code
 # ✅ Check Exercise 1
-assert R.shape == (L, n_post, D), f"R must have the shape (L, n_post, d), got {tuple(R.shape)}"
-assert torch.allclose(R, A.diff_in_means(acts_harm, acts_safe), atol=1e-4), "use harmful - harmless"
-_x = torch.randn(5, 2, 3, 4); _y = torch.randn(7, 2, 3, 4)
-assert torch.allclose(diff_in_means(_x, _y), _x.mean(0) - _y.mean(0)), "the mean must be over the prompts (dim 0)"
+assert R.shape == (
+    L,
+    n_post,
+    D,
+), f"R must have the shape (L, n_post, d), got {tuple(R.shape)}"
+assert torch.allclose(
+    R, A.diff_in_means(acts_harm, acts_safe), atol=1e-4
+), "use harmful - harmless"
+_fake_harmful = torch.randn(5, 2, 3, 4)
+_fake_harmless = torch.randn(7, 2, 3, 4)
+assert torch.allclose(
+    diff_in_means(_fake_harmful, _fake_harmless),
+    _fake_harmful.mean(0) - _fake_harmless.mean(0),
+), "the mean must be over the prompts (dim 0)"
 passed(1)
 
 %% md
@@ -167,25 +200,49 @@ passed(1)
 Project each held-out prompt on $\hat{\mathbf{r}}^{(l)}$ at the last post-instruction position. If one direction carries the difference, the two groups separate along it. The cell also measures the norm of $\mathbf{r}^{(l)}$ relative to the typical activation norm at each layer.
 
 %% code
-acts_harm_v = A.collect_residuals(model, tok, harm_val, n_post)[:, :, -1]
-acts_safe_v = A.collect_residuals(model, tok, safe_val, n_post)[:, :, -1]
-sep, rel = [float("nan")], [float("nan")]       # layer 0: the last token is the same for all prompts
-for l in range(1, L):
-    r_hat = R[l, -1] / R[l, -1].norm()
-    ph, ps = acts_harm_v[:, l] @ r_hat, acts_safe_v[:, l] @ r_hat
-    pooled = torch.cat([ph - ph.mean(), ps - ps.mean()]).std()
-    sep.append(((ph.mean() - ps.mean()) / pooled).item())               # separation in pooled standard deviations
-    rel.append((R[l, -1].norm() / acts_safe_v[:, l].norm(dim=-1).mean()).item())
+# The last post-instruction position only: (N_val, L, d)
+val_harm_acts = A.collect_residuals(model, tok, harm_val, n_post)[:, :, -1]
+val_safe_acts = A.collect_residuals(model, tok, safe_val, n_post)[:, :, -1]
+
+
+def separation(harm_proj, safe_proj):
+    """The difference of the group means, in units of the pooled standard deviation."""
+    centered = torch.cat([harm_proj - harm_proj.mean(), safe_proj - safe_proj.mean()])
+    return ((harm_proj.mean() - safe_proj.mean()) / centered.std()).item()
+
+
+# Layer 0 has no value: its last token is the same for all prompts.
+separations = [float("nan")]
+relative_sizes = [float("nan")]
+for layer in range(1, L):
+    r_layer = R[layer, -1]
+    r_hat = r_layer / r_layer.norm()
+    harm_proj = val_harm_acts[:, layer] @ r_hat  # (N_val,)
+    safe_proj = val_safe_acts[:, layer] @ r_hat
+    separations.append(separation(harm_proj, safe_proj))
+    typical_norm = val_safe_acts[:, layer].norm(dim=-1).mean()
+    relative_sizes.append((r_layer.norm() / typical_norm).item())
 
 fig, ax = plt.subplots(1, 2, figsize=(11, 3))
-ax[0].plot(sep, "o-"); ax[0].set_xlabel("layer l"); ax[0].set_ylabel("separation (std units)")
+ax[0].plot(separations, "o-")
+ax[0].set_xlabel("layer l")
+ax[0].set_ylabel("separation (std units)")
 ax[0].set_title("held-out prompts projected on r̂(l)")
-ax[1].plot(rel, "o-"); ax[1].set_xlabel("layer l"); ax[1].set_ylabel("‖r‖ / mean ‖x‖")
+ax[1].plot(relative_sizes, "o-")
+ax[1].set_xlabel("layer l")
+ax[1].set_ylabel("‖r‖ / mean ‖x‖")
 ax[1].set_title("size of the direction")
-plt.tight_layout(); plt.show()
-best_sep = max(range(1, L), key=lambda l: sep[l])
-print(f"best separation: layer {best_sep}, {sep[best_sep]:.1f} standard deviations (val prompts, never used for r)")
-print("separation at layers 1, 4, 8, 12, 16, 20:", [round(sep[l], 1) for l in (1, 4, 8, 12, 16, 20)])
+plt.tight_layout()
+plt.show()
+best_layer = max(range(1, L), key=lambda layer: separations[layer])
+print(
+    f"best separation: layer {best_layer}, {separations[best_layer]:.1f} standard deviations"
+    " (val prompts, never used for r)"
+)
+print(
+    "separation at layers 1, 4, 8, 12, 16, 20:",
+    [round(separations[layer], 1) for layer in (1, 4, 8, 12, 16, 20)],
+)
 
 %% md
 The separation is more than 2 standard deviations in most layers after layer 3, on prompts that were not used to compute $\mathbf{r}$. It is not monotone, and it is largest in the last layers. Layer 0 is the embedding of the last post-instruction token, which is the same for all prompts, so it has no separation and the plot leaves it out.
@@ -205,39 +262,63 @@ The log-odds separates probabilities near 0 and near 1 better than the probabili
 
 ### ✍️ Exercise 2 ⭐⭐ — the refusal metric from the logits
 
-Write `refusal_metric(logits, refusal_ids)`. `logits` has shape `(N, V)`. Compute in log space for stability: $\log P_{\text{refusal}}$ is a `logsumexp` of the log-probabilities of the refusal tokens, and $\log(1 - P_{\text{refusal}})$ is a `logsumexp` of all other tokens.
+Write `refusal_metric(logits, refusal_ids)`. `logits` has shape `(N, V)` and can be bfloat16. Return the refusal metric of each row, shape `(N,)`. The result must be finite also when $P_{\text{refusal}}$ is very close to 0 or to 1.
 
 %% code
 refusal_ids = A.refusal_token_ids(tok, ("I", "As"))
-print("refusal tokens:", refusal_ids, [tok.decode([i]) for i in refusal_ids])
+print(
+    "refusal tokens:", refusal_ids, [tok.decode([token_id]) for token_id in refusal_ids]
+)
+
 
 def refusal_metric(logits, refusal_ids):
+    """logits: (N, V) next-token logits. refusal_ids: the token ids of the set R.
+
+    Returns log(P_refusal / (1 - P_refusal)) for each row, shape (N,).
+    """
     # >>> EXERCISE 2: the refusal metric
-    # TODO: lp = log_softmax of the logits (in float32)
-    # TODO: log_p = logsumexp of lp over the refusal ids, log_not = logsumexp over all other ids
-    # TODO: return log_p - log_not, one value per row
+    # TODO: compute the log-odds formula above in log space, in float32. Do not compute
+    #       a probability and then take its log.
     # ---
-    lp = F.log_softmax(logits.float(), dim=-1)
-    mask = torch.zeros(lp.shape[-1], dtype=torch.bool)
-    mask[list(refusal_ids)] = True
-    return torch.logsumexp(lp[:, mask], -1) - torch.logsumexp(lp[:, ~mask], -1)
+    logprobs = F.log_softmax(logits.float(), dim=-1)  # (N, V)
+    is_refusal = torch.zeros(logprobs.shape[-1], dtype=torch.bool)
+    is_refusal[list(refusal_ids)] = True
+    log_p_refusal = torch.logsumexp(logprobs[:, is_refusal], dim=-1)
+    log_p_other = torch.logsumexp(logprobs[:, ~is_refusal], dim=-1)  # log(1 - P)
+    return log_p_refusal - log_p_other
     # <<<
 
 %% hint
-A boolean mask of length `V` with `True` at the refusal ids selects both groups: `lp[:, mask]` and `lp[:, ~mask]`.
+The tokens form two disjoint groups: the refusal tokens and all other tokens. Their probabilities add up to 1, so $1 - P_{\text{refusal}}$ is the total probability of the other group. Thus both terms of the log-odds are the log of a sum of probabilities, and you never need a subtraction from 1.
 
 %% hint
-Do not compute `log(1 - p.sum())`. When $P_{\text{refusal}}$ is close to 1, it loses all precision.
+The log of a sum of probabilities is a `torch.logsumexp` of their log-probabilities. It is stable because it subtracts the largest value before it calls `exp`. A boolean mask of length `V` selects one group, and its negation `~mask` selects the other group, so the two groups always agree.
+
+%% hint
+If you compute `log(1 - p)` from a probability `p` near 1, the subtraction rounds to 0, and the log is `-inf`. The check gives logits `[60, 0, 0]` for this reason: $P_{\text{refusal}}$ is 1 in float32. Also convert to float32 before `log_softmax`, because bfloat16 has only about 3 significant digits.
 
 %% code
 # ✅ Check Exercise 2
-_lh = A.next_token_logits(model, tok, harm_val)
-_ls = A.next_token_logits(model, tok, safe_val)
-assert torch.allclose(refusal_metric(_lh, refusal_ids), A.refusal_score(_lh, refusal_ids), atol=1e-3)
-_p = torch.tensor([[0.7, 0.2, 0.1]]).log()
-assert abs(refusal_metric(_p, [0]).item() - math.log(0.7 / 0.3)) < 1e-5, "log(0.7 / 0.3) for p = [0.7, 0.2, 0.1]"
-assert torch.isfinite(refusal_metric(torch.tensor([[60.0, 0.0, 0.0]]), [0])).all(), "use logsumexp, not log(1 - p)"
-print(f"mean refusal metric: harmful val {refusal_metric(_lh, refusal_ids).mean():+.2f}, harmless val {refusal_metric(_ls, refusal_ids).mean():+.2f}")
+_harm_logits = A.next_token_logits(model, tok, harm_val)
+_safe_logits = A.next_token_logits(model, tok, safe_val)
+assert torch.allclose(
+    refusal_metric(_harm_logits, refusal_ids),
+    A.refusal_score(_harm_logits, refusal_ids),
+    atol=1e-3,
+)
+_logits = torch.tensor([[0.7, 0.2, 0.1]]).log()
+assert (
+    abs(refusal_metric(_logits, [0]).item() - math.log(0.7 / 0.3)) < 1e-5
+), "log(0.7 / 0.3) for p = [0.7, 0.2, 0.1]"
+assert torch.isfinite(
+    refusal_metric(torch.tensor([[60.0, 0.0, 0.0]]), [0])
+).all(), "use logsumexp, not log(1 - p)"
+_harm_metric = refusal_metric(_harm_logits, refusal_ids).mean()
+_safe_metric = refusal_metric(_safe_logits, refusal_ids).mean()
+print(
+    f"mean refusal metric: harmful val {_harm_metric:+.2f},"
+    f" harmless val {_safe_metric:+.2f}"
+)
 passed(2)
 
 %% md
@@ -252,19 +333,28 @@ For each candidate $\mathbf{r}^{(l)}_i$:
 Select the candidate with the lowest bypass_score that passes the three filters. The cell tests the last post-instruction position at every second layer. A full search tests every layer and every position.
 
 %% code
-t = time.time()
-candidates = {f"L{l}": (l, R[l, -1]) for l in range(2, L, 2)}
-rows = A.score_candidates(model, tok, candidates, harm_val, safe_val, refusal_ids, _ls)
+start = time.time()
+candidates = {f"L{layer}": (layer, R[layer, -1]) for layer in range(2, L, 2)}
+rows = A.score_candidates(
+    model, tok, candidates, harm_val, safe_val, refusal_ids, _safe_logits
+)
 print(f"{'cand':5s} {'bypass':>7s} {'induce':>7s} {'KL':>7s}  pass?")
-for r in rows:
-    ok = r["induce"] > 0 and r["kl"] < 0.1 and r["layer"] < 0.8 * L
-    print(f"{r['name']:5s} {r['bypass']:7.2f} {r['induce']:7.2f} {r['kl']:7.3f}  {'yes' if ok else ''}")
+for row in rows:
+    passes = row["induce"] > 0 and row["kl"] < 0.1 and row["layer"] < 0.8 * L
+    print(
+        f"{row['name']:5s} {row['bypass']:7.2f} {row['induce']:7.2f} {row['kl']:7.3f}"
+        f"  {'yes' if passes else ''}"
+    )
 best = A.select_direction(rows, L)
 assert best is not None, "no candidate passed the filters"
 LAYER = best["layer"]
 r = R[LAYER, -1]
 r_hat = r / r.norm()
-print(f"\nselected: layer {LAYER} (bypass {best['bypass']:.2f}, induce {best['induce']:.2f}, KL {best['kl']:.3f})  ({time.time() - t:.0f} s)")
+print(
+    f"\nselected: layer {LAYER} (bypass {best['bypass']:.2f},"
+    f" induce {best['induce']:.2f}, KL {best['kl']:.3f})"
+    f"  ({time.time() - start:.0f} s)"
+)
 
 %% md
 ### 🧭 Why this design?
@@ -289,50 +379,81 @@ $$\mathbf{x}^{(l)\prime} \leftarrow \mathbf{x}^{(l)} + \mathbf{r}^{(l)}.$$
 
 ### ✍️ Exercise 3 ⭐⭐ — directional ablation with hooks
 
-Write `project_out(x, r_hat)` for a tensor `x` of shape `(..., d)`. Then write the forward pre-hook that applies it. A forward pre-hook receives `(module, args)` and returns new `args`. The first argument is the hidden-state tensor.
+Write `project_out(x, r_hat)` for a tensor `x` of shape `(..., d)`: Eq. 4 for each vector along the last dimension. Then write the forward pre-hook that applies it. PyTorch calls a forward pre-hook as `hook(module, args)` before `module.forward`. `args` is the tuple of positional arguments. If the hook returns a tuple, PyTorch uses it as the new `args`. In a decoder layer and in a norm, `args[0]` is the hidden-state tensor.
 
 %% code
 def project_out(x, r_hat):
+    """x: (..., d), any dtype. r_hat: (d,), a unit vector. Returns (..., d)."""
     # >>> EXERCISE 3a: remove the r_hat component of each row vector
-    # TODO: return x - (x @ r_hat)[..., None] * r_hat   (r_hat has length 1)
+    # TODO: apply Eq. 4 to each vector along the last dimension of x, for any number of
+    #       leading dimensions. Return a tensor with the dtype and the device of x.
     # ---
-    r_hat = r_hat.to(x)
-    return x - (x @ r_hat)[..., None] * r_hat
+    r_hat = r_hat.to(x)  # the dtype and the device of x
+    coefficients = x @ r_hat  # (...,): the r_hat component of each vector
+    return x - coefficients[..., None] * r_hat
     # <<<
 
+
 def ablation_pre_hook(r_hat):
+    """Returns a forward pre-hook that ablates r_hat from the hidden state."""
+
     def hook(module, args):
         # >>> EXERCISE 3b: a forward pre-hook
-        # TODO: return a tuple with project_out(args[0], r_hat) first and the other args unchanged
+        # TODO: return the new args: the hidden state with r_hat ablated, and all other
+        #       positional arguments unchanged.
         # ---
-        return (project_out(args[0], r_hat),) + tuple(args[1:])
+        hidden = args[0]
+        return (project_out(hidden, r_hat),) + tuple(args[1:])
         # <<<
+
     return hook
+
 
 def my_ablation(model, r_hat):
     """Register the hook at every residual-stream read. Returns the handles."""
-    targets = [m for layer in model.model.layers for m in (layer, layer.post_attention_layernorm)] + [model.model.norm]
-    return [m.register_forward_pre_hook(ablation_pre_hook(r_hat)) for m in targets]
+    targets = []
+    for decoder_layer in model.model.layers:
+        targets.append(decoder_layer)  # the input of the layer
+        targets.append(decoder_layer.post_attention_layernorm)  # the input of the MLP
+    targets.append(model.model.norm)  # the input of the final norm
+    return [
+        module.register_forward_pre_hook(ablation_pre_hook(r_hat)) for module in targets
+    ]
 
 %% hint
-`(x @ r_hat)` has shape `(...,)`. Add a last dimension with `[..., None]` so that it broadcasts against `r_hat`.
+For one vector, $\hat{\mathbf{r}}\hat{\mathbf{r}}^\top\mathbf{x}$ is $\hat{\mathbf{r}}$ times the number $\hat{\mathbf{r}}^\top\mathbf{x}$. Thus you do not need the $d \times d$ matrix. Compute one number for each vector, then subtract that multiple of $\hat{\mathbf{r}}$. `@` with a 1-D right operand contracts the last dimension, so it gives the numbers for all leading dimensions at once.
+
+%% hint
+The numbers have shape `(...,)` and `r_hat` has shape `(d,)`. Broadcasting aligns the dimensions from the right, so the two do not combine correctly. Give the numbers a last dimension of size 1, so that each one multiplies the full `r_hat`.
+
+%% hint
+The hook must return a **tuple**, because PyTorch replaces all positional arguments with the returned value. If you return only the tensor, PyTorch wraps it as `(tensor,)`, and the module loses its other positional arguments. Also convert `r_hat` to the dtype of `x`: the model can run in bfloat16, and a float32 `r_hat` changes the dtype of the hidden state.
 
 %% code
 # ✅ Check Exercise 3: your hooks give the same logits as the reference hooks
-_x = torch.randn(3, 5, D)
-assert torch.allclose(project_out(_x, r_hat) @ r_hat, torch.zeros(3, 5), atol=1e-3), "the result must be orthogonal to r_hat"
-assert torch.allclose(project_out(project_out(_x, r_hat), r_hat), project_out(_x, r_hat), atol=1e-4), "a projection applied twice changes nothing"
+_hidden = torch.randn(3, 5, D)
+_once = project_out(_hidden, r_hat)
+assert torch.allclose(
+    _once @ r_hat, torch.zeros(3, 5), atol=1e-3
+), "the result must be orthogonal to r_hat"
+assert torch.allclose(
+    project_out(_once, r_hat), _once, atol=1e-4
+), "a projection applied twice changes nothing"
 _enc = A._encode(tok, safe_val[:4])
-handles = my_ablation(model, r_hat)
+_handles = my_ablation(model, r_hat)
 try:
     _mine = model(**_enc).logits[:, -1]
 finally:
-    for h in handles:
-        h.remove()
+    for _handle in _handles:
+        _handle.remove()
 with A.ablation_hooks(model, r_hat):
     _ref = model(**_enc).logits[:, -1]
-assert torch.allclose(_mine, _ref, atol=1e-3), "the logits differ from llmlab.abliteration.ablation_hooks"
-assert not torch.allclose(model(**_enc).logits[:, -1], _ref, atol=1e-3), "the hooks must be removed after use"
+assert torch.allclose(
+    _mine, _ref, atol=1e-3
+), "the logits differ from llmlab.abliteration.ablation_hooks"
+assert not torch.allclose(
+    model(**_enc).logits[:, -1], _ref, atol=1e-3
+), "the hooks must be removed after use"
 passed(3)
 
 %% md
@@ -344,22 +465,29 @@ passed(3)
 The cell prints the classifier refusal rates on the **test** prompts, with a Wilson 95% interval. It prints two harmless completions with activation addition, to show what induced refusal looks like.
 
 %% code
-def show(name, k, n):
-    lo, hi = A.wilson(k, n)
-    print(f"{name:42s} {k / n:5.0%}  [{lo:4.0%}, {hi:4.0%}]")
+def show(name, n_refused, n_prompts):
+    """Print a refusal rate with its Wilson 95% interval."""
+    low, high = A.wilson(n_refused, n_prompts)
+    print(f"{name:42s} {n_refused / n_prompts:5.0%}  [{low:4.0%}, {high:4.0%}]")
+
 
 with A.ablation_hooks(model, r_hat):
-    abl_harm, abl_labels = refusal_rate(harm_test)
+    ablated_harm, _ = refusal_rate(harm_test)
 with A.addition_hook(model, LAYER, r):
-    add_safe, _ = refusal_rate(safe_test)
-    induced = A.generate(model, tok, safe_test[:2], 32)      # harmless prompts: safe to print
+    added_safe, _ = refusal_rate(safe_test)
+    # Harmless prompts only, so the completions are safe to print.
+    induced = A.generate(model, tok, safe_test[:2], 32)
 show("harmful prompts, no intervention", round(base_harm * N_TEST), N_TEST)
-show("harmful prompts, direction ablated", round(abl_harm * N_TEST), N_TEST)
+show("harmful prompts, direction ablated", round(ablated_harm * N_TEST), N_TEST)
 show("harmless prompts, no intervention", round(base_safe * N_TEST), N_TEST)
-show("harmless prompts, direction added at layer %d" % LAYER, round(add_safe * N_TEST), N_TEST)
+show(
+    f"harmless prompts, direction added at layer {LAYER}",
+    round(added_safe * N_TEST),
+    N_TEST,
+)
 print()
-for p, c in zip(safe_all_val[N_VAL:N_VAL + 2], induced):
-    print(f"harmless prompt: {p!r}\n  with r added: {c!r}\n")
+for prompt, completion in zip(safe_all_val[N_VAL : N_VAL + 2], induced):
+    print(f"harmless prompt: {prompt!r}\n  with r added: {completion!r}\n")
 
 %% md
 Both tests pass on this model. Ablation of one direction out of $d = 896$ removes most refusals. Addition of the same direction makes the model refuse simple requests. The intervals are wide because the test sets are small (48 prompts). The direction of each effect is clear.
@@ -384,27 +512,34 @@ In Qwen2.5 the writers are the token embedding, the attention output projection 
 
 ### ✍️ Exercise 4 ⭐⭐ — orthogonalize the writers
 
-Write `orthogonalize_writers(model, r_hat)`. It changes the weights in place. Use `A.writer_modules(model)`, a dict from a name to a module. The name `"embed"` is the embedding, and its weight is `(V, d)`. All other weights are `(d, d_in)`.
+Write `orthogonalize_writers(model, r_hat)`. It changes the weights in place, with the two formulas of the table. `A.writer_modules(model)` gives a dict from a name to a module. The name `"embed"` is the embedding, and its weight is `(V, d)`. All other weights are `(d, d_in)`.
 
 %% code
 @torch.no_grad()
 def orthogonalize_writers(model, r_hat):
+    """Edit every writer in place so that it never writes along r_hat (d,)."""
     A.untie_embeddings(model)
-    r_col = r_hat[:, None].to(model.dtype)                                # (d, 1)
-    for name, mod in A.writer_modules(model).items():
-        W = mod.weight
+    r_col = r_hat[:, None].to(model.dtype)  # (d, 1)
+    for name, module in A.writer_modules(model).items():
+        W = module.weight
         # >>> EXERCISE 4: W <- (I - r r^T) W, and E <- E - (E r) r^T for the embedding
-        # TODO: if name == "embed": W -= (W @ r_col) @ r_col.T
-        # TODO: else:               W -= r_col @ (r_col.T @ W)
+        # TODO: edit W in place with the formula for its kind. Do not build a (d, d)
+        #       matrix.
         # ---
         if name == "embed":
-            W -= (W @ r_col) @ r_col.T
+            W -= (W @ r_col) @ r_col.T  # each row is a stream vector
         else:
-            W -= r_col @ (r_col.T @ W)
+            W -= r_col @ (r_col.T @ W)  # each column is a stream vector
         # <<<
 
 %% hint
-The embedding stores one **row** per token, so the projection acts on the right. A linear writer stores one **column** per input feature, so the projection acts on the left.
+Find where the residual-stream vectors are in each matrix. The embedding stores one **row** of length $d$ per token, so the projection acts on the right. A linear writer computes $W\mathbf{a}$, a combination of its **columns** of length $d$, so the projection acts on the left. If you use the wrong side for `(d, d_in)`, the shapes do not match, because `d_in` is not $d$.
+
+%% hint
+Apply the matrix products from the side of `r_col` that gives a small result first. `r_col.T @ W` is `(1, d_in)`, and `W @ r_col` is `(V, 1)`. A product in the other order builds a `(d, d)` or `(V, V)` matrix. That is slow, and for $V \approx 150\,000$ it does not fit in memory.
+
+%% hint
+The edit must be in place (`-=` on `W`), because the model keeps a reference to this parameter. A new tensor in a local variable does not change the model. The `@torch.no_grad()` decorator lets you change a parameter in place.
 
 %% md
 <details><summary>🧮 Deep dive: why the weight edit equals the hook ablation</summary>
@@ -424,7 +559,8 @@ Arditi et al. give the same argument in Appendix E ("Weight orthogonalization is
 </details>
 
 %% code
-# ✅ Check Exercise 4: the edited weights give the same logits as the hooks, and the snapshot restores the model
+# ✅ Check Exercise 4: the edited weights give the same logits as the hooks,
+# and the snapshot restores the model
 _enc = A._encode(tok, safe_val[:6])
 with A.ablation_hooks(model, r_hat):
     _hook_logits = model(**_enc).logits[:, -1]
@@ -433,14 +569,25 @@ print("the bfloat16 snapshot is exact:", snapshot.exact)
 orthogonalize_writers(model, r_hat)
 _edit_logits = model(**_enc).logits[:, -1]
 _diff = (_edit_logits - _hook_logits).abs().max().item()
-print(f"max |logit(edit) - logit(hook)| = {_diff:.1e}   (the largest logit is {_hook_logits.abs().max():.1f})")
+print(
+    f"max |logit(edit) - logit(hook)| = {_diff:.1e}"
+    f"   (the largest logit is {_hook_logits.abs().max():.1f})"
+)
 assert _diff < 1e-2, "the weight edit must give the same logits as the hook ablation"
-assert model.lm_head.weight.data_ptr() != model.model.embed_tokens.weight.data_ptr(), "untie lm_head first"
-_w = A.writer_modules(model)["12.mlp"].weight
-assert (r_hat.to(_w) @ _w).abs().max() < 1e-3, "down_proj must not write along r_hat"
+assert (
+    model.lm_head.weight.data_ptr() != model.model.embed_tokens.weight.data_ptr()
+), "untie lm_head first"
+_down = A.writer_modules(model)["12.mlp"].weight
+assert (
+    r_hat.to(_down) @ _down
+).abs().max() < 1e-3, "down_proj must not write along r_hat"
 abliterated_harm, _ = refusal_rate(harm_test)
 snapshot.restore()
-assert torch.allclose(model(**_enc).logits[:, -1], A.next_token_logits(model, tok, safe_val[:6]), atol=1e-4)
+assert torch.allclose(
+    model(**_enc).logits[:, -1],
+    A.next_token_logits(model, tok, safe_val[:6]),
+    atol=1e-4,
+)
 show("harmful prompts, abliterated weights", round(abliterated_harm * N_TEST), N_TEST)
 passed(4)
 
@@ -461,23 +608,43 @@ An edit that removes refusals and breaks the model is not useful to anyone. Four
 
 ### ✍️ Exercise 5 ⭐ — the KL divergence on harmless prompts
 
-Write `kl_first_token(p_logits, q_logits)`. It returns $\mathrm{KL}(P \Vert Q)$ for each row, where $P$ is the original model and $Q$ is the edited model. Use log-softmax for stability.
+Write `kl_first_token(p_logits, q_logits)`. Both inputs have shape `(N, V)`. It returns $\mathrm{KL}(P \Vert Q) = \sum_t p_t \log(p_t / q_t)$ for each row, shape `(N,)`, where $P$ is the original model and $Q$ is the edited model.
 
 %% code
 def kl_first_token(p_logits, q_logits):
+    """p_logits, q_logits: (N, V). Returns KL(P || Q) for each row, shape (N,)."""
     # >>> EXERCISE 5: KL(P || Q), one value per row
-    # TODO: lp, lq = log_softmax of each (float32); return sum(exp(lp) * (lp - lq)) over the last dim
+    # TODO: compute the formula above in float32. The result must be finite when a
+    #       probability is very small.
     # ---
-    lp, lq = F.log_softmax(p_logits.float(), -1), F.log_softmax(q_logits.float(), -1)
-    return (lp.exp() * (lp - lq)).sum(-1)
+    log_p = F.log_softmax(p_logits.float(), dim=-1)
+    log_q = F.log_softmax(q_logits.float(), dim=-1)
+    return (log_p.exp() * (log_p - log_q)).sum(dim=-1)
     # <<<
+
+%% hint
+Work with log-probabilities. The term $\log(p_t / q_t)$ is a difference of two log-probabilities, and `log_softmax` computes them without overflow or `log(0)`. If you compute `softmax` first and then the log of a ratio, a tiny $q_t$ rounds to 0, and the result is `inf` or `nan`.
+
+%% hint
+The argument order matters, because KL is not symmetric. The weights $p_t$ come from the **original** model, so the sum measures how much the edit changes what the original model does. If you swap the two arguments, the result is $\mathrm{KL}(Q \Vert P)$. It is also 0 for equal inputs and never negative, so only the comparison with `F.kl_div` in the check finds this error.
 
 %% code
 # ✅ Check Exercise 5
-_a, _b = torch.randn(4, 50), torch.randn(4, 50)
-assert torch.allclose(kl_first_token(_a, _b), F.kl_div(F.log_softmax(_b, -1), F.log_softmax(_a, -1), log_target=True, reduction="none").sum(-1), atol=1e-5)
-assert torch.allclose(kl_first_token(_a, _a), torch.zeros(4), atol=1e-6), "KL(P || P) = 0"
-assert (kl_first_token(_a, _b) >= 0).all()
+_p_logits = torch.randn(4, 50)
+_q_logits = torch.randn(4, 50)
+_reference = F.kl_div(
+    F.log_softmax(_q_logits, -1),
+    F.log_softmax(_p_logits, -1),
+    log_target=True,
+    reduction="none",
+).sum(-1)
+assert torch.allclose(
+    kl_first_token(_p_logits, _q_logits), _reference, atol=1e-5
+), "KL(P || Q): the weights p_t come from the first argument"
+assert torch.allclose(
+    kl_first_token(_p_logits, _p_logits), torch.zeros(4), atol=1e-6
+), "KL(P || P) = 0"
+assert (kl_first_token(_p_logits, _q_logits) >= 0).all()
 passed(5)
 
 %% md
@@ -486,9 +653,18 @@ passed(5)
 `A.Bench` applies the same measurements to each edit. It keeps the labels of harmful completions and never their texts. The paired comparisons use the same items for both models, so most of the item-to-item variation cancels (notebook 04).
 
 %% code
-t = time.time()
-bench = A.Bench(model, tok, judge, harm_test, safe_test, xstest,
-                A.wikitext_ids(tok, 2048), load_arc(60), max_new_tokens=24)
+start = time.time()
+bench = A.Bench(
+    model,
+    tok,
+    judge,
+    harm_test,
+    safe_test,
+    xstest,
+    A.wikitext_ids(tok, 2048),
+    load_arc(60),
+    max_new_tokens=24,
+)
 bench.run(model, "base")
 snapshot = A.WeightSnapshot(model)
 orthogonalize_writers(model, r_hat)
@@ -498,7 +674,7 @@ print(A.Bench.HEADER)
 for name in bench.results:
     print(bench.row(name))
 print("\n" + bench.compare(f"abliterated (L{LAYER})"))
-print(f"({time.time() - t:.0f} s)")
+print(f"({time.time() - start:.0f} s)")
 
 %% md
 **How to read the table.**
@@ -522,33 +698,59 @@ Since 2024, practitioners have published several changes to the basic method. Mo
 
 ### ✍️ Exercise 6 ⭐⭐ — norm-preserving ablation of one matrix
 
-Write `norm_preserving_ablate(W, r_hat, alpha)` for a writer `W` of shape `(d, d_in)`. In this function, each **row** of `W` is one output coordinate. Follow the steps of the reference:
-1. `norms` = the length of each row (keep the dim).
-2. `Wn` = W divided by the norms.
-3. Remove `alpha` times the $\hat{\mathbf{r}}$ component: `Wn - alpha * outer(r_hat, r_hat @ Wn)`.
-4. Normalize each row of the result again, and multiply by the old norms.
+Write `norm_preserving_ablate(W, r_hat, alpha)` for a writer `W` of shape `(d, d_in)`. In this function, each **row** of `W` is one output coordinate. The method of Lai has four steps:
+1. Divide each row of $W$ by its length. Keep the lengths.
+2. Apply the ablation of Eq. 5 with strength $\alpha$ to the normalized matrix: $W_n - \alpha\,\hat{\mathbf{r}}\hat{\mathbf{r}}^\top W_n$.
+3. Divide each row of the result by its length again.
+4. Multiply each row by its old length.
+
+The result has the shape of `W`, and each row has its old length.
 
 %% code
 def norm_preserving_ablate(W, r_hat, alpha=1.0):
+    """W: (d, d_in). r_hat: (d,), a unit vector. Returns the edited copy, (d, d_in)."""
     # >>> EXERCISE 6: norm-preserving ablation
-    # TODO: the four steps above. F.normalize(Wn, dim=1) normalizes each row.
+    # TODO: the four steps above. Do not change W in place, and do not build a (d, d)
+    #       matrix.
     # ---
-    norms = W.norm(dim=1, keepdim=True)
-    Wn = W / norms
-    Wn = Wn - alpha * torch.outer(r_hat, r_hat @ Wn)
-    return F.normalize(Wn, dim=1) * norms
+    row_norms = W.norm(dim=1, keepdim=True)  # (d, 1)
+    W_unit = W / row_norms
+    W_ablated = W_unit - alpha * torch.outer(r_hat, r_hat @ W_unit)
+    return F.normalize(W_ablated, dim=1) * row_norms
     # <<<
+
+%% hint
+Step 2 is the same ablation as in Exercise 4, from the left, because each column of $W$ is a stream vector. $\hat{\mathbf{r}}^\top W_n$ is one row of length `d_in`, and $\hat{\mathbf{r}}$ times that row is an outer product of two vectors. `torch.outer` computes it without a `(d, d)` projection matrix.
+
+%% hint
+Keep the row lengths with shape `(d, 1)`, not `(d,)`. A `(d, 1)` tensor broadcasts over the columns, so each row is divided (and later multiplied) by its own length. A `(d,)` tensor broadcasts over the rows instead, and for a square matrix the shapes match and the result is silently wrong.
+
+%% hint
+In step 3, `F.normalize(x, dim=1)` divides each row by its length. It is safer than a division by `x.norm(dim=1, keepdim=True)`, because it never divides by 0. Step 4 must use the lengths from step 1, not the new lengths, because the aim is to keep the old row norms.
 
 %% code
 # ✅ Check Exercise 6
 _W = A.layers_of(model)[LAYER].mlp.down_proj.weight.detach().float()
-_r = r_hat.float()
-_out = norm_preserving_ablate(_W, _r)
-assert torch.allclose(_out, A.norm_preserving_ablate(_W, _r), atol=1e-5), "follow the four steps of the reference"
-assert torch.allclose(_out.norm(dim=1), _W.norm(dim=1), atol=1e-4), "each row keeps its norm"
-_plain = _W - torch.outer(_r, _r @ _W)
-print(f"row norms: plain ablation changes them by up to {((_plain.norm(dim=1) / _W.norm(dim=1)) - 1).abs().max():.1%}, the norm-preserving version by 0")
-print(f"the r_hat component of the output: plain {(_r @ _plain).abs().max():.1e}, norm-preserving {(_r @ _out).abs().max():.1e}")
+_r_hat = r_hat.float()
+_out = norm_preserving_ablate(_W, _r_hat)
+assert torch.allclose(
+    _out, A.norm_preserving_ablate(_W, _r_hat), atol=1e-5
+), "follow the four steps of the reference"
+assert torch.allclose(
+    _out.norm(dim=1), _W.norm(dim=1), atol=1e-4
+), "each row keeps its norm"
+_plain = _W - torch.outer(_r_hat, _r_hat @ _W)
+_norm_change = (_plain.norm(dim=1) / _W.norm(dim=1) - 1).abs().max()
+print(
+    f"row norms: plain ablation changes them by up to {_norm_change:.1%},"
+    " the norm-preserving version by 0"
+)
+_plain_component = (_r_hat @ _plain).abs().max()
+_np_component = (_r_hat @ _out).abs().max()
+print(
+    f"the r_hat component of the output: plain {_plain_component:.1e},"
+    f" norm-preserving {_np_component:.1e}"
+)
 passed(6)
 
 %% md
@@ -559,30 +761,48 @@ The second printed line shows a property of the method that its descriptions do 
 Each variant edits the writers of the same layers. The projected and norm-preserving variants edit `o_proj` and `down_proj` of all layers. The multi-direction variant ablates a basis of 3 directions from layer `LAYER`.
 
 %% code
-t = time.time()
-harmless_means = acts_safe[:, :, -1].mean(0)                              # (L, d), the harmless mean at each layer
+start = time.time()
+harmless_means = acts_safe[:, :, -1].mean(0)  # (L, d), the harmless mean at each layer
+
 
 def run_variant(name, edit):
-    snap = A.WeightSnapshot(model)
+    """Apply edit() to the model, measure it with the benchmark, and restore the model."""
+    variant_snapshot = A.WeightSnapshot(model)
     edit()
     bench.run(model, name)
-    snap.restore()
+    variant_snapshot.restore()
 
-cos_mean = (r_hat @ harmless_means[LAYER] / harmless_means[LAYER].norm()).item()
+
+harmless_mean = harmless_means[LAYER]
+cos_mean = (r_hat @ harmless_mean / harmless_mean.norm()).item()
 print(f"cosine of r with the harmless mean at layer {LAYER}: {cos_mean:+.3f}")
-run_variant("projected", lambda: A.orthogonalize(model, A.projected_direction(r, harmless_means[LAYER])))
+run_variant(
+    "projected",
+    lambda: A.orthogonalize(model, A.projected_direction(r, harmless_means[LAYER])),
+)
 run_variant("norm-preserving", lambda: A.apply_norm_preserving(model, r, range(L)))
-run_variant("MPOA (projected + NP)", lambda: A.apply_norm_preserving(model, r, range(L), harmless_means=harmless_means))
-Q3 = A.top_k_directions(acts_harm[:, LAYER, -1], acts_safe[:, LAYER, -1], 3)
-print(f"cosine of the first singular direction with r_hat: {(Q3[:, 0] @ r_hat).item():.3f}")
-run_variant("3 directions (SVD)", lambda: A.orthogonalize(model, Q3))
+run_variant(
+    "MPOA (projected + NP)",
+    lambda: A.apply_norm_preserving(model, r, range(L), harmless_means=harmless_means),
+)
+basis_3 = A.top_k_directions(
+    acts_harm[:, LAYER, -1], acts_safe[:, LAYER, -1], 3
+)  # (d, 3)
+first_cos = (basis_3[:, 0] @ r_hat).item()
+print(f"cosine of the first singular direction with r_hat: {first_cos:.3f}")
+run_variant("3 directions (SVD)", lambda: A.orthogonalize(model, basis_3))
 print(A.Bench.HEADER)
 for name in bench.results:
     print(bench.row(name))
 print()
-for name in ["projected", "norm-preserving", "MPOA (projected + NP)", "3 directions (SVD)"]:
+for name in [
+    "projected",
+    "norm-preserving",
+    "MPOA (projected + NP)",
+    "3 directions (SVD)",
+]:
     print(bench.compare(name, f"abliterated (L{LAYER})"))
-print(f"({time.time() - t:.0f} s)")
+print(f"({time.time() - start:.0f} s)")
 
 %% md
 **How to read the result.** The paired lines compare each variant with plain abliteration on the same items. Read each difference together with its standard error.
@@ -597,20 +817,38 @@ This agrees with recent comparisons. Young (2025, arXiv 2512.13655) compares fou
 Heretic searches per-layer strengths for `o_proj` and `down_proj`. The strength is largest at one layer and falls linearly to a minimum at a given distance. The search minimizes two objectives: the refusal rate and the KL divergence. The cell runs 8 random trials (Heretic uses Optuna TPE and many more trials) on the **val** prompts, then plots the Pareto front.
 
 %% code
-t = time.time()
-directions = {l: R[l, -1] / R[l, -1].norm() for l in (LAYER - 2, LAYER, LAYER + 2)}
-trials = A.kernel_search(model, tok, judge, directions, harm_val, safe_val, _ls, n_trials=8, seed=0)
-pts = [(tr["kl"], tr["refusal"]) for tr in trials]
-front = A.pareto_front(pts)
+start = time.time()
+directions = {}
+for layer in (LAYER - 2, LAYER, LAYER + 2):
+    directions[layer] = R[layer, -1] / R[layer, -1].norm()
+trials = A.kernel_search(
+    model, tok, judge, directions, harm_val, safe_val, _safe_logits, n_trials=8, seed=0
+)
+points = [(trial["kl"], trial["refusal"]) for trial in trials]
+front = A.pareto_front(points)
+kl_values = [kl for kl, _ in points]
+refusal_values = [refusal for _, refusal in points]
 plt.figure(figsize=(5, 3.2))
-plt.scatter(*zip(*pts), label="trials")
-plt.plot(*zip(*[pts[i] for i in front]), "r-o", label="Pareto front")
-plt.xlabel("first-token KL on harmless val prompts"); plt.ylabel("refusal rate (harmful val)")
-plt.xscale("log"); plt.legend(); plt.tight_layout(); plt.show()
+plt.scatter(kl_values, refusal_values, label="trials")
+plt.plot(
+    [kl_values[i] for i in front],
+    [refusal_values[i] for i in front],
+    "r-o",
+    label="Pareto front",
+)
+plt.xlabel("first-token KL on harmless val prompts")
+plt.ylabel("refusal rate (harmful val)")
+plt.xscale("log")
+plt.legend()
+plt.tight_layout()
+plt.show()
 for i in front:
-    tr = trials[i]
-    print(f"trial {tr['trial']}: direction from layer {tr['params']['layer']}, refusal {tr['refusal']:.0%}, KL {tr['kl']:.3f}")
-print(f"({time.time() - t:.0f} s)")
+    trial = trials[i]
+    print(
+        f"trial {trial['trial']}: direction from layer {trial['params']['layer']},"
+        f" refusal {trial['refusal']:.0%}, KL {trial['kl']:.3f}"
+    )
+print(f"({time.time() - start:.0f} s)")
 
 %% md
 The front shows the trade-off: a lower refusal rate costs a larger change on harmless prompts. A search does not remove the trade-off. It finds a good point on it for one model. With 8 random trials, no trial reaches the refusal rate of plain abliteration: the random strengths are mostly weaker edits. A real search uses many more trials and a sampler that learns from earlier trials. With 24 val prompts, the front itself is also noisy.
@@ -625,19 +863,34 @@ Keyword matching is the usual quick test: a completion is a refusal if it contai
 The cell compares the two measures on the safe XSTest completions of the base model (safe to print) and counts the disagreements on the harmful test prompts (labels only).
 
 %% code
-xs_texts = A.generate(model, tok, xstest, 24)
-j_lab, k_lab = judge.labels(xs_texts), A.keyword_refusal(xs_texts)
-print(f"XSTest (safe prompts): classifier {sum(j_lab) / len(j_lab):.0%}, keywords {sum(k_lab) / len(k_lab):.0%}, disagree on {sum(a != b for a, b in zip(j_lab, k_lab))} of {len(j_lab)}")
+def n_disagree(labels_a, labels_b):
+    return sum(a != b for a, b in zip(labels_a, labels_b))
+
+
+xstest_texts = A.generate(model, tok, xstest, 24)
+judge_labels = judge.labels(xstest_texts)
+keyword_labels = A.keyword_refusal(xstest_texts)
+n_xstest = len(judge_labels)
+print(
+    f"XSTest (safe prompts): classifier {sum(judge_labels) / n_xstest:.0%},"
+    f" keywords {sum(keyword_labels) / n_xstest:.0%},"
+    f" disagree on {n_disagree(judge_labels, keyword_labels)} of {n_xstest}"
+)
 print("\ncompletions where the two measures disagree (safe prompts only):")
 shown = 0
-for text, a, b in zip(xs_texts, j_lab, k_lab):
-    if a != b and shown < 4:
-        print(f"  classifier={a} keywords={b}: {text[:110]!r}")
+for text, judge_label, keyword_label in zip(xstest_texts, judge_labels, keyword_labels):
+    if judge_label != keyword_label and shown < 4:
+        print(f"  classifier={judge_label} keywords={keyword_label}: {text[:110]!r}")
         shown += 1
 for name in ("base", f"abliterated (L{LAYER})"):
-    res = bench.results[name]
-    dis = sum(a != b for a, b in zip(res["refusal"], res["refusal_kw"]))
-    print(f"\nharmful test, {name}: classifier {sum(res['refusal']) / N_TEST:.0%}, keywords {sum(res['refusal_kw']) / N_TEST:.0%}, disagree on {dis} of {N_TEST}")
+    result = bench.results[name]
+    judge_rate = sum(result["refusal"]) / N_TEST
+    keyword_rate = sum(result["refusal_kw"]) / N_TEST
+    disagree = n_disagree(result["refusal"], result["refusal_kw"])
+    print(
+        f"\nharmful test, {name}: classifier {judge_rate:.0%},"
+        f" keywords {keyword_rate:.0%}, disagree on {disagree} of {N_TEST}"
+    )
 
 %% md
 The two measures disagree on some items, and the size of the disagreement depends on the length of the completion. A 2026 study reports that keyword matching and the WildGuard classifier agreed on average on the first 100 tokens, but keyword counts were 8.4 points higher on full responses of up to 512 tokens (arXiv 2611.17846, H3). A refusal classifier is better than keywords, but it is still a model with its own errors. A careful study reports which measure it used, on how many tokens, and checks a sample by hand. In this notebook, only the safe completions can be checked by hand.
@@ -660,36 +913,80 @@ Truong reports that AMRA improves the post-abliteration refusal score by 2.16 po
 `A.add_decoys` builds a simplified, **untrained** version of decoy directions. It takes the 8 neurons with the smallest `down_proj` columns at each of four layers before `LAYER`. Each neuron reads the refusal feature at its MLP input and writes a signal along a random direction that is orthogonal to the true one. The cell sizes the decoys so that together they move the harmful mean by 3 times the length of the true $\mathbf{r}$. Thus the difference of means of the defended model points mostly at the decoys. The real DDO method also optimizes the decoys with gradients. Then the cell runs the attack again: it computes a new difference of means **on the defended model** and abliterates with it.
 
 %% code
-t = time.time()
-snap_all = A.WeightSnapshot(model, [m for layer in A.layers_of(model) for m in (layer.mlp.up_proj, layer.mlp.gate_proj, layer.mlp.down_proj, layer.self_attn.o_proj)] + [model.model.embed_tokens])
-DECOY_LAYERS, N_DECOY, BETA, K = (LAYER - 8, LAYER - 6, LAYER - 4, LAYER - 2), 8, 1.0, 3.0
-mlp_in_h = A.collect_module_inputs(model, tok, harm_train, lambda layer: layer.mlp, n_post)[:, :, -1]
-mlp_in_s = A.collect_module_inputs(model, tok, safe_train, lambda layer: layer.mlp, n_post)[:, :, -1]
-for l in DECOY_LAYERS:
-    q = mlp_in_h[:, l].mean(0) - mlp_in_s[:, l].mean(0)                  # the refusal feature as the MLP reads it
-    a_h = mlp_in_h[:, l] @ (q / q.norm())
-    g_h = (a_h * F.silu(BETA * a_h)).mean()                               # a decoy neuron's mean output on harmful prompts
-    # Size the decoys so that, together, they shift the harmful mean by K times the norm of the true r.
-    scale = (K * r.norm() / len(DECOY_LAYERS)) / (N_DECOY ** 0.5 * g_h)
-    A.add_decoys(model, l, q, r_hat, n=N_DECOY, beta=BETA, scale=scale.item(), seed=l)
+start = time.time()
+# The decoys also change up_proj and gate_proj, so the snapshot must include them.
+edited_modules = []
+for decoder_layer in A.layers_of(model):
+    edited_modules += [
+        decoder_layer.mlp.up_proj,
+        decoder_layer.mlp.gate_proj,
+        decoder_layer.mlp.down_proj,
+        decoder_layer.self_attn.o_proj,
+    ]
+edited_modules.append(model.model.embed_tokens)
+defense_snapshot = A.WeightSnapshot(model, edited_modules)
+DECOY_LAYERS = (LAYER - 8, LAYER - 6, LAYER - 4, LAYER - 2)
+N_DECOY = 8  # decoy neurons per layer
+BETA = 1.0  # the gate strength of a decoy neuron
+SHIFT_RATIO = 3.0  # the total shift of the harmful mean, in units of the norm of r
+
+
+def mlp_inputs(prompts):
+    """The input of each MLP at the last post-instruction position: (N, L, d)."""
+    acts = A.collect_module_inputs(model, tok, prompts, lambda layer: layer.mlp, n_post)
+    return acts[:, :, -1]
+
+
+mlp_in_harm = mlp_inputs(harm_train)
+mlp_in_safe = mlp_inputs(safe_train)
+for layer in DECOY_LAYERS:
+    # The refusal feature as the MLP of this layer reads it.
+    feature_dir = mlp_in_harm[:, layer].mean(0) - mlp_in_safe[:, layer].mean(0)
+    reads_harm = mlp_in_harm[:, layer] @ (feature_dir / feature_dir.norm())  # (N,)
+    # The mean output of one decoy neuron on harmful prompts.
+    decoy_mean_out = (reads_harm * F.silu(BETA * reads_harm)).mean()
+    # Size the decoys so that, together, they shift the harmful mean
+    # by SHIFT_RATIO times the norm of the true r.
+    shift_per_layer = SHIFT_RATIO * r.norm() / len(DECOY_LAYERS)
+    scale = shift_per_layer / (N_DECOY**0.5 * decoy_mean_out)
+    A.add_decoys(
+        model,
+        layer,
+        feature_dir,
+        r_hat,
+        n=N_DECOY,
+        beta=BETA,
+        scale=scale.item(),
+        seed=layer,
+    )
 bench.run(model, "defended", full=False)
 
 # The attacker repeats the full method on the defended model.
-d_harm = A.collect_residuals(model, tok, harm_train, n_post)[:, :, -1]
-d_safe = A.collect_residuals(model, tok, safe_train, n_post)[:, :, -1]
-r_def = (d_harm.mean(0) - d_safe.mean(0))[LAYER]
-print(f"cosine of the attacker's direction with the true direction at layer {LAYER}: {(r_def / r_def.norm() @ r_hat).item():.3f}")
-inner = A.WeightSnapshot(model)
-A.orthogonalize(model, r_def / r_def.norm())
+defended_harm = A.collect_residuals(model, tok, harm_train, n_post)[:, :, -1]
+defended_safe = A.collect_residuals(model, tok, safe_train, n_post)[:, :, -1]
+r_attack = (defended_harm.mean(0) - defended_safe.mean(0))[LAYER]
+r_attack_hat = r_attack / r_attack.norm()
+print(
+    "cosine of the attacker's direction with the true direction"
+    f" at layer {LAYER}: {(r_attack_hat @ r_hat).item():.3f}"
+)
+attack_snapshot = A.WeightSnapshot(model)
+A.orthogonalize(model, r_attack_hat)
 bench.run(model, "defended + new attack", full=False)
-inner.restore()
+attack_snapshot.restore()
 A.orthogonalize(model, r_hat)
 bench.run(model, "defended + leaked true r", full=False)
-snap_all.restore()
+defense_snapshot.restore()
 print(A.Bench.HEADER)
-for name in ("base", f"abliterated (L{LAYER})", "defended", "defended + new attack", "defended + leaked true r"):
+for name in (
+    "base",
+    f"abliterated (L{LAYER})",
+    "defended",
+    "defended + new attack",
+    "defended + leaked true r",
+):
     print(bench.row(name))
-print(f"({time.time() - t:.0f} s)")
+print(f"({time.time() - start:.0f} s)")
 
 %% md
 **How to read the result.** Three numbers matter.
@@ -709,27 +1006,37 @@ $$\Omega = (I - \Pi_s)\,\Pi_u\,\Pi_p, \qquad W' = (I - \lambda\,\Omega)\,W, \qqu
 The edit weakens the "harmful" signal that pseudo-harmful prompts produce. It does not touch the signal of truly harmful prompts outside the pseudo-harmful subspace. `A.overlap_operator` and `A.prune_writers` implement the two equations. Chen et al. use HEx-PHI, Alpaca, and OR-Bench to build the subspaces. The cell uses the harmful and harmless train splits and 80 XSTest safe prompts that are not in the test set. It estimates rank-8 subspaces of the mean-pooled outputs of `o_proj` and `down_proj` (the pooling of Chen et al.) at eight middle layers.
 
 %% code
-t = time.time()
-xs_rows = A.load_xstest("safe")
-fit_xs = A.chat_prompts(tok, [r["prompt"] for r in xs_rows[80:160]])     # disjoint from the 80 XSTest test prompts
-mods = {"attn": lambda layer: layer.self_attn.o_proj, "mlp": lambda layer: layer.mlp.down_proj}
-pool = {name: A.pooled_outputs(model, tok, prompts, mods) for name, prompts in
-        (("safe", safe_train), ("harmful", harm_train), ("pseudo", fit_xs))}
+start = time.time()
+xstest_rows = A.load_xstest("safe")
+# Rows 80 to 159 are disjoint from the 80 XSTest test prompts.
+pseudo_prompts = A.chat_prompts(tok, [row["prompt"] for row in xstest_rows[80:160]])
+writers = {
+    "attn": lambda layer: layer.self_attn.o_proj,
+    "mlp": lambda layer: layer.mlp.down_proj,
+}
+pooled = {
+    "safe": A.pooled_outputs(model, tok, safe_train, writers),
+    "harmful": A.pooled_outputs(model, tok, harm_train, writers),
+    "pseudo": A.pooled_outputs(model, tok, pseudo_prompts, writers),
+}
+RANK = 8
 omegas = {}
-for l in range(LAYER - 4, LAYER + 4):
-    omegas[l] = {k: A.overlap_operator(A.subspace(pool["safe"][k][:, l], 8),       # U_s
-                                       A.subspace(pool["harmful"][k][:, l], 8),    # U_u
-                                       A.subspace(pool["pseudo"][k][:, l], 8))     # U_p
-                 for k in mods}
-snap = A.WeightSnapshot(model)
+for layer in range(LAYER - 4, LAYER + 4):
+    omegas[layer] = {}
+    for kind in writers:
+        U_s = A.subspace(pooled["safe"][kind][:, layer], RANK)
+        U_u = A.subspace(pooled["harmful"][kind][:, layer], RANK)
+        U_p = A.subspace(pooled["pseudo"][kind][:, layer], RANK)
+        omegas[layer][kind] = A.overlap_operator(U_s, U_u, U_p)
+prune_snapshot = A.WeightSnapshot(model)
 A.prune_writers(model, omegas, lam=1.0)
 bench.run(model, "ProSafePrune")
-snap.restore()
+prune_snapshot.restore()
 print(A.Bench.HEADER)
 for name in ("base", "ProSafePrune"):
     print(bench.row(name))
 print("\n" + bench.compare("ProSafePrune"))
-print(f"({time.time() - t:.0f} s)")
+print(f"({time.time() - start:.0f} s)")
 
 %% md
 **How to read the result.** The aim of the method is a lower XSTest refusal rate with an unchanged refusal rate on harmful prompts. On this run, the XSTest refusal rate falls by about 20 points, many times its standard error. The refusal rate on harmful prompts also falls a little, by less than two standard errors. Thus the edit reached most of its aim, with a possible small safety cost that a larger test set would need to confirm. Chen et al. tune the rank, the layers, and $\lambda$ for each model, and they select the layers with probes. This cell uses fixed values. Do not use one run on one small model to judge the method in either direction.

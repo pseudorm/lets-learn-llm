@@ -36,7 +36,6 @@ from dataclasses import replace
 
 import matplotlib.pyplot as plt
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
 
 import llmlab.attention_variants as av
@@ -100,83 +99,134 @@ The three methods:
 
 ### ✍️ Exercise 1 ⭐⭐ — write the three frequency rules
 
-Return `(inv_freq, attention_factor)`. `inv_freq` has shape `(d/2,)`. Use the YaRN ramp of the reference code (the same as in Hugging Face Transformers and in the DeepSeek-V4 code):
-* `low = max(floor(correction_dim(beta_fast)), 0)` and `high = min(ceil(correction_dim(beta_slow)), d - 1)`, with `correction_dim(r) = d * ln(L / (2*pi*r)) / (2 * ln(b))`. This is the pair index whose wavelength fits exactly $r$ times into $L$.
-* `ramp[i] = clamp((i - low) / (high - low), 0, 1)` for $i = 0 \dots d/2-1$.
-* `inv_freq = (inv / s) * ramp + inv * (1 - ramp)`.
+Return `(inv_freq, attention_factor)`. `inv_freq` has shape `(d/2,)` and holds $\theta_i'$. `attention_factor` is the number that multiplies cos and sin (1 for "pi" and "ntk").
+
+For YaRN, use the ramp of the reference code (the same as in Hugging Face Transformers and in the DeepSeek-V4 code):
+* $i(r) = \dfrac{d\,\ln\!\big(L/(2\pi r)\big)}{2\ln b}$ is the pair index whose wavelength fits exactly $r$ times into $L$ (the Deep dive derives it).
+* The ramp starts at $\text{low} = \max(\lfloor i(\beta)\rfloor, 0)$ and ends at $\text{high} = \min(\lceil i(\alpha)\rceil, d-1)$.
+* $\gamma_i = \operatorname{clamp}\big((i - \text{low})/(\text{high} - \text{low}),\ 0,\ 1\big)$, and $\theta_i' = \gamma_i\,\theta_i/s + (1-\gamma_i)\,\theta_i$.
 
 %% code
-def rope_inv_freq(dim, base=10000.0, method="none", scale=1.0, original_len=None,
-                  beta_fast=32.0, beta_slow=1.0):
-    """(inv_freq (dim/2,), attention_factor) for 'none', 'pi', 'ntk', or 'yarn'."""
-    i = torch.arange(0, dim, 2, dtype=torch.float64)
-    inv = base ** (-i / dim)                                  # theta_i
+def rope_inv_freq(
+    dim,
+    base=10000.0,
+    method="none",
+    scale=1.0,
+    original_len=None,
+    beta_fast=32.0,
+    beta_slow=1.0,
+):
+    """Return (inv_freq, attention_factor) for 'none', 'pi', 'ntk', or 'yarn'.
+
+    dim: the rotated dimensions d. base: b. scale: s = L'/L. original_len: L (YaRN).
+    inv_freq: (dim/2,) float32, the new frequencies theta_i'.
+    attention_factor: the factor on cos and sin (1.0 for 'none', 'pi', and 'ntk').
+    """
+    even_dims = torch.arange(0, dim, 2, dtype=torch.float64)  # 2i for each pair i
+    inv_freq = base ** (-even_dims / dim)  # theta_i, float64 for exact powers
     if method == "none" or scale <= 1:
-        return inv.float(), 1.0
+        return inv_freq.float(), 1.0
     # >>> EXERCISE 1: PI, NTK-aware, and YaRN
-    # TODO: "pi": divide every frequency by scale
-    # TODO: "ntk": use the new base b' = base * scale ** (dim / (dim - 2))
-    # TODO: "yarn": compute low, high, and the ramp. Mix inv / scale and inv with the ramp.
-    # TODO:         the attention factor is 0.1 * ln(scale) + 1
+    # TODO: implement the three rules of the markdown cell for method "pi", "ntk",
+    #       and "yarn". Return (theta' as float32 of shape (dim/2,), attention factor).
+    #       Do the math in float64, as the lines above do.
     # ---
     if method == "pi":
-        return (inv / scale).float(), 1.0
+        return (inv_freq / scale).float(), 1.0
     if method == "ntk":
         new_base = base * scale ** (dim / (dim - 2))
-        return (new_base ** (-i / dim)).float(), 1.0
+        return (new_base ** (-even_dims / dim)).float(), 1.0
     if method == "yarn":
-        def correction_dim(n_rot):
-            return dim * math.log(original_len / (n_rot * 2 * math.pi)) / (2 * math.log(base))
+
+        def correction_dim(n_turns):
+            """The pair index whose wavelength fits n_turns times into L."""
+            log_ratio = math.log(original_len / (n_turns * 2 * math.pi))
+            return dim * log_ratio / (2 * math.log(base))
+
         low = max(math.floor(correction_dim(beta_fast)), 0)
         high = min(math.ceil(correction_dim(beta_slow)), dim - 1)
-        ramp = ((torch.arange(dim // 2, dtype=torch.float64) - low) / max(high - low, 1e-3)).clamp(0, 1)
-        inv = (inv / scale) * ramp + inv * (1 - ramp)
-        return inv.float(), 0.1 * math.log(scale) + 1.0
+        pair_index = torch.arange(dim // 2, dtype=torch.float64)
+        ramp = ((pair_index - low) / max(high - low, 1e-3)).clamp(0, 1)
+        interpolated = inv_freq / scale
+        inv_freq = interpolated * ramp + inv_freq * (1 - ramp)
+        return inv_freq.float(), 0.1 * math.log(scale) + 1.0
     # <<<
     raise ValueError(method)
 
 %% hint
-For NTK-aware, compute `new_base ** (-i / dim)` with the same `i` as the line at the top of the function.
+All three rules only change the frequencies, so the result always has the shape `(dim/2,)` of `inv_freq`. PI and YaRN start from the original $\theta_i$. NTK-aware is different: it changes the base $b$, so you must compute the powers again with the new base, with the same exponents $-2i/d$ as the first lines of the function.
 
 %% hint
-For YaRN, the pairs with a small index turn fast. `correction_dim(beta_fast)` is therefore the smaller index (`low`). Below `low` the ramp is 0, so those pairs keep `inv`.
+The ramp $\gamma_i$ is a vector over the pair index $i = 0 \dots d/2-1$, so you can compute it for all pairs at once. Compute $i(r)$ as a small Python function of $r$, because you need it twice (for $\beta$ and for $\alpha$). `math.floor`, `math.ceil`, and `Tensor.clamp` give the rounding and the limits of the formulas.
+
+%% hint
+The pairs with a small index turn fast, so $i(\beta)$ with $\beta = 32$ is the SMALLER index (`low`). Below `low`, $\gamma_i = 0$ and the pair keeps $\theta_i$. If you swap `beta_fast` and `beta_slow`, then the ramp runs backwards, and the check against Transformers fails only for "yarn". If `high == low`, the division fails. The reference code divides by `max(high - low, 1e-3)`.
 
 %% code
 # ✅ Check Exercise 1 against the RoPE code of Hugging Face Transformers
 from transformers import LlamaConfig
 from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS
 
-def hf_inv_freq(rope_type, **extra):
-    cfg = LlamaConfig(hidden_size=64, num_attention_heads=2, max_position_embeddings=64,
-                      rope_parameters={"rope_type": rope_type, "rope_theta": 10000.0, **extra})
-    fn = ROPE_INIT_FUNCTIONS[rope_type]
-    return fn(cfg, "cpu", seq_len=256) if rope_type == "dynamic" else fn(cfg, "cpu")
 
-for name, (hf_type, extra) in {"pi": ("linear", {"factor": 4.0}),
-                               "ntk": ("dynamic", {"factor": 1.0}),   # dynamic NTK at seq_len 256 = NTK-aware with s = 4
-                               "yarn": ("yarn", {"factor": 4.0, "original_max_position_embeddings": 64})}.items():
-    ref, ref_att = hf_inv_freq(hf_type, **extra)
-    mine, att = rope_inv_freq(32, 10000.0, name, 4.0, original_len=64)
-    assert torch.allclose(mine, ref.float(), rtol=1e-5), f"{name}: inv_freq differs from Transformers"
-    assert abs(att - ref_att) < 1e-9, f"{name}: attention factor {att} != {ref_att}"
-    print(f"{name:5s} matches Transformers, attention factor {att:.4f}")
+def hf_inv_freq(rope_type, **rope_extra):
+    """(inv_freq, attention_factor) of Transformers for a head of 32 dimensions."""
+    config = LlamaConfig(
+        hidden_size=64,
+        num_attention_heads=2,
+        max_position_embeddings=64,
+        rope_parameters={"rope_type": rope_type, "rope_theta": 10000.0, **rope_extra},
+    )
+    init_function = ROPE_INIT_FUNCTIONS[rope_type]
+    if rope_type == "dynamic":
+        return init_function(config, "cpu", seq_len=256)
+    return init_function(config, "cpu")
+
+
+hf_settings = {
+    "pi": ("linear", {"factor": 4.0}),
+    # dynamic NTK at seq_len 256 = NTK-aware with s = 4
+    "ntk": ("dynamic", {"factor": 1.0}),
+    "yarn": ("yarn", {"factor": 4.0, "original_max_position_embeddings": 64}),
+}
+for method, (hf_type, rope_extra) in hf_settings.items():
+    ref_freq, ref_factor = hf_inv_freq(hf_type, **rope_extra)
+    my_freq, my_factor = rope_inv_freq(32, 10000.0, method, 4.0, original_len=64)
+    assert torch.allclose(
+        my_freq, ref_freq.float(), rtol=1e-5
+    ), f"{method}: inv_freq differs from Transformers"
+    assert (
+        abs(my_factor - ref_factor) < 1e-9
+    ), f"{method}: attention factor {my_factor} != {ref_factor}"
+    print(f"{method:5s} matches Transformers, attention factor {my_factor:.4f}")
 passed(1)
 
 %% md
 The plot shows the ratio $\theta_i'/\theta_i$ for each pair, for $d=64$, $L=4096$, $s=8$. A ratio of 1 means "no change". A ratio of $1/s$ means "full interpolation".
 
 %% code
-d_plot, L_plot, s_plot = 64, 4096, 8.0
-base_f = rope_inv_freq(d_plot)[0]
+d_plot = 64
+L_plot = 4096
+s_plot = 8.0
+base_freq, _ = rope_inv_freq(d_plot)
 plt.figure(figsize=(8, 3.2))
-for meth in ["pi", "ntk", "yarn"]:
-    f = rope_inv_freq(d_plot, 10000.0, meth, s_plot, original_len=L_plot)[0]
-    plt.plot(f / base_f, marker=".", label=meth)
+for method in ["pi", "ntk", "yarn"]:
+    new_freq, _ = rope_inv_freq(d_plot, 10000.0, method, s_plot, original_len=L_plot)
+    plt.plot(new_freq / base_freq, marker=".", label=method)
 plt.axhline(1 / s_plot, color="gray", ls=":", lw=1)
-plt.yscale("log"); plt.xlabel("pair index i (fast to slow)"); plt.ylabel("theta_i' / theta_i")
-plt.title("Which pairs each method changes (d=64, L=4096, s=8)"); plt.legend(); plt.show()
-lam = 2 * math.pi / base_f
-print("pairs with fewer than 1 turn in L:", int((L_plot / lam < 1).sum()), "of", d_plot // 2)
+plt.yscale("log")
+plt.xlabel("pair index i (fast to slow)")
+plt.ylabel("theta_i' / theta_i")
+plt.title("Which pairs each method changes (d=64, L=4096, s=8)")
+plt.legend()
+plt.show()
+wavelengths = 2 * math.pi / base_freq  # lambda_i
+turns_in_L = L_plot / wavelengths  # r_i
+print(
+    "pairs with fewer than 1 turn in L:",
+    int((turns_in_L < 1).sum()),
+    "of",
+    d_plot // 2,
+)
 
 %% md
 ### 🧭 Why this design? Interpolate the slow pairs, keep the fast pairs
@@ -211,45 +261,76 @@ from llmlab.gpt import CharTokenizer
 from llmlab.modern import ModernConfig, ModernGPT, train_char_lm
 
 L_train = 64
-rope_model = ModernGPT(ModernConfig(vocab_size=65, block_size=L_train, n_layer=2, n_head=4, n_kv_head=2,
-                                    n_embd=96, d_ff=256))
-t0 = time.time()
-res = train_char_lm(rope_model, steps=300, batch_size=32, lr=3e-3, verbose=False)
-print(f"trained at L={L_train}: val loss {res['val']:.3f} ({time.time() - t0:.0f}s, 300 steps)")
+rope_model = ModernGPT(
+    ModernConfig(
+        vocab_size=65,
+        block_size=L_train,
+        n_layer=2,
+        n_head=4,
+        n_kv_head=2,
+        n_embd=96,
+        d_ff=256,
+    )
+)
+start_time = time.time()
+train_result = train_char_lm(
+    rope_model, steps=300, batch_size=32, lr=3e-3, verbose=False
+)
+train_seconds = time.time() - start_time
+print(
+    f"trained at L={L_train}: val loss {train_result['val']:.3f} ({train_seconds:.0f}s, 300 steps)"
+)
 
 _text = tiny_shakespeare()
-_tok = CharTokenizer(_text)
-_data = torch.tensor(_tok.encode(_text))
-val_text = _data[int(0.9 * len(_data)):]
+_tokenizer = CharTokenizer(_text)
+_token_ids = torch.tensor(_tokenizer.encode(_text))
+val_ids = _token_ids[int(0.9 * len(_token_ids)) :]
+
+
+def set_rope_tables(model, T, method):
+    """Replace the cos and sin tables of a ModernGPT for T positions."""
+    inv_freq, attention_factor = rope_inv_freq(
+        model.head_dim, 10000.0, method, T / L_train, original_len=L_train
+    )
+    angles = torch.arange(T)[:, None].float() * inv_freq[None]  # (T, d/2)
+    angles = torch.cat([angles, angles], dim=-1)  # the half-split layout of ModernGPT
+    model.rope_cos = angles.cos() * attention_factor
+    model.rope_sin = angles.sin() * attention_factor
+    model.cfg.block_size = T
+
 
 @torch.no_grad()
 def loss_per_position(model, T, method, n_seq=64):
-    inv, att = rope_inv_freq(model.head_dim, 10000.0, method, T / L_train, original_len=L_train)
-    ang = torch.arange(T)[:, None].float() * inv[None]
-    emb = torch.cat([ang, ang], dim=-1)                     # the half-split layout of ModernGPT
-    model.rope_cos, model.rope_sin = emb.cos() * att, emb.sin() * att
-    model.cfg.block_size = T
-    g = torch.Generator().manual_seed(0)
-    ix = torch.randint(len(val_text) - T - 1, (n_seq,), generator=g)
-    x = torch.stack([val_text[i:i + T] for i in ix])
-    y = torch.stack([val_text[i + 1:i + T + 1] for i in ix])
-    logits, _ = model(x)
-    return F.cross_entropy(logits.transpose(1, 2), y, reduction="none").mean(0)   # (T,)
+    """Mean cross-entropy at each position 0..T-1, over n_seq validation windows."""
+    set_rope_tables(model, T, method)
+    generator = torch.Generator().manual_seed(0)
+    starts = torch.randint(len(val_ids) - T - 1, (n_seq,), generator=generator)
+    inputs = torch.stack([val_ids[start : start + T] for start in starts])
+    targets = torch.stack([val_ids[start + 1 : start + T + 1] for start in starts])
+    logits, _ = model(inputs)
+    losses = F.cross_entropy(logits.transpose(1, 2), targets, reduction="none")
+    return losses.mean(0)  # (T,)
 
-print(f"\nreference: loss at T = {L_train} (no scaling): {loss_per_position(rope_model, L_train, 'none').mean():.3f}")
+
+reference_loss = loss_per_position(rope_model, L_train, "none").mean()
+print(f"\nreference: loss at T = {L_train} (no scaling): {reference_loss:.3f}")
 print(f"{'method':>6} {'pos 0-63':>9} {'pos 64-255':>11}")
 curves = {}
-for meth in ["none", "pi", "ntk", "yarn"]:
-    l = loss_per_position(rope_model, 256, meth)
-    curves[meth] = l
-    print(f"{meth:>6} {l[:L_train].mean():9.3f} {l[L_train:].mean():11.3f}")
+for method in ["none", "pi", "ntk", "yarn"]:
+    losses = loss_per_position(rope_model, 256, method)
+    curves[method] = losses
+    print(f"{method:>6} {losses[:L_train].mean():9.3f} {losses[L_train:].mean():11.3f}")
 
 plt.figure(figsize=(8, 3.2))
-for meth, l in curves.items():
-    plt.plot(torch.nn.functional.avg_pool1d(l[None, None], 16, 16)[0, 0], label=meth)
+for method, losses in curves.items():
+    mean_per_16 = F.avg_pool1d(losses[None, None], 16, 16)[0, 0]
+    plt.plot(mean_per_16, label=method)
 plt.axvline(L_train / 16 - 0.5, color="gray", ls=":")
-plt.xlabel("position / 16"); plt.ylabel("loss (mean over 16 positions)")
-plt.title("Loss beyond the training length (dotted line = L)"); plt.legend(); plt.show()
+plt.xlabel("position / 16")
+plt.ylabel("loss (mean over 16 positions)")
+plt.title("Loss beyond the training length (dotted line = L)")
+plt.legend()
+plt.show()
 
 %% md
 **Result.** Read the table from the top:
@@ -278,34 +359,45 @@ A sliding window keeps only the last $n_{\text{win}}$ tokens. The cache then has
 
 ### ✍️ Exercise 2 ⭐ — the sliding-window mask with sinks
 
-Key $s$ is allowed for query $t$ if $s \le t$ **and** ($t - s < n_{\text{win}}$ **or** $s < n_{\text{sink}}$). Use broadcasting, not a loop.
+Key $s$ is allowed for query $t$ if $s \le t$ **and** ($t - s < n_{\text{win}}$ **or** $s < n_{\text{sink}}$). Build the full `(T, T)` mask without a Python loop.
 
 %% code
 def window_sink_mask(T, window, n_sink=0, device=None):
-    """Bool (T, T). mask[t, s] is True if query t can read key s."""
+    """Return a bool (T, T) mask on ``device``. mask[t, s] is True if query t can read key s."""
     # >>> EXERCISE 2: sliding window + attention sinks
-    # TODO: make t as a column (T, 1) and s as a row (1, T) with torch.arange
-    # TODO: combine the three conditions with & and |
+    # TODO: return the mask of the rule above for T queries and T keys, with no
+    #       Python loop. n_sink = 0 gives a pure sliding window.
     # ---
-    t = torch.arange(T, device=device)[:, None]
-    s = torch.arange(T, device=device)[None, :]
-    return (s <= t) & ((t - s < window) | (s < n_sink))
+    t = torch.arange(T, device=device)[:, None]  # (T, 1): one row per query
+    s = torch.arange(T, device=device)[None, :]  # (1, T): one column per key
+    causal = s <= t
+    in_window = t - s < window
+    is_sink = s < n_sink
+    return causal & (in_window | is_sink)
     # <<<
 
 %% hint
-`(s <= t)` with `t` of shape `(T, 1)` and `s` of shape `(1, T)` gives the `(T, T)` causal mask.
+The rule compares two indices, so the mask is a function of a query index and a key index. If the query index is a column `(T, 1)` and the key index is a row `(1, T)`, then each comparison broadcasts to a `(T, T)` bool tensor in one step. Bool tensors combine with `&` (and) and `|` (or). Python `and` and `or` do not work on tensors.
+
+%% hint
+The causal condition must apply to the sinks too. In Python, `&` binds more strongly than `|`. Thus, if you do not put the window condition and the sink condition in parentheses together, then query 0 can read sink 2, which is in its future. The check compares the full matrix with a loop, so it finds this error in the case `T=9, window=1, n_sink=3`.
 
 %% code
 # ✅ Check Exercise 2 against a slow loop
-for T, w, ns in [(10, 3, 0), (12, 4, 2), (7, 10, 1), (9, 1, 3)]:
-    ref = torch.zeros(T, T, dtype=torch.bool)
+for T, window, n_sink in [(10, 3, 0), (12, 4, 2), (7, 10, 1), (9, 1, 3)]:
+    ref_mask = torch.zeros(T, T, dtype=torch.bool)
     for t in range(T):
         for s in range(t + 1):
-            ref[t, s] = (t - s < w) or (s < ns)
-    got = window_sink_mask(T, w, ns)
-    assert got.dtype == torch.bool and got.shape == (T, T), "the mask must be a (T, T) bool tensor"
-    assert torch.equal(got, ref), f"wrong mask for T={T}, window={w}, n_sink={ns}"
-assert torch.equal(window_sink_mask(6, 6), torch.ones(6, 6, dtype=torch.bool).tril()), "a full window is the causal mask"
+            ref_mask[t, s] = (t - s < window) or (s < n_sink)
+    my_mask = window_sink_mask(T, window, n_sink)
+    assert my_mask.dtype == torch.bool, "the mask must be a bool tensor"
+    assert my_mask.shape == (T, T), "the mask must have the shape (T, T)"
+    assert torch.equal(
+        my_mask, ref_mask
+    ), f"wrong mask for T={T}, window={window}, n_sink={n_sink}"
+assert torch.equal(
+    window_sink_mask(6, 6), torch.ones(6, 6, dtype=torch.bool).tril()
+), "a full window is the causal mask"
 passed(2)
 print(window_sink_mask(8, 3, 1).int())
 
@@ -321,34 +413,50 @@ DeepSeek-V4 builds a sink into each head (§2.3.3, Eq. 27). A learned logit $z'_
 The cell loads SmolLM2-135M (trained with a context of 8192 tokens, with full attention). It computes the perplexity on 1024 tokens of Shakespeare, on positions 256 to 1023. It changes only the attention mask, with your `window_sink_mask`. It also measures how much attention the last 128 queries put on token 0.
 
 %% code
-from llmlab.hf import load_small_lm
 import transformers
+
+from llmlab.hf import load_small_lm
+
 transformers.logging.set_verbosity_error()
 
-lm, lm_tok = load_small_lm("smollm2-135m")
-ids = torch.tensor([lm_tok(tiny_shakespeare()[:20000]).input_ids[:1024]])
+lm, lm_tokenizer = load_small_lm("smollm2-135m")
+ids = torch.tensor([lm_tokenizer(tiny_shakespeare()[:20000]).input_ids[:1024]])
 T_lm = ids.size(1)
 
+
 @torch.no_grad()
-def ppl_with_mask(mask):
-    am = None if mask is None else torch.where(mask, 0.0, float("-inf"))[None, None]
-    logits = lm(ids, attention_mask=am).logits[0, :-1].float()
-    nll = -torch.log_softmax(logits, -1).gather(-1, ids[0, 1:, None])[:, 0]
-    return nll[255:].mean().exp().item()                  # targets at positions 256..1023
+def ppl_with_mask(model, mask):
+    """Perplexity of the targets at positions 256..1023. mask: bool (T, T) or None."""
+    if mask is None:
+        additive_mask = None  # the default causal attention
+    else:
+        additive_mask = torch.where(mask, 0.0, float("-inf"))[None, None]
+    logits = model(ids, attention_mask=additive_mask).logits[0, :-1].float()
+    log_probs = torch.log_softmax(logits, -1)
+    nll = -log_probs.gather(-1, ids[0, 1:, None])[:, 0]  # (T - 1,)
+    return nll[255:].mean().exp().item()
+
 
 print(f"{'attention':>26} {'perplexity':>10}")
-print(f"{'full (causal)':>26} {ppl_with_mask(None):10.1f}")
-for w, ns in [(64, 0), (64, 1), (64, 4), (128, 0), (128, 4)]:
-    print(f"{f'window {w}, {ns} sink(s)':>26} {ppl_with_mask(window_sink_mask(T_lm, w, ns)):10.1f}")
+print(f"{'full (causal)':>26} {ppl_with_mask(lm, None):10.1f}")
+for window, n_sink in [(64, 0), (64, 1), (64, 4), (128, 0), (128, 4)]:
+    label = f"window {window}, {n_sink} sink(s)"
+    perplexity = ppl_with_mask(lm, window_sink_mask(T_lm, window, n_sink))
+    print(f"{label:>26} {perplexity:10.1f}")
 
-lm.set_attn_implementation("eager")
+lm.set_attn_implementation("eager")  # sdpa does not return the weights
 with torch.no_grad():
-    att = torch.stack(lm(ids[:, :256], output_attentions=True).attentions)    # (layers, B, h, T, T)
+    attn_per_layer = lm(ids[:, :256], output_attentions=True).attentions
 lm.set_attn_implementation("sdpa")
-mass0 = att[..., 128:, 0].mean(dim=(1, 2, 3))
-print("\nmean weight on token 0, queries 128..255, per layer:", [round(x, 2) for x in mass0.tolist()])
-print(f"a uniform softmax would give about {(1 / torch.arange(129, 257).float()).mean():.4f}")
-del att
+attn_weights = torch.stack(attn_per_layer)  # (layers, B, h, T, T)
+weight_on_token0 = attn_weights[..., 128:, 0].mean(dim=(1, 2, 3))  # (layers,)
+print(
+    "\nmean weight on token 0, queries 128..255, per layer:",
+    [round(weight, 2) for weight in weight_on_token0.tolist()],
+)
+uniform_weight = (1 / torch.arange(129, 257).float()).mean()  # query t reads t + 1 keys
+print(f"a uniform softmax would give about {uniform_weight:.4f}")
+del attn_weights, attn_per_layer
 
 %% md
 **Result.** A window of 64 or 128 tokens without a sink raises the perplexity many times over the full attention. One sink token recovers most of the loss, and four sinks recover more. This is the result of StreamingLLM on a different model. From layer 12 on, the heads put 30% to 67% of their weight on token 0. This is 50 to 120 times the weight of a uniform softmax. The window alone throws this weight away. The window keeps the cost fixed, but the model can then not read anything older than the window. Sections 6 and 7 fix this.
@@ -372,33 +480,46 @@ Multi-head attention (MHA, notebook 01) stores $n_h$ keys and $n_h$ values per t
 
 ### ✍️ Exercise 3 ⭐⭐ — grouped-query attention
 
-Query head $j$ uses key-value head $j // (n_h/n_g)$. Repeat each key-value head $n_h/n_g$ times along dimension 1, then call `av.attention` (softmax attention with a bool mask, from the module). It returns `(output, weights)`.
+Query head $j$ uses key-value head $\lfloor j / (n_h/n_g) \rfloor$. Thus query heads $0 \dots n_h/n_g - 1$ share key-value head 0, and so on. Return the attention output of all $n_h$ query heads.
+
+You can use `av.attention(q, k, v, mask)`. It is softmax attention with a bool mask (True = allowed). It expects the same number of heads in `q`, `k`, and `v` (or 1 head in `k` and `v`), and it returns `(output, weights)`.
 
 %% code
 def gqa_attention(q, k, v, mask=None):
     """q: (B, h, T, d). k, v: (B, h_kv, S, d). mask: bool, True = allowed. Returns (B, h, T, d)."""
     # >>> EXERCISE 3: grouped-query attention
-    # TODO: g = number of query heads per key-value head
-    # TODO: repeat k and v with repeat_interleave(g, dim=1), then return av.attention(q, k, v, mask)[0]
+    # TODO: return the (B, h, T, d) output of GQA, with query head j on key-value
+    #       head j // (h / h_kv). Use the attention function of the module.
     # ---
-    g = q.size(1) // k.size(1)
-    k = k.repeat_interleave(g, dim=1)
-    v = v.repeat_interleave(g, dim=1)
-    return av.attention(q, k, v, mask)[0]
+    group_size = q.size(1) // k.size(1)  # query heads per key-value head
+    k = k.repeat_interleave(group_size, dim=1)  # (B, h, S, d)
+    v = v.repeat_interleave(group_size, dim=1)
+    output, _ = av.attention(q, k, v, mask)
+    return output
     # <<<
 
 %% hint
-`repeat_interleave` gives the order `kv0, kv0, kv1, kv1, ...`, so query heads 0 and 1 use group 0. `repeat` gives `kv0, kv1, kv0, kv1`, which is the wrong order.
+`av.attention` pairs head $j$ of `q` with head $j$ of `k` and `v`. Thus GQA is ordinary attention if `k` and `v` have one copy of a key-value head for each query head that uses it. The repeat makes no new information, so the result is correct. A real kernel does not make the copies, but the math is the same.
+
+%% hint
+The order of the copies must match the rule $\lfloor j / (n_h/n_g) \rfloor$: each key-value head must appear $n_h/n_g$ times in a row, `kv0, kv0, kv1, kv1, ...`. `Tensor.repeat_interleave(n, dim=1)` gives this order. `Tensor.repeat` gives `kv0, kv1, kv0, kv1`, which pairs the heads incorrectly. With `n_g = 1` or `n_g = n_h` both orders are the same, so only the case `n_h=8, n_g=2` of the check finds this error.
 
 %% code
 # ✅ Check Exercise 3 against PyTorch (scaled_dot_product_attention with enable_gqa)
 torch.manual_seed(0)
-for h, hk in [(8, 8), (8, 2), (8, 1)]:
-    q, k, v = torch.randn(2, h, 10, 16), torch.randn(2, hk, 10, 16), torch.randn(2, hk, 10, 16)
+for n_heads, n_kv_heads in [(8, 8), (8, 2), (8, 1)]:
+    q = torch.randn(2, n_heads, 10, 16)
+    k = torch.randn(2, n_kv_heads, 10, 16)
+    v = torch.randn(2, n_kv_heads, 10, 16)
     mask = torch.ones(10, 10, dtype=torch.bool).tril()
     ref = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, enable_gqa=True)
-    assert torch.allclose(gqa_attention(q, k, v, mask), ref, atol=1e-5), f"h={h}, h_kv={hk}: output differs"
-    print(f"n_h={h}, n_g={hk}: matches PyTorch, cache per token and layer = {2 * hk * 16} numbers")
+    assert torch.allclose(
+        gqa_attention(q, k, v, mask), ref, atol=1e-5
+    ), f"h={n_heads}, h_kv={n_kv_heads}: output differs"
+    cache_numbers = 2 * n_kv_heads * 16
+    print(
+        f"n_h={n_heads}, n_g={n_kv_heads}: matches PyTorch, cache per token and layer = {cache_numbers} numbers"
+    )
 passed(3)
 
 %% md
@@ -432,35 +553,49 @@ In the module, `W_uk = m.w_uk.weight.view(h, d_h, d_c)`, so `k_c[head] = c_kv @ 
 
 ### ✍️ Exercise 4 ⭐⭐⭐ — MLA in the absorbed form
 
-`av.mla_naive` is the training form: it builds every key and value. Write the inference form. It must read only the cache `(c_kv, k_rope)`.
+`av.mla_naive` is the training form: it builds every key and value. Write the inference form. It must read only the cache `(c_kv, k_rope)`, and it must never make a key or a value of size $d_h$ for a cached token.
+
+The specification:
+* Scores: $\big(\tilde{\mathbf{q}}_{t,i}\cdot\mathbf{c}^{KV}_s + \mathbf{q}^R_{t,i}\cdot\mathbf{k}^R_s\big)/\sqrt{d_h+d_h^R}$, with $\tilde{\mathbf{q}}_{t,i} = \mathbf{q}^C_{t,i} W^{UK\top}_i$. The module keeps $1/\sqrt{d_h+d_h^R}$ in `m.scale`.
+* Apply the bool `mask` (True = allowed, broadcastable to `(B, h, T, S)`), then the softmax over $s$.
+* Attend over the latents, up-project the result with $W^{UV}_i$ per head, and apply `m.w_o` to the concatenated heads, as `av.mla_naive` does.
 
 %% code
 def mla_absorbed(m, x, pos, c_kv, k_rope, mask=None):
-    """m: av.MLA. x: (B, T, d) new tokens. c_kv: (B, S, d_c). k_rope: (B, S, d_r). Returns (B, T, d)."""
+    """m: av.MLA. x: (B, T, d) new tokens at positions pos (T,).
+
+    c_kv: (B, S, d_c) and k_rope: (B, S, d_r), the cache. mask: bool, True = allowed.
+    Returns (B, T, d), the same as av.mla_naive.
+    """
     B, T, _ = x.shape
-    q_c, q_r = m.queries(x, pos)                       # (B, h, T, d_h), (B, h, T, d_r) with RoPE
-    W_uk = m.w_uk.weight.view(m.h, m.dh, m.r)          # (h, d_h, d_c)
-    W_uv = m.w_uv.weight.view(m.h, m.dh, m.r)
+    q_c, q_r = m.queries(x, pos)  # (B, h, T, d_h), (B, h, T, d_r) with RoPE
+    W_uk = m.w_uk.weight.view(m.h, m.dh, m.r)  # (h, d_h, d_c)
+    W_uv = m.w_uv.weight.view(m.h, m.dh, m.r)  # (h, d_h, d_c)
     # >>> EXERCISE 4: absorb W_uk into the query and W_uv into the output
-    # TODO: q_lat = q_c @ W_uk per head -> (B, h, T, d_c). Use torch.einsum("bhtd,hdr->bhtr", ...)
-    # TODO: scores = (q_lat @ c_kv^T + q_r @ k_rope^T) * m.scale. c_kv[:, None] broadcasts over heads.
-    # TODO: apply the mask (masked_fill with -inf), softmax, then o_lat = weights @ c_kv[:, None]
-    # TODO: o = o_lat @ W_uv^T per head -> (B, h, T, d_h). Return m.w_o(o.transpose(1, 2).reshape(B, T, -1))
+    # TODO: compute MLA from the specification above. Use only the cache (c_kv,
+    #       k_rope): no tensor of shape (B, h, S, d_h). Return (B, T, d).
     # ---
-    q_lat = torch.einsum("bhtd,hdr->bhtr", q_c, W_uk)
-    scores = (q_lat @ c_kv[:, None].transpose(-2, -1) + q_r @ k_rope[:, None].transpose(-2, -1)) * m.scale
+    latents = c_kv[:, None]  # (B, 1, S, d_c): one entry for all heads
+    rope_keys = k_rope[:, None]  # (B, 1, S, d_r)
+    q_latent = torch.einsum("bhtd,hdr->bhtr", q_c, W_uk)  # (B, h, T, d_c)
+    content_scores = q_latent @ latents.transpose(-2, -1)  # (B, h, T, S)
+    rope_scores = q_r @ rope_keys.transpose(-2, -1)
+    scores = (content_scores + rope_scores) * m.scale
     if mask is not None:
         scores = scores.masked_fill(~mask, float("-inf"))
-    o_lat = torch.softmax(scores, -1) @ c_kv[:, None]
-    o = torch.einsum("bhtr,hdr->bhtd", o_lat, W_uv)
-    return m.w_o(o.transpose(1, 2).reshape(B, T, -1))
+    out_latent = torch.softmax(scores, -1) @ latents  # (B, h, T, d_c)
+    heads = torch.einsum("bhtr,hdr->bhtd", out_latent, W_uv)  # (B, h, T, d_h)
+    return m.w_o(heads.transpose(1, 2).reshape(B, T, -1))
     # <<<
 
 %% hint
-`einsum("bhtd,hdr->bhtr", q_c, W_uk)` contracts the head dimension `d` of each query head with the same head of `W_uk`. Its result lives in the latent space, size `d_c`.
+The idea is to do the matrix products in a different order. A key of head $i$ is $\mathbf{c}_s W^{UK\top}_i$, so the content score is $\mathbf{q}^C (\mathbf{c}_s W^{UK\top}_i)^\top = (\mathbf{q}^C W^{UK}_i)\,\mathbf{c}_s^\top$, with `W_uk[i]` of shape `(d_h, d_c)`. If you first move each query into the latent space (size $d_c$), then the cost of a score no longer depends on $d_h$, and the S cached latents are used as they are. The same argument moves $W^{UV}$ after the weighted sum.
 
 %% hint
-For the output, contract the latent: `einsum("bhtr,hdr->bhtd", o_lat, W_uv)`.
+The weights have a separate matrix for each head, so a plain `@` does not do the job. `torch.einsum` can contract the `d_h` index of each query head with the same head of `W_uk`, and keep the head index $i$ in the result. Use the same idea for the output, but contract the latent index of `W_uv`. The latents have no head dimension. Add one of size 1 (`c_kv[:, None]`), so that one latent broadcasts to all heads.
+
+%% hint
+Add the content score and the RoPE score BEFORE you multiply by `m.scale`. The scale is $1/\sqrt{d_h+d_h^R}$ because the training form concatenates the two parts into one key. If you scale only one part, then the check against `av.mla_naive` fails, and the error is much larger than the 1e-10 limit.
 
 %% code
 # ✅ Check Exercise 4: the absorbed form equals the training form (float64)
@@ -470,14 +605,19 @@ x = torch.randn(2, 12, 64, dtype=torch.float64)
 pos = torch.arange(12)
 c_kv, k_rope = mla.cache(x, pos)
 mask = torch.ones(12, 12, dtype=torch.bool).tril()
-naive, absorbed = av.mla_naive(mla, x, pos, c_kv, k_rope, mask), mla_absorbed(mla, x, pos, c_kv, k_rope, mask)
-err = (naive - absorbed).abs().max().item()
-print(f"max |naive - absorbed| = {err:.2e}")
-assert err < 1e-10, "the absorbed form must give the same output as av.mla_naive"
-# decode: one new token against the cache of 11 earlier tokens
-dec = mla_absorbed(mla, x[:, 11:], pos[11:], c_kv, k_rope)
-assert torch.allclose(dec, naive[:, 11:], atol=1e-10), "decoding one token must give the last row of the full pass"
-print(f"cache per token: MLA {32 + 8} numbers, MHA with the same heads {2 * 4 * 16} numbers")
+naive = av.mla_naive(mla, x, pos, c_kv, k_rope, mask)
+absorbed = mla_absorbed(mla, x, pos, c_kv, k_rope, mask)
+max_error = (naive - absorbed).abs().max().item()
+print(f"max |naive - absorbed| = {max_error:.2e}")
+assert max_error < 1e-10, "the absorbed form must give the same output as av.mla_naive"
+# decode: one new token (position 11) against the cache of all 12 tokens
+decoded = mla_absorbed(mla, x[:, 11:], pos[11:], c_kv, k_rope)
+assert torch.allclose(
+    decoded, naive[:, 11:], atol=1e-10
+), "decoding one token must give the last row of the full pass"
+print(
+    f"cache per token: MLA {32 + 8} numbers, MHA with the same heads {2 * 4 * 16} numbers"
+)
 passed(4)
 
 %% md
@@ -494,34 +634,52 @@ After absorption, MLA is a **multi-query attention** over shared entries $[\math
 
 %% code
 torch.manual_seed(0)
-m32 = av.MLA(d_model=256, n_heads=8, head_dim=32, kv_rank=64, rope_dim=16)
+mla_big = av.MLA(d_model=256, n_heads=8, head_dim=32, kv_rank=64, rope_dim=16)
 S = 4096
-xs, ps = torch.randn(1, S, 256), torch.arange(S)
+context = torch.randn(1, S, 256)
+context_pos = torch.arange(S)
+last_pos = context_pos[-1:]
 with torch.no_grad():
-    c_kv, k_rope = m32.cache(xs, ps)
-    q_c, _ = m32.queries(xs[:, -1:], ps[-1:])
-    W_uk = m32.w_uk.weight.view(8, 32, 64)
-    k_c = torch.einsum("bsr,hdr->bhsd", c_kv, W_uk)                        # (1, h, S, d_h)
-    inv32 = rope_inv_freq(32)[0]
-    rope_scores = av.apply_rope(q_c, ps[-1:], inv32) @ av.apply_rope(k_c, ps, inv32).transpose(-2, -1)
-    absorbed_scores = torch.einsum("bhtd,hdr->bhtr", q_c, W_uk) @ c_kv[:, None].transpose(-2, -1)
+    c_kv, k_rope = mla_big.cache(context, context_pos)
+    q_c, _ = mla_big.queries(context[:, -1:], last_pos)  # (1, h, 1, d_h)
+    W_uk = mla_big.w_uk.weight.view(8, 32, 64)  # (h, d_h, d_c)
+    k_c = torch.einsum("bsr,hdr->bhsd", c_kv, W_uk)  # (1, h, S, d_h)
+    inv_freq_32, _ = rope_inv_freq(32)
+    # explicit scores with RoPE on the content query and the content key
+    q_rotated = av.apply_rope(q_c, last_pos, inv_freq_32)
+    k_rotated = av.apply_rope(k_c, context_pos, inv_freq_32)
+    rope_scores = q_rotated @ k_rotated.transpose(-2, -1)
+    # absorbed scores, which ignore the rotation
+    q_latent = torch.einsum("bhtd,hdr->bhtr", q_c, W_uk)
+    absorbed_scores = q_latent @ c_kv[:, None].transpose(-2, -1)
     plain_scores = q_c @ k_c.transpose(-2, -1)
-print(f"content scores without RoPE: |absorbed - explicit| = {(absorbed_scores - plain_scores).abs().max():.1e}")
-print(f"content scores with RoPE   : |absorbed - explicit| = {(absorbed_scores - rope_scores).abs().max():.1e}"
-      f"   (score size about {rope_scores.abs().mean():.1e})")
+error_plain = (absorbed_scores - plain_scores).abs().max()
+error_rope = (absorbed_scores - rope_scores).abs().max()
+print(f"content scores without RoPE: |absorbed - explicit| = {error_plain:.1e}")
+print(
+    f"content scores with RoPE   : |absorbed - explicit| = {error_rope:.1e}"
+    f"   (score size about {rope_scores.abs().mean():.1e})"
+)
 
-def bench(fn, n=20):
+
+def bench(fn, n_runs=20):
+    """Mean time of fn() in milliseconds, after one warm-up call."""
     fn()
-    t = time.perf_counter()
-    for _ in range(n):
+    start = time.perf_counter()
+    for _ in range(n_runs):
         fn()
-    return (time.perf_counter() - t) / n * 1e3
+    return (time.perf_counter() - start) / n_runs * 1e3
+
 
 with torch.no_grad():
-    xq = xs[:, -1:]
-    t_naive = bench(lambda: av.mla_naive(m32, xq, ps[-1:], c_kv, k_rope))
-    t_abs = bench(lambda: mla_absorbed(m32, xq, ps[-1:], c_kv, k_rope))
-print(f"\none decoding step, cache of {S} tokens: naive {t_naive:.2f} ms, absorbed {t_abs:.2f} ms")
+    new_token = context[:, -1:]
+    ms_naive = bench(lambda: av.mla_naive(mla_big, new_token, last_pos, c_kv, k_rope))
+    ms_absorbed = bench(
+        lambda: mla_absorbed(mla_big, new_token, last_pos, c_kv, k_rope)
+    )
+print(
+    f"\none decoding step, cache of {S} tokens: naive {ms_naive:.2f} ms, absorbed {ms_absorbed:.2f} ms"
+)
 
 %% md
 **Result.** Without RoPE, the absorbed score equals the explicit score to rounding error. With RoPE on the content key, the difference is much larger than a typical score. Absorption is then wrong, which is why MLA puts the position into a separate small key.
@@ -548,57 +706,92 @@ MLA makes each entry small, but each query still reads all $T$ entries. DeepSeek
 
 ### ✍️ Exercise 5 ⭐⭐ — index scores and top-k selection
 
-1. `lightning_index_scores(q_idx, w_idx, k_idx)` returns $I$ with shape `(B, T, S)`.
-2. `topk_select(scores, k, allowed)` returns a bool mask: True for the $k$ allowed entries with the highest score in each row. A row with fewer than $k$ allowed entries selects all of them.
+1. `lightning_index_scores(q_idx, w_idx, k_idx)` returns $I$ with shape `(B, T, S)`. Do not use a Python loop.
+2. `topk_select(scores, k, allowed)` returns a bool mask: True for the $k$ allowed entries with the highest score in each row. A row with fewer than $k$ allowed entries selects all of them, and never an entry that is not allowed.
 
 %% code
 def lightning_index_scores(q_idx, w_idx, k_idx):
     """q_idx: (B, T, H_I, d_I). w_idx: (B, T, H_I). k_idx: (B, S, d_I). Returns I: (B, T, S)."""
     # >>> EXERCISE 5: the lightning indexer and the top-k selector
-    # TODO: dots[b, t, j, s] = q_idx[b, t, j] . k_idx[b, s]   (torch.einsum)
-    # TODO: return the sum over j of w_idx[..., None] * relu(dots)
+    # TODO: return I[b, t, s] = sum over j of w_idx[b, t, j] * ReLU(q_idx[b, t, j]
+    #       . k_idx[b, s]) for all b, t, s at once, with no Python loop.
     # ---
-    dots = torch.einsum("bthd,bsd->bths", q_idx, k_idx)
-    return (w_idx[..., None] * dots.relu()).sum(dim=2)
+    dots = torch.einsum("bthd,bsd->bths", q_idx, k_idx)  # (B, T, H_I, S)
+    weighted = w_idx[..., None] * dots.relu()  # each head has its own weight
+    return weighted.sum(dim=2)  # sum over the indexer heads
     # <<<
 
 
 def topk_select(scores, k, allowed):
-    """scores, allowed: (B, T, S). Returns a bool (B, T, S) mask of the top-k allowed entries per row."""
+    """scores: float (B, T, S). allowed: bool (B, T, S).
+
+    Returns a bool (B, T, S) mask of the top-k allowed entries per row. A row with
+    fewer than k allowed entries selects all its allowed entries. k can be larger than S.
+    """
     # >>> EXERCISE 5: the lightning indexer and the top-k selector
-    # TODO: set the scores of entries that are not allowed to -inf
-    # TODO: take topk with min(k, S) along the last dimension and scatter True into a zero mask
-    # TODO: AND the result with allowed (a row with few allowed entries picks some -inf entries)
+    # TODO: return the selection mask of the docstring, with no Python loop.
     # ---
-    s = scores.masked_fill(~allowed, float("-inf"))
-    idx = s.topk(min(k, s.size(-1)), dim=-1).indices
-    return torch.zeros_like(allowed).scatter_(-1, idx, True) & allowed
+    masked_scores = scores.masked_fill(~allowed, float("-inf"))
+    k = min(k, masked_scores.size(-1))
+    top_indices = masked_scores.topk(k, dim=-1).indices  # (B, T, k)
+    selected = torch.zeros_like(allowed).scatter_(-1, top_indices, True)
+    # A row with fewer than k allowed entries also picks some -inf entries. Drop them.
+    return selected & allowed
     # <<<
 
 %% hint
-`torch.zeros_like(allowed)` is a bool tensor of zeros. `.scatter_(-1, idx, True)` writes True at the indices of each row.
+In the index score, the indexer head $j$ is a dimension that is summed at the end, so keep it as a dimension until then. A single `torch.einsum` can make all dot products $\mathbf{q}^I_{t,j}\cdot\mathbf{k}^I_s$ as a `(B, T, H_I, S)` tensor, because it contracts only the index $d_I$. The weight $w^I_{t,j}$ then needs a trailing dimension of size 1, so that it broadcasts over $s$.
+
+%% hint
+For the selection, an entry that is not allowed must never win. If you give it the score $-\infty$, then `Tensor.topk` takes it only when the row has no other entries left. `topk` returns indices, not a mask. `Tensor.scatter_` can write True at these indices into a bool tensor of zeros (`torch.zeros_like(allowed)`).
+
+%% hint
+`topk` always returns exactly `k` indices per row, and it raises an error if `k` is larger than the last dimension. Thus limit `k` to `S`. In a short row (row 0 of a causal mask has 1 allowed entry), some of the `k` indices point to $-\infty$ entries. Remove them at the end with the `allowed` mask. The check counts the selected entries of each row and finds this error.
 
 %% code
 # ✅ Check Exercise 5 against a slow loop
 torch.manual_seed(0)
-B, T, H, dI = 2, 9, 3, 5
-qi, wi, ki = torch.randn(B, T, H, dI), torch.randn(B, T, H), torch.randn(B, T, dI)
-I = lightning_index_scores(qi, wi, ki)
-ref = torch.zeros(B, T, T)
+B, T, H_I, d_I = 2, 9, 3, 5
+q_idx = torch.randn(B, T, H_I, d_I)
+w_idx = torch.randn(B, T, H_I)
+k_idx = torch.randn(B, T, d_I)
+index_scores = lightning_index_scores(q_idx, w_idx, k_idx)
+
+
+def slow_index_score(b, t, s):
+    total = 0.0
+    for j in range(H_I):
+        dot = float(q_idx[b, t, j] @ k_idx[b, s])
+        total += w_idx[b, t, j] * max(0.0, dot)
+    return total
+
+
+ref_scores = torch.zeros(B, T, T)
 for b in range(B):
     for t in range(T):
         for s in range(T):
-            ref[b, t, s] = sum(wi[b, t, j] * max(0.0, float(qi[b, t, j] @ ki[b, s])) for j in range(H))
-assert I.shape == (B, T, T) and torch.allclose(I, ref, atol=1e-5), "index scores differ from the loop"
+            ref_scores[b, t, s] = slow_index_score(b, t, s)
+assert index_scores.shape == (B, T, T), "the index scores must have the shape (B, T, S)"
+assert torch.allclose(
+    index_scores, ref_scores, atol=1e-5
+), "index scores differ from the loop"
+
 causal = torch.ones(T, T, dtype=torch.bool).tril().expand(B, T, T)
-sel = topk_select(I, 3, causal)
+selected = topk_select(index_scores, 3, causal)
 for b in range(B):
     for t in range(T):
-        allowed = list(range(t + 1))
-        best = sorted(allowed, key=lambda s: -float(I[b, t, s]))[:3]
-        assert set(sel[b, t].nonzero()[:, 0].tolist()) == set(best), f"wrong selection at row {t}"
-assert torch.equal(sel.sum(-1)[0], torch.tensor([1, 2, 3, 3, 3, 3, 3, 3, 3])), "rows must select min(k, allowed)"
-assert torch.allclose(lightning_index_scores(qi, wi, ki), av.lightning_index_scores(qi, wi, ki)), "differs from the module"
+        allowed_keys = list(range(t + 1))
+        best_keys = sorted(allowed_keys, key=lambda s: -float(index_scores[b, t, s]))[
+            :3
+        ]
+        my_keys = selected[b, t].nonzero()[:, 0].tolist()
+        assert set(my_keys) == set(best_keys), f"wrong selection at row {t}"
+assert torch.equal(
+    selected.sum(-1)[0], torch.tensor([1, 2, 3, 3, 3, 3, 3, 3, 3])
+), "rows must select min(k, allowed)"
+assert torch.allclose(
+    index_scores, av.lightning_index_scores(q_idx, w_idx, k_idx)
+), "differs from the module"
 passed(5)
 
 %% md
@@ -641,65 +834,105 @@ For $i = 0$, the $b$ part is padded with $Z = -\infty$ and $C = 0$.
 
 ### ✍️ Exercise 6 ⭐⭐⭐ — the token-level compressor
 
-Write `compress_kv`. Without `Cb` it is HCA. With `Cb, Zb, Bb` it is the overlapped CSA form. Drop a partial last block.
+Write `compress_kv`. Without `Cb` it is HCA (Eq. 22–23). With `Cb, Zb, Bb` it is the overlapped CSA form (Eq. 11–12): `C, Z, B` are series $a$, and `Cb, Zb, Bb` are series $b$. Drop a partial last block. Do not use a Python loop over the blocks.
+
+The first lines of the function already cut series $a$ into blocks: `Ca` and `Za` (with $B^a$ added) have the shape `(batch, n // m, m, c)`.
 
 %% code
 def compress_kv(C, Z, B, m, Cb=None, Zb=None, Bb=None):
-    """C, Z: (batch, n, c). B: (m, c). Returns (batch, n // m, c)."""
-    bsz, n, c = C.shape
-    nb = n // m
-    Ca = C[:, : nb * m].view(bsz, nb, m, c)
-    Za = Z[:, : nb * m].view(bsz, nb, m, c) + B
+    """C, Z: (batch, n, c) entries and weights of series a. B: (m, c) biases of series a.
+
+    Cb, Zb: (batch, n, c) and Bb: (m, c), series b (CSA only). Returns (batch, n // m, c).
+    """
+    batch, n, c = C.shape
+    n_blocks = n // m
+    Ca = C[:, : n_blocks * m].view(batch, n_blocks, m, c)
+    Za = Z[:, : n_blocks * m].view(batch, n_blocks, m, c) + B
     # >>> EXERCISE 6: the compressor of CSA (overlapped) and HCA
-    # TODO: HCA (Cb is None): softmax of Za over the block rows (dim=2), times Ca, summed over dim=2
-    # TODO: CSA: reshape Cb, Zb (+ Bb) the same way, shift them by one block (block i uses block i-1)
-    # TODO:      pad block 0 with Z = -inf and C = 0, concatenate with the a part on dim=2 (2m rows)
-    # TODO:      then the same softmax-weighted sum over the 2m rows
+    # TODO: return the compressed entries of HCA (Cb is None) or of CSA, from the
+    #       equations above. The softmax runs per channel over the m (HCA) or 2m (CSA)
+    #       rows of a block. Block 0 of CSA has no series-b part.
     # ---
     if Cb is None:
         return (torch.softmax(Za, dim=2) * Ca).sum(dim=2)
-    Cb_ = Cb[:, : nb * m].view(bsz, nb, m, c)
-    Zb_ = Zb[:, : nb * m].view(bsz, nb, m, c) + Bb
-    Cb_prev = torch.cat([torch.zeros_like(Cb_[:, :1]), Cb_[:, :-1]], dim=1)
-    Zb_prev = torch.cat([torch.full_like(Zb_[:, :1], float("-inf")), Zb_[:, :-1]], dim=1)
-    Zall = torch.cat([Za, Zb_prev], dim=2)
-    Call = torch.cat([Ca, Cb_prev], dim=2)
-    return (torch.softmax(Zall, dim=2) * Call).sum(dim=2)
+    Cb_blocks = Cb[:, : n_blocks * m].view(batch, n_blocks, m, c)
+    Zb_blocks = Zb[:, : n_blocks * m].view(batch, n_blocks, m, c) + Bb
+    # Entry i uses series b of block i - 1. Block 0 gets a padding with no effect:
+    # Z = -inf gives weight 0 in the softmax.
+    Cb_padding = torch.zeros_like(Cb_blocks[:, :1])
+    Zb_padding = torch.full_like(Zb_blocks[:, :1], float("-inf"))
+    Cb_prev = torch.cat([Cb_padding, Cb_blocks[:, :-1]], dim=1)
+    Zb_prev = torch.cat([Zb_padding, Zb_blocks[:, :-1]], dim=1)
+    Z_both = torch.cat([Za, Zb_prev], dim=2)  # (batch, n_blocks, 2m, c)
+    C_both = torch.cat([Ca, Cb_prev], dim=2)
+    return (torch.softmax(Z_both, dim=2) * C_both).sum(dim=2)
     # <<<
 
 %% hint
-The shift is `torch.cat([pad, X[:, :-1]], dim=1)`, with `pad` of shape `(bsz, 1, m, c)`. Block `i` of the result is block `i - 1` of `X`.
+In the `(batch, n_blocks, m, c)` layout, dimension 2 holds the $m$ rows of one block. The equations sum over these rows, with a separate softmax for each channel. Thus a softmax over dimension 2, an element-wise product, and a sum over dimension 2 compute all blocks and all channels at once. This is HCA.
 
 %% hint
-`softmax` over a row that contains `-inf` gives weight 0 to those positions, so the padding of block 0 has no effect.
+For CSA, think of the $2m$ rows of entry $i$ as one longer block: the $m$ rows of series $a$ from block $i$, then the $m$ rows of series $b$ from block $i-1$. If you build a tensor where block $i$ holds series $b$ of block $i-1$, then `torch.cat` on dimension 2 makes the $2m$ rows. The HCA computation then works without change. To move every block one place along dimension 1, put one padding block in front and remove the last block.
+
+%% hint
+Block 0 has no earlier block, so its padding must have no effect on the result. A weight of $-\infty$ gets exactly 0 after the softmax, so pad $Z$ with $-\infty$ and $C$ with 0. If you pad $Z$ with 0 instead, then the padding takes a part of the weight, and the check against the V4 code fails for block 0 only.
 
 %% code
 # ✅ Check Exercise 6 against the logic of the DeepSeek-V4 reference code
 # (Compressor.forward and overlap_transform in inference/model.py of deepseek-ai/DeepSeek-V4-Pro).
 # The reference keeps both series in one tensor: the first c channels are series b, the last c are series a.
 def v4_reference(kv, score, ape, ratio, c):
-    kv, score = kv.unflatten(1, (-1, ratio)), score.unflatten(1, (-1, ratio)) + ape
-    def overlap_transform(t, value):
-        b, s, _, _ = t.shape
-        new = t.new_full((b, s, 2 * ratio, c), value)
-        new[:, :, ratio:] = t[:, :, :, c:]
-        new[:, 1:, :ratio] = t[:, :-1, :, :c]
-        return new
-    return (overlap_transform(kv, 0) * overlap_transform(score, float("-inf")).softmax(dim=2)).sum(dim=2)
+    """The compressor of the V4 code. kv, score: (batch, n, 2c). ape: (ratio, 2c)."""
+    kv = kv.unflatten(1, (-1, ratio))  # (batch, n_blocks, ratio, 2c)
+    score = score.unflatten(1, (-1, ratio)) + ape
+
+    def overlap_transform(tensor, fill_value):
+        """(batch, n_blocks, ratio, 2c) -> (batch, n_blocks, 2 * ratio, c)."""
+        batch, n_blocks, _, _ = tensor.shape
+        result = tensor.new_full((batch, n_blocks, 2 * ratio, c), fill_value)
+        result[:, :, ratio:] = tensor[:, :, :, c:]  # series a of block i
+        result[:, 1:, :ratio] = tensor[:, :-1, :, :c]  # series b of block i - 1
+        return result
+
+    weights = overlap_transform(score, float("-inf")).softmax(dim=2)
+    return (overlap_transform(kv, 0) * weights).sum(dim=2)
+
 
 torch.manual_seed(0)
-bsz, n, c, r = 2, 16, 6, 4
-kv, score, ape = torch.randn(bsz, n, 2 * c), torch.randn(bsz, n, 2 * c), torch.randn(r, 2 * c)
-mine = compress_kv(kv[..., c:], score[..., c:], ape[:, c:], r, kv[..., :c], score[..., :c], ape[:, :c])
-assert mine.shape == (bsz, n // r, c), f"wrong shape {tuple(mine.shape)}"
-assert torch.allclose(mine, v4_reference(kv, score, ape, r, c), atol=1e-6), "CSA compression differs from the V4 code"
-# HCA: compare with a loop over blocks
-Cx, Zx, Bx = torch.randn(bsz, 18, c), torch.randn(bsz, 18, c), torch.randn(6, c)
-hca = compress_kv(Cx, Zx, Bx, 6)
-for i in range(3):
-    w = torch.softmax(Zx[:, 6 * i: 6 * i + 6] + Bx, dim=1)
-    assert torch.allclose(hca[:, i], (w * Cx[:, 6 * i: 6 * i + 6]).sum(1), atol=1e-6), f"HCA block {i} is wrong"
-assert compress_kv(Cx[:, :17], Zx[:, :17], Bx, 6).shape[1] == 2, "a partial last block must be dropped"
+batch, n, c, ratio = 2, 16, 6, 4
+kv = torch.randn(batch, n, 2 * c)
+score = torch.randn(batch, n, 2 * c)
+ape = torch.randn(ratio, 2 * c)
+# the first c channels are series b, the last c are series a
+my_csa = compress_kv(
+    kv[..., c:],
+    score[..., c:],
+    ape[:, c:],
+    ratio,
+    Cb=kv[..., :c],
+    Zb=score[..., :c],
+    Bb=ape[:, :c],
+)
+assert my_csa.shape == (batch, n // ratio, c), f"wrong shape {tuple(my_csa.shape)}"
+assert torch.allclose(
+    my_csa, v4_reference(kv, score, ape, ratio, c), atol=1e-6
+), "CSA compression differs from the V4 code"
+
+# HCA: compare with a loop over blocks of 6 tokens
+_C = torch.randn(batch, 18, c)
+_Z = torch.randn(batch, 18, c)
+_B = torch.randn(6, c)
+my_hca = compress_kv(_C, _Z, _B, 6)
+for block in range(3):
+    rows = slice(6 * block, 6 * block + 6)
+    block_weights = torch.softmax(_Z[:, rows] + _B, dim=1)
+    ref_entry = (block_weights * _C[:, rows]).sum(1)
+    assert torch.allclose(
+        my_hca[:, block], ref_entry, atol=1e-6
+    ), f"HCA block {block} is wrong"
+assert (
+    compress_kv(_C[:, :17], _Z[:, :17], _B, 6).shape[1] == 2
+), "a partial last block must be dropped"
 passed(6)
 
 %% md
@@ -741,15 +974,23 @@ The window term is a fixed cost, so its share per token falls as $T$ grows.
 
 ### ✍️ Exercise 7 ⭐⭐ — KV bytes per token for one layer
 
+Return the value of the table for one layer, as a number of bytes. The helper `entry(width, rope)` in the cell gives $E(w, r)$.
+
 %% code
 def kv_bytes_layer(kind, cfg, T):
-    """Bytes per token of context for ONE layer of the given kind, at a context of T tokens."""
-    br = cfg.bytes_rope if cfg.bytes_rope is not None else cfg.bytes_kv
+    """Bytes per token of context for ONE layer of the given kind, at a context of T tokens.
+
+    kind: "mha", "gqa", "mla", "csa", or "hca". cfg: an av.AttnConfig.
+    """
+    # bytes_rope = None means: the RoPE part has the same format as the rest.
+    rope_bytes = cfg.bytes_rope if cfg.bytes_rope is not None else cfg.bytes_kv
+
     def entry(width, rope):
-        return (width - rope) * cfg.bytes_kv + rope * br
+        """E(w, r): the bytes of one entry of `width` numbers, `rope` of them RoPE."""
+        return (width - rope) * cfg.bytes_kv + rope * rope_bytes
+
     # >>> EXERCISE 7: KV bytes per token
-    # TODO: return the formula of the table for "mha", "gqa", "mla", "csa", "hca"
-    # TODO: for csa and hca, the main entry is entry(cfg.head_dim, cfg.rope_dim)
+    # TODO: return the bytes per token of the table above for each of the five kinds.
     # ---
     if kind == "mha":
         return 2 * cfg.n_heads * cfg.head_dim * cfg.bytes_kv
@@ -757,37 +998,58 @@ def kv_bytes_layer(kind, cfg, T):
         return 2 * cfg.n_kv_heads * cfg.head_dim * cfg.bytes_kv
     if kind == "mla":
         return entry(cfg.kv_rank + cfg.rope_dim, cfg.rope_dim)
-    main = entry(cfg.head_dim, cfg.rope_dim)
-    window = min(T, cfg.window) * main / T
+    main_entry = entry(cfg.head_dim, cfg.rope_dim)  # E(c, r)
+    # The window holds min(T, n_win) entries, shared out over the T tokens.
+    window_share = min(T, cfg.window) * main_entry / T
     if kind == "csa":
-        return window + (main + cfg.index_dim * cfg.bytes_index) / cfg.csa_ratio
+        index_key = cfg.index_dim * cfg.bytes_index
+        return window_share + (main_entry + index_key) / cfg.csa_ratio
     if kind == "hca":
-        return window + main / cfg.hca_ratio
+        return window_share + main_entry / cfg.hca_ratio
     # <<<
     raise ValueError(kind)
 
 %% hint
-For MLA, the width of the entry is $d_c + d_h^R$ and its RoPE part is $d_h^R$: `entry(cfg.kv_rank + cfg.rope_dim, cfg.rope_dim)`.
+Each formula is (the number of cached numbers) × (bytes per number), and the table gives the number of cached numbers. MHA and GQA store a key and a value for each KV head, which gives the factor 2. MLA and V4 store one entry that is the key and the value, so there is no factor 2. Their entries mix two precisions, so use `entry` for them. For MLA the entry width is $d_c + d_h^R$, and its RoPE part is $d_h^R$.
+
+%% hint
+CSA and HCA store two things. The window is a fixed number of entries, $\min(T, n_{\text{win}})$, so its cost PER TOKEN is that number divided by $T$. The compressed part stores one entry for each block of $m$ tokens, so its cost per token is the entry divided by $m$. The CSA indexer key is also one per block. It is stored in its own format, `cfg.bytes_index`, not with `entry`.
 
 %% code
 # ✅ Check Exercise 7 against the module (which notebook 18 imports), and against a real cache
 for cfg in [av.SMOLLM2_135M, av.GQA8_BASELINE, av.DEEPSEEK_V32, av.DEEPSEEK_V4_PRO]:
+    one_layer = replace(cfg, n_layers=1)
     for kind in ["mha", "gqa", "mla", "csa", "hca"]:
-        for T in [100, 4096, 2 ** 20]:
-            ref = av.kv_bytes_per_token(kind, replace(cfg, n_layers=1), T)
-            assert abs(kv_bytes_layer(kind, cfg, T) - ref) < 1e-9, f"{cfg.name}, {kind}, T={T}: {kv_bytes_layer(kind, cfg, T)} != {ref}"
+        for T in [100, 4096, 2**20]:
+            ref_bytes = av.kv_bytes_per_token(kind, one_layer, T)
+            my_bytes = kv_bytes_layer(kind, cfg, T)
+            assert (
+                abs(my_bytes - ref_bytes) < 1e-9
+            ), f"{cfg.name}, {kind}, T={T}: {my_bytes} != {ref_bytes}"
+
+
+def tensor_bytes(tensor):
+    return tensor.numel() * tensor.element_size()
+
 
 # The real cache of SmolLM2-135M (float32 on CPU) must match the GQA formula with 4 bytes per element
+n_tokens = 100
 with torch.no_grad():
-    out = lm(ids[:, :100], use_cache=True)
-cache = out.cache if "cache" in out else out.past_key_values
-real = sum(layer.keys.numel() * layer.keys.element_size() + layer.values.numel() * layer.values.element_size()
-           for layer in cache.layers) / 100
-formula = av.SMOLLM2_135M.n_layers * kv_bytes_layer("gqa", replace(av.SMOLLM2_135M, bytes_kv=4), 100)
-print(f"SmolLM2-135M cache, float32: measured {real:.0f} bytes per token, formula {formula:.0f}")
-assert real == formula, "the formula must match the measured Hugging Face cache"
+    lm_output = lm(ids[:, :n_tokens], use_cache=True)
+# the name of the cache field differs between versions of Transformers
+cache = lm_output.cache if "cache" in lm_output else lm_output.past_key_values
+cache_bytes = sum(
+    tensor_bytes(layer.keys) + tensor_bytes(layer.values) for layer in cache.layers
+)
+measured = cache_bytes / n_tokens
+smollm_fp32 = replace(av.SMOLLM2_135M, bytes_kv=4)
+formula = av.SMOLLM2_135M.n_layers * kv_bytes_layer("gqa", smollm_fp32, n_tokens)
+print(
+    f"SmolLM2-135M cache, float32: measured {measured:.0f} bytes per token, formula {formula:.0f}"
+)
+assert measured == formula, "the formula must match the measured Hugging Face cache"
 passed(7)
-del lm, out, cache
+del lm, lm_output, cache
 
 %% md
 ### 🔬 Test the claim: the KV cache of DeepSeek-V4 is about 2% of a BF16 GQA8 model at 1M tokens
@@ -805,26 +1067,37 @@ The configurations in the module come from the `config.json` files of the models
 The report does not give the layer count of its GQA8 baseline. The module uses 61 layers, the same as V4-Pro. The cost model does not count the scale factors of FP8 and FP4, or the compressor state of the last partial block.
 
 %% code
-T_1M, T_128K = 2 ** 20, 2 ** 17
-rows = [("GQA8 baseline (BF16)", "gqa", av.GQA8_BASELINE),
-        ("SmolLM2-135M (BF16)", "gqa", av.SMOLLM2_135M),
-        ("DeepSeek-V3.2 (MLA+DSA)", "dsa", av.DEEPSEEK_V32),
-        ("DeepSeek-V4-Pro", "hybrid", av.DEEPSEEK_V4_PRO),
-        ("DeepSeek-V4-Flash", "hybrid", av.DEEPSEEK_V4_FLASH)]
+T_1M, T_128K = 2**20, 2**17
+rows = [
+    ("GQA8 baseline (BF16)", "gqa", av.GQA8_BASELINE),
+    ("SmolLM2-135M (BF16)", "gqa", av.SMOLLM2_135M),
+    ("DeepSeek-V3.2 (MLA+DSA)", "dsa", av.DEEPSEEK_V32),
+    ("DeepSeek-V4-Pro", "hybrid", av.DEEPSEEK_V4_PRO),
+    ("DeepSeek-V4-Flash", "hybrid", av.DEEPSEEK_V4_FLASH),
+]
 base_bytes = av.kv_bytes_per_token("gqa", av.GQA8_BASELINE, T_1M)
 v32_bytes = av.kv_bytes_per_token("dsa", av.DEEPSEEK_V32, T_1M)
 v32_flops = av.attention_flops_per_token("dsa", av.DEEPSEEK_V32, T_1M)
-print(f"{'model':>24} {'bytes/token':>11} {'GB at 128K':>10} {'GB at 1M':>9} {'vs GQA8':>8} {'vs V3.2':>8}"
-      f" {'attn GFLOP/token at 1M':>23}")
+print(
+    f"{'model':>24} {'bytes/token':>11} {'GB at 128K':>10} {'GB at 1M':>9} {'vs GQA8':>8} {'vs V3.2':>8}"
+    f" {'attn GFLOP/token at 1M':>23}"
+)
 for name, kind, cfg in rows:
-    b1m = av.kv_bytes_per_token(kind, cfg, T_1M)
-    b128 = av.kv_bytes_per_token(kind, cfg, T_128K)
-    fl = av.attention_flops_per_token(kind, cfg, T_1M)
-    print(f"{name:>24} {b1m:11.0f} {b128 * T_128K / 1e9:10.2f} {b1m * T_1M / 1e9:9.2f} {b1m / base_bytes:8.1%}"
-          f" {b1m / v32_bytes:8.1%} {fl / 1e9:23.1f}")
-print(f"\nattention-core FLOPs at 1M, relative to V3.2: V4-Pro "
-      f"{av.attention_flops_per_token('hybrid', av.DEEPSEEK_V4_PRO, T_1M) / v32_flops:.0%}, V4-Flash "
-      f"{av.attention_flops_per_token('hybrid', av.DEEPSEEK_V4_FLASH, T_1M) / v32_flops:.0%}")
+    bytes_1m = av.kv_bytes_per_token(kind, cfg, T_1M)
+    bytes_128k = av.kv_bytes_per_token(kind, cfg, T_128K)
+    flops_1m = av.attention_flops_per_token(kind, cfg, T_1M)
+    gb_128k = bytes_128k * T_128K / 1e9  # the whole cache of one sequence
+    gb_1m = bytes_1m * T_1M / 1e9
+    print(
+        f"{name:>24} {bytes_1m:11.0f} {gb_128k:10.2f} {gb_1m:9.2f} {bytes_1m / base_bytes:8.1%}"
+        f" {bytes_1m / v32_bytes:8.1%} {flops_1m / 1e9:23.1f}"
+    )
+pro_flops = av.attention_flops_per_token("hybrid", av.DEEPSEEK_V4_PRO, T_1M)
+flash_flops = av.attention_flops_per_token("hybrid", av.DEEPSEEK_V4_FLASH, T_1M)
+print(
+    f"\nattention-core FLOPs at 1M, relative to V3.2: V4-Pro "
+    f"{pro_flops / v32_flops:.0%}, V4-Flash {flash_flops / v32_flops:.0%}"
+)
 
 %% md
 **Result.** The model gives about 2.0% of the GQA8 baseline for V4-Pro (the report: "approximately 2%"). It gives about 11% of V3.2 for V4-Pro and about 7% for V4-Flash (the report: 10% and 7%). The small differences come from what the model leaves out, for example the scale factors of the quantized formats.
@@ -836,28 +1109,54 @@ The FLOP ratios are **not** the ratios of the report. The report gives 27% and 1
 The cell keeps V4-Pro and changes only the layer types: all CSA, all HCA, or the real mix. It splits the FLOPs of one CSA layer into the core attention and the indexer.
 
 %% code
-variants = {"all CSA": ("csa",) * 61, "all HCA": ("hca",) * 61, "V4-Pro mix": av.DEEPSEEK_V4_PRO.layer_types}
-print(f"{'layers':>11} {'bytes/token':>11} {'GFLOP/token':>12} {'entries read per query (one layer)':>36}")
+variants = {
+    "all CSA": ("csa",) * 61,
+    "all HCA": ("hca",) * 61,
+    "V4-Pro mix": av.DEEPSEEK_V4_PRO.layer_types,
+}
+print(
+    f"{'layers':>11} {'bytes/token':>11} {'GFLOP/token':>12} {'entries read per query (one layer)':>36}"
+)
+
+
+def entries_read(kind, cfg, T):
+    """Entries that one query reads in one layer of the given kind."""
+    if kind == "csa":
+        return cfg.window + min(T // cfg.csa_ratio, cfg.topk)
+    return cfg.window + T // cfg.hca_ratio  # hca
+
+
 for name, types in variants.items():
     cfg = replace(av.DEEPSEEK_V4_PRO, layer_types=types)
-    reads = {k: (cfg.window + min(T_1M // cfg.csa_ratio, cfg.topk)) if k == "csa" else (cfg.window + T_1M // cfg.hca_ratio)
-             for k in set(types)}
-    print(f"{name:>11} {av.kv_bytes_per_token('hybrid', cfg, T_1M):11.0f} "
-          f"{av.attention_flops_per_token('hybrid', cfg, T_1M) / 1e9:12.1f} {str(reads):>36}")
+    reads = {kind: entries_read(kind, cfg, T_1M) for kind in set(types)}
+    total_bytes = av.kv_bytes_per_token("hybrid", cfg, T_1M)
+    total_gflops = av.attention_flops_per_token("hybrid", cfg, T_1M) / 1e9
+    print(f"{name:>11} {total_bytes:11.0f} {total_gflops:12.1f} {str(reads):>36}")
 
-c4 = av.DEEPSEEK_V4_PRO
-one = replace(c4, n_layers=1)
-core = 2 * c4.n_heads * (c4.window + c4.topk) * 2 * c4.head_dim
-print(f"\none CSA layer at 1M: core attention {core / 1e9:.2f} GFLOP, indexer "
-      f"{(av.attention_flops_per_token('csa', one, T_1M) - core) / 1e9:.2f} GFLOP over {T_1M // 4} compressed keys")
-print(f"one HCA layer at 1M: {av.attention_flops_per_token('hca', one, T_1M) / 1e9:.2f} GFLOP, no indexer")
+v4_pro = av.DEEPSEEK_V4_PRO
+one_layer = replace(v4_pro, n_layers=1)
+# scores and values over the window and the top-k blocks, 2 FLOPs per multiply-add
+core_flops = 2 * v4_pro.n_heads * (v4_pro.window + v4_pro.topk) * 2 * v4_pro.head_dim
+indexer_flops = av.attention_flops_per_token("csa", one_layer, T_1M) - core_flops
+hca_flops = av.attention_flops_per_token("hca", one_layer, T_1M)
+print(
+    f"\none CSA layer at 1M: core attention {core_flops / 1e9:.2f} GFLOP, indexer "
+    f"{indexer_flops / 1e9:.2f} GFLOP over {T_1M // 4} compressed keys"
+)
+print(f"one HCA layer at 1M: {hca_flops / 1e9:.2f} GFLOP, no indexer")
 
-Ts = [2 ** p for p in range(12, 21)]
+context_lengths = [2**power for power in range(12, 21)]
 plt.figure(figsize=(8, 3.4))
 for name, kind, cfg in rows:
-    plt.plot(Ts, [av.kv_bytes_per_token(kind, cfg, T) for T in Ts], marker=".", label=name)
-plt.xscale("log", base=2); plt.yscale("log"); plt.xlabel("context length T"); plt.ylabel("KV bytes per token")
-plt.title("KV cache per token: the window share falls with T"); plt.legend(fontsize=8); plt.show()
+    bytes_per_token = [av.kv_bytes_per_token(kind, cfg, T) for T in context_lengths]
+    plt.plot(context_lengths, bytes_per_token, marker=".", label=name)
+plt.xscale("log", base=2)
+plt.yscale("log")
+plt.xlabel("context length T")
+plt.ylabel("KV bytes per token")
+plt.title("KV cache per token: the window share falls with T")
+plt.legend(fontsize=8)
+plt.show()
 
 %% md
 **Result.** All-HCA stores the fewest bytes, and all-CSA stores the most. In FLOPs at 1M tokens, the indexer dominates a CSA layer: it scores 262144 compressed keys with 64 heads, while the core attention reads only $128 + 1024$ entries. This is the reason that V4 runs the indexer in FP4 (§2.3.4). An HCA layer has no indexer, but its dense attention over 8192 entries costs more than the core of a CSA layer.
@@ -885,23 +1184,40 @@ The model has one attention layer and one MLP (`av.NeedleNet`). Only the attenti
 Each model trains for 800 steps on batches of 32. DSA and CSA use dense attention for the first 20% of the steps (the dense warm-up of V3.2), and they always add the indexer KL loss. The test set has exactly 16 pairs, the hardest case. "near" means that the needle is inside the window. "recall" is the fraction of test queries whose top-$k$ selection contains the needle (the token for DSA, its compressed block for CSA).
 
 %% code
-needle_cfgs = {"dense": {}, "swa": {"window": 16}, "dsa": {"topk": 16},
-               "csa": {"window": 8, "ratio": 4, "topk": 4}, "hca": {"window": 8, "ratio": 8}}
+needle_cfgs = {
+    "dense": {},
+    "swa": {"window": 16},
+    "dsa": {"topk": 16},
+    "csa": {"window": 8, "ratio": 4, "topk": 4},
+    "hca": {"window": 8, "ratio": 8},
+}
 needle_results = {}
-print(f"{'method':>6} {'train s':>8} {'acc (1 pair)':>12} {'acc (16 pairs)':>14} {'near':>6} {'far':>6}"
-      f" {'recall':>7} {'read':>5}")
-for mode, kw in needle_cfgs.items():
-    net, secs = av.train_needle(mode, T=64, max_pairs=16, steps=800, **kw)
-    r1, r16 = av.eval_needle(net, n_pairs=1), av.eval_needle(net, n_pairs=16)
-    needle_results[mode] = r16
-    print(f"{mode:>6} {secs:8.0f} {r1['acc']:12.3f} {r16['acc']:14.3f} {r16['acc_near']:6.3f} {r16['acc_far']:6.3f}"
-          f" {r16['recall']:7.3f} {r16['read']:5.0f}")
-print("(chance = 1/16 = 0.062. near/far: inside or outside the window. 'nan' = not defined for this method)")
+print(
+    f"{'method':>6} {'train s':>8} {'acc (1 pair)':>12} {'acc (16 pairs)':>14} {'near':>6} {'far':>6}"
+    f" {'recall':>7} {'read':>5}"
+)
+for mode, attn_kwargs in needle_cfgs.items():
+    net, seconds = av.train_needle(mode, T=64, max_pairs=16, steps=800, **attn_kwargs)
+    one_pair = av.eval_needle(net, n_pairs=1)
+    many_pairs = av.eval_needle(net, n_pairs=16)
+    needle_results[mode] = many_pairs
+    print(
+        f"{mode:>6} {seconds:8.0f} {one_pair['acc']:12.3f} {many_pairs['acc']:14.3f}"
+        f" {many_pairs['acc_near']:6.3f} {many_pairs['acc_far']:6.3f}"
+        f" {many_pairs['recall']:7.3f} {many_pairs['read']:5.0f}"
+    )
+print(
+    "(chance = 1/16 = 0.062. near/far: inside or outside the window. 'nan' = not defined for this method)"
+)
 
 plt.figure(figsize=(7, 3))
-plt.bar(list(needle_results), [r["acc"] for r in needle_results.values()], color="tab:blue")
+accuracies = [result["acc"] for result in needle_results.values()]
+plt.bar(list(needle_results), accuracies, color="tab:blue")
 plt.axhline(1 / 16, color="gray", ls=":", label="chance")
-plt.ylabel("accuracy, 16 pairs"); plt.title("Needle retrieval at T = 64"); plt.legend(); plt.show()
+plt.ylabel("accuracy, 16 pairs")
+plt.title("Needle retrieval at T = 64")
+plt.legend()
+plt.show()
 
 %% md
 **Result.** Read the table one row at a time:
@@ -917,33 +1233,55 @@ This is the trade-off of Section 8 in numbers. Sparse selection (DSA) keeps the 
 # Needs: one CUDA GPU (an L40 is more than enough), about 5 minutes. Not tested on CPU.
 # The same needle task at T = 1024, with the ratios of DeepSeek-V4 scaled down by 4x.
 gpu = torch.device("cuda")
-long_cfgs = {"dense": {}, "swa": {"window": 32}, "dsa": {"topk": 64},
-             "csa": {"window": 32, "ratio": 4, "topk": 32}, "hca": {"window": 32, "ratio": 32}}
-for mode, kw in long_cfgs.items():
-    net, secs = av.train_needle(mode, T=1024, max_pairs=64, steps=3000, batch_size=64, device=gpu, **kw)
-    r = av.eval_needle(net, T=1024, n_pairs=64, batch_size=256)
-    print(f"{mode:>6} {secs:6.0f}s  acc {r['acc']:.3f}  near {r['acc_near']:.3f}  far {r['acc_far']:.3f}"
-          f"  recall {r['recall']:.3f}  read {r['read']:.0f}")
+long_cfgs = {
+    "dense": {},
+    "swa": {"window": 32},
+    "dsa": {"topk": 64},
+    "csa": {"window": 32, "ratio": 4, "topk": 32},
+    "hca": {"window": 32, "ratio": 32},
+}
+for mode, attn_kwargs in long_cfgs.items():
+    net, seconds = av.train_needle(
+        mode, T=1024, max_pairs=64, steps=3000, batch_size=64, device=gpu, **attn_kwargs
+    )
+    result = av.eval_needle(net, T=1024, n_pairs=64, batch_size=256)
+    print(
+        f"{mode:>6} {seconds:6.0f}s  acc {result['acc']:.3f}  near {result['acc_near']:.3f}"
+        f"  far {result['acc_far']:.3f}  recall {result['recall']:.3f}  read {result['read']:.0f}"
+    )
 
 %% code gpu
 # Needs: one CUDA GPU with about 12 GB free. Downloads nothing new (SmolLM2-135M is in data/hf).
 # YaRN on a real model: SmolLM2-135M was trained with 8192 tokens. Evaluate it at 16384 tokens.
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+
 repo = "HuggingFaceTB/SmolLM2-135M"
-tok16 = AutoTokenizer.from_pretrained(repo)
-ids16 = torch.tensor([tok16(tiny_shakespeare()).input_ids[:16384]], device="cuda")
-for label, rope in [("no scaling", None), ("YaRN, factor 2", {"rope_type": "yarn", "factor": 2.0,
-                                                               "original_max_position_embeddings": 8192})]:
-    cfg = AutoConfig.from_pretrained(repo)
-    if rope is not None:
-        cfg.rope_parameters = {**cfg.rope_parameters, **rope}
-        cfg.max_position_embeddings = 16384
-    model = AutoModelForCausalLM.from_pretrained(repo, config=cfg, dtype=torch.bfloat16).cuda().eval()
+tokenizer_16k = AutoTokenizer.from_pretrained(repo)
+ids_16k = torch.tensor(
+    [tokenizer_16k(tiny_shakespeare()).input_ids[:16384]], device="cuda"
+)
+yarn_settings = {
+    "rope_type": "yarn",
+    "factor": 2.0,
+    "original_max_position_embeddings": 8192,
+}
+for label, rope_settings in [("no scaling", None), ("YaRN, factor 2", yarn_settings)]:
+    config = AutoConfig.from_pretrained(repo)
+    if rope_settings is not None:
+        config.rope_parameters = {**config.rope_parameters, **rope_settings}
+        config.max_position_embeddings = 16384
+    model = AutoModelForCausalLM.from_pretrained(
+        repo, config=config, dtype=torch.bfloat16
+    )
+    model = model.cuda().eval()
     with torch.no_grad():
-        logits = model(ids16).logits[0, :-1].float()
-    nll = -torch.log_softmax(logits, -1).gather(-1, ids16[0, 1:, None])[:, 0]
-    print(f"{label:>15}: perplexity on positions 0-8191 {nll[:8191].mean().exp():.2f}, "
-          f"8192-16383 {nll[8191:].mean().exp():.2f}")
+        logits = model(ids_16k).logits[0, :-1].float()
+    log_probs = torch.log_softmax(logits, -1)
+    nll = -log_probs.gather(-1, ids_16k[0, 1:, None])[:, 0]
+    print(
+        f"{label:>15}: perplexity on positions 0-8191 {nll[:8191].mean().exp():.2f}, "
+        f"8192-16383 {nll[8191:].mean().exp():.2f}"
+    )
     del model, logits
 
 %% md

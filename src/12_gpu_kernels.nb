@@ -39,7 +39,6 @@ The reference code is in `llmlab/kernels_triton.py`. Notebook 13 writes the same
 import math
 import time
 
-import matplotlib.pyplot as plt
 import torch
 import torch.nn.functional as F
 
@@ -47,7 +46,12 @@ import llmlab.kernels_triton as kt
 from llmlab.env import passed, setup
 
 device = setup(seed=0)
-print("triton available:", kt.HAS_TRITON, "| interpreter mode:", kt.HAS_TRITON and kt.INTERPRET)
+print(
+    "triton available:",
+    kt.HAS_TRITON,
+    "| interpreter mode:",
+    kt.HAS_TRITON and kt.INTERPRET,
+)
 
 %% md
 ---
@@ -107,38 +111,52 @@ Write the body of one thread, and the number of blocks for the launch.
 
 %% code
 def add_thread(ctx, x, y, out, n):
-    # ctx has ctx.blockIdx, ctx.threadIdx, ctx.blockDim, ctx.gridDim (1-D grid)
+    """The code of one thread. x, y, out: (n,). ctx: a ThreadCtx of a 1-D grid."""
     # >>> EXERCISE 1a: the body of one thread
-    # TODO: compute the global index i of this thread from ctx
-    # TODO: if i is inside the vector, write out[i] = x[i] + y[i]
+    # TODO: write out[i] = x[i] + y[i], where i is the global index of this thread in
+    #       the grid. A thread whose index is outside the vector writes nothing.
     # ---
-    i = ctx.blockIdx * ctx.blockDim + ctx.threadIdx
+    i = ctx.blockIdx * ctx.blockDim + ctx.threadIdx  # global index of this thread
     if i < n:
         out[i] = x[i] + y[i]
     # <<<
 
+
 def blocks_for(n, block):
+    """The number of blocks of `block` threads for n elements."""
     # >>> EXERCISE 1b: the grid size
-    # TODO: the smallest number of blocks of `block` threads that covers n elements
+    # TODO: return the smallest number of blocks that covers n elements. Use integer
+    #       arithmetic only.
     # ---
-    return (n + block - 1) // block
+    return (n + block - 1) // block  # ceiling division
     # <<<
 
 %% hint
-The threads of block 0 have the indices 0 … `blockDim - 1`. The threads of block 1 continue at `blockDim`. Thus the global index is `blockIdx * blockDim + threadIdx`.
+Each block holds `blockDim` threads, and the blocks cover the vector one after the other. Thus the threads of block 1 start where the threads of block 0 stop. The global index is the start of the block in the vector plus the position of the thread in its block.
 
 %% hint
-The grid size is a ceiling division: `(n + block - 1) // block`. Then the last block can have threads with `i >= n`. The `if i < n` test stops them.
+The grid size is a ceiling division of `n` by `block`, because a partly full block at the end is still one block. Use integer operations (`//`) and not `math.ceil(n / block)`, because a float division can round incorrectly for very large `n`.
+
+%% hint
+If `n` is not a multiple of `block`, then the last block has threads with an index of `n` or more. These threads must not write. In the simulator, such a write raises an `IndexError`. On a GPU, it silently changes other memory.
 
 %% code
 # ✅ Check Exercise 1
 torch.manual_seed(0)
 for _n, _block in [(1000, 128), (1024, 256), (5, 32)]:
-    _x, _y, _out = torch.randn(_n), torch.randn(_n), torch.full((_n,), float("nan"))
+    _x = torch.randn(_n)
+    _y = torch.randn(_n)
+    _out = torch.full((_n,), float("nan"))  # NaN shows each element that is not written
     _grid = blocks_for(_n, _block)
-    assert _grid * _block >= _n and (_grid - 1) * _block < _n, f"wrong grid size for n={_n}, block={_block}"
+    _covers_all = _grid * _block >= _n
+    _no_extra_block = (_grid - 1) * _block < _n
+    assert (
+        _covers_all and _no_extra_block
+    ), f"wrong grid size for n={_n}, block={_block}"
     kt.simt_launch(add_thread, _grid, _block, _x, _y, _out, _n)
-    assert torch.equal(_out, _x + _y), "the output does not match x + y (is each element written?)"
+    assert torch.equal(
+        _out, _x + _y
+    ), "the output does not match x + y (is each element written?)"
 passed(1)
 
 %% md
@@ -155,25 +173,33 @@ The cell reads one value out of every `stride` values of a 128 MB array. If the 
 %% code
 print("GPU model: one warp reads float32 element lane * stride")
 for stride in [1, 2, 4, 8, 32]:
-    sectors, eff = kt.warp_sectors(stride)
-    print(f"  stride {stride:2d}: {sectors:2d} sectors of 32 bytes, efficiency {eff:5.1%}")
+    sectors, efficiency = kt.warp_sectors(stride)
+    print(
+        f"  stride {stride:2d}: {sectors:2d} sectors of 32 bytes, efficiency {efficiency:5.1%}"
+    )
+
 
 def best_time(fn, reps=5):
+    """The shortest of `reps` runs of fn(), in seconds, after one warm-up run."""
     fn()
     times = []
     for _ in range(reps):
-        t0 = time.perf_counter(); fn(); times.append(time.perf_counter() - t0)
+        start = time.perf_counter()
+        fn()
+        times.append(time.perf_counter() - start)
     return min(times)
 
-big = torch.randn(32 * 1024 * 1024)        # 128 MB, larger than the CPU caches
+
+big = torch.randn(32 * 1024 * 1024)  # 128 MB, larger than the CPU caches
 print("\nCPU measurement: sum of x[::stride]")
-rows = []
 for stride in [1, 2, 4, 8, 16, 32, 64]:
-    v = big[::stride]
-    t = best_time(lambda: v.sum())
-    rows.append((stride, t, v.numel() * 4 / t / 1e9))
-    print(f"  stride {stride:2d}: {t * 1e3:6.2f} ms, useful bandwidth {rows[-1][2]:6.2f} GB/s")
-del big, v
+    strided = big[::stride]  # a view: no copy
+    seconds = best_time(strided.sum)
+    useful_gb_per_s = strided.numel() * 4 / seconds / 1e9
+    print(
+        f"  stride {stride:2d}: {seconds * 1e3:6.2f} ms, useful bandwidth {useful_gb_per_s:6.2f} GB/s"
+    )
+del big, strided
 
 %% md
 **Result.** The model gives an efficiency of $1/\text{stride}$ until each lane uses its own sector. On the CPU, the time is almost the same from stride 1 to stride 32 (32 floats = one 128-byte line). Thus the useful bandwidth decreases by about the same factor. After one full line, each value needs its own line, and the time decreases with the stride. The exact numbers change from run to run on a busy machine. The rule for kernels: **neighboring threads must read neighboring addresses.** Each kernel in this notebook reads rows of contiguous memory for this reason.
@@ -185,15 +211,19 @@ An SM hides the latency of DRAM (several hundred cycles) by switching to another
 `kt.occupancy_sm89` is a simplified model with the limits of compute capability 8.9. It ignores the allocation granularity, so the real occupancy can be lower.
 
 %% code
-configs = [("vector add: 256 threads, 32 regs, no SMEM", 256, 32, 0),
-           ("softmax row: 128 threads, 64 regs, no SMEM", 128, 64, 0),
-           ("matmul tile: 128 threads, 128 regs, 32 KB SMEM", 128, 128, 32 * 1024),
-           ("matmul tile: 256 threads, 128 regs, 64 KB SMEM", 256, 128, 64 * 1024),
-           ("big tile: 128 threads, 255 regs, 96 KB SMEM", 128, 255, 96 * 1024)]
+configs = [
+    ("vector add: 256 threads, 32 regs, no SMEM", 256, 32, 0),
+    ("softmax row: 128 threads, 64 regs, no SMEM", 128, 64, 0),
+    ("matmul tile: 128 threads, 128 regs, 32 KB SMEM", 128, 128, 32 * 1024),
+    ("matmul tile: 256 threads, 128 regs, 64 KB SMEM", 256, 128, 64 * 1024),
+    ("big tile: 128 threads, 255 regs, 96 KB SMEM", 128, 255, 96 * 1024),
+]
 print(f"{'kernel':48} {'blocks/SM':>9} {'occupancy':>9}  limited by")
-for name, thr, regs, smem in configs:
-    r = kt.occupancy_sm89(thr, regs, smem)
-    print(f"{name:48} {r['blocks_per_sm']:9d} {r['occupancy']:9.0%}  {r['limited_by']}")
+for name, threads, registers, smem_bytes in configs:
+    result = kt.occupancy_sm89(threads, registers, smem_bytes)
+    print(
+        f"{name:48} {result['blocks_per_sm']:9d} {result['occupancy']:9.0%}  {result['limited_by']}"
+    )
 
 %% md
 **Result.** A simple kernel with few registers fills the SM with warps. A matmul tile needs many registers for its accumulator and much shared memory for its input tiles, so only a few blocks fit. A large tile has a high arithmetic intensity (Section 4) but a low occupancy. Fast kernels then hide the latency in a different way: they load the next tiles while they compute the current ones (Section 7, pipelining).
@@ -221,15 +251,21 @@ The constants are from the compute-capability table of the CUDA Programming Guid
 %% code gpu
 # Needs an NVIDIA GPU, the CUDA toolkit (nvcc), and a C++ compiler. Written for an L40 (sm_89).
 # load_inline compiles the CUDA source with nvcc the first time (about one minute), then caches it.
-import os
+from functools import partial
+
 from torch.utils.cpp_extension import load_inline
+
 from llmlab.env import repo_root
 
-p = torch.cuda.get_device_properties(0)
-print(f"{p.name}: compute capability {p.major}.{p.minor}, {p.multi_processor_count} SMs, "
-      f"{p.total_memory / 2**30:.0f} GiB, warp size {getattr(p, 'warp_size', 32)}, "
-      f"L2 {getattr(p, 'L2_cache_size', 0) / 2**20:.0f} MiB, "
-      f"shared memory per block (opt-in) {getattr(p, 'shared_memory_per_block_optin', 0) // 1024} KiB")
+props = torch.cuda.get_device_properties(0)
+print(
+    f"{props.name}: compute capability {props.major}.{props.minor}, "
+    f"{props.multi_processor_count} SMs, {props.total_memory / 2**30:.0f} GiB, "
+    f"warp size {getattr(props, 'warp_size', 32)}, "
+    f"L2 {getattr(props, 'L2_cache_size', 0) / 2**20:.0f} MiB, "
+    f"shared memory per block (opt-in) "
+    f"{getattr(props, 'shared_memory_per_block_optin', 0) // 1024} KiB"
+)
 
 cuda_src = r"""
 #include <torch/extension.h>
@@ -294,23 +330,41 @@ torch::Tensor warp_sum(torch::Tensor x);
 """
 build_dir = repo_root() / ".cache" / "torch_extensions" / "nb12"
 build_dir.mkdir(parents=True, exist_ok=True)
-cu = load_inline("llmlab_nb12_cuda", cpp_sources=cpp_src, cuda_sources=cuda_src,
-                 functions=["add", "whoami", "strided_copy", "warp_sum"],
-                 build_directory=str(build_dir), extra_cuda_cflags=["-O3"])
+cu = load_inline(
+    "llmlab_nb12_cuda",
+    cpp_sources=cpp_src,
+    cuda_sources=cuda_src,
+    functions=["add", "whoami", "strided_copy", "warp_sum"],
+    build_directory=str(build_dir),
+    extra_cuda_cflags=["-O3"],
+)
 
-x, y = torch.randn(1_000_003, device="cuda"), torch.randn(1_000_003, device="cuda")
+x = torch.randn(1_000_003, device="cuda")
+y = torch.randn(1_000_003, device="cuda")
 assert torch.equal(cu.add(x, y), x + y)
-b, w, l = cu.whoami(70, 32)
-print("thread 0..69 with 32 threads per block -> block", b[[0, 31, 32, 69]].tolist(),
-      "warp", w[[0, 31, 32, 69]].tolist(), "lane", l[[0, 31, 32, 69]].tolist())
-assert torch.allclose(cu.warp_sum(x), F.pad(x, (0, (-x.numel()) % 32)).view(-1, 32).sum(1), atol=1e-4)
+block_ids, warp_ids, lane_ids = cu.whoami(70, 32)
+sample = [0, 31, 32, 69]
+print(
+    "thread 0..69 with 32 threads per block -> block",
+    block_ids[sample].tolist(),
+    "warp",
+    warp_ids[sample].tolist(),
+    "lane",
+    lane_ids[sample].tolist(),
+)
+padding = (-x.numel()) % 32  # pad to a multiple of 32: one row per warp
+warp_sums = F.pad(x, (0, padding)).view(-1, 32).sum(1)
+assert torch.allclose(cu.warp_sum(x), warp_sums, atol=1e-4)
 
 n = 1 << 22
-src = torch.randn(n * 32, device="cuda")
+source = torch.randn(n * 32, device="cuda")
 for stride in [1, 2, 4, 8, 16, 32]:
-    ms = kt.cuda_time_ms(lambda: cu.strided_copy(src, n, stride))
-    print(f"stride {stride:2d}: {ms * 1e3:7.1f} us, useful bandwidth {2 * n * 4 / ms / 1e6:6.0f} GB/s (peak 864)")
-del src, x, y
+    ms = kt.cuda_time_ms(partial(cu.strided_copy, source, n, stride))
+    useful_bytes = 2 * n * 4  # read n floats, write n floats
+    print(
+        f"stride {stride:2d}: {ms * 1e3:7.1f} us, useful bandwidth {useful_bytes / ms / 1e6:6.0f} GB/s (peak 864)"
+    )
+del source, x, y
 
 %% md
 ---
@@ -347,42 +401,54 @@ The exercise is in a 🐧 Linux cell. On macOS, read the solution and the `add_k
 import triton
 import triton.language as tl
 
+
 # >>> EXERCISE 2: the Triton vector add
-# TODO: write a @triton.jit kernel  my_add_kernel(X, Y, OUT, n, BLOCK: tl.constexpr)  that:
-# TODO:   gets pid = tl.program_id(0), computes offs = pid * BLOCK + tl.arange(0, BLOCK),
-# TODO:   makes mask = offs < n, loads x and y with the mask, and stores x + y with the mask.
-# TODO: write  my_add(x, y, block=256)  that makes the output, launches triton.cdiv(n, block) programs,
-# TODO:   and returns the output.
+# TODO: write the kernel  my_add_kernel(X, Y, OUT, n, BLOCK: tl.constexpr): one program
+#       computes OUT = X + Y for one tile of BLOCK elements. It must not read or write
+#       outside the n elements.
+# TODO: write  my_add(x, y, block=256): it returns x + y for 1-D tensors of each length,
+#       with one program for each tile of `block` elements.
 # ---
 @triton.jit
 def my_add_kernel(X, Y, OUT, n, BLOCK: tl.constexpr):
     pid = tl.program_id(0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < n
+    offs = pid * BLOCK + tl.arange(0, BLOCK)  # the indices of this tile
+    mask = offs < n  # the last tile can be partly outside the vector
     x = tl.load(X + offs, mask=mask)
     y = tl.load(Y + offs, mask=mask)
     tl.store(OUT + offs, x + y, mask=mask)
 
+
 def my_add(x, y, block=256):
     out = torch.empty_like(x)
     n = x.numel()
-    my_add_kernel[(triton.cdiv(n, block),)](x, y, out, n, BLOCK=block)
+    num_programs = triton.cdiv(n, block)
+    my_add_kernel[(num_programs,)](x, y, out, n, BLOCK=block)
     return out
+
+
 # <<<
 
 %% hint
-The structure is the same as in Exercise 1. The difference: `offs` is a whole vector of `BLOCK` indices, so one program does the work of `BLOCK` CUDA threads.
+The index arithmetic is the same as in Exercise 1, but for a whole tile. One program does the work of `BLOCK` CUDA threads, so its indices are a vector: the start of the tile plus `tl.arange(0, BLOCK)`. Each value in the kernel is then a tile, and `X + offs` is a tile of pointers.
 
 %% hint
-The launch syntax is `my_add_kernel[(num_programs,)](x, y, out, n, BLOCK=block)`. PyTorch tensors become pointers to their first element.
+The `if i < n` of CUDA becomes a mask, because a tile cannot take a branch for each element. Give the same mask (`offs < n`) to `tl.load` and to `tl.store`. If you forget the mask on the load, the interpreter reads past the end of the tensor and raises an error.
+
+%% hint
+A launch is `kernel[grid](args...)`. The grid is a tuple with the number of programs, and `triton.cdiv` is the ceiling division of Exercise 1b. Give `BLOCK` as a keyword argument, because it is a `tl.constexpr`: Triton compiles one kernel for each value.
 
 %% code linux
 # ✅ Check Exercise 2
 torch.manual_seed(0)
 for _n in [1, 1000, 4096, 10_007]:
     _x, _y = torch.randn(_n), torch.randn(_n)
-    assert torch.equal(my_add(_x, _y), _x + _y), f"wrong result for n = {_n} (is the mask correct?)"
-assert torch.equal(my_add(_x, _y, block=1024), _x + _y), "the result must not depend on the block size"
+    assert torch.equal(
+        my_add(_x, _y), _x + _y
+    ), f"wrong result for n = {_n} (is the mask correct?)"
+assert torch.equal(
+    my_add(_x, _y, block=1024), _x + _y
+), "the result must not depend on the block size"
 passed(2)
 
 %% md
@@ -397,23 +463,32 @@ A softmax over the rows of an `(M, N)` matrix in plain PyTorch is five kernels: 
 
 %% code
 def naive_softmax(x):
-    m = x.amax(1, keepdim=True)          # read MN, write M
-    z = x - m                            # read MN + M, write MN
-    e = z.exp()                          # read MN, write MN
-    s = e.sum(1, keepdim=True)           # read MN, write M
-    return e / s                         # read MN + M, write MN
+    """Row softmax of an (M, N) matrix with five eager operations."""
+    row_max = x.amax(1, keepdim=True)  # read MN, write M
+    shifted = x - row_max  # read MN + M, write MN
+    numerator = shifted.exp()  # read MN, write MN
+    row_sum = numerator.sum(1, keepdim=True)  # read MN, write M
+    return numerator / row_sum  # read MN + M, write MN
+
 
 M, N = 4096, 1024
 X = torch.randn(M, N)
 ops, nbytes = kt.count_traffic(naive_softmax, X)
 model = kt.softmax_traffic(M, N)
+naive_elements = sum(model["naive"].values())  # reads + writes
+fused_elements = sum(model["fused"].values())
 print("eager ops:", ops)
 print(f"measured traffic of the eager ops: {nbytes / 4:,.0f} elements")
-print(f"tutorial formula, naive:          {sum(model['naive'].values()):,} elements")
-print(f"fused kernel:                     {sum(model['fused'].values()):,} elements  "
-      f"(ratio {sum(model['naive'].values()) / sum(model['fused'].values()):.2f})")
-t_naive, t_fused = best_time(lambda: naive_softmax(X)), best_time(lambda: torch.softmax(X, 1))
-print(f"CPU time: five eager ops {t_naive * 1e3:.1f} ms, torch.softmax (one fused kernel) {t_fused * 1e3:.1f} ms")
+print(f"tutorial formula, naive:          {naive_elements:,} elements")
+print(
+    f"fused kernel:                     {fused_elements:,} elements  "
+    f"(ratio {naive_elements / fused_elements:.2f})"
+)
+t_naive = best_time(lambda: naive_softmax(X))
+t_fused = best_time(lambda: torch.softmax(X, 1))
+print(
+    f"CPU time: five eager ops {t_naive * 1e3:.1f} ms, torch.softmax (one fused kernel) {t_fused * 1e3:.1f} ms"
+)
 
 %% md
 **Result.** The count of the eager operations is exactly the formula of the tutorial: $8MN + 4M$ elements, 4 times the traffic of the fused kernel. On this CPU, the fused `torch.softmax` is also faster, but by less than 4 times. A CPU has large caches, so part of the traffic of the eager version stays in the cache. On a GPU the gap is larger, because each eager kernel goes through DRAM (the GPU cell in Section 3 measures it).
@@ -461,45 +536,58 @@ Return $m$ and $\ell$ of each row in **one** loop over blocks of `block` columns
 
 %% code
 def softmax_stats(x, block=128):
-    # x: (M, N) -> m: (M,), l: (M,) with l = sum_j exp(x_j - m) and m = max_j x_j
+    """x: (M, N). Returns m: (M,), the row max, and ell: (M,), sum_j exp(x_j - m)."""
     m = torch.full(x.shape[:-1], float("-inf"))
-    l = torch.zeros(x.shape[:-1])
-    for s in range(0, x.shape[-1], block):
-        xb = x[..., s:s + block]
+    ell = torch.zeros(x.shape[:-1])
+    for start in range(0, x.shape[-1], block):
+        x_block = x[..., start : start + block]  # (M, block) or less at the end
         # >>> EXERCISE 3: one online update
-        # TODO: m_new = the max of m and the max of this block
-        # TODO: ref = m_new.clamp_min(torch.finfo(torch.float32).min)   (no NaN for -inf rows)
-        # TODO: l = l * exp(m - ref) + sum of exp(xb - ref) over the block; then m = m_new
+        # TODO: update m and ell with x_block, with the formulas of the notation table.
+        #       A row that is all -inf so far must not give NaN.
         # ---
-        m_new = torch.maximum(m, xb.amax(-1))
-        ref = m_new.clamp_min(torch.finfo(torch.float32).min)
-        l = l * torch.exp(m - ref) + torch.exp(xb - ref[..., None]).sum(-1)
+        m_new = torch.maximum(m, x_block.amax(-1))
+        # -inf - (-inf) is NaN: use a finite max in the exponents of -inf rows.
+        m_finite = m_new.clamp_min(torch.finfo(torch.float32).min)
+        old_terms = ell * torch.exp(m - m_finite)  # rescale to the new max
+        new_terms = torch.exp(x_block - m_finite[..., None]).sum(-1)
+        ell = old_terms + new_terms
         m = m_new
         # <<<
-    return m, l
+    return m, ell
 
-def softmax_from_stats(x, m, l):
-    return torch.exp(x - m[..., None]) / l[..., None]
+
+def softmax_from_stats(x, m, ell):
+    """The softmax of each row of x from its statistics m and ell."""
+    return torch.exp(x - m[..., None]) / ell[..., None]
 
 %% hint
-`xb.amax(-1)` is the max of each row of the block. `torch.maximum(m, ...)` is an element-wise max of two tensors.
+The old sum `ell` is relative to the old max. The new terms must be relative to the new max. You can add the two parts only when they use the same max. Thus first compute the new max, then multiply the old sum by $e^{m^{(j-1)} - m^{(j)}}$, and then add the new terms. `torch.maximum` gives an element-wise max of two tensors, and `amax(-1)` gives the max of each row.
 
 %% hint
-Rescale the old sum first: `l * torch.exp(m - ref)`. Then add the new terms relative to the same `ref`: `torch.exp(xb - ref[..., None]).sum(-1)`.
+A statistic of a row has shape `(M,)`, but `x_block` has shape `(M, block)`. Thus give the max a last dimension of size 1 (`[..., None]`) before you subtract it from `x_block`, so that broadcasting subtracts the max of each row from all values of that row.
+
+%% hint
+In row 1 of the check, the first blocks are all `-inf`. Then the new max is `-inf`, and `m - m_new` is `-inf - (-inf)`, which is NaN. If the exponent uses a very negative finite number instead of `-inf`, then $e^{-\infty - \text{finite}} = 0$, and the sum stays 0. `clamp_min(torch.finfo(torch.float32).min)` gives such a number. Keep `m` itself at `-inf`, because the check compares it with the row max.
 
 %% code
 # ✅ Check Exercise 3
 torch.manual_seed(0)
 _x = torch.randn(6, 1000) * 30
-_x[1, :300] = float("-inf")          # the first blocks of row 1 are fully masked
-_x[2] += 1000                         # large logits: exp(x) overflows without the max
+_x[1, :300] = float("-inf")  # the first blocks of row 1 are fully masked
+_x[2] += 1000  # large logits: exp(x) overflows without the max
 _x[3, ::2] = float("-inf")
-for _b in [1, 7, 128, 1000]:
-    _m, _l = softmax_stats(_x, block=_b)
-    assert torch.allclose(_m, _x.amax(-1)), f"m is not the row max (block={_b})"
-    assert torch.allclose(_m + _l.log(), torch.logsumexp(_x, -1), atol=1e-4), f"m + log(l) is not logsumexp (block={_b})"
-    assert torch.allclose(softmax_from_stats(_x, _m, _l), torch.softmax(_x, -1), atol=1e-6), "softmax is wrong"
-assert not softmax_stats(_x, 128)[1].isnan().any(), "a fully masked first block must not give NaN"
+for _block in [1, 7, 128, 1000]:
+    _m, _ell = softmax_stats(_x, block=_block)
+    assert torch.allclose(_m, _x.amax(-1)), f"m is not the row max (block={_block})"
+    assert torch.allclose(
+        _m + _ell.log(), torch.logsumexp(_x, -1), atol=1e-4
+    ), f"m + log(ell) is not logsumexp (block={_block})"
+    assert torch.allclose(
+        softmax_from_stats(_x, _m, _ell), torch.softmax(_x, -1), atol=1e-6
+    ), "softmax is wrong"
+assert (
+    not softmax_stats(_x, 128)[1].isnan().any()
+), "a fully masked first block must not give NaN"
 passed(3)
 
 %% md
@@ -517,58 +605,81 @@ One program handles one row. It loads the row with `other=float("-inf")` for the
 
 %% code linux
 # >>> EXERCISE 4: the fused softmax kernel
-# TODO: write  my_softmax_kernel(X, Y, n_cols, stride, BLOCK: tl.constexpr)  with one program per row:
-# TODO:   row = tl.program_id(0); offs = tl.arange(0, BLOCK); mask = offs < n_cols
-# TODO:   x = tl.load(X + row * stride + offs, mask=mask, other=float("-inf")).to(tl.float32)
-# TODO:   subtract tl.max(x, axis=0), take tl.exp, divide by tl.sum(..., axis=0), store with the mask
-# TODO: write  my_softmax(x)  that launches x.shape[0] programs with BLOCK = triton.next_power_of_2(n_cols)
+# TODO: write  my_softmax_kernel(X, Y, n_cols, stride, BLOCK: tl.constexpr): one program
+#       reads one row of X once, computes its stable softmax in float32, and writes it
+#       to the same row of Y in the dtype of Y. `stride` is the distance between rows.
+# TODO: write  my_softmax(x): the row softmax of a 2-D tensor x with this kernel.
 # ---
 @triton.jit
 def my_softmax_kernel(X, Y, n_cols, stride, BLOCK: tl.constexpr):
     row = tl.program_id(0)
     offs = tl.arange(0, BLOCK)
     mask = offs < n_cols
-    x = tl.load(X + row * stride + offs, mask=mask, other=float("-inf")).to(tl.float32)
-    x = x - tl.max(x, axis=0)
-    e = tl.exp(x)
-    y = e / tl.sum(e, axis=0)
+    # Padding lanes load -inf: they do not change the max, and exp(-inf) = 0.
+    x = tl.load(X + row * stride + offs, mask=mask, other=float("-inf"))
+    x = x.to(tl.float32)
+    numerator = tl.exp(x - tl.max(x, axis=0))
+    y = numerator / tl.sum(numerator, axis=0)
     tl.store(Y + row * stride + offs, y.to(Y.dtype.element_ty), mask=mask)
+
 
 def my_softmax(x):
     x = x.contiguous()
     y = torch.empty_like(x)
-    my_softmax_kernel[(x.shape[0],)](x, y, x.shape[1], x.stride(0), BLOCK=triton.next_power_of_2(x.shape[1]))
+    n_rows, n_cols = x.shape
+    block = triton.next_power_of_2(n_cols)  # tl.arange needs a power of 2
+    my_softmax_kernel[(n_rows,)](x, y, n_cols, x.stride(0), BLOCK=block)
     return y
+
+
 # <<<
 
 %% hint
-`tl.max(x, axis=0)` and `tl.sum(x, axis=0)` reduce a 1-D tile to a scalar. The compiler decides how the threads of the program share the work.
+The kernel is fused because the row stays in registers between the steps: one load, the max, the exponentials, the sum, the division, and one store. The tile must hold a full row, and `tl.arange` needs a power of 2. Thus `BLOCK` is the next power of 2 of the row length, and the extra lanes are padding.
 
 %% hint
-The padding lanes load `-inf`. Then `exp(-inf - max) = 0`, so they add nothing to the sum. The store uses the same mask, so the padding is never written.
+The padding lanes must not change the result. If they load 0, then the max can be wrong (for a row of negative values), and each lane adds $e^{0 - \max}$ to the sum. If they load `-inf` (the `other=` argument of `tl.load`), then they cannot be the max, and $e^{-\infty} = 0$ adds nothing. The store uses the same mask, so the padding is never written.
+
+%% hint
+`tl.max(x, axis=0)` and `tl.sum(x, axis=0)` reduce a 1-D tile to a scalar, and the compiler shares the work among the threads of the program. Compute in float32 (`.to(tl.float32)`) for the precision of the sum. Then cast back to `Y.dtype.element_ty` for the store, so that the kernel also works for fp16 inputs.
 
 %% code linux
 # ✅ Check Exercise 4
 torch.manual_seed(0)
 for _shape in [(5, 7), (37, 300), (8, 1024), (3, 1500)]:
-    _x = torch.randn(_shape) * 10
-    assert torch.allclose(my_softmax(_x), torch.softmax(_x, -1), atol=1e-6), f"wrong result for shape {_shape}"
+    _x = torch.randn(_shape) * 10  # wide logits
+    assert torch.allclose(
+        my_softmax(_x), torch.softmax(_x, -1), atol=1e-6
+    ), f"wrong result for shape {_shape}"
 _x = torch.randn(4, 100) + 500
-assert torch.allclose(my_softmax(_x), torch.softmax(_x, -1), atol=1e-6), "large logits: subtract the max"
-assert torch.allclose(my_softmax(_x), kt.triton_softmax(_x), atol=1e-7), "does not match kt.triton_softmax"
+assert torch.allclose(
+    my_softmax(_x), torch.softmax(_x, -1), atol=1e-6
+), "large logits: subtract the max"
+assert torch.allclose(
+    my_softmax(_x), kt.triton_softmax(_x), atol=1e-7
+), "does not match kt.triton_softmax"
 passed(4)
 
 %% code gpu
 # Needs an NVIDIA GPU with triton (L40). The softmax is memory-bound: compare the bandwidth with 864 GB/s.
+from functools import partial
+
 M, N = 8192, 4096
-xg = torch.randn(M, N, device="cuda", dtype=torch.float16)
-assert torch.allclose(kt.triton_softmax(xg).float(), torch.softmax(xg.float(), -1), atol=1e-3)
-for name, fn in [("five eager kernels", lambda: naive_softmax(xg)),
-                 ("torch.softmax", lambda: torch.softmax(xg, -1)),
-                 ("Triton fused softmax", lambda: kt.triton_softmax(xg))]:
+x_gpu = torch.randn(M, N, device="cuda", dtype=torch.float16)
+assert torch.allclose(
+    kt.triton_softmax(x_gpu).float(), torch.softmax(x_gpu.float(), -1), atol=1e-3
+)
+useful_bytes = 2 * M * N * 2  # read and write each fp16 element once
+for name, fn in [
+    ("five eager kernels", partial(naive_softmax, x_gpu)),
+    ("torch.softmax", partial(torch.softmax, x_gpu, -1)),
+    ("Triton fused softmax", partial(kt.triton_softmax, x_gpu)),
+]:
     ms = kt.cuda_time_ms(fn)
-    print(f"{name:22} {ms * 1e3:8.1f} us   {2 * M * N * 2 / ms / 1e6:6.0f} GB/s of useful traffic (read + write once)")
-del xg
+    print(
+        f"{name:22} {ms * 1e3:8.1f} us   {useful_bytes / ms / 1e6:6.0f} GB/s of useful traffic (read + write once)"
+    )
+del x_gpu
 
 %% md
 ---
@@ -598,11 +709,15 @@ for each output tile (pid_m, pid_n)        <- one program each, in parallel
 
 %% code
 print(f"L40 ridge point for BF16: {181.05e12 / 864e9:.0f} FLOP/byte")
-for bm, bn in [(16, 16), (32, 32), (64, 64), (128, 128), (128, 256), (256, 256)]:
-    print(f"tile {bm:3d} x {bn:3d}: {kt.tile_intensity(bm, bn, 32):6.1f} FLOP/byte from DRAM (fp16 inputs)")
+for BM, BN in [(16, 16), (32, 32), (64, 64), (128, 128), (128, 256), (256, 256)]:
+    intensity = kt.tile_intensity(BM, BN, 32)
+    print(f"tile {BM:3d} x {BN:3d}: {intensity:6.1f} FLOP/byte from DRAM (fp16 inputs)")
 
-A_, B_ = torch.randn(200, 150), torch.randn(150, 170)
-print("\ntiled_matmul_ref == A @ B:", torch.allclose(kt.tiled_matmul_ref(A_, B_, 64, 64, 32), A_ @ B_, atol=1e-4))
+A_demo, B_demo = torch.randn(200, 150), torch.randn(150, 170)
+C_tiled = kt.tiled_matmul_ref(A_demo, B_demo, 64, 64, 32)
+print(
+    "\ntiled_matmul_ref == A @ B:", torch.allclose(C_tiled, A_demo @ B_demo, atol=1e-4)
+)
 
 %% md
 **Result.** The intensity grows with the tile: it is $\text{BM}\,\text{BN}/(\text{BM} + \text{BN})$ FLOP per byte for fp16. Even a 256 × 256 tile reaches only 128 FLOP/byte from DRAM, below the ridge point of about 210. A real tile is also limited by the 99 KB of shared memory of one block. Thus a fast matmul on the L40 also needs **reuse between tiles**. If two programs read the same tile of $A$ at about the same time, the second program gets it from the L2 cache, not from DRAM. The order of the output tiles decides how much reuse happens.
@@ -624,34 +739,45 @@ Map a program id to its output tile `(pid_m, pid_n)`. With `group_m = 1`, the re
 
 %% code
 def my_grouped_pid(pid, num_pid_m, num_pid_n, group_m):
+    """The output tile (pid_m, pid_n) of program `pid` in the grouped launch order."""
     # >>> EXERCISE 5a: grouped launch order
-    # TODO: num_pid_in_group = group_m * num_pid_n ; group_id = pid // num_pid_in_group
-    # TODO: first_pid_m = group_id * group_m ; group_size_m = min(num_pid_m - first_pid_m, group_m)
-    # TODO: pid_m = first_pid_m + (pid % num_pid_in_group) % group_size_m
-    # TODO: pid_n = (pid % num_pid_in_group) // group_size_m
+    # TODO: compute pid_m and pid_n of the grouped order in the figure above, with
+    #       integer arithmetic only (no loop, no table). The last group can have
+    #       fewer than group_m rows.
     # ---
-    num_pid_in_group = group_m * num_pid_n
+    num_pid_in_group = group_m * num_pid_n  # tiles in one full group
     group_id = pid // num_pid_in_group
-    first_pid_m = group_id * group_m
-    group_size_m = min(num_pid_m - first_pid_m, group_m)
-    pid_m = first_pid_m + (pid % num_pid_in_group) % group_size_m
-    pid_n = (pid % num_pid_in_group) // group_size_m
+    first_pid_m = group_id * group_m  # the first tile row of this group
+    group_size_m = min(num_pid_m - first_pid_m, group_m)  # the last group is smaller
+    pid_in_group = pid % num_pid_in_group
+    # Inside a group, the ids go down a column of group_size_m rows first.
+    pid_m = first_pid_m + pid_in_group % group_size_m
+    pid_n = pid_in_group // group_size_m
     # <<<
     return pid_m, pid_n
 
 %% hint
-Inside a group, the id runs down a column first. Thus `(pid % num_pid_in_group) % group_size_m` is the row inside the group, and `(pid % num_pid_in_group) // group_size_m` is the column.
+Do it in two steps, because the order has two levels. First find the group of `pid` and the position of `pid` inside its group. A full group holds `group_m * num_pid_n` tiles, so integer division and remainder by this number give the two values. The first tile row of the group follows from the group number.
 
 %% hint
-`group_size_m` handles the last group: if `num_pid_m = 10` and `group_m = 4`, the last group has 2 rows.
+Inside a group, the ids go down a column first, as in the figure (`0 1 2`, then `3 4 5`). Thus the position in the group, divided by the number of rows in the group, gives the column `pid_n`, and the remainder gives the row inside the group. Add the first row of the group to get `pid_m`.
+
+%% hint
+Use the real number of rows of the group, not `group_m`, because the last group can be smaller. With `num_pid_m = 10` and `group_m = 4`, the last group has 2 rows. If you divide by 4 there, then some ids get a row outside the matrix, and other tiles are never computed. The check "each tile must appear exactly once" finds this.
 
 %% code
 # ✅ Check Exercise 5a
-for _nm, _nn, _g in [(9, 9, 3), (10, 7, 4), (5, 5, 1), (3, 8, 8)]:
-    _tiles = [my_grouped_pid(p, _nm, _nn, _g) for p in range(_nm * _nn)]
-    assert sorted(_tiles) == [(m, n) for m in range(_nm) for n in range(_nn)], "each tile must appear exactly once"
-    assert _tiles == [kt.grouped_pid(p, _nm, _nn, _g) for p in range(_nm * _nn)], "the order differs from the Triton tutorial"
-assert [my_grouped_pid(p, 4, 5, 1) for p in range(20)] == [(p // 5, p % 5) for p in range(20)], "group_m = 1 must be row-major"
+for _num_m, _num_n, _group in [(9, 9, 3), (10, 7, 4), (5, 5, 1), (3, 8, 8)]:
+    _pids = range(_num_m * _num_n)
+    _tiles = [my_grouped_pid(pid, _num_m, _num_n, _group) for pid in _pids]
+    _all_tiles = [(row, col) for row in range(_num_m) for col in range(_num_n)]
+    assert sorted(_tiles) == _all_tiles, "each tile must appear exactly once"
+    _reference = [kt.grouped_pid(pid, _num_m, _num_n, _group) for pid in _pids]
+    assert _tiles == _reference, "the order differs from the Triton tutorial"
+_row_major = [(pid // 5, pid % 5) for pid in range(20)]
+assert [
+    my_grouped_pid(pid, 4, 5, 1) for pid in range(20)
+] == _row_major, "group_m = 1 must be row-major"
 passed("5a")
 
 %% md
@@ -660,14 +786,18 @@ passed("5a")
 The cell first counts the tiles of the 9 × 9 example of the tutorial. Then it simulates a full matmul of $32 \times 32$ output tiles with 32 steps in $K$. The programs run in waves of 64, and an LRU cache of 256 tiles models the L2 cache. This is a model: a real L2 cache has sets and lines, and other kernels also use it.
 
 %% code
-print("9 x 9 tiles, first 9 programs:",
-      f"row-major loads {kt.tiles_loaded(9, 9, 9, 9, group_m=1)} tiles,",
-      f"grouped (GROUP_M=3) loads {kt.tiles_loaded(9, 9, 9, 9, group_m=3)} tiles")
-requested = 2 * 32 * 32 * 32
+print(
+    "9 x 9 tiles, first 9 programs:",
+    f"row-major loads {kt.tiles_loaded(9, 9, 9, 9, group_m=1)} tiles,",
+    f"grouped (GROUP_M=3) loads {kt.tiles_loaded(9, 9, 9, 9, group_m=3)} tiles",
+)
+requested = 2 * 32 * 32 * 32  # one A tile and one B tile per output tile and K step
 print(f"\nfull matmul, 32 x 32 output tiles, K = 32 tiles: {requested:,} tile reads")
-for g in [1, 2, 4, 8, 16]:
-    miss = kt.l2_misses(32, 32, 32, group_m=g, cache_tiles=256, concurrent=64)
-    print(f"  GROUP_M = {g:2d}: {miss:6,} tiles from DRAM ({miss / requested:.1%} of the reads)")
+for group_m in [1, 2, 4, 8, 16]:
+    misses = kt.l2_misses(32, 32, 32, group_m=group_m, cache_tiles=256, concurrent=64)
+    print(
+        f"  GROUP_M = {group_m:2d}: {misses:6,} tiles from DRAM ({misses / requested:.1%} of the reads)"
+    )
 
 %% md
 **Result.** The 9 × 9 count is 90 against 54, the same numbers as the Triton tutorial. In the full simulation, all orders read each tile many times, but most reads come from the cache. Row-major order (`GROUP_M = 1`) gets 17,408 tiles from DRAM. `GROUP_M = 8` gets 8,192, about half. A group of 8 rows and 8 columns of tiles is the most square shape for a wave of 64 programs, so it needs the fewest distinct tiles. The tutorial reports that grouped order raises its matmul from 220 to 245 TFLOPS on an A100.
@@ -678,22 +808,39 @@ The kernel uses your launch order, a K loop with `tl.dot`, and masks for the edg
 
 %% code linux
 # >>> EXERCISE 5b: the tiled matmul kernel
-# TODO: decorate with @triton.autotune(configs=kt.matmul_configs(), key=["M", "N", "K"],
-# TODO:                                do_bench=kt.cpu_bench if kt.INTERPRET else None) and @triton.jit
-# TODO: my_matmul_kernel(A, B, C, M, N, K, sam, sak, sbk, sbn, scm, scn, BM, BN, BK, GROUP_M  (all 4 tl.constexpr)):
-# TODO:   pid -> (pid_m, pid_n) with the grouped order of Exercise 5a (use tl.cdiv for num_pid_m, num_pid_n)
-# TODO:   rm = pid_m * BM + tl.arange(0, BM); rn = pid_n * BN + tl.arange(0, BN); rk = tl.arange(0, BK)
-# TODO:   a_ptrs = A + rm[:, None] * sam + rk[None, :] * sak ; b_ptrs = B + rk[:, None] * sbk + rn[None, :] * sbn
-# TODO:   acc = tl.zeros((BM, BN), tl.float32); for k in range(0, K, BK): load both tiles with masks (other=0),
-# TODO:   acc += tl.dot(a, b), move both pointer tiles by BK along K
-# TODO:   store acc.to(C.dtype.element_ty) with the mask (rm < M) & (rn < N)
-# TODO: my_matmul(a, b): launch triton.cdiv(M, meta["BM"]) * triton.cdiv(N, meta["BN"]) programs (a grid lambda)
+# TODO: write  my_matmul_kernel(A, B, C, M, N, K, sam, sak, sbk, sbn, scm, scn,
+#       BM, BN, BK, GROUP_M), the last 4 tl.constexpr. sam ... scn are the strides of A,
+#       B, and C. One program computes one (BM, BN) tile of C = A @ B in float32, with
+#       the grouped order of Exercise 5a. All shapes must work, not only multiples of
+#       the tiles. Autotune it over kt.matmul_configs() with the key (M, N, K), and
+#       with kt.cpu_bench as the timer in interpreter mode.
+# TODO: write  my_matmul(a, b): C = a @ b for 2-D tensors with each memory layout.
 # ---
-@triton.autotune(configs=kt.matmul_configs(), key=["M", "N", "K"],
-                 do_bench=kt.cpu_bench if kt.INTERPRET else None)
+@triton.autotune(
+    configs=kt.matmul_configs(),
+    key=["M", "N", "K"],
+    do_bench=kt.cpu_bench if kt.INTERPRET else None,
+)
 @triton.jit
-def my_matmul_kernel(A, B, C, M, N, K, sam, sak, sbk, sbn, scm, scn,
-                     BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, GROUP_M: tl.constexpr):
+def my_matmul_kernel(
+    A,
+    B,
+    C,
+    M,
+    N,
+    K,
+    sam,
+    sak,
+    sbk,
+    sbn,
+    scm,
+    scn,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    GROUP_M: tl.constexpr,
+):
+    # The grouped launch order of Exercise 5a.
     pid = tl.program_id(0)
     num_pid_m = tl.cdiv(M, BM)
     num_pid_n = tl.cdiv(N, BN)
@@ -701,59 +848,109 @@ def my_matmul_kernel(A, B, C, M, N, K, sam, sak, sbk, sbn, scm, scn,
     group_id = pid // num_pid_in_group
     first_pid_m = group_id * GROUP_M
     group_size_m = min(num_pid_m - first_pid_m, GROUP_M)
-    pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
-    pid_n = (pid % num_pid_in_group) // group_size_m
-    rm = pid_m * BM + tl.arange(0, BM)
-    rn = pid_n * BN + tl.arange(0, BN)
-    rk = tl.arange(0, BK)
-    a_ptrs = A + rm[:, None] * sam + rk[None, :] * sak
-    b_ptrs = B + rk[:, None] * sbk + rn[None, :] * sbn
-    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    pid_in_group = pid % num_pid_in_group
+    pid_m = first_pid_m + pid_in_group % group_size_m
+    pid_n = pid_in_group // group_size_m
+    # The row, column, and K indices of the tiles of this program.
+    offs_m = pid_m * BM + tl.arange(0, BM)
+    offs_n = pid_n * BN + tl.arange(0, BN)
+    offs_k = tl.arange(0, BK)
+    a_ptrs = A + offs_m[:, None] * sam + offs_k[None, :] * sak  # (BM, BK)
+    b_ptrs = B + offs_k[:, None] * sbk + offs_n[None, :] * sbn  # (BK, BN)
+    accumulator = tl.zeros((BM, BN), dtype=tl.float32)
     for k in range(0, K, BK):
-        a = tl.load(a_ptrs, mask=(rm[:, None] < M) & (rk[None, :] + k < K), other=0.0)
-        b = tl.load(b_ptrs, mask=(rk[:, None] + k < K) & (rn[None, :] < N), other=0.0)
-        acc += tl.dot(a, b)
-        a_ptrs += BK * sak
-        b_ptrs += BK * sbk
-    tl.store(C + rm[:, None] * scm + rn[None, :] * scn, acc.to(C.dtype.element_ty),
-             mask=(rm[:, None] < M) & (rn[None, :] < N))
+        # offs_k stays 0 ... BK-1, so the K index of this step is offs_k + k.
+        a_mask = (offs_m[:, None] < M) & (offs_k[None, :] + k < K)
+        b_mask = (offs_k[:, None] + k < K) & (offs_n[None, :] < N)
+        a = tl.load(a_ptrs, mask=a_mask, other=0.0)  # a 0 adds nothing to the dot
+        b = tl.load(b_ptrs, mask=b_mask, other=0.0)
+        accumulator += tl.dot(a, b)
+        a_ptrs += BK * sak  # the next BK columns of A
+        b_ptrs += BK * sbk  # the next BK rows of B
+    c_ptrs = C + offs_m[:, None] * scm + offs_n[None, :] * scn
+    c_mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
+    tl.store(c_ptrs, accumulator.to(C.dtype.element_ty), mask=c_mask)
+
 
 def my_matmul(a, b):
     M, K = a.shape
     _, N = b.shape
     c = torch.empty(M, N, dtype=a.dtype, device=a.device)
-    grid = lambda meta: (triton.cdiv(M, meta["BM"]) * triton.cdiv(N, meta["BN"]),)
-    my_matmul_kernel[grid](a, b, c, M, N, K, a.stride(0), a.stride(1), b.stride(0), b.stride(1),
-                           c.stride(0), c.stride(1))
+
+    def grid(meta):
+        # The tile sizes come from the config that the autotuner selects.
+        return (triton.cdiv(M, meta["BM"]) * triton.cdiv(N, meta["BN"]),)
+
+    my_matmul_kernel[grid](
+        a,
+        b,
+        c,
+        M,
+        N,
+        K,
+        a.stride(0),
+        a.stride(1),
+        b.stride(0),
+        b.stride(1),
+        c.stride(0),
+        c.stride(1),
+    )
     return c
+
+
 # <<<
 
 %% hint
-The strides make the kernel work for each memory layout. For a contiguous `(M, K)` tensor, `a.stride(0) = K` and `a.stride(1) = 1`. A transposed view has other strides, and the same kernel still works.
+Follow the pseudocode at the start of Section 4. Build each input tile as a 2-D tile of pointers: a column of row indices times the row stride, plus a row of column indices times the column stride (`offs[:, None]` and `offs[None, :]`). Use the strides, not the shape, because a transposed view such as `a.T` has the same shape as a copy but other strides. The check uses `_a.T` to find this.
 
 %% hint
-The K mask is `rk + k < K`, because the pointer tiles move by `BK` in each step but `rk` stays `0 … BK-1`. Masked elements load 0, and a 0 adds nothing to the dot product.
+In each K step, do not compute new pointers from the start. Add `BK` times the K stride to both pointer tiles, because the next step reads the next `BK` columns of A and the next `BK` rows of B. Keep the accumulator in float32 (`tl.zeros(..., dtype=tl.float32)`), because a long sum in fp16 loses precision. Cast it to the dtype of C only for the store.
+
+%% hint
+The edges need masks, because `M`, `N`, and `K` are not multiples of the tiles. The K index of an element in step `k` is its position in the tile plus `k`, because the pointers move but the index vector stays `0 … BK-1`. Masked loads must give 0 (`other=0.0`), because a 0 adds nothing to the dot product. The store needs only the M and N mask.
+
+%% hint
+The autotuner selects `BM`, `BN`, `BK`, and `GROUP_M`, so `my_matmul` cannot know the tile size when it calls the kernel. Thus the grid is a function: it gets a dict `meta` with the selected values and returns the tuple with the number of programs. Do not give the four `tl.constexpr` values in the call, because the config gives them.
 
 %% code linux
 # ✅ Check Exercise 5b
 torch.manual_seed(0)
 for _M, _N, _K in [(64, 64, 64), (100, 70, 90), (33, 129, 47)]:
-    _a, _b = torch.randn(_M, _K), torch.randn(_K, _N)
-    assert torch.allclose(my_matmul(_a, _b), _a @ _b, atol=1e-4), f"wrong result for {(_M, _N, _K)}"
+    _a = torch.randn(_M, _K)
+    _b = torch.randn(_K, _N)
+    assert torch.allclose(
+        my_matmul(_a, _b), _a @ _b, atol=1e-4
+    ), f"wrong result for {(_M, _N, _K)}"
 _a = torch.randn(80, 60)
-assert torch.allclose(my_matmul(_a.T, _a), _a.T @ _a, atol=1e-4), "a transposed input must work (use the strides)"
+assert torch.allclose(
+    my_matmul(_a.T, _a), _a.T @ _a, atol=1e-4
+), "a transposed input must work (use the strides)"
 print("best config for the last shape:", my_matmul_kernel.best_config)
-print("CPU times of each config (ms):", {str(c.kwargs): round(t[0], 1) for c, t in my_matmul_kernel.configs_timings.items()})
+_timings = {
+    str(_config.kwargs): round(_times[0], 1)
+    for _config, _times in my_matmul_kernel.configs_timings.items()
+}
+print("CPU times of each config (ms):", _timings)
 passed("5b")
 
 %% code gpu
 # Needs an NVIDIA GPU with triton (L40). Compare the Triton matmul with cuBLAS (torch.matmul) in fp16.
+from functools import partial
+
 for n in [1024, 2048, 4096]:
-    a, b = torch.randn(n, n, device="cuda", dtype=torch.float16), torch.randn(n, n, device="cuda", dtype=torch.float16)
-    assert torch.allclose(kt.triton_matmul(a, b).float(), (a @ b).float(), atol=0.5, rtol=1e-2)
-    t_tr, t_cb = kt.cuda_time_ms(lambda: kt.triton_matmul(a, b)), kt.cuda_time_ms(lambda: a @ b)
-    print(f"n = {n}: Triton {2 * n**3 / t_tr / 1e9:6.1f} TFLOPS, cuBLAS {2 * n**3 / t_cb / 1e9:6.1f} TFLOPS "
-          f"(L40 dense FP16 peak: 181)   best config {kt.matmul_kernel.best_config}")
+    a = torch.randn(n, n, device="cuda", dtype=torch.float16)
+    b = torch.randn(n, n, device="cuda", dtype=torch.float16)
+    assert torch.allclose(
+        kt.triton_matmul(a, b).float(), (a @ b).float(), atol=0.5, rtol=1e-2
+    )
+    ms_triton = kt.cuda_time_ms(partial(kt.triton_matmul, a, b))
+    ms_cublas = kt.cuda_time_ms(partial(torch.matmul, a, b))
+    flops = 2 * n**3
+    print(
+        f"n = {n}: Triton {flops / ms_triton / 1e9:6.1f} TFLOPS, "
+        f"cuBLAS {flops / ms_cublas / 1e9:6.1f} TFLOPS "
+        f"(L40 dense FP16 peak: 181)   best config {kt.matmul_kernel.best_config}"
+    )
 
 %% md
 ### 🧭 Why this design? Tiles, and a compiler for tiles
@@ -793,20 +990,27 @@ from llmlab.modern import RMSNorm, apply_rope, rope_cache
 
 torch.manual_seed(0)
 R, D = 4096, 128
-xr, wr = torch.randn(R, D), torch.randn(D)
+x_rows, weight = torch.randn(R, D), torch.randn(D)
 cos, sin = rope_cache(D, 4096)
 pos = torch.randint(0, 4096, (R,))
 norm = RMSNorm(D)
 with torch.no_grad():
-    norm.weight.copy_(wr)
-nb06 = apply_rope(norm(xr), cos[pos], sin[pos])
-print("rmsnorm_rope_ref == RMSNorm + apply_rope of notebook 06:",
-      torch.allclose(kt.rmsnorm_rope_ref(xr, wr, cos, sin, pos), nb06, atol=1e-5))
+    norm.weight.copy_(weight)
+nb06_output = apply_rope(norm(x_rows), cos[pos], sin[pos])
+ref_output = kt.rmsnorm_rope_ref(x_rows, weight, cos, sin, pos)
+print(
+    "rmsnorm_rope_ref == RMSNorm + apply_rope of notebook 06:",
+    torch.allclose(ref_output, nb06_output, atol=1e-5),
+)
 
-ops, nbytes = kt.count_traffic(kt.rmsnorm_rope_ref, xr, wr, cos, sin, pos)
-fused = (4 * R * D + D) * 4 + R * 8          # read x, cos[pos], sin[pos], w, pos; write y
+ops, nbytes = kt.count_traffic(kt.rmsnorm_rope_ref, x_rows, weight, cos, sin, pos)
+# The fused kernel reads x, cos[pos], sin[pos], w (float32), pos (int64), and writes y.
+fused_bytes = (4 * R * D + D) * 4 + R * 8
 print(f"eager: {len(ops)} ops {ops}")
-print(f"eager traffic {nbytes / 2**20:.1f} MiB, fused kernel {fused / 2**20:.1f} MiB, ratio {nbytes / fused:.1f}")
+print(
+    f"eager traffic {nbytes / 2**20:.1f} MiB, fused kernel {fused_bytes / 2**20:.1f} MiB, "
+    f"ratio {nbytes / fused_bytes:.1f}"
+)
 
 %% md
 **Result.** The reference gives the same values as the RMSNorm and RoPE of notebook 06. The eager version has 13 operations and moves about 6 times more data than the fused kernel. The fused kernel still reads three rows (`x`, `cos[p]`, `sin[p]`) and writes one row for each row of output. A kernel that computes the angles with `sin` and `cos` instead of a table reads only $\mathbf{x}$, but it uses the slow special-function units (Section 7).
@@ -817,42 +1021,55 @@ One program handles one row of length `D` (a power of 2). Load the two halves as
 
 %% code linux
 # >>> EXERCISE 6: the fused RMSNorm + RoPE kernel
-# TODO: my_rmsnorm_rope_kernel(X, W, COS, SIN, POS, Y, eps, D: tl.constexpr, HALF: tl.constexpr):
-# TODO:   row = tl.program_id(0); offs = tl.arange(0, HALF)
-# TODO:   x1, x2 = the two halves of row `row` of X (as float32)
-# TODO:   rstd = 1 / sqrt((sum(x1*x1) + sum(x2*x2)) / D + eps); y1, y2 = x1 * rstd * w1, x2 * rstd * w2
-# TODO:   p = tl.load(POS + row); c, s = the first half of row p of COS and of SIN
-# TODO:   store y1*c - y2*s into the first half of row `row` of Y, and y2*c + y1*s into the second half
-# TODO: my_rmsnorm_rope(x, w, cos, sin, pos, eps=1e-6): x is (R, D) contiguous; launch R programs
+# TODO: write  my_rmsnorm_rope_kernel(X, W, COS, SIN, POS, Y, eps, D: tl.constexpr,
+#       HALF: tl.constexpr): one program reads row `program_id(0)` of X once and writes
+#       out_1 and out_2 of the formula above to the same row of Y. Compute in float32.
+#       Use no cat and no rotate_half: work with the two halves as two tiles.
+# TODO: write  my_rmsnorm_rope(x, w, cos, sin, pos, eps=1e-6): x is (R, D), w is (D,),
+#       cos and sin are (max_len, D), pos is (R,). Returns (R, D).
 # ---
 @triton.jit
-def my_rmsnorm_rope_kernel(X, W, COS, SIN, POS, Y, eps, D: tl.constexpr, HALF: tl.constexpr):
+def my_rmsnorm_rope_kernel(
+    X, W, COS, SIN, POS, Y, eps, D: tl.constexpr, HALF: tl.constexpr
+):
     row = tl.program_id(0)
     offs = tl.arange(0, HALF)
     x1 = tl.load(X + row * D + offs).to(tl.float32)
     x2 = tl.load(X + row * D + HALF + offs).to(tl.float32)
-    rstd = 1.0 / tl.sqrt((tl.sum(x1 * x1, axis=0) + tl.sum(x2 * x2, axis=0)) / D + eps)
-    y1 = x1 * rstd * tl.load(W + offs).to(tl.float32)
-    y2 = x2 * rstd * tl.load(W + HALF + offs).to(tl.float32)
+    sum_of_squares = tl.sum(x1 * x1, axis=0) + tl.sum(x2 * x2, axis=0)
+    inv_rms = 1.0 / tl.sqrt(sum_of_squares / D + eps)
+    y1 = x1 * inv_rms * tl.load(W + offs).to(tl.float32)
+    y2 = x2 * inv_rms * tl.load(W + HALF + offs).to(tl.float32)
+    # The second half of a rope_cache row repeats the first half: load one half.
     p = tl.load(POS + row)
     c = tl.load(COS + p * D + offs).to(tl.float32)
     s = tl.load(SIN + p * D + offs).to(tl.float32)
-    tl.store(Y + row * D + offs, (y1 * c - y2 * s).to(Y.dtype.element_ty))
-    tl.store(Y + row * D + HALF + offs, (y2 * c + y1 * s).to(Y.dtype.element_ty))
+    out1 = y1 * c - y2 * s
+    out2 = y2 * c + y1 * s
+    tl.store(Y + row * D + offs, out1.to(Y.dtype.element_ty))
+    tl.store(Y + row * D + HALF + offs, out2.to(Y.dtype.element_ty))
+
 
 def my_rmsnorm_rope(x, w, cos, sin, pos, eps=1e-6):
-    x = x.contiguous()
+    x = x.contiguous()  # the kernel expects row r at x + r * D
     R, D = x.shape
     y = torch.empty_like(x)
-    my_rmsnorm_rope_kernel[(R,)](x, w, cos.contiguous(), sin.contiguous(), pos, y, eps, D=D, HALF=D // 2)
+    cos = cos.contiguous()
+    sin = sin.contiguous()
+    my_rmsnorm_rope_kernel[(R,)](x, w, cos, sin, pos, y, eps, D=D, HALF=D // 2)
     return y
+
+
 # <<<
 
 %% hint
-The mean square uses all `D` values, so add the sums of both halves before you divide by `D`.
+Load the row as two tiles of `HALF` values, because RoPE pairs element $i$ with element $i + D/2$. With two tiles, element $i$ of the first tile and element $i$ of the second tile are one pair, so the rotation is element-wise arithmetic, with no `cat` and no shuffle. The weight also has two halves: each half of the row uses its own half of `W`.
 
 %% hint
-Row `p` of the cos table starts at `COS + p * D`. Only the first half is necessary, because the second half repeats it.
+RMSNorm divides by the root of the mean square of the full row, not of one half. Thus add the sums of squares of both tiles before you divide by `D`. If you normalize each half by its own mean, then the shape and the order of magnitude are correct, but the check against `RMSNorm` of notebook 06 fails.
+
+%% hint
+The position of the row is in `POS`, so load it first. Row `p` of the cos table then starts at `COS + p * D`. Load only its first half, because the second half repeats the same angles (the 📐 Notation: $\mathbf{c}_2 = \mathbf{c}_1$). The same is true for `SIN`.
 
 %% code linux
 # ✅ Check Exercise 6: compare with the RMSNorm and RoPE of notebook 06 (llmlab.modern)
@@ -861,11 +1078,13 @@ for _R, _D in [(7, 64), (50, 128)]:
     _x, _w = torch.randn(_R, _D) * 3, torch.randn(_D)
     _cos, _sin = rope_cache(_D, 256)
     _pos = torch.randint(0, 256, (_R,), dtype=torch.int32)
-    _n = RMSNorm(_D)
+    _norm = RMSNorm(_D)
     with torch.no_grad():
-        _n.weight.copy_(_w)
-    _ref = apply_rope(_n(_x), _cos[_pos.long()], _sin[_pos.long()])
-    assert torch.allclose(my_rmsnorm_rope(_x, _w, _cos, _sin, _pos), _ref, atol=1e-5), f"wrong result for D = {_D}"
+        _norm.weight.copy_(_w)
+    _ref = apply_rope(_norm(_x), _cos[_pos.long()], _sin[_pos.long()])
+    assert torch.allclose(
+        my_rmsnorm_rope(_x, _w, _cos, _sin, _pos), _ref, atol=1e-5
+    ), f"wrong result for D = {_D}"
 passed(6)
 
 %% md
@@ -919,52 +1138,55 @@ Then add the new terms $\sum_{t \in j} e^{s_t - m^{(j)}} v_t$, which is the row 
 
 ### ✍️ Exercise 7a ⭐⭐⭐ — FlashAttention in PyTorch tiles
 
-Write the forward pass with the loops of FlashAttention-2: an outer loop over query blocks and an inner loop over key blocks. Never make a tensor with $N \times N$ entries. For `causal=True`, the query block that starts at row `i` needs only the key blocks before `i + Br`, and the diagonal block needs the mask `col > row`.
+Write one step of the inner loop of FlashAttention-2: the update of $m_i$, $\ell_i$, and $\tilde O_i$ with one key block, from the formulas above. The cell gives the outer loop over query blocks and the inner loop over key blocks. Never make a tensor with $N \times N$ entries. For `causal=True`, the query block that starts at row `i` needs only the key blocks before `i + Br` (the loop skips the others). In the blocks that remain, a query must not see a key with a larger index.
 
 %% code
 def flash_attention(q, k, v, causal=False, Br=64, Bc=64):
-    # q, k, v: (..., N, d) -> (..., N, d). Same result as F.scaled_dot_product_attention.
+    """q, k, v: (..., N, d). Returns (..., N, d), the same as F.scaled_dot_product_attention."""
     N, d = q.shape[-2], q.shape[-1]
     scale = 1.0 / math.sqrt(d)
     out = torch.empty(q.shape)
     for i in range(0, N, Br):
-        qi = q[..., i:i + Br, :]
-        rows = torch.arange(i, i + qi.shape[-2])
-        m = torch.full(qi.shape[:-1], float("-inf"))
-        l = torch.zeros(qi.shape[:-1])
-        acc = torch.zeros(qi.shape)
-        hi = min(N, i + Br) if causal else N
-        for j in range(0, hi, Bc):
-            kj, vj = k[..., j:j + Bc, :], v[..., j:j + Bc, :]
+        qi = q[..., i : i + Br, :]  # (..., Br, d)
+        query_index = torch.arange(i, i + qi.shape[-2])  # global index of each row
+        m = torch.full(qi.shape[:-1], float("-inf"))  # (..., Br)
+        ell = torch.zeros(qi.shape[:-1])  # (..., Br)
+        o_tilde = torch.zeros(qi.shape)  # (..., Br, d), not normalized
+        # Causal: the key blocks after the last query row of this block are all masked.
+        key_end = min(N, i + Br) if causal else N
+        for j in range(0, key_end, Bc):
+            kj = k[..., j : j + Bc, :]  # (..., Bc, d)
+            vj = v[..., j : j + Bc, :]
             # >>> EXERCISE 7a: one step of FlashAttention-2
-            # TODO: s = qi @ kj^T * scale ; if causal, set s to -inf where the column index > the row index
-            # TODO: m_new = max(m, rowmax(s)) ; ref = m_new.clamp_min(torch.finfo(torch.float32).min)
-            # TODO: alpha = exp(m - ref) ; p = exp(s - ref[..., None])
-            # TODO: l = l * alpha + rowsum(p) ; acc = acc * alpha[..., None] + p @ vj ; m = m_new
+            # TODO: update m, ell, and o_tilde with the key block (kj, vj), with the
+            #       formulas above. If causal, a query must not attend to a later key. A
+            #       row that is fully masked so far must not give NaN.
             # ---
-            s = qi @ kj.transpose(-2, -1) * scale
+            scores = qi @ kj.transpose(-2, -1) * scale  # S_i^(j): (..., Br, Bc)
             if causal:
-                cols = torch.arange(j, j + kj.shape[-2])
-                s = s.masked_fill(cols[None, :] > rows[:, None], float("-inf"))
-            m_new = torch.maximum(m, s.amax(-1))
-            ref = m_new.clamp_min(torch.finfo(torch.float32).min)
-            alpha = torch.exp(m - ref)
-            p = torch.exp(s - ref[..., None])
-            l = l * alpha + p.sum(-1)
-            acc = acc * alpha[..., None] + p @ vj
+                key_index = torch.arange(j, j + kj.shape[-2])
+                future = key_index[None, :] > query_index[:, None]  # (Br, Bc)
+                scores = scores.masked_fill(future, float("-inf"))
+            m_new = torch.maximum(m, scores.amax(-1))
+            # -inf - (-inf) is NaN: use a finite max in the exponents of masked rows.
+            m_finite = m_new.clamp_min(torch.finfo(torch.float32).min)
+            correction = torch.exp(m - m_finite)  # e^(m_old - m_new), at most 1
+            p_tilde = torch.exp(scores - m_finite[..., None])
+            ell = ell * correction + p_tilde.sum(-1)
+            o_tilde = o_tilde * correction[..., None] + p_tilde @ vj
             m = m_new
             # <<<
-        out[..., i:i + Br, :] = acc / l[..., None]
+        out[..., i : i + Br, :] = o_tilde / ell[..., None]  # normalize once, at the end
     return out
 
 %% hint
-The shapes: `s` and `p` are `(..., Br, Bc)`, `m`, `l`, and `alpha` are `(..., Br)`, and `acc` is `(..., Br, d)`. Use `[..., None]` to broadcast a row statistic over the columns.
+This is Exercise 3 with one more statistic. The output numerator $\tilde O_i$ is a sum over the keys, like $\ell_i$, so it is relative to the same max and needs the same rescale factor $e^{m^{(j-1)} - m^{(j)}}$. Compute the score tile first. Then do the update of Exercise 3 on its rows, and use the same factor for `o_tilde`. The deep dive shows why one factor keeps the ratio correct.
 
 %% hint
-For the causal mask, compare global indices: `rows` holds `i … i+Br-1` and `torch.arange(j, j + kj.shape[-2])` holds the key indices. Mask where the key index is larger than the query index.
+The causal mask must compare **global** indices, because the tile covers rows `i …` and columns `j …` of the full matrix, not rows and columns `0 …`. `query_index` gives the global index of each query row. Make the same vector for the keys of this block, and mask the scores with `-inf` where the key index is larger than the query index. Then `exp` gives 0 for these keys.
 
 %% hint
-The order matters: compute `alpha` with the old `m`, and update `m` last.
+The shapes: `scores` and `p_tilde` are `(..., Br, Bc)`, the statistics are `(..., Br)`, and `o_tilde` is `(..., Br, d)`. A row statistic needs `[..., None]` to broadcast over the columns or over `d`. The rescale factor uses the old `m`, so update `m` last. If you update it first, then the factor is always 1, and the check fails only for inputs whose max changes between blocks.
 
 %% code
 # ✅ Check Exercise 7a: compare with F.scaled_dot_product_attention, and make sure that no N x N tensor exists
@@ -974,11 +1196,20 @@ for _N, _d, _Br, _Bc in [(128, 16, 32, 32), (200, 32, 64, 48), (77, 8, 16, 64)]:
     for _causal in (False, True):
         _ref = F.scaled_dot_product_attention(_q, _k, _v, is_causal=_causal)
         _out = flash_attention(_q, _k, _v, causal=_causal, Br=_Br, Bc=_Bc)
-        assert torch.allclose(_out, _ref, atol=1e-5), f"wrong output for N={_N}, causal={_causal}"
-_q = torch.randn(1, 1, 512, 16) * 20       # large scores: the online max must keep exp() finite
-assert torch.allclose(flash_attention(_q, _q, _q, Br=64, Bc=64), F.scaled_dot_product_attention(_q, _q, _q), atol=1e-4)
+        assert torch.allclose(
+            _out, _ref, atol=1e-5
+        ), f"wrong output for N={_N}, causal={_causal}"
+# Large scores: the online max must keep exp() finite.
+_q = torch.randn(1, 1, 512, 16) * 20
+assert torch.allclose(
+    flash_attention(_q, _q, _q, Br=64, Bc=64),
+    F.scaled_dot_product_attention(_q, _q, _q),
+    atol=1e-4,
+)
 _largest = kt.max_intermediate(flash_attention, _q, _q, _q, causal=True, Br=64, Bc=64)
-assert _largest < 512 * 512 / 16, f"a tensor with {_largest} entries exists: never make the N x N score matrix"
+assert (
+    _largest < 512 * 512 / 16
+), f"a tensor with {_largest} entries exists: never make the N x N score matrix"
 passed("7a")
 
 %% md
@@ -990,18 +1221,33 @@ The first part measures the largest tensor that each version creates. The second
 * If $K$ and $V$ stay in the L2 cache, FlashAttention moves only $4Nd$. The real value is between the two FlashAttention numbers.
 
 %% code
-torch.manual_seed(0)
-Nt = 1024
-q1 = torch.randn(1, 1, Nt, 64)
-naive_attn = lambda q, k, v: torch.softmax(q @ k.transpose(-2, -1) / 8, -1) @ v
-print(f"N = {Nt}: largest tensor in naive attention {kt.max_intermediate(naive_attn, q1, q1, q1):,} entries, "
-      f"in flash_attention {kt.max_intermediate(flash_attention, q1, q1, q1, Br=64, Bc=64):,} entries")
+def naive_attention(q, k, v):
+    """Attention with the full (N, N) score matrix. 8 = sqrt(d) for d = 64."""
+    scores = q @ k.transpose(-2, -1) / 8
+    return torch.softmax(scores, -1) @ v
 
-print(f"\n{'N':>6} {'standard':>14} {'flash, no L2':>14} {'flash, K/V in L2':>17} {'standard / flash':>17}")
-for Ns in [1024, 4096, 16384, 65536]:
-    t = kt.attention_hbm_elems(Ns, 64, 128)
-    print(f"{Ns:6d} {t['standard']:14,} {t['flash']:14,} {t['flash_l2']:17,} "
-          f"{t['standard'] / t['flash']:8.1f} to {t['standard'] / t['flash_l2']:6.0f}")
+
+torch.manual_seed(0)
+N_demo = 1024
+q_demo = torch.randn(1, 1, N_demo, 64)
+largest_naive = kt.max_intermediate(naive_attention, q_demo, q_demo, q_demo)
+largest_flash = kt.max_intermediate(
+    flash_attention, q_demo, q_demo, q_demo, Br=64, Bc=64
+)
+print(
+    f"N = {N_demo}: largest tensor in naive attention {largest_naive:,} entries, "
+    f"in flash_attention {largest_flash:,} entries"
+)
+
+print(
+    f"\n{'N':>6} {'standard':>14} {'flash, no L2':>14} {'flash, K/V in L2':>17} {'standard / flash':>17}"
+)
+for seq_len in [1024, 4096, 16384, 65536]:
+    traffic = kt.attention_hbm_elems(seq_len, 64, 128)
+    print(
+        f"{seq_len:6d} {traffic['standard']:14,} {traffic['flash']:14,} {traffic['flash_l2']:17,} "
+        f"{traffic['standard'] / traffic['flash']:8.1f} to {traffic['standard'] / traffic['flash_l2']:6.0f}"
+    )
 
 %% md
 **Result.** Naive attention creates a tensor of $N^2 = 1{,}048{,}576$ entries. `flash_attention` never creates anything larger than its `(N, d)` output of 65,536 entries. Its score tile has only $64 \times 64 = 4{,}096$ entries.
@@ -1023,7 +1269,7 @@ The CPU version here is not faster than `F.scaled_dot_product_attention`. It run
 * §3.2: the loops swap. $Q$ is outside, and each thread block owns one query block. The thread blocks are independent, so the kernel also parallelizes over the sequence length. The paper notes that Phil Tillet first used this order in the Triton tutorial.
 * §3.3: the warps of a block split $Q$, not $K$ and $V$. Then the warps do not exchange partial results through shared memory.
 
-For causal attention, FlashAttention-2 skips the key blocks above the diagonal. The paper reports a speedup of "around 1.7-1.8×" from this skip. Your `hi = min(N, i + Br)` is the same skip.
+For causal attention, FlashAttention-2 skips the key blocks above the diagonal. The paper reports a speedup of "around 1.7-1.8×" from this skip. The `key_end = min(N, i + Br)` of Exercise 7a is the same skip.
 
 ### ✍️ Exercise 7b ⭐⭐⭐ — FlashAttention forward pass in Triton
 
@@ -1031,90 +1277,140 @@ The grid is 2-D: `program_id(0)` is the query block, and `program_id(1)` is the 
 
 %% code linux
 # >>> EXERCISE 7b: the FlashAttention forward kernel
-# TODO: my_flash_kernel(Q, K, V, O, N, scale, D, BM, BN, CAUSAL  (the last 4 are tl.constexpr)):
-# TODO:   pid_m = tl.program_id(0); bh = tl.program_id(1); base = bh * N * D
-# TODO:   offs_m = pid_m * BM + tl.arange(0, BM); offs_d = tl.arange(0, D)
-# TODO:   load the q tile (BM, D) with the mask offs_m < N (other=0)
-# TODO:   m_i = -inf, l_i = 0 (both (BM,), float32), acc = zeros (BM, D)
-# TODO:   hi = N, or tl.minimum(N, (pid_m + 1) * BM) if CAUSAL
-# TODO:   for start in range(0, hi, BN): load the k and v tiles (BN, D); s = tl.dot(q, tl.trans(k)) * scale
-# TODO:     set s to -inf where the key index >= N, and (if CAUSAL) where the key index > the query index
-# TODO:     then the online update of Exercise 7a, with acc += tl.dot(p.to(v.dtype), v)
-# TODO:   store acc / l_i[:, None] with the mask offs_m < N
-# TODO: my_flash(q, k, v, causal=False, BM=64, BN=64): q, k, v are (B, H, N, D); return (B, H, N, D)
+# TODO: write  my_flash_kernel(Q, K, V, OUT, N, scale, D, BM, BN, CAUSAL), the last 4
+#       tl.constexpr. Q, K, V, OUT are contiguous (B*H, N, D). One program computes the
+#       output of BM queries of one head with the algorithm of Exercise 7a, and never
+#       stores a score tile in memory. All N must work, not only multiples of BM and BN.
+# TODO: write  my_flash(q, k, v, causal=False, BM=64, BN=64): q, k, v are (B, H, N, D).
+#       Returns attention(q, k, v) with the shape (B, H, N, D).
 # ---
 @triton.jit
-def my_flash_kernel(Q, K, V, O, N, scale, D: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr,
-                    CAUSAL: tl.constexpr):
-    pid_m = tl.program_id(0)
-    bh = tl.program_id(1)
-    base = bh * N * D
-    offs_m = pid_m * BM + tl.arange(0, BM)
+def my_flash_kernel(
+    Q,
+    K,
+    V,
+    OUT,
+    N,
+    scale,
+    D: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    CAUSAL: tl.constexpr,
+):
+    pid_m = tl.program_id(0)  # the query block
+    batch_head = tl.program_id(1)  # the (batch, head) pair
+    head_start = batch_head * N * D  # each (N, D) head is contiguous
+    offs_m = pid_m * BM + tl.arange(0, BM)  # query indices
     offs_d = tl.arange(0, D)
-    q = tl.load(Q + base + offs_m[:, None] * D + offs_d[None, :], mask=offs_m[:, None] < N, other=0.0)
+    q_mask = offs_m[:, None] < N
+    q_ptrs = Q + head_start + offs_m[:, None] * D + offs_d[None, :]
+    q = tl.load(q_ptrs, mask=q_mask, other=0.0)  # (BM, D)
     m_i = tl.full((BM,), float("-inf"), dtype=tl.float32)
-    l_i = tl.zeros((BM,), dtype=tl.float32)
-    acc = tl.zeros((BM, D), dtype=tl.float32)
-    hi = N
+    ell = tl.zeros((BM,), dtype=tl.float32)
+    o_tilde = tl.zeros((BM, D), dtype=tl.float32)
+    key_end = N
     if CAUSAL:
-        hi = tl.minimum(N, (pid_m + 1) * BM)
-    for start in range(0, hi, BN):
-        offs_n = start + tl.arange(0, BN)
-        k = tl.load(K + base + offs_n[:, None] * D + offs_d[None, :], mask=offs_n[:, None] < N, other=0.0)
-        v = tl.load(V + base + offs_n[:, None] * D + offs_d[None, :], mask=offs_n[:, None] < N, other=0.0)
-        s = tl.dot(q, tl.trans(k)) * scale
-        valid = offs_n[None, :] < N
+        key_end = tl.minimum(N, (pid_m + 1) * BM)  # skip the blocks above the diagonal
+    for start in range(0, key_end, BN):
+        offs_n = start + tl.arange(0, BN)  # key indices
+        kv_mask = offs_n[:, None] < N
+        kv_offsets = head_start + offs_n[:, None] * D + offs_d[None, :]
+        k = tl.load(K + kv_offsets, mask=kv_mask, other=0.0)  # (BN, D)
+        v = tl.load(V + kv_offsets, mask=kv_mask, other=0.0)
+        scores = tl.dot(q, tl.trans(k)) * scale  # (BM, BN)
+        valid = offs_n[None, :] < N  # padding keys get -inf
         if CAUSAL:
             valid = valid & (offs_n[None, :] <= offs_m[:, None])
-        s = tl.where(valid, s, float("-inf"))
-        m_new = tl.maximum(m_i, tl.max(s, axis=1))
-        alpha = tl.exp(m_i - m_new)
-        p = tl.exp(s - m_new[:, None])
-        l_i = l_i * alpha + tl.sum(p, axis=1)
-        acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
+        scores = tl.where(valid, scores, float("-inf"))
+        m_new = tl.maximum(m_i, tl.max(scores, axis=1))
+        correction = tl.exp(m_i - m_new)
+        p_tilde = tl.exp(scores - m_new[:, None])
+        ell = ell * correction + tl.sum(p_tilde, axis=1)
+        pv = tl.dot(p_tilde.to(v.dtype), v)  # tl.dot needs one dtype
+        o_tilde = o_tilde * correction[:, None] + pv
         m_i = m_new
-    tl.store(O + base + offs_m[:, None] * D + offs_d[None, :], (acc / l_i[:, None]).to(O.dtype.element_ty),
-             mask=offs_m[:, None] < N)
+    out = o_tilde / ell[:, None]
+    out_ptrs = OUT + head_start + offs_m[:, None] * D + offs_d[None, :]
+    tl.store(out_ptrs, out.to(OUT.dtype.element_ty), mask=q_mask)
+
 
 def my_flash(q, k, v, causal=False, BM=64, BN=64):
     B, H, N, D = q.shape
-    q3, k3, v3 = (t.reshape(B * H, N, D).contiguous() for t in (q, k, v))
-    o = torch.empty_like(q3)
-    my_flash_kernel[(triton.cdiv(N, BM), B * H)](q3, k3, v3, o, N, 1.0 / math.sqrt(D),
-                                                 D=D, BM=BM, BN=BN, CAUSAL=causal)
-    return o.reshape(B, H, N, D)
+    # The kernel expects (B * H, N, D) with each head contiguous.
+    q_heads = q.reshape(B * H, N, D).contiguous()
+    k_heads = k.reshape(B * H, N, D).contiguous()
+    v_heads = v.reshape(B * H, N, D).contiguous()
+    out = torch.empty_like(q_heads)
+    grid = (triton.cdiv(N, BM), B * H)
+    scale = 1.0 / math.sqrt(D)
+    my_flash_kernel[grid](
+        q_heads, k_heads, v_heads, out, N, scale, D=D, BM=BM, BN=BN, CAUSAL=causal
+    )
+    return out.reshape(B, H, N, D)
+
+
 # <<<
 
 %% hint
-The first key block always contains key 0, and key 0 is valid for each query row, also with the causal mask. Thus `m_i` is finite after the first block, and a later block that is fully masked for a row gives `exp(-inf - m_i) = 0`, not NaN. This is why the Triton kernel needs no `clamp_min`. The store mask drops the padding rows (`offs_m >= N`).
+One program is one query block of one head, so the grid has two dimensions: `program_id(0)` selects the block, and `program_id(1)` selects the head. The inputs are contiguous `(B·H, N, D)`, so head `h` starts `h * N * D` elements after the base pointer. All tiles of the program use this offset. Inside the head, the tiles are 2-D pointer tiles as in Exercise 5b, with a row stride of `D`.
 
 %% hint
-`tl.trans(k)` is the `(D, BN)` transpose. `tl.dot` needs both inputs in the same dtype, so cast `p` to the dtype of `v` before the second dot.
+The loop body is Exercise 7a in tiles: `tl.dot(q, tl.trans(k))` is the score tile, and `tl.where` replaces the masked scores with `-inf`. The mask has two parts. The keys at index `N` or more are padding of the last block, and they must get `-inf` in each case. If `CAUSAL`, then the keys after the query also get `-inf`. `tl.dot` needs both inputs in the same dtype, so cast the probabilities to the dtype of `v` before the second dot.
+
+%% hint
+This kernel needs no `clamp_min`, because the first key block always contains key 0. Key 0 is valid for each query row, also with the causal mask. Thus `m_i` is finite after the first block, and a later block that is fully masked for a row gives `exp(-inf - m_i) = 0`, not NaN. The padding query rows (index `N` or more) also see key 0, so they stay finite, and the store mask drops them.
 
 %% code linux
 # ✅ Check Exercise 7b
 torch.manual_seed(0)
 for _N, _D in [(64, 16), (150, 32), (200, 64)]:
-    _q, _k, _v = (torch.randn(2, 2, _N, _D) for _ in range(3))
+    _q = torch.randn(2, 2, _N, _D)
+    _k = torch.randn(2, 2, _N, _D)
+    _v = torch.randn(2, 2, _N, _D)
     for _causal in (False, True):
         _ref = F.scaled_dot_product_attention(_q, _k, _v, is_causal=_causal)
-        assert torch.allclose(my_flash(_q, _k, _v, causal=_causal), _ref, atol=1e-5), f"wrong for N={_N}, causal={_causal}"
-        assert torch.allclose(my_flash(_q, _k, _v, causal=_causal), flash_attention(_q, _k, _v, causal=_causal), atol=1e-5)
+        _out = my_flash(_q, _k, _v, causal=_causal)
+        assert torch.allclose(
+            _out, _ref, atol=1e-5
+        ), f"wrong for N={_N}, causal={_causal}"
+        _cpu_tiles = flash_attention(_q, _k, _v, causal=_causal)
+        assert torch.allclose(
+            _out, _cpu_tiles, atol=1e-5
+        ), "does not match flash_attention of Exercise 7a"
 passed("7b")
 
 %% code gpu
 # Needs an NVIDIA GPU with triton (L40), and about 15 GB of free GPU memory for the naive version at N = 8192.
 # Forward pass in fp16: the module kernel, PyTorch SDPA (it selects its own fused backend), and naive attention.
+from functools import partial
+
+
+def naive_causal_attention(q, k, v):
+    """Causal attention with the full (N, N) score matrix in HBM. 8 = sqrt(64)."""
+    N = q.shape[-2]
+    future = torch.ones(N, N, device=q.device, dtype=torch.bool).triu(1)
+    scores = (q @ k.transpose(-2, -1) / 8).masked_fill(future, float("-inf"))
+    return torch.softmax(scores, -1) @ v
+
+
+B, H, D = 2, 16, 64
 for N in [1024, 4096, 8192]:
-    B, H, D = 2, 16, 64
-    q, k, v = (torch.randn(B, H, N, D, device="cuda", dtype=torch.float16) for _ in range(3))
+    shape = (B, H, N, D)
+    q = torch.randn(shape, device="cuda", dtype=torch.float16)
+    k = torch.randn(shape, device="cuda", dtype=torch.float16)
+    v = torch.randn(shape, device="cuda", dtype=torch.float16)
     ref = F.scaled_dot_product_attention(q, k, v, is_causal=True)
     assert (kt.triton_flash_attention(q, k, v, causal=True) - ref).abs().max() < 1e-2
-    flops = 4 * B * H * N * N * D / 2                     # two matmuls, half of them skipped by the causal mask
-    for name, fn in [("Triton (llmlab)", lambda: kt.triton_flash_attention(q, k, v, causal=True)),
-                     ("torch SDPA", lambda: F.scaled_dot_product_attention(q, k, v, is_causal=True)),
-                     ("naive (N x N in HBM)", lambda: torch.softmax((q @ k.transpose(-2, -1) / 8).masked_fill(
-                         torch.ones(N, N, device="cuda", dtype=torch.bool).triu(1), float("-inf")), -1) @ v)]:
+    # Two matmuls of 2 N^2 D FLOPs each. The causal mask skips half of them.
+    flops = 4 * B * H * N * N * D / 2
+    for name, fn in [
+        ("Triton (llmlab)", partial(kt.triton_flash_attention, q, k, v, causal=True)),
+        (
+            "torch SDPA",
+            partial(F.scaled_dot_product_attention, q, k, v, is_causal=True),
+        ),
+        ("naive (N x N in HBM)", partial(naive_causal_attention, q, k, v)),
+    ]:
         ms = kt.cuda_time_ms(fn, reps=20)
         print(f"N = {N:5d} {name:22} {ms:8.3f} ms  {flops / ms / 1e9:6.1f} TFLOPS")
     del q, k, v, ref
@@ -1148,8 +1444,11 @@ Sources: the PTX ISA (the "Target ISA Notes" of each instruction), the feature t
 print(f"{'kernel':10} {'target':8} {'shared':>8}  instructions")
 for kernel, blocks in [("matmul", (128, 128, 32)), ("tma_scale", (64, 64, 0))]:
     for arch in (89, 90, 100):
-        r = kt.compile_report(kernel, arch, blocks=blocks)
-        print(f"{kernel:10} {r['target']:8} {r['shared_bytes']:6d} B  {', '.join(r['instructions'])}")
+        report = kt.compile_report(kernel, arch, blocks=blocks)
+        instructions = ", ".join(report["instructions"])
+        print(
+            f"{kernel:10} {report['target']:8} {report['shared_bytes']:6d} B  {instructions}"
+        )
 
 %% md
 **Result (from a run in the Linux container, Triton 3.9).** The same source gives three different programs:
@@ -1171,10 +1470,13 @@ On Ada, `cp.async` does the copy, but the threads must compute each address. On 
 
 %% code
 n_tiles, latency, compute = 16, 4.0, 1.0
-best = n_tiles * compute + latency
-for s in [1, 2, 3, 4, 5, 6, 8]:
-    t = kt.pipeline_time(n_tiles, latency, compute, s, t_issue=0.25)
-    print(f"stages = {s}: total time {t:5.1f}   Tensor Core busy {n_tiles * compute / t:5.1%}   (best possible {best:.0f})")
+best = n_tiles * compute + latency  # only the first load is visible
+for stages in [1, 2, 3, 4, 5, 6, 8]:
+    total = kt.pipeline_time(n_tiles, latency, compute, stages, t_issue=0.25)
+    busy = n_tiles * compute / total
+    print(
+        f"stages = {stages}: total time {total:5.1f}   Tensor Core busy {busy:5.1%}   (best possible {best:.0f})"
+    )
 
 %% md
 **Result.** With one stage, each tile waits for its own load: $16 \times (4 + 1) = 80$ units, and the Tensor Cores are busy only 20 % of the time. Each additional stage hides more of the latency. With $s = 5 = \text{latency}/\text{compute} + 1$ stages, the time is $16 + 4 = 20$ units, the best possible: only the first load is visible. More stages give no more gain but use more shared memory. This trade is one of the choices of the autotuner, together with the tile size and `num_warps`.
@@ -1195,13 +1497,26 @@ The reason is the deep dive of Section 6. $\ell$ and $\tilde O$ can use **any** 
 
 %% code
 torch.manual_seed(0)
-qa, ka, va = (torch.randn(2, 4, 1024, 64) for _ in range(3))
-ref = F.scaled_dot_product_attention(qa, ka, va, is_causal=True)
+q_lazy, k_lazy, v_lazy = (torch.randn(2, 4, 1024, 64) for _ in range(3))
+ref = F.scaled_dot_product_attention(q_lazy, k_lazy, v_lazy, is_causal=True)
 for tau in [0.0, 1.0, 4.0, 8.0]:
-    st = {}
-    out = kt.flash_attention_ref(qa, ka, va, causal=True, Br=64, Bc=64, rescale_threshold=tau, stats=st)
-    print(f"tau = {tau:3.1f}: max error {(out - ref).abs().max():.1e}, "
-          f"rescaled (row, key block) pairs {st['rescales']:6d} of {st['row_blocks']} ({st['rescales'] / st['row_blocks']:.1%})")
+    stats = {}
+    out = kt.flash_attention_ref(
+        q_lazy,
+        k_lazy,
+        v_lazy,
+        causal=True,
+        Br=64,
+        Bc=64,
+        rescale_threshold=tau,
+        stats=stats,
+    )
+    max_error = (out - ref).abs().max()
+    rescale_fraction = stats["rescales"] / stats["row_blocks"]
+    print(
+        f"tau = {tau:3.1f}: max error {max_error:.1e}, "
+        f"rescaled (row, key block) pairs {stats['rescales']:6d} of {stats['row_blocks']} ({rescale_fraction:.1%})"
+    )
 
 %% md
 **Result.** With τ = 0 (the FlashAttention-2 rule), the reference max changes in about 20 % of the (row, key block) steps. Each change costs a rescale of a row of the accumulator. With τ = 1, only about 3 % of the steps rescale, and with τ = 4 none do in this test. The error stays at float32 rounding for each τ. The exponentials are at most $e^{\tau}$, so a τ of about 8 is still far from an overflow in float32. The post gives no value for τ. In a real kernel, the decision is made "at warp granularity to avoid divergence", and a separate "correction" warpgroup does the rescale.

@@ -21,6 +21,7 @@ The notebook exercises build the same functions. The parts:
 ``llmlab/distributed_torchrun.py`` is a script for ``torchrun``. It runs the
 same ideas on GPUs (NCCL) or on the CPU (gloo).
 """
+
 from __future__ import annotations
 
 import copy
@@ -42,7 +43,11 @@ import torch.nn.functional as F
 # ----------------------------------------------------------------------------
 def matmul_params(model) -> int:
     """Number of weights in the matrix multiplies of the blocks of llmlab.gpt.GPT (Kaplan's N)."""
-    return sum(p.numel() for n, p in model.named_parameters() if n.startswith("blocks.") and p.ndim == 2)
+    total = 0
+    for name, param in model.named_parameters():
+        if name.startswith("blocks.") and param.ndim == 2:
+            total += param.numel()
+    return total
 
 
 def gpt_forward_flops(cfg, B: int, T: int) -> int:
@@ -62,41 +67,60 @@ def measure_flops(fn) -> int:
     """Run fn() under torch.utils.flop_counter.FlopCounterMode and return the total FLOPs."""
     from torch.utils.flop_counter import FlopCounterMode
 
-    with FlopCounterMode(display=False) as fc:
+    with FlopCounterMode(display=False) as counter:
         fn()
-    return fc.get_total_flops()
+    return counter.get_total_flops()
 
 
 # ----------------------------------------------------------------------------
 # 2. Chinchilla scaling-law fits (Hoffmann et al. 2022, Section 3.3 and D.2)
 # ----------------------------------------------------------------------------
-HOFFMANN = dict(A=406.4, B=410.7, E=1.69, alpha=0.34, beta=0.28)            # Eq. (10)
-HOFFMANN_PRECISE = dict(A=406.4, B=410.7, E=1.6934, alpha=0.3392, beta=0.2849)  # Besiroglu et al., Eq. (4)
-EPOCH = dict(A=482.01, B=2085.43, E=1.8172, alpha=0.3478, beta=0.3658)       # Besiroglu et al., Eq. (3)
-EPOCH_CSV_URL = ("https://raw.githubusercontent.com/epoch-research/analyzing-chinchilla/"
-                 "main/data/svg_extracted_data.csv")
+HOFFMANN = dict(A=406.4, B=410.7, E=1.69, alpha=0.34, beta=0.28)  # Eq. (10)
+HOFFMANN_PRECISE = dict(
+    A=406.4, B=410.7, E=1.6934, alpha=0.3392, beta=0.2849
+)  # Besiroglu et al., Eq. (4)
+EPOCH = dict(
+    A=482.01, B=2085.43, E=1.8172, alpha=0.3478, beta=0.3658
+)  # Besiroglu et al., Eq. (3)
+EPOCH_CSV_URL = (
+    "https://raw.githubusercontent.com/epoch-research/analyzing-chinchilla/"
+    "main/data/svg_extracted_data.csv"
+)
 # Starting points for L-BFGS: (a, b, e, alpha, beta) with A = e^a, B = e^b, E = e^e.
-DEFAULT_GRID = ([0.0, 10.0, 20.0], [0.0, 10.0, 20.0], [-1.0, 0.0, 0.5], [0.25, 0.5, 1.0], [0.25, 0.5, 1.0])
+DEFAULT_GRID = (
+    [0.0, 10.0, 20.0],
+    [0.0, 10.0, 20.0],
+    [-1.0, 0.0, 0.5],
+    [0.25, 0.5, 1.0],
+    [0.25, 0.5, 1.0],
+)
 
 
 def chinchilla_loss(N, D, p: dict):
     """L(N, D) = E + A / N^alpha + B / D^beta."""
-    return p["E"] + p["A"] / np.asarray(N, float) ** p["alpha"] + p["B"] / np.asarray(D, float) ** p["beta"]
+    return (
+        p["E"]
+        + p["A"] / np.asarray(N, float) ** p["alpha"]
+        + p["B"] / np.asarray(D, float) ** p["beta"]
+    )
 
 
 def lse_log_loss(theta, N, D):
     """log L(N, D) with theta = (a, b, e, alpha, beta), as a log-sum-exp (Hoffmann et al., Eq. 3)."""
     a, b, e, alpha, beta = theta
-    logN, logD = np.log(np.asarray(N, float)), np.log(np.asarray(D, float))
-    terms = np.stack([a - alpha * logN, b - beta * logD, np.full_like(logN, e)])
-    m = terms.max(0)
-    return m + np.log(np.exp(terms - m).sum(0))
+    log_N = np.log(np.asarray(N, float))
+    log_D = np.log(np.asarray(D, float))
+    terms = np.stack([a - alpha * log_N, b - beta * log_D, np.full_like(log_N, e)])
+    largest = terms.max(0)  # subtract it so that exp() cannot overflow
+    return largest + np.log(np.exp(terms - largest).sum(0))
 
 
 def huber(r, delta: float):
     """The Huber loss of each residual: r^2 / 2 near 0, delta (|r| - delta / 2) far from 0."""
-    r = np.abs(r)
-    return np.where(r <= delta, 0.5 * r ** 2, delta * (r - 0.5 * delta))
+    size = np.abs(r)
+    quadratic = 0.5 * size**2
+    linear = delta * (size - 0.5 * delta)
+    return np.where(size <= delta, quadratic, linear)
 
 
 def huber_objective(theta, N, D, L, delta: float = 1e-3) -> float:
@@ -106,28 +130,41 @@ def huber_objective(theta, N, D, L, delta: float = 1e-3) -> float:
 
 def theta_to_params(theta) -> dict:
     a, b, e, alpha, beta = theta
-    return dict(A=math.exp(a), B=math.exp(b), E=math.exp(e), alpha=float(alpha), beta=float(beta))
+    return dict(
+        A=math.exp(a),
+        B=math.exp(b),
+        E=math.exp(e),
+        alpha=float(alpha),
+        beta=float(beta),
+    )
 
 
-def fit_chinchilla(N, D, L, objective=huber_objective, grid=DEFAULT_GRID, delta: float = 1e-3):
+def fit_chinchilla(
+    N, D, L, objective=huber_objective, grid=DEFAULT_GRID, delta: float = 1e-3
+):
     """Fit (A, B, E, alpha, beta) with L-BFGS from each point of a grid. Returns (params, objective value)."""
     from scipy.optimize import minimize
 
-    N, D, L = (np.asarray(v, float) for v in (N, D, L))
+    N = np.asarray(N, float)
+    D = np.asarray(D, float)
+    L = np.asarray(L, float)
     best = None
-    for x0 in itertools.product(*grid):
-        r = minimize(objective, np.array(x0), args=(N, D, L, delta), method="L-BFGS-B")
-        if best is None or r.fun < best.fun:
-            best = r
+    for start in itertools.product(*grid):
+        result = minimize(
+            objective, np.array(start), args=(N, D, L, delta), method="L-BFGS-B"
+        )
+        if best is None or result.fun < best.fun:
+            best = result
     return theta_to_params(best.x), float(best.fun)
 
 
 def compute_optimal(C, p: dict):
     """N_opt and D_opt for a FLOP budget C with C = 6 N D (Hoffmann et al., Eq. 4)."""
-    G = (p["alpha"] * p["A"] / (p["beta"] * p["B"])) ** (1 / (p["alpha"] + p["beta"]))
-    a = p["beta"] / (p["alpha"] + p["beta"])
-    b = p["alpha"] / (p["alpha"] + p["beta"])
-    return G * (C / 6) ** a, (C / 6) ** b / G
+    exponent_sum = p["alpha"] + p["beta"]
+    G = (p["alpha"] * p["A"] / (p["beta"] * p["B"])) ** (1 / exponent_sum)
+    n_exponent = p["beta"] / exponent_sum
+    d_exponent = p["alpha"] / exponent_sum
+    return G * (C / 6) ** n_exponent, (C / 6) ** d_exponent / G
 
 
 def load_chinchilla_points(drop_outliers: int = 5):
@@ -142,9 +179,9 @@ def load_chinchilla_points(drop_outliers: int = 5):
 
     path = download(EPOCH_CSV_URL, "15_chinchilla_svg_extracted_data.csv")
     rows = list(csv.DictReader(path.open()))
-    N = np.array([float(r["Model Size"]) for r in rows])
-    C = np.array([float(r["Training FLOP"]) for r in rows])
-    L = np.array([float(r["loss"]) for r in rows])
+    N = np.array([float(row["Model Size"]) for row in rows])
+    C = np.array([float(row["Training FLOP"]) for row in rows])
+    L = np.array([float(row["loss"]) for row in rows])
     D = C / (6 * N)
     keep = np.argsort(D / N)[drop_outliers:]
     keep.sort()
@@ -164,24 +201,32 @@ def char_data():
         from .gpt import CharTokenizer
 
         text = tiny_shakespeare()
-        tok = CharTokenizer(text)
-        data = torch.tensor(tok.encode(text), dtype=torch.long)
-        n = int(0.9 * len(data))
-        _CHAR.update(train=data[:n], val=data[n:], V=tok.vocab_size)
+        tokenizer = CharTokenizer(text)
+        data = torch.tensor(tokenizer.encode(text), dtype=torch.long)
+        n_train = int(0.9 * len(data))
+        _CHAR.update(train=data[:n_train], val=data[n_train:], V=tokenizer.vocab_size)
     return _CHAR["train"], _CHAR["val"], _CHAR["V"]
 
 
 def _gpt(width: int, n_layer: int, T: int, V: int):
     from .gpt import GPT, GPTConfig
 
-    return GPT(GPTConfig(vocab_size=V, block_size=T, n_layer=n_layer, n_head=max(1, width // 32), n_embd=width))
+    return GPT(
+        GPTConfig(
+            vocab_size=V,
+            block_size=T,
+            n_layer=n_layer,
+            n_head=max(1, width // 32),
+            n_embd=width,
+        )
+    )
 
 
 def _step(model, opt, data, T, B, gen, lr):
     from .gpt import get_batch
 
-    for g in opt.param_groups:
-        g["lr"] = lr
+    for group in opt.param_groups:
+        group["lr"] = lr
     x, y = get_batch(data, T, B, generator=gen)
     _, loss = model(x, y)
     opt.zero_grad(set_to_none=True)
@@ -189,8 +234,18 @@ def _step(model, opt, data, T, B, gen, lr):
     opt.step()
 
 
-def train_sweep(widths, eval_steps, n_layer: int = 2, T: int = 64, B: int = 16, lr: float = 3e-3,
-                warmup: int = 32, cooldown: float = 0.2, seed: int = 0, verbose: bool = True):
+def train_sweep(
+    widths,
+    eval_steps,
+    n_layer: int = 2,
+    T: int = 64,
+    B: int = 16,
+    lr: float = 3e-3,
+    warmup: int = 32,
+    cooldown: float = 0.2,
+    seed: int = 0,
+    verbose: bool = True,
+):
     """Train one GPT per width. For each value S in eval_steps, branch a cooldown run of S steps.
 
     The schedule is warmup-stable-decay (Hägele et al. 2024, Section 5): one run
@@ -201,31 +256,46 @@ def train_sweep(widths, eval_steps, n_layer: int = 2, T: int = 64, B: int = 16, 
     from .gpt import estimate_loss
 
     train, val, V = char_data()
-    out = []
-    for w in widths:
+    results = []
+    for width in widths:
         torch.manual_seed(seed)
-        model = _gpt(w, n_layer, T, V)
+        model = _gpt(width, n_layer, T, V)
         N = matmul_params(model)
-        opt = torch.optim.AdamW(model.parameters(), lr=lr, betas=(0.9, 0.95), weight_decay=0.0)
+        opt = torch.optim.AdamW(
+            model.parameters(), lr=lr, betas=(0.9, 0.95), weight_decay=0.0
+        )
         gen = torch.Generator().manual_seed(seed)
-        s = 0
-        for S in sorted(eval_steps):
-            start = int((1 - cooldown) * S)
-            while s < start:
-                s += 1
-                _step(model, opt, train, T, B, gen, lr * min(1.0, s / warmup))
-            m2, o2 = copy.deepcopy((model, opt))       # one deepcopy: o2 updates the parameters of m2
-            g2 = torch.Generator()
-            g2.set_state(gen.get_state())
-            k = S - start
-            for i in range(k):
-                _step(m2, o2, train, T, B, g2, lr * (1 - (i + 1) / k))
-            vl = estimate_loss(m2, val, T, batch_size=32, iters=10)
-            out.append(dict(width=w, N=N, D=S * B * T, steps=S, loss=vl))
-            del m2, o2
+        step = 0
+        for total_steps in sorted(eval_steps):
+            cooldown_start = int((1 - cooldown) * total_steps)
+            while step < cooldown_start:
+                step += 1
+                warmup_factor = min(1.0, step / warmup)
+                _step(model, opt, train, T, B, gen, lr * warmup_factor)
+            # One deepcopy of the pair, so that the copied optimizer updates the
+            # parameters of the copied model.
+            branch_model, branch_opt = copy.deepcopy((model, opt))
+            branch_gen = torch.Generator()
+            branch_gen.set_state(gen.get_state())
+            cooldown_steps = total_steps - cooldown_start
+            for i in range(cooldown_steps):
+                decay = 1 - (i + 1) / cooldown_steps
+                _step(branch_model, branch_opt, train, T, B, branch_gen, lr * decay)
+            val_loss = estimate_loss(branch_model, val, T, batch_size=32, iters=10)
+            results.append(
+                dict(
+                    width=width,
+                    N=N,
+                    D=total_steps * B * T,
+                    steps=total_steps,
+                    loss=val_loss,
+                )
+            )
+            del branch_model, branch_opt
         if verbose:
-            print(f"width {w:4d}  N = {N:8,d}  losses " + " ".join(f"{r['loss']:.3f}" for r in out if r["width"] == w))
-    return out
+            losses = [f"{r['loss']:.3f}" for r in results if r["width"] == width]
+            print(f"width {width:4d}  N = {N:8,d}  losses " + " ".join(losses))
+    return results
 
 
 # ----------------------------------------------------------------------------
@@ -239,8 +309,18 @@ def effective_data(U, R, r_star: float = R_STAR_D):
     return U + U * r_star * (1 - np.exp(-np.asarray(R, float) / r_star))
 
 
-def repeat_experiment(epochs, width: int = 64, n_layer: int = 2, steps: int = 960, T: int = 64,
-                      B: int = 16, lr: float = 3e-3, pieces: int = 64, seed: int = 0, verbose: bool = True):
+def repeat_experiment(
+    epochs,
+    width: int = 64,
+    n_layer: int = 2,
+    steps: int = 960,
+    T: int = 64,
+    B: int = 16,
+    lr: float = 3e-3,
+    pieces: int = 64,
+    seed: int = 0,
+    verbose: bool = True,
+):
     """Train with the same number of tokens D, but only D / epochs unique tokens.
 
     The unique tokens are `pieces` equal parts, spread over the training text, so
@@ -252,27 +332,50 @@ def repeat_experiment(epochs, width: int = 64, n_layer: int = 2, steps: int = 96
 
     train, val, V = char_data()
     D = steps * B * T
-    seg = len(train) // pieces
-    out = []
-    for ep in epochs:
-        U = D // ep
-        k = U // pieces
-        if k + T + 1 > seg:
-            raise ValueError(f"{D:,} tokens is more than the training text: use fewer steps")
-        sub = torch.cat([train[i * seg:i * seg + k + T + 1] for i in range(pieces)])
+    segment_len = len(train) // pieces
+    results = []
+    for num_epochs in epochs:
+        U = D // num_epochs
+        piece_len = U // pieces
+        # Each piece needs T + 1 more tokens, so that a window that starts at
+        # its last unique token is complete.
+        window_len = piece_len + T + 1
+        if window_len > segment_len:
+            raise ValueError(
+                f"{D:,} tokens is more than the training text: use fewer steps"
+            )
+        subset = torch.cat(
+            [
+                train[i * segment_len : i * segment_len + window_len]
+                for i in range(pieces)
+            ]
+        )
         torch.manual_seed(seed)
         model = _gpt(width, n_layer, T, V)
-        opt = torch.optim.AdamW(model.parameters(), lr=lr, betas=(0.9, 0.95), weight_decay=0.0)
+        opt = torch.optim.AdamW(
+            model.parameters(), lr=lr, betas=(0.9, 0.95), weight_decay=0.0
+        )
         gen = torch.Generator().manual_seed(seed)
-        for s in range(1, steps + 1):
-            decay = 1.0 if s < 0.8 * steps else (steps - s) / (0.2 * steps)
-            _step(model, opt, sub, T, B, gen, lr * min(1.0, s / 32) * decay)
-        r = dict(epochs=ep, unique=U, D=D, train=estimate_loss(model, sub, T, 32, 10),
-                 val=estimate_loss(model, val, T, 32, 10))
-        out.append(r)
+        for step in range(1, steps + 1):
+            # Constant lr, then a linear decay to 0 over the last 20% of the steps.
+            in_cooldown = step >= 0.8 * steps
+            decay = (steps - step) / (0.2 * steps) if in_cooldown else 1.0
+            warmup_factor = min(1.0, step / 32)
+            _step(model, opt, subset, T, B, gen, lr * warmup_factor * decay)
+        result = dict(
+            epochs=num_epochs,
+            unique=U,
+            D=D,
+            train=estimate_loss(model, subset, T, 32, 10),
+            val=estimate_loss(model, val, T, 32, 10),
+        )
+        results.append(result)
         if verbose:
-            print(f"{ep:3d} epochs  unique tokens {U:9,d}  train loss {r['train']:.3f}  val loss {r['val']:.3f}")
-    return out
+            print(
+                f"{num_epochs:3d} epochs  unique tokens {U:9,d}  "
+                f"train loss {result['train']:.3f}  val loss {result['val']:.3f}"
+            )
+    return results
 
 
 # ----------------------------------------------------------------------------
@@ -302,7 +405,9 @@ class NgramMLP(nn.Module):
         return [self.l2.weight, self.l3.weight]
 
     def forward(self, x):
-        h = F.relu(self.l3(F.relu(self.l2(F.relu(self.l1(x))))))
+        h = F.relu(self.l1(x))
+        h = F.relu(self.l2(h))
+        h = F.relu(self.l3(h))
         return self.out(h) * self.out_mult
 
 
@@ -323,23 +428,23 @@ def mup_setup(model: NgramMLP, lr: float, base_width: int = 64):
     nn.init.zeros_(model.out.weight)
     model.out_mult = r
     hidden = model.hidden()
-    ids = {id(p) for p in hidden}
-    others = [p for p in model.parameters() if id(p) not in ids]
+    hidden_ids = {id(param) for param in hidden}
+    others = [param for param in model.parameters() if id(param) not in hidden_ids]
     return [{"params": hidden, "lr": lr * r}, {"params": others, "lr": lr}]
-
-
-_NGRAM = {}
 
 
 def ngram_batch(gen, B: int = 256, K: int = 4, split: str = "train"):
     train, val, V = char_data()
     data = train if split == "train" else val
-    ix = torch.randint(0, len(data) - K - 1, (B,), generator=gen)
-    ctx = torch.stack([data[ix + k] for k in range(K)], 1)
-    return F.one_hot(ctx, V).float().view(B, -1), data[ix + K]
+    starts = torch.randint(0, len(data) - K - 1, (B,), generator=gen)
+    context = torch.stack([data[starts + offset] for offset in range(K)], 1)  # (B, K)
+    inputs = F.one_hot(context, V).float().view(B, -1)  # (B, K V)
+    return inputs, data[starts + K]
 
 
-def mlp_run(width: int, lr: float, setup, steps: int = 300, base_width: int = 64, seed: int = 0) -> float:
+def mlp_run(
+    width: int, lr: float, setup, steps: int = 300, base_width: int = 64, seed: int = 0
+) -> float:
     """Train one NgramMLP with Adam and return the validation loss."""
     torch.manual_seed(seed)
     model = NgramMLP(width)
@@ -358,30 +463,40 @@ def mlp_run(width: int, lr: float, setup, steps: int = 300, base_width: int = 64
 
 def mlp_lr_sweep(widths, lrs, setup, steps: int = 300, base_width: int = 64):
     """Validation loss for each (width, lr). Returns an array of shape (len(widths), len(lrs))."""
-    return np.array([[mlp_run(w, lr, setup, steps, base_width) for lr in lrs] for w in widths])
+    losses = np.zeros((len(widths), len(lrs)))
+    for row, width in enumerate(widths):
+        for column, lr in enumerate(lrs):
+            losses[row, column] = mlp_run(width, lr, setup, steps, base_width)
+    return losses
 
 
 def parabola_argmin(log2_lrs, losses) -> float:
     """The log2 lr at the minimum of a parabola through the best point and its two neighbors."""
-    i = int(np.clip(np.argmin(losses), 1, len(losses) - 2))
-    c = np.polyfit(log2_lrs[i - 1:i + 2], losses[i - 1:i + 2], 2)
-    return float(-c[1] / (2 * c[0])) if c[0] > 0 else float(log2_lrs[np.argmin(losses)])
+    best = int(np.argmin(losses))
+    center = int(np.clip(best, 1, len(losses) - 2))  # keep both neighbors in range
+    window = slice(center - 1, center + 2)
+    curvature, slope, _ = np.polyfit(log2_lrs[window], losses[window], 2)
+    if curvature <= 0:  # no minimum: use the best grid point
+        return float(log2_lrs[best])
+    return float(-slope / (2 * curvature))
 
 
 # ----------------------------------------------------------------------------
 # 5. Run a function in N processes (gloo)
 # ----------------------------------------------------------------------------
 def free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))  # port 0: the OS picks a free port
+        return sock.getsockname()[1]
 
 
 def _entry(rank, world_size, port, payload, queue):
+    # The spawned process imports this function by its name: keep the name.
     import cloudpickle
 
     torch.set_num_threads(1)
-    os.environ["MASTER_ADDR"], os.environ["MASTER_PORT"] = "127.0.0.1", str(port)
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
     dist.init_process_group("gloo", rank=rank, world_size=world_size)
     try:
         fn, args = cloudpickle.loads(payload)
@@ -408,9 +523,12 @@ def launch(fn, world_size: int, *args, timeout: float = 600):
     queue = ctx.Queue()
     payload = cloudpickle.dumps((fn, args))
     port = free_port()
-    procs = [ctx.Process(target=_entry, args=(r, world_size, port, payload, queue)) for r in range(world_size)]
-    for p in procs:
-        p.start()
+    processes = [
+        ctx.Process(target=_entry, args=(rank, world_size, port, payload, queue))
+        for rank in range(world_size)
+    ]
+    for process in processes:
+        process.start()
     results, errors = {}, []
     try:
         for _ in range(world_size):
@@ -421,13 +539,13 @@ def launch(fn, world_size: int, *args, timeout: float = 600):
             else:
                 errors.append(f"rank {rank}:\n{value}")
     finally:
-        for p in procs:
-            p.join(timeout=30)
-            if p.is_alive():
-                p.terminate()
+        for process in processes:
+            process.join(timeout=30)
+            if process.is_alive():
+                process.terminate()
     if errors:
         raise RuntimeError("a worker failed\n" + "\n".join(errors))
-    return [results[r] for r in range(world_size)]
+    return [results[rank] for rank in range(world_size)]
 
 
 # ----------------------------------------------------------------------------
@@ -435,10 +553,10 @@ def launch(fn, world_size: int, *args, timeout: float = 600):
 # ----------------------------------------------------------------------------
 def allreduce_gradients(model: nn.Module, world_size: int) -> None:
     """DDP by hand: replace each gradient with its mean over all ranks."""
-    for p in model.parameters():
-        if p.grad is not None:
-            dist.all_reduce(p.grad, op=dist.ReduceOp.SUM)
-            p.grad /= world_size
+    for param in model.parameters():
+        if param.grad is not None:
+            dist.all_reduce(param.grad, op=dist.ReduceOp.SUM)
+            param.grad /= world_size
 
 
 def zero_model_state_bytes(psi: float, nd: int, stage: int, k: int = 12) -> float:
@@ -448,14 +566,16 @@ def zero_model_state_bytes(psi: float, nd: int, stage: int, k: int = 12) -> floa
     momentum, variance). Stage 1 shards the k psi, stage 2 also the gradients,
     stage 3 also the parameters, over nd devices. Stage 0 is plain DDP.
     """
-    p, g, o = 2 * psi, 2 * psi, k * psi
+    param_bytes = 2 * psi
+    grad_bytes = 2 * psi
+    optimizer_bytes = k * psi
     if stage >= 1:
-        o /= nd
+        optimizer_bytes /= nd
     if stage >= 2:
-        g /= nd
+        grad_bytes /= nd
     if stage >= 3:
-        p /= nd
-    return p + g + o
+        param_bytes /= nd
+    return param_bytes + grad_bytes + optimizer_bytes
 
 
 class ZeRO1Adam:
@@ -478,36 +598,46 @@ class ZeRO1Adam:
         self.n = flat.numel()
         self.S = math.ceil(self.n / world_size)
         flat = F.pad(flat, (0, self.S * world_size - self.n))
-        self.shard = flat[rank * self.S:(rank + 1) * self.S].clone().requires_grad_(True)
+        self.shard = (
+            flat[rank * self.S : (rank + 1) * self.S].clone().requires_grad_(True)
+        )
         self.opt = torch.optim.Adam([self.shard], lr=lr, **adam_kw)
 
     def zero_grad(self):
-        for p in self.params:
-            p.grad = None
+        for param in self.params:
+            param.grad = None
 
     @torch.no_grad()
     def step(self):
         from torch.nn.utils import vector_to_parameters
 
-        g = torch.cat([p.grad.reshape(-1) for p in self.params])
-        g = F.pad(g, (0, self.S * self.world - self.n))
-        g_shard = torch.empty(self.S)
-        dist.reduce_scatter_tensor(g_shard, g, op=dist.ReduceOp.SUM)
-        self.shard.grad = g_shard / self.world
+        padded_len = self.S * self.world
+        flat_grad = torch.cat([param.grad.reshape(-1) for param in self.params])
+        flat_grad = F.pad(flat_grad, (0, padded_len - self.n))
+        grad_shard = torch.empty(self.S)
+        dist.reduce_scatter_tensor(grad_shard, flat_grad, op=dist.ReduceOp.SUM)
+        self.shard.grad = grad_shard / self.world
         self.opt.step()
-        full = torch.empty(self.S * self.world)
-        dist.all_gather_into_tensor(full, self.shard.detach())
-        vector_to_parameters(full[:self.n], self.params)
+        flat_params = torch.empty(padded_len)
+        dist.all_gather_into_tensor(flat_params, self.shard.detach())
+        vector_to_parameters(flat_params[: self.n], self.params)
 
     def state_numel(self) -> int:
-        st = self.opt.state[self.shard]
-        return sum(v.numel() for k, v in st.items() if k != "step")
+        state = self.opt.state[self.shard]
+        return sum(value.numel() for key, value in state.items() if key != "step")
 
 
-def make_mlp(d_in: int = 8, d_hidden: int = 32, d_out: int = 4, seed: int = 0) -> nn.Sequential:
+def make_mlp(
+    d_in: int = 8, d_hidden: int = 32, d_out: int = 4, seed: int = 0
+) -> nn.Sequential:
     torch.manual_seed(seed)
-    return nn.Sequential(nn.Linear(d_in, d_hidden), nn.Tanh(), nn.Linear(d_hidden, d_hidden), nn.Tanh(),
-                         nn.Linear(d_hidden, d_out))
+    return nn.Sequential(
+        nn.Linear(d_in, d_hidden),
+        nn.Tanh(),
+        nn.Linear(d_hidden, d_hidden),
+        nn.Tanh(),
+        nn.Linear(d_hidden, d_out),
+    )
 
 
 def train_single(model, X, Y, steps: int, make_opt):
@@ -540,9 +670,9 @@ def fsdp2_worker(rank, world_size, state, X, Y, steps, lr):
         opt.zero_grad(set_to_none=True)
         loss.backward()
         opt.step()
-    local = sum(p.to_local().numel() for p in model.parameters())
-    full = [p.full_tensor().detach().clone() for p in model.parameters()]
-    return dict(local_numel=local, full=full, kind=type(model[0].weight).__name__)
+    local_numel = sum(param.to_local().numel() for param in model.parameters())
+    full = [param.full_tensor().detach().clone() for param in model.parameters()]
+    return dict(local_numel=local_numel, full=full, kind=type(model[0].weight).__name__)
 
 
 # ----------------------------------------------------------------------------
@@ -591,17 +721,18 @@ class GatherSeq(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x):
-        ws = dist.get_world_size()
-        out = torch.empty((x.shape[0] * ws, *x.shape[1:]), dtype=x.dtype)
-        dist.all_gather_into_tensor(out, x.contiguous())
-        return out
+        world_size = dist.get_world_size()
+        gathered = torch.empty((x.shape[0] * world_size, *x.shape[1:]), dtype=x.dtype)
+        dist.all_gather_into_tensor(gathered, x.contiguous())
+        return gathered
 
     @staticmethod
     def backward(ctx, grad):
-        ws = dist.get_world_size()
-        out = torch.empty((grad.shape[0] // ws, *grad.shape[1:]), dtype=grad.dtype)
-        dist.reduce_scatter_tensor(out, grad.contiguous())
-        return out
+        world_size = dist.get_world_size()
+        shard_shape = (grad.shape[0] // world_size, *grad.shape[1:])
+        grad_shard = torch.empty(shard_shape, dtype=grad.dtype)
+        dist.reduce_scatter_tensor(grad_shard, grad.contiguous())
+        return grad_shard
 
 
 class ScatterSeq(torch.autograd.Function):
@@ -632,9 +763,10 @@ class GatherLinear(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad):
         x_shard, w = ctx.saved_tensors
-        full = GatherSeq.forward(None, x_shard)
-        grad_w = grad.T @ full
-        return GatherSeq.backward(None, grad @ w), grad_w
+        x_full = GatherSeq.forward(None, x_shard)  # (T, d), gathered again
+        grad_w = grad.T @ x_full
+        grad_x_shard = GatherSeq.backward(None, grad @ w)  # (T / t, d)
+        return grad_x_shard, grad_w
 
 
 def tp_block(x, ln_w, ln_b, w1, b1, w2, b2):
@@ -650,9 +782,9 @@ def sp_block(x_shard, ln_w, ln_b, w1, b1, w2, b2):
     x_shard: (T / t, d), the rows of this rank. g = GatherLinear (all-gather in,
     reduce-scatter of the gradient), g-bar = ScatterSeq (reduce-scatter out).
     """
-    h = F.layer_norm(x_shard, x_shard.shape[-1:], ln_w, ln_b)    # (T / t, d)
-    h = F.gelu(GatherLinear.apply(h, w1) + b1)                     # (T, h / t)
-    y = ScatterSeq.apply(h @ w2.T)                                 # (T / t, d): sum over ranks, rows of this rank
+    h = F.layer_norm(x_shard, x_shard.shape[-1:], ln_w, ln_b)  # (T / t, d)
+    h = F.gelu(GatherLinear.apply(h, w1) + b1)  # (T, h / t)
+    y = ScatterSeq.apply(h @ w2.T)  # (T / t, d): sum over ranks, rows of this rank
     return x_shard + y + b2
 
 
@@ -685,32 +817,39 @@ def simulate_pipeline(schedule_fn, p: int, m: int, tf: float = 1.0, tb: float = 
     Returns dict(time, bubble, peak) where peak[s] is the largest number of
     microbatches with a forward but no backward yet on stage s.
     """
-    scheds = [list(schedule_fn(p, m, s)) for s in range(p)]
-    for s, ops in enumerate(scheds):
-        if sorted(ops) != sorted([("F", i) for i in range(m)] + [("B", i) for i in range(m)]):
-            raise ValueError(f"stage {s}: each microbatch needs exactly one F and one B")
-    done = {}
+    schedules = [list(schedule_fn(p, m, s)) for s in range(p)]
+    expected_ops = sorted([("F", i) for i in range(m)] + [("B", i) for i in range(m)])
+    for s, ops in enumerate(schedules):
+        if sorted(ops) != expected_ops:
+            raise ValueError(
+                f"stage {s}: each microbatch needs exactly one F and one B"
+            )
+    finish_time = {}  # (op, stage, microbatch) -> the time when the op ends
     clock = [0.0] * p
-    pos = [0] * p
-    inflight, peak = [0] * p, [0] * p
-    while any(pos[s] < len(scheds[s]) for s in range(p)):
+    next_op = [0] * p  # the index of the next op of each stage
+    in_flight = [0] * p
+    peak = [0] * p
+    while any(next_op[s] < len(schedules[s]) for s in range(p)):
         progress = False
         for s in range(p):
-            if pos[s] >= len(scheds[s]):
+            if next_op[s] >= len(schedules[s]):
                 continue
-            op, i = scheds[s][pos[s]]
+            op, i = schedules[s][next_op[s]]
             if op == "F":
-                deps = [("F", s - 1, i)] if s > 0 else []
+                needs = [("F", s - 1, i)] if s > 0 else []
             else:
-                deps = [("F", s, i)] + ([("B", s + 1, i)] if s < p - 1 else [])
-            if all(d in done for d in deps):
-                start = max([clock[s]] + [done[d] for d in deps])
-                clock[s] = start + (tf if op == "F" else tb)
-                done[(op, s, i)] = clock[s]
-                inflight[s] += 1 if op == "F" else -1
-                peak[s] = max(peak[s], inflight[s])
-                pos[s] += 1
-                progress = True
+                needs = [("F", s, i)]
+                if s < p - 1:
+                    needs.append(("B", s + 1, i))
+            if not all(need in finish_time for need in needs):
+                continue
+            start = max([clock[s]] + [finish_time[need] for need in needs])
+            clock[s] = start + (tf if op == "F" else tb)
+            finish_time[(op, s, i)] = clock[s]
+            in_flight[s] += 1 if op == "F" else -1
+            peak[s] = max(peak[s], in_flight[s])
+            next_op[s] += 1
+            progress = True
         if not progress:
             raise RuntimeError("deadlock: no stage can run its next op")
     total = max(clock)
@@ -731,42 +870,52 @@ def pipeline_worker(rank, world_size, d, xs, ys, schedule_fn):
     microbatch MSE losses divided by m, so the gradients equal a full-batch run.
     """
     stage = make_stage(d, seed=rank)
-    m, mb = len(xs), xs[0].shape[0]
-    inputs, outputs, sends, losses = {}, {}, [], []
+    m = len(xs)
+    microbatch_size = xs[0].shape[0]
+    is_first = rank == 0
+    is_last = rank == world_size - 1
+    grad_tag = 100000  # gradient messages use tags grad_tag + i
+    inputs, outputs, losses = {}, {}, []
+    # Keep each tensor with its send handle, so that the tensor stays alive
+    # until the send is complete.
+    pending_sends = []
     peak = 0
     for op, i in schedule_fn(world_size, m, rank):
         if op == "F":
-            if rank == 0:
+            if is_first:
                 x = xs[i]
             else:
-                x = torch.empty(mb, d)
+                x = torch.empty(microbatch_size, d)
                 dist.recv(x, src=rank - 1, tag=i)
                 x.requires_grad_(True)
             y = stage(x)
             inputs[i] = x
-            if rank == world_size - 1:
+            if is_last:
                 loss = F.mse_loss(y, ys[i]) / m
                 losses.append(loss.item())
                 outputs[i] = loss
             else:
-                out = y.detach()
-                sends.append((out, dist.isend(out, dst=rank + 1, tag=i)))
+                activation = y.detach()
+                handle = dist.isend(activation, dst=rank + 1, tag=i)
+                pending_sends.append((activation, handle))
                 outputs[i] = y
             peak = max(peak, len(outputs))
         else:
-            if rank == world_size - 1:
+            if is_last:
                 outputs[i].backward()
             else:
-                g = torch.empty(mb, d)
-                dist.recv(g, src=rank + 1, tag=100000 + i)
-                outputs[i].backward(g)
-            if rank > 0:
-                gin = inputs[i].grad.detach()
-                sends.append((gin, dist.isend(gin, dst=rank - 1, tag=100000 + i)))
+                grad_output = torch.empty(microbatch_size, d)
+                dist.recv(grad_output, src=rank + 1, tag=grad_tag + i)
+                outputs[i].backward(grad_output)
+            if not is_first:
+                grad_input = inputs[i].grad.detach()
+                handle = dist.isend(grad_input, dst=rank - 1, tag=grad_tag + i)
+                pending_sends.append((grad_input, handle))
             del inputs[i], outputs[i]
-    for _, h in sends:
-        h.wait()
-    return dict(grads=[p.grad.clone() for p in stage.parameters()], losses=losses, peak=peak)
+    for _, handle in pending_sends:
+        handle.wait()
+    grads = [param.grad.clone() for param in stage.parameters()]
+    return dict(grads=grads, losses=losses, peak=peak)
 
 
 # ----------------------------------------------------------------------------
@@ -776,34 +925,36 @@ def ring_attention_worker(rank, world_size, q, k, v):
     """Causal attention for the query block of this rank. The key/value blocks travel around a ring.
 
     q, k, v: (T / P, d_k), the block of this rank. Each step uses one key/value
-    block with the online softmax (running max m, running sum l), then sends the
+    block with the online softmax (running max, running sum), then sends the
     block to rank + 1 and receives the next one from rank - 1.
     """
-    n, dk = q.shape
-    scale = dk ** -0.5
-    o = torch.zeros_like(q)
-    m = torch.full((n, 1), float("-inf"))
-    l = torch.zeros(n, 1)
-    kv = torch.stack([k, v])
+    block_len, d_k = q.shape
+    scale = d_k**-0.5
+    output = torch.zeros_like(q)  # the unnormalized sum of p @ V
+    running_max = torch.full((block_len, 1), float("-inf"))
+    running_sum = torch.zeros(block_len, 1)
+    causal_mask = torch.ones(block_len, block_len, dtype=torch.bool).triu(1)
+    kv = torch.stack([k, v])  # one tensor, so that one message sends both
     for step in range(world_size):
-        src = (rank - step) % world_size                 # the rank that owned this block first
-        if src <= rank:                                   # causal: blocks of later positions are skipped
-            s = (q @ kv[0].T) * scale
-            if src == rank:
-                s = s.masked_fill(torch.ones(n, n, dtype=torch.bool).triu(1), float("-inf"))
-            m_new = torch.maximum(m, s.amax(-1, keepdim=True))
-            p = torch.exp(s - m_new)
-            corr = torch.exp(m - m_new)
-            l = l * corr + p.sum(-1, keepdim=True)
-            o = o * corr + p @ kv[1]
-            m = m_new
+        owner = (rank - step) % world_size  # the rank that owned this block first
+        if owner <= rank:  # causal: blocks of later positions are skipped
+            keys, values = kv[0], kv[1]
+            scores = (q @ keys.T) * scale
+            if owner == rank:
+                scores = scores.masked_fill(causal_mask, float("-inf"))
+            new_max = torch.maximum(running_max, scores.amax(-1, keepdim=True))
+            weights = torch.exp(scores - new_max)
+            correction = torch.exp(running_max - new_max)  # rescale the old sums
+            running_sum = running_sum * correction + weights.sum(-1, keepdim=True)
+            output = output * correction + weights @ values
+            running_max = new_max
         if step < world_size - 1:
-            nxt = torch.empty_like(kv)
-            h = dist.isend(kv.contiguous(), dst=(rank + 1) % world_size)
-            dist.recv(nxt, src=(rank - 1) % world_size)
-            h.wait()
-            kv = nxt
-    return o / l
+            next_kv = torch.empty_like(kv)
+            handle = dist.isend(kv.contiguous(), dst=(rank + 1) % world_size)
+            dist.recv(next_kv, src=(rank - 1) % world_size)
+            handle.wait()
+            kv = next_kv
+    return output / running_sum
 
 
 # ----------------------------------------------------------------------------
@@ -815,19 +966,22 @@ def saved_tensor_bytes(fn, exclude=()) -> tuple[float, torch.Tensor]:
     Returns (bytes of the distinct saved storages, loss). Tensors whose storage
     is in `exclude` (for example the parameters) are not counted.
     """
-    skip = {t.untyped_storage().data_ptr() for t in exclude}
-    seen = {}
+    skip = {tensor.untyped_storage().data_ptr() for tensor in exclude}
+    saved_bytes = {}  # storage address -> bytes, so that a shared storage counts once
 
-    def pack(t):
-        st = t.untyped_storage()
-        if st.data_ptr() not in skip:
-            seen[st.data_ptr()] = st.nbytes()
-        return t
+    def pack(tensor):
+        storage = tensor.untyped_storage()
+        if storage.data_ptr() not in skip:
+            saved_bytes[storage.data_ptr()] = storage.nbytes()
+        return tensor
 
-    with torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t):
+    def unpack(tensor):
+        return tensor
+
+    with torch.autograd.graph.saved_tensors_hooks(pack, unpack):
         loss = fn()
     loss.backward()
-    return float(sum(seen.values())), loss.detach()
+    return float(sum(saved_bytes.values())), loss.detach()
 
 
 def checkpointed_gpt_loss(model, x, y):
@@ -835,8 +989,9 @@ def checkpointed_gpt_loss(model, x, y):
     from torch.utils.checkpoint import checkpoint
 
     T = x.shape[1]
-    h = model.drop(model.wte(x) + model.wpe(torch.arange(T, device=x.device)))
-    for blk in model.blocks:
-        h = checkpoint(blk, h, use_reentrant=False)
+    positions = torch.arange(T, device=x.device)
+    h = model.drop(model.wte(x) + model.wpe(positions))
+    for block in model.blocks:
+        h = checkpoint(block, h, use_reentrant=False)
     logits = model.lm_head(model.ln_f(h))
     return F.cross_entropy(logits.view(-1, logits.size(-1)), y.view(-1))

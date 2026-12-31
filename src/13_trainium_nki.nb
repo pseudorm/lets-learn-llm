@@ -32,7 +32,6 @@ A GPU kernel describes the work of many threads, and the hardware schedules the 
 import math
 import time
 
-import matplotlib.pyplot as plt
 import numpy as np
 
 from llmlab import kernels_nki as kn
@@ -92,17 +91,33 @@ The compute engines cannot read HBM. A DMA engine copies each tile from HBM into
 
 %% code
 print("trn2.48xlarge")
-for k, v in kn.TRN2_48XL.items():
-    print(f"  {k:20s} {v}")
-c = kn.CORE_V3
+for key, value in kn.TRN2_48XL.items():
+    print(f"  {key:20s} {value}")
+
+core_v3 = kn.CORE_V3
+tensor_ghz = core_v3["tensor_ghz"]
+core_tflops = core_v3["tensor_bf16_tflops"]
+# One multiply-add (2 FLOPs) per cell of the 128 x 128 array per cycle.
+tensor_tflops = 128 * 128 * 2 * tensor_ghz / 1e3
+sbuf_mib = 128 * core_v3["sbuf_partition_kib"] / 1024
+psum_mib = 128 * core_v3["psum_banks"] * 512 * 4 / 2**20
+
 print("\nNeuronCore-v3, derived numbers")
-print(f"  Tensor Engine: 128 x 128 MACs x 2 FLOP x {c['tensor_ghz']} GHz = {128 * 128 * 2 * c['tensor_ghz'] / 1e3:.1f} TFLOPS"
-      f" (the guide says {c['tensor_bf16_tflops']} for BF16)")
-print(f"  8 cores x {c['tensor_bf16_tflops']} TFLOPS = {8 * c['tensor_bf16_tflops']} TFLOPS"
-      f" (the trn2 page says {kn.TRN2_CHIP['bf16_tflops']} per chip: the two pages round differently)")
-print(f"  SBUF: 128 partitions x {c['sbuf_partition_kib']} KiB = {128 * c['sbuf_partition_kib'] / 1024:.0f} MiB")
-print(f"  PSUM: 128 partitions x {c['psum_banks']} banks x 512 x 4 B = {128 * 8 * 512 * 4 / 2**20:.0f} MiB")
-print(f"  One core's share of HBM bandwidth: {c['hbm_gb_s_share']:.0f} GB/s")
+print(
+    f"  Tensor Engine: 128 x 128 MACs x 2 FLOP x {tensor_ghz} GHz = {tensor_tflops:.1f} TFLOPS"
+    f" (the guide says {core_tflops} for BF16)"
+)
+print(
+    f"  8 cores x {core_tflops} TFLOPS = {8 * core_tflops} TFLOPS"
+    f" (the trn2 page says {kn.TRN2_CHIP['bf16_tflops']} per chip: the two pages round differently)"
+)
+print(
+    f"  SBUF: 128 partitions x {core_v3['sbuf_partition_kib']} KiB = {sbuf_mib:.0f} MiB"
+)
+print(
+    f"  PSUM: 128 partitions x {core_v3['psum_banks']} banks x 512 x 4 B = {psum_mib:.0f} MiB"
+)
+print(f"  One core's share of HBM bandwidth: {core_v3['hbm_gb_s_share']:.0f} GB/s")
 print(f"  Ridge point of one core (BF16): {kn.ridge_point():.0f} FLOP per HBM byte")
 
 %% md
@@ -127,15 +142,19 @@ The cost is the programming model. The hardware does not hide latency for you. T
 
 %% code
 core = kn.Core()
-t = core.sbuf((128, 512))
-print("a new SBUF tile:", t.buf, t.shape, "first value:", t[0, 0])
-for bad in [lambda: core.sbuf((256, 8)),
-            lambda: core.nc_matmul(core.psum((128, 512)), core.sbuf((128, 128)), core.sbuf((128, 1024))),
-            lambda: core.psum((128, 1024))]:
+tile = core.sbuf((128, 512))
+print("a new SBUF tile:", tile.buf, tile.shape, "first value:", tile[0, 0])
+
+too_many_partitions = lambda: core.sbuf((256, 8))
+too_wide_moving = lambda: core.nc_matmul(
+    core.psum((128, 512)), core.sbuf((128, 128)), core.sbuf((128, 1024))
+)
+too_wide_psum = lambda: core.psum((128, 1024))
+for illegal_call in [too_many_partitions, too_wide_moving, too_wide_psum]:
     try:
-        bad()
-    except AssertionError as e:
-        print("refused:", e)
+        illegal_call()
+    except AssertionError as error:
+        print("refused:", error)
 
 %% md
 The second error is the same error that the real NKI simulator gives: `Matmul moving free dimension 1024 exceeds max 512 for nc_version=nc_version.gen3`. (gen3 is NeuronCore-v3, the core of Trainium2.)
@@ -163,37 +182,51 @@ Each term of the sum is one `nc_matmul` with stationary `a_t[k, m]` (128 × 128)
 
 ### ✍️ Exercise 1 ⭐⭐ — the K loop with PSUM accumulation
 
-Fill in the inner loop. For each `k`: load the two input tiles into SBUF, then call `core.nc_matmul`. The first matmul into a PSUM tile must **overwrite** it (`accumulate=False`), because a new PSUM tile holds NaN. All other matmuls add to it.
+Write the body of the `k` loop. After the loop, `acc` must hold the output tile $C_{m,n} = \sum_k (\text{a\_t}_{k,m})^\top B_{k,n}$.
+
+The API:
+* `core.load(hbm_slice)` copies a slice of an HBM array into a new SBUF tile (one DMA).
+* `core.nc_matmul(dst, stationary, moving, accumulate=False)` computes `stationary.T @ moving` into the PSUM tile `dst`. With `accumulate=True` it adds to `dst`.
+
+A new PSUM tile is full of NaN.
 
 %% code
 def matmul_kernel(core, a_t, b, TM=128, TN=512, TK=128):
-    """C[M, N] = a_t.T @ b, with a_t (K, M) and b (K, N) in HBM."""
+    """C[M, N] = a_t.T @ b, with a_t (K, M) and b (K, N) in HBM.
+
+    M, N, K are multiples of TM, TN, TK. Returns C as a float32 HBM array.
+    """
     K, M = a_t.shape
     _, N = b.shape
-    c = np.empty((M, N), np.float32)                      # the output in HBM
+    c = np.empty((M, N), np.float32)  # the output in HBM
     for m in range(M // TM):
+        m_cols = slice(m * TM, (m + 1) * TM)
         for n in range(N // TN):
-            acc = core.psum((TM, TN))                     # one PSUM bank
+            n_cols = slice(n * TN, (n + 1) * TN)
+            acc = core.psum((TM, TN))  # one PSUM bank
             for k in range(K // TK):
+                k_rows = slice(k * TK, (k + 1) * TK)
                 # >>> EXERCISE 1: PSUM accumulation over K
-                # TODO: at = core.load(...) the (TK, TM) tile of a_t at block (k, m)
-                # TODO: bt = core.load(...) the (TK, TN) tile of b at block (k, n)
-                # TODO: core.nc_matmul(acc, at, bt, accumulate=...): overwrite for k == 0, add after
+                # TODO: add the contribution of the k-th contraction tile to acc, with one
+                #       nc_matmul. After the last k, acc must be C[m_cols, n_cols], with no NaN.
                 # ---
-                at = core.load(a_t[k * TK:(k + 1) * TK, m * TM:(m + 1) * TM])
-                bt = core.load(b[k * TK:(k + 1) * TK, n * TN:(n + 1) * TN])
-                core.nc_matmul(acc, at, bt, accumulate=k > 0)
+                a_tile = core.load(a_t[k_rows, m_cols])  # (TK, TM): stationary
+                b_tile = core.load(b[k_rows, n_cols])  # (TK, TN): moving
+                core.nc_matmul(acc, a_tile, b_tile, accumulate=k > 0)
                 # <<<
-            ct = core.sbuf((TM, TN), np.float32)
-            core.tensor_copy(ct, acc)                     # PSUM -> SBUF (Vector Engine)
-            core.store(c[m * TM:(m + 1) * TM, n * TN:(n + 1) * TN], ct)   # SBUF -> HBM (DMA)
+            c_tile = core.sbuf((TM, TN), np.float32)
+            core.tensor_copy(c_tile, acc)  # PSUM -> SBUF (Vector Engine)
+            core.store(c[m_cols, n_cols], c_tile)  # SBUF -> HBM (DMA)
     return c
 
 %% hint
-The tile of `a_t` at block `(k, m)` is `a_t[k*TK:(k+1)*TK, m*TM:(m+1)*TM]`. The rows are the contraction axis, so they go on the partitions.
+The Tensor Engine cannot read HBM, so each input tile must go to SBUF first. The matmul rule says that the contraction axis $K$ must be on the partitions of both inputs. `a_t` and `b` both have $K$ as their first axis, so a tile of each, with the rows `k_rows`, has $K$ on the partitions. The slices `m_cols` and `n_cols` select the columns of the output tile.
 
 %% hint
-`accumulate=k > 0` is `False` for the first step and `True` after it. If you always use `True`, the NaN of the new PSUM tile goes into the result. The real hardware has the same rule: the NKI docs call `accumulate=True` on uninitialized PSUM "undefined behavior".
+`nc_matmul` computes `stationary.T @ moving`. The output must have the shape `(TM, TN)`, so the stationary input must be the `(TK, TM)` tile of `a_t`, and the moving input must be the `(TK, TN)` tile of `b`. The moving input is the wide one, because the moving free size can be 512 and the stationary free size only 128.
+
+%% hint
+The sum over `k` happens inside PSUM, so `accumulate` must change with `k`. If you always add, then the first step adds to the NaN of the new tile, and the check finds NaN. If you never add, then each step overwrites the last one, and only the last `k` stays. The real hardware has the same rule: the NKI docs call `accumulate=True` on uninitialized PSUM "undefined behavior".
 
 %% code
 # ✅ Check Exercise 1
@@ -201,11 +234,17 @@ _A = rng.standard_normal((256, 384)).astype(np.float32)
 _B = rng.standard_normal((384, 1024)).astype(np.float32)
 _core = kn.Core()
 _C = matmul_kernel(_core, np.ascontiguousarray(_A.T), _B)
-assert not np.isnan(_C).any(), "NaN in the result: the first matmul into a PSUM tile must overwrite it"
+_has_nan = np.isnan(_C).any()
+assert (
+    not _has_nan
+), "NaN in the result: the first matmul into a PSUM tile must overwrite it"
 assert np.allclose(_C, _A @ _B, atol=1e-3), "the result is not A @ B"
-assert _core.stats["n_tensor"] == (256 // 128) * (1024 // 512) * (384 // 128), "one nc_matmul for each (m, n, k)"
+_num_tiles = (256 // 128) * (1024 // 512) * (384 // 128)  # (m, n, k) triples
+assert _core.stats["n_tensor"] == _num_tiles, "one nc_matmul for each (m, n, k)"
 assert _core.stats["flops"] == 2 * 256 * 384 * 1024
-assert _core.stats["dma_in"] == kn.matmul_hbm_bytes(256, 1024, 384) - 256 * 1024 * 4, "load each input tile once per (m, n, k)"
+_output_bytes = 256 * 1024 * 4
+_input_bytes = kn.matmul_hbm_bytes(256, 1024, 384) - _output_bytes
+assert _core.stats["dma_in"] == _input_bytes, "load each input tile once per (m, n, k)"
 passed(1)
 
 %% md
@@ -218,22 +257,36 @@ passed(1)
 **Claim.** The FLOPs stay the same, the HBM bytes go down, and thus the arithmetic intensity (FLOP per byte) goes up. The cost model `kn.engine_times` converts the counts into a time for each engine (a lower bound: no instruction overhead, perfect overlap). Notebook 11 called this the roofline. The cell computes it for $M = N = K = 2048$ in BF16 (2 bytes per element).
 
 %% code
-Mx = Nx = Kx = 2048
-_A = rng.standard_normal((Mx, Kx)).astype(np.float32)
-_B = rng.standard_normal((Kx, Nx)).astype(np.float32)
-_at = np.ascontiguousarray(_A.T)
+M_big = N_big = K_big = 2048
+_A = rng.standard_normal((M_big, K_big)).astype(np.float32)
+_B = rng.standard_normal((K_big, N_big)).astype(np.float32)
+_a_t = np.ascontiguousarray(_A.T)
 _ref = _A @ _B
-print(f"{'kernel':>10} {'HBM MB':>8} {'FLOP/B':>7} {'DMA us':>7} {'Tensor us':>10} {'bound by':>9} {'max err':>8}")
-for name, fn in [("naive", kn.matmul_tiled), ("hoisted", kn.matmul_tiled_hoisted), ("blocked", kn.matmul_blocked)]:
-    cr = kn.Core(itemsize=2)                           # count bytes as BF16, compute in float32
-    out = fn(cr, _at, _B)
-    t = kn.engine_times(cr.stats, "bf16")
-    hbm = cr.stats["dma_in"] + cr.stats["dma_out"]
-    bound = "DMA" if t["dma"] > t["tensor"] else "Tensor"
-    print(f"{name:>10} {hbm / 1e6:8.1f} {cr.stats['flops'] / hbm:7.0f} {t['dma'] * 1e6:7.0f} {t['tensor'] * 1e6:10.0f}"
-          f" {bound:>9} {np.abs(out - _ref).max():8.1e}")
-print(f"minimum (read A and B once, write C once): {(Mx * Kx + Kx * Nx + Mx * Nx) * 2 / 1e6:.1f} MB,"
-      f" ridge point {kn.ridge_point():.0f} FLOP/B")
+print(
+    f"{'kernel':>10} {'HBM MB':>8} {'FLOP/B':>7} {'DMA us':>7} {'Tensor us':>10} {'bound by':>9} {'max err':>8}"
+)
+matmul_kernels = {
+    "naive": kn.matmul_tiled,
+    "hoisted": kn.matmul_tiled_hoisted,
+    "blocked": kn.matmul_blocked,
+}
+for name, kernel in matmul_kernels.items():
+    model_core = kn.Core(itemsize=2)  # count bytes as BF16, compute in float32
+    output = kernel(model_core, _a_t, _B)
+    times = kn.engine_times(model_core.stats, "bf16")
+    hbm_bytes = model_core.stats["dma_in"] + model_core.stats["dma_out"]
+    intensity = model_core.stats["flops"] / hbm_bytes
+    bound = "DMA" if times["dma"] > times["tensor"] else "Tensor"
+    max_err = np.abs(output - _ref).max()
+    print(
+        f"{name:>10} {hbm_bytes / 1e6:8.1f} {intensity:7.0f} {times['dma'] * 1e6:7.0f}"
+        f" {times['tensor'] * 1e6:10.0f} {bound:>9} {max_err:8.1e}"
+    )
+min_bytes = (M_big * K_big + K_big * N_big + M_big * N_big) * 2
+print(
+    f"minimum (read A and B once, write C once): {min_bytes / 1e6:.1f} MB,"
+    f" ridge point {kn.ridge_point():.0f} FLOP/B"
+)
 
 %% md
 **Result.** All three kernels give the same output and the same FLOPs. The naive kernel moves the most bytes (98 FLOP/B) and is DMA-bound in the model. Hoisting reduces the traffic a little, because only the `a_t` part goes down. Blocking with 8 live PSUM accumulators reduces the traffic of both inputs to 293 FLOP/B. This is past the ridge point of 218, so the Tensor Engine becomes the limit. The blocked kernel still moves more than twice the minimum.
@@ -279,28 +332,28 @@ def transpose_kernel(core, x):
     """x is an SBUF tile (P, F) with P, F <= 128. Return x.T as an SBUF tile (F, P)."""
     P, F = x.shape
     eye = core.sbuf((P, P), np.float32)
-    eye[...] = np.eye(P, dtype=np.float32)                # in NKI: nl.shared_identity_matrix
-    ps = core.psum((F, P))
+    eye[...] = np.eye(P, dtype=np.float32)  # in NKI: nl.shared_identity_matrix
+    x_t_psum = core.psum((F, P))
     # >>> EXERCISE 2: transpose on the Tensor Engine
-    # TODO: one core.nc_matmul call that writes x.T into ps (which input is stationary?)
+    # TODO: write x.T into x_t_psum with one nc_matmul. Use only x and eye as inputs.
     # ---
-    core.nc_matmul(ps, x, eye)
+    core.nc_matmul(x_t_psum, x, eye)  # x.T @ I = x.T
     # <<<
-    out = core.sbuf((F, P), np.float32)
-    core.tensor_copy(out, ps)
-    return out
+    x_t = core.sbuf((F, P), np.float32)
+    core.tensor_copy(x_t, x_t_psum)
+    return x_t
 
 %% hint
-`nc_matmul(dst, stationary, moving)` computes `stationary.T @ moving`. Which choice gives `x.T`?
+`nc_matmul` transposes its stationary input before it multiplies, because the contraction runs along the partitions of both inputs. A product with the identity changes nothing, so the transpose is the only thing that stays. Thus the input that you want transposed goes in the stationary slot. The shapes confirm it: the contraction axis `P` is the partition axis of both `x` and `eye`.
 
 %% code
 # ✅ Check Exercise 2
 _core = kn.Core()
 for _P, _F in [(128, 128), (64, 128), (128, 32)]:
     _x = _core.load(rng.standard_normal((_P, _F)).astype(np.float32))
-    _xt = transpose_kernel(_core, _x)
-    assert _xt.shape == (_F, _P), f"shape {_xt.shape}, expected {(_F, _P)}"
-    assert np.allclose(_xt, np.asarray(_x).T), "the result is not x.T"
+    _x_t = transpose_kernel(_core, _x)
+    assert _x_t.shape == (_F, _P), f"shape {_x_t.shape}, expected {(_F, _P)}"
+    assert np.allclose(_x_t, np.asarray(_x).T), "the result is not x.T"
 passed(2)
 
 %% md
@@ -336,50 +389,66 @@ The weight `w` has one value for each column. Each partition needs the full row,
 
 ### ✍️ Exercise 3 ⭐⭐ — the body of the fused RMSNorm
 
+Write the body for one tile of `P` rows. Use the instructions of the table above, in its order. The tiles `squares`, `ss`, `rs`, and `y_tile` are allocated for you.
+
+The API of `kn.Core` (an operand is a number or a `(P, 1)` tile, broadcast along the free axis):
+* `core.activation(dst, op, data, bias=None, scale=1.0, reduce_res=None)`: `dst = op(data * scale + bias)`. If `reduce_res` is a `(P, 1)` tile, it gets the sum of `dst` along the free axis. The ops are `"copy"`, `"exp"`, `"square"`, `"rsqrt"`.
+* `core.tensor_scalar(dst, data, op0, operand0, op1=None, operand1=None)`: `dst = (data op0 operand0) op1 operand1`. The ops are `"add"`, `"multiply"`, `"maximum"`.
+* `core.tensor_tensor(dst, data1, data2, op)`: element-wise op of two tiles of the same shape.
+
 %% code
 def rmsnorm_kernel(core, x, w, eps=1e-6):
+    """RMSNorm of each row of x (R, D) in HBM, with the scale w (D,). Returns y (R, D)."""
     R, D = x.shape
     out = np.empty((R, D), np.float32)
-    wt = core.load(np.broadcast_to(w.reshape(1, D), (128, D)))     # w in all 128 partitions
-    for r in range(0, R, 128):
-        xt = core.load(x[r:r + 128])                                # one HBM read of x
-        P = xt.shape[0]
-        sq = core.sbuf((P, D), np.float32)
+    w_tile = core.load(
+        np.broadcast_to(w.reshape(1, D), (128, D))
+    )  # w in all partitions
+    for first_row in range(0, R, 128):
+        x_tile = core.load(x[first_row : first_row + 128])  # one HBM read of x
+        P = x_tile.shape[0]  # the last tile can have fewer than 128 rows
+        squares = core.sbuf((P, D), np.float32)
         ss = core.sbuf((P, 1), np.float32)
         rs = core.sbuf((P, 1), np.float32)
-        yt = core.sbuf((P, D), np.float32)
+        y_tile = core.sbuf((P, D), np.float32)
         # >>> EXERCISE 3: fused RMSNorm on one tile
-        # TODO 1: core.activation(sq, "square", xt, reduce_res=ss)    -> ss = sum of x^2 per row
-        # TODO 2: core.tensor_scalar(rs, ss, "multiply", 1/D, "add", eps)
-        # TODO 3: core.activation(rs, "rsqrt", rs)
-        # TODO 4: yt = xt * rs (a (P, 1) operand), then yt = yt * wt[:P]
+        # TODO: write the RMSNorm of the P rows of x_tile into y_tile, with the formula
+        #       above. Use 5 engine instructions and no NumPy math on the tiles.
         # ---
-        core.activation(sq, "square", xt, reduce_res=ss)
-        core.tensor_scalar(rs, ss, "multiply", 1.0 / D, "add", eps)
+        core.activation(squares, "square", x_tile, reduce_res=ss)  # ss = sum of x^2
+        core.tensor_scalar(rs, ss, "multiply", 1.0 / D, "add", eps)  # mean + eps
         core.activation(rs, "rsqrt", rs)
-        core.tensor_scalar(yt, xt, "multiply", rs)
-        core.tensor_tensor(yt, yt, wt[:P], "multiply")
+        core.tensor_scalar(y_tile, x_tile, "multiply", rs)  # each row times its rs
+        core.tensor_tensor(y_tile, y_tile, w_tile[:P], "multiply")
         # <<<
-        core.store(out[r:r + P], yt)                                # one HBM write of y
+        core.store(out[first_row : first_row + P], y_tile)  # one HBM write of y
     return out
 
 %% hint
-`tensor_scalar(dst, data, op0, operand0)` with `operand0 = rs` of shape `(P, 1)` multiplies each row by its own value. This is the same broadcast as NumPy `x * rs`.
+Each row is on its own partition, so every step must be a reduction or an element-wise op along the free axis. No step needs data from another partition. The table above gives one instruction for each step. The first instruction squares the values and sums them in the same pass, because `reduce_res` sums the output of the activation. Thus `squares` is only a scratch tile.
 
 %% hint
-The last row tile can have fewer than 128 rows. Use `wt[:P]` so that the shapes agree.
+`ss / D + eps` is two ops on the same `(P, 1)` tile, so one `tensor_scalar` with `op0` and `op1` does both. The scale by `rs` is also a `tensor_scalar`, not a `tensor_tensor`, because `rs` has one value for each row: a `(P, 1)` operand is broadcast along the free axis, as NumPy does for `x * rs`.
+
+%% hint
+`w_tile` has 128 rows, but the last tile of `x` can have fewer. If you use the full `w_tile` there, then the shapes `(P, D)` and `(128, D)` do not agree, and NumPy raises an error. Use only the first `P` rows of `w_tile`.
 
 %% code
 # ✅ Check Exercise 3
 import torch
+
 _x = rng.standard_normal((300, 768)).astype(np.float32) * 3
 _w = rng.standard_normal(768).astype(np.float32)
 _core = kn.Core()
 _y = rmsnorm_kernel(_core, _x, _w)
-_ref = torch.nn.functional.rms_norm(torch.from_numpy(_x), (768,), torch.from_numpy(_w), eps=1e-6).numpy()
+_ref = torch.nn.functional.rms_norm(
+    torch.from_numpy(_x), (768,), torch.from_numpy(_w), eps=1e-6
+).numpy()
 assert not np.isnan(_y).any(), "NaN: a tile was read before it was written"
-assert np.allclose(_y, _ref, atol=1e-4), "the result does not match torch.nn.functional.rms_norm"
-assert _core.stats["dma_in"] == (300 + 128) * 768 * 4, "read x once (plus the one broadcast of w)"
+_matches = np.allclose(_y, _ref, atol=1e-4)
+assert _matches, "the result does not match torch.nn.functional.rms_norm"
+_read_bytes = (300 + 128) * 768 * 4  # x once, plus w broadcast to 128 rows
+assert _core.stats["dma_in"] == _read_bytes, "read x once (plus the one broadcast of w)"
 assert _core.stats["dma_out"] == 300 * 768 * 4, "write y once"
 passed(3)
 
@@ -393,16 +462,23 @@ passed(3)
 %% code
 _x = rng.standard_normal((4096, 4096)).astype(np.float32)
 _w = rng.standard_normal(4096).astype(np.float32)
-res = {}
-for name, fn in [("fused", kn.rmsnorm_tiled), ("unfused", kn.rmsnorm_unfused)]:
-    cr = kn.Core(itemsize=2)
-    y = fn(cr, _x, _w)
-    t = kn.engine_times(cr.stats, "bf16", vector_dtype="fp32")
-    res[name] = (cr.stats["dma_in"] + cr.stats["dma_out"], t)
-    print(f"{name:>8}: HBM {res[name][0] / 1e6:6.1f} MB   DMA {t['dma'] * 1e6:6.0f} us   Vector {t['vector'] * 1e6:5.0f} us"
-          f"   Scalar {t['scalar'] * 1e6:5.0f} us   -> bound by {max(('dma', 'vector', 'scalar'), key=t.get)}")
+modeled_time = {}
+rmsnorm_kernels = {"fused": kn.rmsnorm_tiled, "unfused": kn.rmsnorm_unfused}
+for name, kernel in rmsnorm_kernels.items():
+    model_core = kn.Core(itemsize=2)
+    kernel(model_core, _x, _w)
+    times = kn.engine_times(model_core.stats, "bf16", vector_dtype="fp32")
+    modeled_time[name] = times["overlap"]
+    hbm_bytes = model_core.stats["dma_in"] + model_core.stats["dma_out"]
+    limit = max(("dma", "vector", "scalar"), key=times.get)
+    print(
+        f"{name:>8}: HBM {hbm_bytes / 1e6:6.1f} MB   DMA {times['dma'] * 1e6:6.0f} us"
+        f"   Vector {times['vector'] * 1e6:5.0f} us   Scalar {times['scalar'] * 1e6:5.0f} us"
+        f"   -> bound by {limit}"
+    )
 print(f"minimum traffic (read x, write y): {2 * 4096 * 4096 * 2 / 1e6:.1f} MB")
-print(f"fused / unfused time in the model: {res['fused'][1]['overlap'] / res['unfused'][1]['overlap']:.2f}")
+time_ratio = modeled_time["fused"] / modeled_time["unfused"]
+print(f"fused / unfused time in the model: {time_ratio:.2f}")
 
 %% md
 **Result.** The fused kernel moves 68.2 MB, close to the minimum of 67.1 MB. The extra 1 MB is the weight, broadcast to 128 partitions. The unfused version moves about four times more, and its modeled time is about four times longer. Both versions are DMA-bound, so the compute engines wait in both. The computations of the two are the same.
@@ -430,7 +506,7 @@ At the end, $O / \ell$ is the output. The derivation is in notebook 12 and in Fl
 | `k_t` | keys, transposed | `(d, S)` in HBM, tile `(d, TKV)` | moving of $QK^\top$ |
 | `v` | values, keys on the first axis | `(S, d)` in HBM, tile `(128, d)` | moving of $PV$ |
 | `S`, `P` | scores and probabilities of one block | `(TQ, TKV)` = `(128, 512)` | PSUM, then SBUF |
-| `m`, `l` | running max and running sum, one per query | `(128, 1)` | SBUF |
+| `row_max`, `row_sum` | $m$ and $\ell$: the running max and the running sum, one per query | `(128, 1)` | SBUF |
 | `acc` | the un-scaled output | `(128, d)` | SBUF |
 
 Read the shapes with the matmul rule:
@@ -441,62 +517,100 @@ Read the shapes with the matmul rule:
 
 ### ✍️ Exercise 4 ⭐⭐⭐ — the online-softmax update of one block
 
-`kn.flash_attention_tiled` runs the loops. You write the update for one KV block. The scores are already computed in PSUM and the causal mask is already applied. You write the softmax state update and $PV$.
+`kn.flash_attention_tiled` runs the loops. You write the update for one KV block. The given code computes the scaled scores `s` in SBUF and applies the causal mask. You write the update of $m$, $\ell$, and $O$ from the formula at the start of Section 6, and the product $PV$.
+
+The API, in addition to the instructions of Exercise 3:
+* `core.tensor_reduce(dst, op, data)`: reduce `data` along the free axis into the `(P, 1)` tile `dst`. `op` is `"add"`, `"maximum"`, or `"minimum"`.
+* `core.tensor_copy(dst, src)`: copy a tile, for example from PSUM to SBUF.
+* `kn.transpose_te(core, x)`: your Exercise 2, as a function. It returns `x.T` as a new SBUF tile, for `x` with at most 128 rows and 128 columns.
+* `core.psum(shape)`, `core.load(hbm_slice)`, and `core.nc_matmul` from Exercise 1.
+
+The scratch tiles `block_max`, `new_max`, `neg_max`, `alpha`, `block_sum` `(TQ, 1)`, and `p` `(TQ, TKV)` are allocated for you.
 
 %% code
-def attn_block(core, qt, kt, v_blk, m, l, acc, scale, keep=None):
-    """Update m, l, acc (in place) with one KV block. qt (d, TQ), kt (d, TKV) in SBUF, v_blk (TKV, d) in HBM."""
+def attn_block(core, qt, kt, v_blk, row_max, row_sum, acc, scale, keep=None):
+    """Update row_max, row_sum (TQ, 1) and acc (TQ, d) in place with one KV block.
+
+    qt (d, TQ) and kt (d, TKV) are SBUF tiles. v_blk (TKV, d) is in HBM. keep is the
+    causal mask of the block (TQ, TKV), or None.
+    """
     TQ, TKV, d = qt.shape[1], kt.shape[1], acc.shape[1]
-    s_ps = core.psum((TQ, TKV))
-    core.nc_matmul(s_ps, qt, kt)                                   # TensorE: S = Q K^T in PSUM
+    s_psum = core.psum((TQ, TKV))
+    core.nc_matmul(s_psum, qt, kt)  # TensorE: S = Q K^T in PSUM
     s = core.sbuf((TQ, TKV), np.float32)
-    core.activation(s, "copy", s_ps, scale=scale)                  # ScalarE: S * scale -> SBUF
+    core.activation(s, "copy", s_psum, scale=scale)  # ScalarE: S * scale -> SBUF
     if keep is not None:
-        core.affine_select(s, keep, s, -1e30)                      # GpSimd: causal mask
-    bmax, m_new, neg, alpha, rsum = (core.sbuf((TQ, 1), np.float32) for _ in range(5))
+        core.affine_select(s, keep, s, -1e30)  # GpSimd: causal mask
+    block_max = core.sbuf((TQ, 1), np.float32)
+    new_max = core.sbuf((TQ, 1), np.float32)
+    neg_max = core.sbuf((TQ, 1), np.float32)
+    alpha = core.sbuf((TQ, 1), np.float32)
+    block_sum = core.sbuf((TQ, 1), np.float32)
     p = core.sbuf((TQ, TKV), np.float32)
     # >>> EXERCISE 4: online softmax and P @ V for one block
-    # TODO 1: bmax = row max of s (tensor_reduce "maximum"); m_new = max(m, bmax) (tensor_tensor)
-    # TODO 2: neg = -m_new; p = exp(s + neg) with its row sum in rsum (one core.activation with bias=neg)
-    # TODO 3: alpha = exp(m - m_new); l = l * alpha + rsum; acc = acc * alpha
-    # TODO 4: pv = core.psum((TQ, d)); for each 128 keys c: transpose p[:, c*128:(c+1)*128] with
-    # TODO    kn.transpose_te, load v_blk rows c*128:(c+1)*128, nc_matmul into pv (accumulate for c > 0)
-    # TODO 5: acc = acc + pv; m = m_new (core.tensor_copy)
+    # TODO: update row_max (m), row_sum (l), and acc (O) in place with the formula above,
+    #       with engine instructions only. Compute P V in one PSUM tile. Keep each
+    #       transpose and each matmul within the limits of Section 3.
     # ---
-    core.tensor_reduce(bmax, "maximum", s)
-    core.tensor_tensor(m_new, m, bmax, "maximum")
-    core.tensor_scalar(neg, m_new, "multiply", -1.0)
-    core.activation(p, "exp", s, bias=neg, reduce_res=rsum)
-    core.activation(alpha, "exp", m, bias=neg)
-    core.tensor_tensor(l, l, alpha, "multiply")
-    core.tensor_tensor(l, l, rsum, "add")
+    # m' = max(m, the max of this block)
+    core.tensor_reduce(block_max, "maximum", s)
+    core.tensor_tensor(new_max, row_max, block_max, "maximum")
+    core.tensor_scalar(neg_max, new_max, "multiply", -1.0)  # activation adds its bias
+    # P = exp(S - m') and its row sum, in one ScalarE instruction
+    core.activation(p, "exp", s, bias=neg_max, reduce_res=block_sum)
+    # rescale the old state by alpha = exp(m - m')
+    core.activation(alpha, "exp", row_max, bias=neg_max)
+    core.tensor_tensor(row_sum, row_sum, alpha, "multiply")
+    core.tensor_tensor(row_sum, row_sum, block_sum, "add")
     core.tensor_scalar(acc, acc, "multiply", alpha)
-    pv = core.psum((TQ, d))
-    for c in range(TKV // 128):
-        pt = kn.transpose_te(core, p[:, c * 128:(c + 1) * 128])
-        vt = core.load(v_blk[c * 128:(c + 1) * 128])
-        core.nc_matmul(pv, pt, vt, accumulate=c > 0)
-    core.tensor_tensor(acc, acc, pv, "add")
-    core.tensor_copy(m, m_new)
+    # P V: the keys must be on the partitions, so transpose P in chunks of 128 keys
+    pv_psum = core.psum((TQ, d))
+    for chunk in range(TKV // 128):
+        keys = slice(chunk * 128, (chunk + 1) * 128)
+        p_t = kn.transpose_te(core, p[:, keys])  # (128 keys, TQ)
+        v_tile = core.load(v_blk[keys])  # (128 keys, d)
+        core.nc_matmul(pv_psum, p_t, v_tile, accumulate=chunk > 0)
+    core.tensor_tensor(acc, acc, pv_psum, "add")
+    core.tensor_copy(row_max, new_max)
     # <<<
 
 %% hint
-`core.activation(dst, op, data, bias=b, reduce_res=r)` computes `dst = op(data + b)` and `r = dst.sum(1)`. With `b = -m_new` (a `(TQ, 1)` column), one instruction gives $P$ and its row sum.
+The order of the steps matters, because $\alpha = e^{m - m'}$ needs the old $m$ and the new $m'$ at the same time. Thus compute $m'$ into its own tile (`new_max`), use it for $P$ and $\alpha$, and copy it into `row_max` only at the end. If you overwrite `row_max` first, then $\alpha$ is always 1, and the result is wrong as soon as the max changes between blocks.
 
 %% hint
-For $PV$: `nc_matmul(pv, stationary=pt, moving=vt)` computes `pt.T @ vt`. With `pt` $= P_c^\top$ of shape `(128 keys, TQ)` and `vt` of shape `(128 keys, d)`, the result is $P_c V_c$ of shape `(TQ, d)`. The contraction (keys) is on the partitions of both.
+`activation` computes `op(data * scale + bias)` and has no "subtract". A bias of $-m'$ turns `exp` into $e^{S - m'}$, so you need $-m'$ as a `(TQ, 1)` tile first (one `tensor_scalar`). Then one `activation` with `reduce_res` gives $P$ **and** $\sum_k P_{:,k}$, so that ScalarE reads the block only once. The same bias gives $\alpha$ from `row_max`.
+
+%% hint
+For $PV$, the contraction runs over the keys, so the keys must be on the partitions of both inputs. In `p` they are on the free axis, so transpose it. `transpose_te` takes at most 128 columns, and a block has `TKV = 512` keys. Thus split the keys into chunks of 128. For each chunk, the stationary input is $P_c^\top$ `(128, TQ)` and the moving input is the matching 128 rows of `v_blk` `(128, d)`. All chunks add into one PSUM tile, with the same `accumulate` rule as Exercise 1.
 
 %% code
 # ✅ Check Exercise 4
 import torch.nn.functional as F
+
 for _S, _d, _causal in [(1024, 64, False), (1024, 128, True), (512, 32, True)]:
-    _q, _k, _v = (rng.standard_normal((_S, _d)).astype(np.float32) * 2 for _ in range(3))
+    _q = rng.standard_normal((_S, _d)).astype(np.float32) * 2
+    _k = rng.standard_normal((_S, _d)).astype(np.float32) * 2
+    _v = rng.standard_normal((_S, _d)).astype(np.float32) * 2
     _core = kn.Core()
-    _o = kn.flash_attention_tiled(_core, np.ascontiguousarray(_q.T), np.ascontiguousarray(_k.T), _v,
-                                  causal=_causal, block_fn=attn_block)
-    _ref = F.scaled_dot_product_attention(*(torch.from_numpy(t)[None] for t in (_q, _k, _v)), is_causal=_causal)[0].numpy()
+    _o = kn.flash_attention_tiled(
+        _core,
+        np.ascontiguousarray(_q.T),
+        np.ascontiguousarray(_k.T),
+        _v,
+        causal=_causal,
+        block_fn=attn_block,
+    )
+    _q_torch = torch.from_numpy(_q)[None]  # (1, S, d)
+    _k_torch = torch.from_numpy(_k)[None]
+    _v_torch = torch.from_numpy(_v)[None]
+    _ref = F.scaled_dot_product_attention(
+        _q_torch, _k_torch, _v_torch, is_causal=_causal
+    )[0].numpy()
     assert not np.isnan(_o).any(), "NaN in the output"
-    assert np.allclose(_o, _ref, atol=1e-4), f"S={_S}, d={_d}, causal={_causal}: does not match F.scaled_dot_product_attention"
+    _matches = np.allclose(_o, _ref, atol=1e-4)
+    assert (
+        _matches
+    ), f"S={_S}, d={_d}, causal={_causal}: does not match F.scaled_dot_product_attention"
     assert _core.stats["dma_out"] == _S * _d * 4, "write the output once"
 passed(4)
 
@@ -509,15 +623,27 @@ The traffic of the fused kernel is a different question. It reads all of K and V
 
 %% code
 d = 128
-print(f"{'S':>6} {'fused HBM MB':>13} {'naive HBM MB':>13} {'naive S x S buffer MB':>22} {'max err':>8}")
+print(
+    f"{'S':>6} {'fused HBM MB':>13} {'naive HBM MB':>13} {'naive S x S buffer MB':>22} {'max err':>8}"
+)
 for S in [512, 1024, 2048, 4096]:
-    q, k, v = (rng.standard_normal((S, d)).astype(np.float32) for _ in range(3))
-    cr = kn.Core(itemsize=2)
-    o = kn.flash_attention_tiled(cr, np.ascontiguousarray(q.T), np.ascontiguousarray(k.T), v)
-    naive = (4 * S * d + 4 * S * S) * 2            # read Q, K, V, write O; write S, read S, write P, read P
+    q = rng.standard_normal((S, d)).astype(np.float32)
+    k = rng.standard_normal((S, d)).astype(np.float32)
+    v = rng.standard_normal((S, d)).astype(np.float32)
+    model_core = kn.Core(itemsize=2)
+    o = kn.flash_attention_tiled(
+        model_core, np.ascontiguousarray(q.T), np.ascontiguousarray(k.T), v
+    )
+    fused_bytes = model_core.stats["dma_in"] + model_core.stats["dma_out"]
+    # The naive way reads Q, K, V and writes O (4 S d values). It also writes S,
+    # reads S, writes P, and reads P (4 S^2 values). BF16 is 2 bytes per value.
+    naive_bytes = (4 * S * d + 4 * S * S) * 2
+    score_buffer_bytes = S * S * 2
     err = np.abs(o - kn.attention_reference(q, k, v)).max()
-    print(f"{S:6d} {(cr.stats['dma_in'] + cr.stats['dma_out']) / 1e6:13.2f} {naive / 1e6:13.2f}"
-          f" {S * S * 2 / 1e6:22.2f} {err:8.1e}")
+    print(
+        f"{S:6d} {fused_bytes / 1e6:13.2f} {naive_bytes / 1e6:13.2f}"
+        f" {score_buffer_bytes / 1e6:22.2f} {err:8.1e}"
+    )
 
 %% md
 **Result.** The fused kernel needs no score buffer in HBM, and it moves about half the bytes of the naive way. Its traffic still grows as $S^2$: it is about $2Sd \cdot S/T_Q$ values for K and V. With $T_Q = d = 128$, this is two copies of the score matrix, against four for the naive way. The fused kernel wins on memory by a factor that grows with $S$, and on traffic by a constant factor of about 2.
@@ -536,18 +662,32 @@ The intensity of one block: $QK^\top$ is $2 \cdot 128 \cdot 512 \cdot d$ FLOPs a
 
 %% code
 S, d = 2048, 128
-q, k, v = (rng.standard_normal((S, d)).astype(np.float32) for _ in range(3))
-for evac in ["scalar", "vector"]:
-    cr = kn.Core(itemsize=2)
-    kn.flash_attention_tiled(cr, np.ascontiguousarray(q.T), np.ascontiguousarray(k.T), v, evac_engine=evac)
-    t = kn.engine_times(cr.stats, "bf16", vector_dtype="fp32")
-    us = {e: t[e] * 1e6 for e in ("tensor", "vector", "scalar", "dma")}
-    print(f"PSUM evacuation on {evac:6s}: " + "  ".join(f"{e} {u:5.0f} us" for e, u in us.items())
-          + f"   -> limit: {max(us, key=us.get)}")
-cr = kn.Core(itemsize=2)
-kn.flash_attention_tiled(cr, np.ascontiguousarray(q.T), np.ascontiguousarray(k.T), v)
-print(f"share of Tensor Engine columns spent on transposes of P: {cr.stats['transpose_cols'] / cr.stats['tensor_cols']:.0%}")
-print(f"useful FLOPs {cr.stats['flops'] / 1e9:.2f} GFLOP -> at 79 TFLOPS: {cr.stats['flops'] / 79e12 * 1e6:.0f} us")
+q = rng.standard_normal((S, d)).astype(np.float32)
+k = rng.standard_normal((S, d)).astype(np.float32)
+v = rng.standard_normal((S, d)).astype(np.float32)
+q_t = np.ascontiguousarray(q.T)
+k_t = np.ascontiguousarray(k.T)
+for evac_engine in ["scalar", "vector"]:
+    model_core = kn.Core(itemsize=2)
+    kn.flash_attention_tiled(model_core, q_t, k_t, v, evac_engine=evac_engine)
+    times = kn.engine_times(model_core.stats, "bf16", vector_dtype="fp32")
+    engine_us = {
+        engine: times[engine] * 1e6 for engine in ("tensor", "vector", "scalar", "dma")
+    }
+    per_engine = "  ".join(
+        f"{engine} {micros:5.0f} us" for engine, micros in engine_us.items()
+    )
+    limit = max(engine_us, key=engine_us.get)
+    print(f"PSUM evacuation on {evac_engine:6s}: {per_engine}   -> limit: {limit}")
+
+model_core = kn.Core(itemsize=2)
+kn.flash_attention_tiled(model_core, q_t, k_t, v)
+stats = model_core.stats
+transpose_share = stats["transpose_cols"] / stats["tensor_cols"]
+print(f"share of Tensor Engine columns spent on transposes of P: {transpose_share:.0%}")
+print(
+    f"useful FLOPs {stats['flops'] / 1e9:.2f} GFLOP -> at 79 TFLOPS: {stats['flops'] / 79e12 * 1e6:.0f} us"
+)
 
 %% md
 **Result.** The Tensor Engine is not the slowest engine. ScalarE does the PSUM copy of $S$ and the exponentials, at one element per partition per cycle. It is the limit: 55 us, against 49 us for TensorE. When the kernel moves the PSUM copy to VectorE, ScalarE drops to 27 us, but VectorE rises to 62 us and becomes the limit. The work only moves between the engines.
@@ -587,14 +727,24 @@ import nki.language as nl
 print("nki", nki.__version__)
 
 
+TILE_SIZE_NAMES = (
+    "pmax",
+    "gemm_stationary_fmax",
+    "gemm_moving_fmax",
+    "psum_bank_fmax",
+    "psum_num_banks",
+    "sbuf_size_bytes",
+)
+
+
 @nki.jit
 def show_tile_sizes(a):
-    print({k: getattr(nl.tile_size, k) for k in ("pmax", "gemm_stationary_fmax", "gemm_moving_fmax",
-                                                  "psum_bank_fmax", "psum_num_banks", "sbuf_size_bytes")})
+    # The trace runs this Python code once, so the print shows the limits of the target.
+    print({name: getattr(nl.tile_size, name) for name in TILE_SIZE_NAMES})
     out = nl.ndarray(a.shape, dtype=a.dtype, buffer=nl.shared_hbm)
-    t = nl.ndarray(a.shape, dtype=a.dtype, buffer=nl.sbuf)
-    nisa.dma_copy(dst=t, src=a)
-    nisa.dma_copy(dst=out, src=t)
+    tile = nl.ndarray(a.shape, dtype=a.dtype, buffer=nl.sbuf)
+    nisa.dma_copy(dst=tile, src=a)
+    nisa.dma_copy(dst=out, src=tile)
     return out
 
 
@@ -607,45 +757,62 @@ These are the limits that `kn.Core` uses. `sbuf_size_bytes` is 28 MiB on the Trn
 
 Compare this kernel with your `matmul_kernel` from Exercise 1, line by line. `core.load` is `nisa.dma_copy` into an SBUF tile. `core.nc_matmul` is `nisa.nc_matmul`. `core.tensor_copy` is `nisa.tensor_copy`.
 
+The API:
+* `nisa.dma_copy(dst=sbuf_tile, src=hbm_slice)` copies an HBM slice into a tile that exists. Unlike `core.load`, it does not allocate the tile.
+* `nisa.nc_matmul(dst=psum_tile, stationary=..., moving=..., accumulate=False)` has the same contract as `core.nc_matmul`.
+
 %% code linux
 @nki.jit
 def nki_matmul(a_t, b):
     """C[M, N] = a_t.T @ b. a_t (K, M), b (K, N). M, K multiples of 128, N a multiple of 512."""
     K, M = a_t.shape
     _, N = b.shape
-    TM, TN, TK = nl.tile_size.gemm_stationary_fmax, nl.tile_size.gemm_moving_fmax, nl.tile_size.pmax
+    TM = nl.tile_size.gemm_stationary_fmax  # 128
+    TN = nl.tile_size.gemm_moving_fmax  # 512
+    TK = nl.tile_size.pmax  # 128
     c = nl.ndarray((M, N), dtype=a_t.dtype, buffer=nl.shared_hbm)
     for m in range(M // TM):
         for n in range(N // TN):
             acc = nl.ndarray((TM, TN), dtype=nl.float32, buffer=nl.psum)
             for k in range(K // TK):
-                at = nl.ndarray((TK, TM), dtype=a_t.dtype, buffer=nl.sbuf)
-                bt = nl.ndarray((TK, TN), dtype=b.dtype, buffer=nl.sbuf)
+                a_tile = nl.ndarray((TK, TM), dtype=a_t.dtype, buffer=nl.sbuf)
+                b_tile = nl.ndarray((TK, TN), dtype=b.dtype, buffer=nl.sbuf)
                 # >>> EXERCISE 5: the K loop in NKI
-                # TODO: nisa.dma_copy(dst=at, src=...) and nisa.dma_copy(dst=bt, src=...)
-                # TODO: nisa.nc_matmul(dst=acc, stationary=..., moving=..., accumulate=...)
+                # TODO: fill a_tile and b_tile from HBM, and add their product to acc, as in
+                #       Exercise 1. After the last k, acc must be C[m, n] with no NaN.
                 # ---
-                nisa.dma_copy(dst=at, src=a_t[k * TK:(k + 1) * TK, m * TM:(m + 1) * TM])
-                nisa.dma_copy(dst=bt, src=b[k * TK:(k + 1) * TK, n * TN:(n + 1) * TN])
-                nisa.nc_matmul(dst=acc, stationary=at, moving=bt, accumulate=(k > 0))
+                a_block = a_t[k * TK : (k + 1) * TK, m * TM : (m + 1) * TM]
+                b_block = b[k * TK : (k + 1) * TK, n * TN : (n + 1) * TN]
+                nisa.dma_copy(dst=a_tile, src=a_block)
+                nisa.dma_copy(dst=b_tile, src=b_block)
+                nisa.nc_matmul(
+                    dst=acc, stationary=a_tile, moving=b_tile, accumulate=(k > 0)
+                )
                 # <<<
-            ct = nl.ndarray((TM, TN), dtype=c.dtype, buffer=nl.sbuf)
-            nisa.tensor_copy(dst=ct, src=acc)
-            nisa.dma_copy(dst=c[m * TM:(m + 1) * TM, n * TN:(n + 1) * TN], src=ct)
+            c_tile = nl.ndarray((TM, TN), dtype=c.dtype, buffer=nl.sbuf)
+            nisa.tensor_copy(dst=c_tile, src=acc)
+            c_block = c[m * TM : (m + 1) * TM, n * TN : (n + 1) * TN]
+            nisa.dma_copy(dst=c_block, src=c_tile)
     return c
 
 %% hint
-The slices are the same as in Exercise 1. In NKI, a slice of an HBM tensor is a view: `a_t[k*TK:(k+1)*TK, m*TM:(m+1)*TM]`.
+The algorithm is the same as in Exercise 1, so the slices and the `accumulate` rule are the same. Only the API is different. In NKI, a slice of an HBM tensor is a view, and `dma_copy` copies it into a tile that you allocated before. Thus you need no new tile in the TODO region.
+
+%% hint
+NKI checks the call with keywords, so give every argument by name: `dst=`, `src=`, `stationary=`, `moving=`, `accumulate=`. The stationary tile is the `(TK, TM)` tile, because the output must be `(TM, TN)`. If you swap the two, then the stationary free size is 512, more than the limit of 128, and the matmul is not legal.
 
 %% code linux
 # ✅ Check Exercise 5 (NKI simulator, target trn2)
 _A = rng.standard_normal((256, 384)).astype(np.float32)
 _B = rng.standard_normal((384, 1024)).astype(np.float32)
+_a_t = np.ascontiguousarray(_A.T)
 _t0 = time.time()
-_C = nki.simulate(nki_matmul)(np.ascontiguousarray(_A.T), _B)
-print(f"simulated in {time.time() - _t0:.1f} s, max error {np.abs(_C - _A @ _B).max():.1e}")
+_C = nki.simulate(nki_matmul)(_a_t, _B)
+_seconds = time.time() - _t0
+print(f"simulated in {_seconds:.1f} s, max error {np.abs(_C - _A @ _B).max():.1e}")
 assert np.allclose(_C, _A @ _B, atol=1e-3), "the NKI kernel does not match A @ B"
-assert np.allclose(_C, matmul_kernel(kn.Core(), np.ascontiguousarray(_A.T), _B), atol=1e-4), "differs from your NumPy model"
+_C_model = matmul_kernel(kn.Core(), _a_t, _B)
+assert np.allclose(_C, _C_model, atol=1e-4), "differs from your NumPy model"
 passed(5)
 
 %% md
@@ -658,46 +825,54 @@ passed(5)
 def bad_accumulate(a_t, b):
     out = nl.ndarray((128, 512), dtype=nl.float32, buffer=nl.shared_hbm)
     acc = nl.ndarray((128, 512), dtype=nl.float32, buffer=nl.psum)
-    at = nl.ndarray((128, 128), dtype=a_t.dtype, buffer=nl.sbuf)
-    bt = nl.ndarray((128, 512), dtype=b.dtype, buffer=nl.sbuf)
-    nisa.dma_copy(dst=at, src=a_t)
-    nisa.dma_copy(dst=bt, src=b)
-    nisa.nc_matmul(dst=acc, stationary=at, moving=bt, accumulate=True)     # wrong: PSUM is new
-    sb = nl.ndarray((128, 512), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.tensor_copy(dst=sb, src=acc)
-    nisa.dma_copy(dst=out, src=sb)
+    a_tile = nl.ndarray((128, 128), dtype=a_t.dtype, buffer=nl.sbuf)
+    b_tile = nl.ndarray((128, 512), dtype=b.dtype, buffer=nl.sbuf)
+    nisa.dma_copy(dst=a_tile, src=a_t)
+    nisa.dma_copy(dst=b_tile, src=b)
+    # Wrong on purpose: acc is a new PSUM tile, so the first matmul must not add.
+    nisa.nc_matmul(dst=acc, stationary=a_tile, moving=b_tile, accumulate=True)
+    c_tile = nl.ndarray((128, 512), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=c_tile, src=acc)
+    nisa.dma_copy(dst=out, src=c_tile)
     return out
 
 
 import warnings
+
 with warnings.catch_warnings():
     warnings.simplefilter("ignore")
-    _r = nki.simulate(bad_accumulate)(np.ones((128, 128), np.float32), np.ones((128, 512), np.float32))
-print(f"accumulate=True on a new PSUM tile: {np.isnan(_r).mean():.0%} of the output is NaN")
+    _result = nki.simulate(bad_accumulate)(
+        np.ones((128, 128), np.float32), np.ones((128, 512), np.float32)
+    )
+_nan_share = np.isnan(_result).mean()
+print(f"accumulate=True on a new PSUM tile: {_nan_share:.0%} of the output is NaN")
 
 
 @nki.jit
 def wide_moving(a_t, b):
     out = nl.ndarray((128, 1024), dtype=nl.float32, buffer=nl.shared_hbm)
     acc = nl.ndarray((128, 1024), dtype=nl.float32, buffer=nl.psum)
-    at = nl.ndarray((128, 128), dtype=a_t.dtype, buffer=nl.sbuf)
-    bt = nl.ndarray((128, 1024), dtype=b.dtype, buffer=nl.sbuf)
-    nisa.dma_copy(dst=at, src=a_t)
-    nisa.dma_copy(dst=bt, src=b)
-    nisa.nc_matmul(dst=acc, stationary=at, moving=bt)                       # wrong: N = 1024 > 512
+    a_tile = nl.ndarray((128, 128), dtype=a_t.dtype, buffer=nl.sbuf)
+    b_tile = nl.ndarray((128, 1024), dtype=b.dtype, buffer=nl.sbuf)
+    nisa.dma_copy(dst=a_tile, src=a_t)
+    nisa.dma_copy(dst=b_tile, src=b)
+    # Wrong on purpose: the moving free size N = 1024 is more than 512.
+    nisa.nc_matmul(dst=acc, stationary=a_tile, moving=b_tile)
     return out
 
 
 try:
-    nki.simulate(wide_moving)(np.ones((128, 128), np.float32), np.ones((128, 1024), np.float32))
+    nki.simulate(wide_moving)(
+        np.ones((128, 128), np.float32), np.ones((128, 1024), np.float32)
+    )
     print("a moving tile of 1024 columns: no error (unexpected)")
-except AssertionError as e:
-    print("a moving tile of 1024 columns is refused:", e)
+except AssertionError as error:
+    print("a moving tile of 1024 columns is refused:", error)
 
 %% md
 ### ✍️ Exercise 6 ⭐⭐ — the fused RMSNorm as an NKI kernel
 
-Translate the body of Exercise 3. The instructions have the same names:
+Translate the body of Exercise 3 to NKI. The result must match `torch.nn.functional.rms_norm`. The instructions have the same names:
 * `nisa.activation(dst, op, data, bias=None, scale=1.0, reduce_op=nl.add, reduce_res=..., reduce_cmd=nisa.reduce_cmd.reset_reduce)` computes `op(data * scale + bias)` and the sum along the free axis.
 * `nisa.tensor_scalar(dst, data, op0, operand0, op1=..., operand1=...)` computes `(data op0 operand0) op1 operand1`. An operand can be a number or a `(P, 1)` tile.
 * `nisa.tensor_tensor(dst, data1, data2, op)`.
@@ -710,42 +885,58 @@ def nki_rmsnorm(x, w, eps=1e-6):
     """x (R, D) with R a multiple of 128, w (1, D)."""
     R, D = x.shape
     out = nl.ndarray((R, D), dtype=x.dtype, buffer=nl.shared_hbm)
-    wt = nl.ndarray((128, D), dtype=w.dtype, buffer=nl.sbuf)
-    nisa.dma_copy(dst=wt, src=w.broadcast(0, 128))                     # w into all 128 partitions
-    for r in range(R // 128):
-        xt = nl.ndarray((128, D), dtype=x.dtype, buffer=nl.sbuf)
-        nisa.dma_copy(dst=xt, src=x[r * 128:(r + 1) * 128, :])
-        sq = nl.ndarray((128, D), dtype=nl.float32, buffer=nl.sbuf)
+    w_tile = nl.ndarray((128, D), dtype=w.dtype, buffer=nl.sbuf)
+    nisa.dma_copy(dst=w_tile, src=w.broadcast(0, 128))  # w into all 128 partitions
+    for tile_index in range(R // 128):
+        first_row = tile_index * 128
+        x_tile = nl.ndarray((128, D), dtype=x.dtype, buffer=nl.sbuf)
+        nisa.dma_copy(dst=x_tile, src=x[first_row : first_row + 128, :])
+        squares = nl.ndarray((128, D), dtype=nl.float32, buffer=nl.sbuf)
         ss = nl.ndarray((128, 1), dtype=nl.float32, buffer=nl.sbuf)
         rs = nl.ndarray((128, 1), dtype=nl.float32, buffer=nl.sbuf)
-        yt = nl.ndarray((128, D), dtype=x.dtype, buffer=nl.sbuf)
+        y_tile = nl.ndarray((128, D), dtype=x.dtype, buffer=nl.sbuf)
         # >>> EXERCISE 6: the fused RMSNorm in NKI
-        # TODO 1: nisa.activation with op=nl.square, reduce_op=nl.add, reduce_res=ss, reduce_cmd=nisa.reduce_cmd.reset_reduce
-        # TODO 2: nisa.tensor_scalar: rs = ss * (1/D) + eps
-        # TODO 3: nisa.activation: rs = rsqrt(rs)
-        # TODO 4: nisa.tensor_scalar: yt = xt * rs, then nisa.tensor_tensor: yt = yt * wt
+        # TODO: write the RMSNorm of x_tile into y_tile with the same 5 instructions as
+        #       Exercise 3, in NKI. Give every argument by keyword.
         # ---
-        nisa.activation(dst=sq, op=nl.square, data=xt, reduce_op=nl.add, reduce_res=ss,
-                        reduce_cmd=nisa.reduce_cmd.reset_reduce)
-        nisa.tensor_scalar(dst=rs, data=ss, op0=nl.multiply, operand0=1.0 / D, op1=nl.add, operand1=eps)
+        nisa.activation(
+            dst=squares,
+            op=nl.square,
+            data=x_tile,
+            reduce_op=nl.add,
+            reduce_res=ss,  # ss = sum of x^2 of each row
+            reduce_cmd=nisa.reduce_cmd.reset_reduce,
+        )
+        nisa.tensor_scalar(
+            dst=rs, data=ss, op0=nl.multiply, operand0=1.0 / D, op1=nl.add, operand1=eps
+        )
         nisa.activation(dst=rs, op=nl.rsqrt, data=rs)
-        nisa.tensor_scalar(dst=yt, data=xt, op0=nl.multiply, operand0=rs)
-        nisa.tensor_tensor(dst=yt, data1=yt, data2=wt, op=nl.multiply)
+        nisa.tensor_scalar(dst=y_tile, data=x_tile, op0=nl.multiply, operand0=rs)
+        nisa.tensor_tensor(dst=y_tile, data1=y_tile, data2=w_tile, op=nl.multiply)
         # <<<
-        nisa.dma_copy(dst=out[r * 128:(r + 1) * 128, :], src=yt)
+        nisa.dma_copy(dst=out[first_row : first_row + 128, :], src=y_tile)
     return out
 
 %% hint
-The keyword names are `dst=`, `data=`, `op=` for `activation`, and `dst=`, `data=`, `op0=`, `operand0=`, `op1=`, `operand1=` for `tensor_scalar`.
+Each line of your Exercise 3 becomes one NKI instruction with the same name, because `kn.Core` copies the NKI instruction set. The differences are the names of the ops (`nl.square`, not `"square"`) and the keywords. Here all tiles have 128 rows, because `R` is a multiple of 128, so `w_tile` needs no slice.
+
+%% hint
+The sum in the first `activation` needs two more arguments than in `kn.Core`, because the NKI instruction controls its reduction explicitly. `reduce_op=nl.add` names the reduction. `reduce_cmd=nisa.reduce_cmd.reset_reduce` starts a new sum at zero, so that each tile gets its own sum. The full signature is in the markdown cell above.
+
+%% hint
+The keyword names are `dst=`, `op=`, `data=` for `activation`, `dst=`, `data=`, `op0=`, `operand0=`, `op1=`, `operand1=` for `tensor_scalar`, and `dst=`, `data1=`, `data2=`, `op=` for `tensor_tensor`.
 
 %% code linux
 # ✅ Check Exercise 6 (NKI simulator)
 _x = rng.standard_normal((256, 768)).astype(np.float32) * 3
 _w = rng.standard_normal((1, 768)).astype(np.float32)
 _y = nki.simulate(nki_rmsnorm)(_x, _w)
-_ref = torch.nn.functional.rms_norm(torch.from_numpy(_x), (768,), torch.from_numpy(_w[0]), eps=1e-6).numpy()
+_ref = torch.nn.functional.rms_norm(
+    torch.from_numpy(_x), (768,), torch.from_numpy(_w[0]), eps=1e-6
+).numpy()
 print(f"max error {np.abs(_y - _ref).max():.1e}")
-assert np.allclose(_y, _ref, atol=1e-4), "the NKI RMSNorm does not match torch.nn.functional.rms_norm"
+_matches = np.allclose(_y, _ref, atol=1e-4)
+assert _matches, "the NKI RMSNorm does not match torch.nn.functional.rms_norm"
 passed(6)
 
 %% md
@@ -769,61 +960,94 @@ def nki_flash_attention(q_t, k_t, v):
     scale = 1.0 / math.sqrt(d)
     for i in range(Sq // TQ):
         qt = nl.ndarray((d, TQ), dtype=q_t.dtype, buffer=nl.sbuf)
-        nisa.dma_copy(dst=qt, src=q_t[:, i * TQ:(i + 1) * TQ])
-        m = nl.ndarray((TQ, 1), dtype=nl.float32, buffer=nl.sbuf)
-        l = nl.ndarray((TQ, 1), dtype=nl.float32, buffer=nl.sbuf)
-        acc = nl.ndarray((TQ, d), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.memset(dst=m, value=-1e30)
-        nisa.memset(dst=l, value=0.0)
+        nisa.dma_copy(dst=qt, src=q_t[:, i * TQ : (i + 1) * TQ])
+        row_max = nl.ndarray((TQ, 1), dtype=nl.float32, buffer=nl.sbuf)  # m
+        row_sum = nl.ndarray((TQ, 1), dtype=nl.float32, buffer=nl.sbuf)  # l
+        acc = nl.ndarray((TQ, d), dtype=nl.float32, buffer=nl.sbuf)  # un-scaled O
+        nisa.memset(dst=row_max, value=-1e30)
+        nisa.memset(dst=row_sum, value=0.0)
         nisa.memset(dst=acc, value=0.0)
         for j in range(Skv // TKV):
             kt = nl.ndarray((d, TKV), dtype=k_t.dtype, buffer=nl.sbuf)
-            nisa.dma_copy(dst=kt, src=k_t[:, j * TKV:(j + 1) * TKV])
-            s_ps = nl.ndarray((TQ, TKV), dtype=nl.float32, buffer=nl.psum)
-            nisa.nc_matmul(dst=s_ps, stationary=qt, moving=kt)                       # TensorE
+            nisa.dma_copy(dst=kt, src=k_t[:, j * TKV : (j + 1) * TKV])
+            s_psum = nl.ndarray((TQ, TKV), dtype=nl.float32, buffer=nl.psum)
+            nisa.nc_matmul(dst=s_psum, stationary=qt, moving=kt)  # TensorE
             s = nl.ndarray((TQ, TKV), dtype=nl.float32, buffer=nl.sbuf)
-            nisa.activation(dst=s, op=nl.copy, data=s_ps, scale=scale)               # ScalarE
-            bmax = nl.ndarray((TQ, 1), dtype=nl.float32, buffer=nl.sbuf)
-            nisa.tensor_reduce(dst=bmax, op=nl.maximum, data=s, axis=(1,))           # VectorE
-            m_new = nl.ndarray((TQ, 1), dtype=nl.float32, buffer=nl.sbuf)
-            nisa.tensor_tensor(dst=m_new, data1=m, data2=bmax, op=nl.maximum)
-            neg = nl.ndarray((TQ, 1), dtype=nl.float32, buffer=nl.sbuf)
-            nisa.tensor_scalar(dst=neg, data=m_new, op0=nl.multiply, operand0=-1.0)
+            nisa.activation(dst=s, op=nl.copy, data=s_psum, scale=scale)  # ScalarE
+
+            # m' = max(m, the max of this block), on VectorE
+            block_max = nl.ndarray((TQ, 1), dtype=nl.float32, buffer=nl.sbuf)
+            nisa.tensor_reduce(dst=block_max, op=nl.maximum, data=s, axis=(1,))
+            new_max = nl.ndarray((TQ, 1), dtype=nl.float32, buffer=nl.sbuf)
+            nisa.tensor_tensor(
+                dst=new_max, data1=row_max, data2=block_max, op=nl.maximum
+            )
+            neg_max = nl.ndarray((TQ, 1), dtype=nl.float32, buffer=nl.sbuf)
+            nisa.tensor_scalar(
+                dst=neg_max, data=new_max, op0=nl.multiply, operand0=-1.0
+            )
+
+            # P = exp(S - m') and its row sum, in one ScalarE instruction
             p = nl.ndarray((TQ, TKV), dtype=nl.float32, buffer=nl.sbuf)
-            rsum = nl.ndarray((TQ, 1), dtype=nl.float32, buffer=nl.sbuf)
-            nisa.activation(dst=p, op=nl.exp, data=s, bias=neg, reduce_op=nl.add,     # ScalarE
-                            reduce_res=rsum, reduce_cmd=nisa.reduce_cmd.reset_reduce)
+            block_sum = nl.ndarray((TQ, 1), dtype=nl.float32, buffer=nl.sbuf)
+            nisa.activation(
+                dst=p,
+                op=nl.exp,
+                data=s,
+                bias=neg_max,
+                reduce_op=nl.add,
+                reduce_res=block_sum,
+                reduce_cmd=nisa.reduce_cmd.reset_reduce,
+            )
+
+            # rescale the old state by alpha = exp(m - m')
             alpha = nl.ndarray((TQ, 1), dtype=nl.float32, buffer=nl.sbuf)
-            nisa.activation(dst=alpha, op=nl.exp, data=m, bias=neg)
-            nisa.tensor_tensor(dst=l, data1=l, data2=alpha, op=nl.multiply)
-            nisa.tensor_tensor(dst=l, data1=l, data2=rsum, op=nl.add)
+            nisa.activation(dst=alpha, op=nl.exp, data=row_max, bias=neg_max)
+            nisa.tensor_tensor(dst=row_sum, data1=row_sum, data2=alpha, op=nl.multiply)
+            nisa.tensor_tensor(dst=row_sum, data1=row_sum, data2=block_sum, op=nl.add)
             nisa.tensor_scalar(dst=acc, data=acc, op0=nl.multiply, operand0=alpha)
-            pv = nl.ndarray((TQ, d), dtype=nl.float32, buffer=nl.psum)
-            for c in range(TKV // 128):
-                pt_ps = nl.ndarray((128, TQ), dtype=nl.float32, buffer=nl.psum)
-                nisa.nc_transpose(dst=pt_ps, data=p[:, c * 128:(c + 1) * 128])        # TensorE
-                pt = nl.ndarray((128, TQ), dtype=v.dtype, buffer=nl.sbuf)
-                nisa.tensor_copy(dst=pt, src=pt_ps)
-                vt = nl.ndarray((128, d), dtype=v.dtype, buffer=nl.sbuf)
-                nisa.dma_copy(dst=vt, src=v[j * TKV + c * 128:j * TKV + (c + 1) * 128, :])
-                nisa.nc_matmul(dst=pv, stationary=pt, moving=vt, accumulate=(c > 0))  # TensorE
-            nisa.tensor_tensor(dst=acc, data1=acc, data2=pv, op=nl.add)
-            nisa.tensor_copy(dst=m, src=m_new)
-        inv = nl.ndarray((TQ, 1), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.reciprocal(dst=inv, data=l)
-        o = nl.ndarray((TQ, d), dtype=v.dtype, buffer=nl.sbuf)
-        nisa.tensor_scalar(dst=o, data=acc, op0=nl.multiply, operand0=inv)
-        nisa.dma_copy(dst=out[i * TQ:(i + 1) * TQ, :], src=o)
+
+            # P V on TensorE, one chunk of 128 keys at a time
+            pv_psum = nl.ndarray((TQ, d), dtype=nl.float32, buffer=nl.psum)
+            for chunk in range(TKV // 128):
+                p_chunk = p[:, chunk * 128 : (chunk + 1) * 128]  # (TQ, 128 keys)
+                p_t_psum = nl.ndarray((128, TQ), dtype=nl.float32, buffer=nl.psum)
+                nisa.nc_transpose(dst=p_t_psum, data=p_chunk)
+                p_t = nl.ndarray((128, TQ), dtype=v.dtype, buffer=nl.sbuf)
+                nisa.tensor_copy(dst=p_t, src=p_t_psum)
+                first_key = j * TKV + chunk * 128
+                v_tile = nl.ndarray((128, d), dtype=v.dtype, buffer=nl.sbuf)
+                nisa.dma_copy(dst=v_tile, src=v[first_key : first_key + 128, :])
+                nisa.nc_matmul(
+                    dst=pv_psum, stationary=p_t, moving=v_tile, accumulate=(chunk > 0)
+                )
+            nisa.tensor_tensor(dst=acc, data1=acc, data2=pv_psum, op=nl.add)
+            nisa.tensor_copy(dst=row_max, src=new_max)
+
+        # O = acc / l
+        inv_sum = nl.ndarray((TQ, 1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.reciprocal(dst=inv_sum, data=row_sum)
+        o_tile = nl.ndarray((TQ, d), dtype=v.dtype, buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=o_tile, data=acc, op0=nl.multiply, operand0=inv_sum)
+        nisa.dma_copy(dst=out[i * TQ : (i + 1) * TQ, :], src=o_tile)
     return out
 
 
 for _S, _d in [(512, 64), (1024, 128)]:
-    _q, _k, _v = (rng.standard_normal((_S, _d)).astype(np.float32) * 2 for _ in range(3))
+    _q = rng.standard_normal((_S, _d)).astype(np.float32) * 2
+    _k = rng.standard_normal((_S, _d)).astype(np.float32) * 2
+    _v = rng.standard_normal((_S, _d)).astype(np.float32) * 2
+    _q_t = np.ascontiguousarray(_q.T)
+    _k_t = np.ascontiguousarray(_k.T)
     _t0 = time.time()
-    _o = nki.simulate(nki_flash_attention)(np.ascontiguousarray(_q.T), np.ascontiguousarray(_k.T), _v)
+    _o = nki.simulate(nki_flash_attention)(_q_t, _k_t, _v)
+    _seconds = time.time() - _t0
     _err = np.abs(_o - kn.attention_reference(_q, _k, _v)).max()
-    _err_model = np.abs(_o - kn.flash_attention_tiled(kn.Core(), np.ascontiguousarray(_q.T), np.ascontiguousarray(_k.T), _v)).max()
-    print(f"S={_S:5d} d={_d:3d}: simulated in {time.time() - _t0:4.1f} s, error vs NumPy {_err:.1e}, vs kn.Core {_err_model:.1e}")
+    _o_model = kn.flash_attention_tiled(kn.Core(), _q_t, _k_t, _v)
+    _err_model = np.abs(_o - _o_model).max()
+    print(
+        f"S={_S:5d} d={_d:3d}: simulated in {_seconds:4.1f} s, error vs NumPy {_err:.1e}, vs kn.Core {_err_model:.1e}"
+    )
     assert _err < 1e-3
 
 %% md
@@ -847,71 +1071,124 @@ The cells in this section need a Trn2 instance (this notebook targets `trn2.48xl
 %% code gpu
 # Needs: a trn2 instance, Neuron SDK 2.34 (nki, torch-neuronx 2.14). Runs the three kernels on one NeuronCore.
 # NKI kernels take PyTorch tensors on the "neuron" device. The first call of each shape compiles (slow).
-import os, torch
+import os
+
+import torch
+
 os.environ["NEURON_LOGICAL_NC_CONFIG"] = "1"
 import torch_neuronx  # noqa: F401  (needed to call NKI kernels from PyTorch)
+
 assert kn.on_trainium(), "no /dev/neuron0: this cell needs a Trainium instance"
 
 dev = "neuron"
 A = torch.randn(2048, 2048, dtype=torch.bfloat16)
 B = torch.randn(2048, 2048, dtype=torch.bfloat16)
 C = nki_matmul(A.T.contiguous().to(dev), B.to(dev)).cpu()
-print("matmul max error vs CPU fp32:", (C.float() - A.float() @ B.float()).abs().max().item())
+matmul_ref = A.float() @ B.float()
+print("matmul max error vs CPU fp32:", (C.float() - matmul_ref).abs().max().item())
 
-X = torch.randn(4096, 4096, dtype=torch.bfloat16)
-W = torch.randn(1, 4096, dtype=torch.bfloat16)
-Y = nki_rmsnorm(X.to(dev), W.to(dev)).cpu()
-print("rmsnorm max error:", (Y.float() - torch.nn.functional.rms_norm(X.float(), (4096,), W[0].float(), eps=1e-6)).abs().max().item())
+x_rms = torch.randn(4096, 4096, dtype=torch.bfloat16)
+w_rms = torch.randn(1, 4096, dtype=torch.bfloat16)
+y_rms = nki_rmsnorm(x_rms.to(dev), w_rms.to(dev)).cpu()
+rms_ref = torch.nn.functional.rms_norm(
+    x_rms.float(), (4096,), w_rms[0].float(), eps=1e-6
+)
+print("rmsnorm max error:", (y_rms.float() - rms_ref).abs().max().item())
 
-q, k, v = (torch.randn(2048, 128, dtype=torch.bfloat16) for _ in range(3))
-O = nki_flash_attention(q.T.contiguous().to(dev), k.T.contiguous().to(dev), v.to(dev)).cpu()
-ref = torch.nn.functional.scaled_dot_product_attention(q.float()[None], k.float()[None], v.float()[None])[0]
-print("attention max error:", (O.float() - ref).abs().max().item())
+q = torch.randn(2048, 128, dtype=torch.bfloat16)
+k = torch.randn(2048, 128, dtype=torch.bfloat16)
+v = torch.randn(2048, 128, dtype=torch.bfloat16)
+attn_out = nki_flash_attention(
+    q.T.contiguous().to(dev), k.T.contiguous().to(dev), v.to(dev)
+).cpu()
+attn_ref = torch.nn.functional.scaled_dot_product_attention(
+    q.float()[None], k.float()[None], v.float()[None]
+)[0]
+print("attention max error:", (attn_out.float() - attn_ref).abs().max().item())
 
 %% code gpu
 # Needs: a trn2 instance, Neuron SDK 2.34. Measures the time of each kernel on one NeuronCore and
 # compares it with the cost model of kn.engine_times. torch.neuron.synchronize() waits for the device,
 # because Neuron ops run asynchronously (TorchNeuron best practices).
-def bench(fn, *args, iters=20):
-    fn(*args); torch.neuron.synchronize()                 # warm up: the first call compiles
+def bench(kernel, *args, iters=20):
+    """Mean seconds of one call of kernel(*args) on the device, after one warm-up call."""
+    kernel(*args)
+    torch.neuron.synchronize()  # warm up: the first call compiles
     t0 = time.perf_counter()
     for _ in range(iters):
-        fn(*args)
+        kernel(*args)
     torch.neuron.synchronize()
     return (time.perf_counter() - t0) / iters
 
+
+# name -> (NKI kernel, its device inputs, the same kernel on a kn.Core)
 cases = {
-    "matmul 2048^3": (nki_matmul, (A.T.contiguous().to(dev), B.to(dev)), lambda c: kn.matmul_tiled(c, A.T.float().numpy(), B.float().numpy())),
-    "rmsnorm 4096x4096": (nki_rmsnorm, (X.to(dev), W.to(dev)), lambda c: kn.rmsnorm_tiled(c, X.float().numpy(), W[0].float().numpy())),
-    "attention S=2048": (nki_flash_attention, (q.T.contiguous().to(dev), k.T.contiguous().to(dev), v.to(dev)),
-                         lambda c: kn.flash_attention_tiled(c, q.T.float().numpy(), k.T.float().numpy(), v.float().numpy())),
+    "matmul 2048^3": (
+        nki_matmul,
+        (A.T.contiguous().to(dev), B.to(dev)),
+        lambda core: kn.matmul_tiled(core, A.T.float().numpy(), B.float().numpy()),
+    ),
+    "rmsnorm 4096x4096": (
+        nki_rmsnorm,
+        (x_rms.to(dev), w_rms.to(dev)),
+        lambda core: kn.rmsnorm_tiled(
+            core, x_rms.float().numpy(), w_rms[0].float().numpy()
+        ),
+    ),
+    "attention S=2048": (
+        nki_flash_attention,
+        (q.T.contiguous().to(dev), k.T.contiguous().to(dev), v.to(dev)),
+        lambda core: kn.flash_attention_tiled(
+            core, q.T.float().numpy(), k.T.float().numpy(), v.float().numpy()
+        ),
+    ),
 }
-for name, (fn, args, model) in cases.items():
-    t = bench(fn, *args)
-    cr = kn.Core(itemsize=2); model(cr)
-    est = kn.engine_times(cr.stats, "bf16")
-    print(f"{name:>18}: measured {t * 1e6:8.0f} us   model lower bound {est['overlap'] * 1e6:6.0f} us"
-          f"   (serial {est['serial'] * 1e6:6.0f} us)   achieved {cr.stats['flops'] / t / 1e12:6.1f} TFLOPS")
+for name, (kernel, args, run_on_model) in cases.items():
+    seconds = bench(kernel, *args)
+    model_core = kn.Core(itemsize=2)
+    run_on_model(model_core)
+    estimate = kn.engine_times(model_core.stats, "bf16")
+    achieved_tflops = model_core.stats["flops"] / seconds / 1e12
+    print(
+        f"{name:>18}: measured {seconds * 1e6:8.0f} us   model lower bound {estimate['overlap'] * 1e6:6.0f} us"
+        f"   (serial {estimate['serial'] * 1e6:6.0f} us)   achieved {achieved_tflops:6.1f} TFLOPS"
+    )
 # The measured time includes the launch overhead of each call. The simple kernels of this notebook
 # do not overlap DMA and compute on purpose, so expect a time between the "overlap" and "serial" numbers.
 
 %% code gpu
 # Needs: a trn2 instance with aws-neuronx-tools (Neuron Explorer). Captures a profile of one NKI kernel.
 # NEURON_FRAMEWORK_DEBUG=1 keeps the compiled NEFF. NKI_ARTIFACTS_DIR must be a new, empty directory.
-import subprocess, tempfile
-art = tempfile.mkdtemp(prefix="nki-rmsnorm-")
-os.environ["NKI_ARTIFACTS_DIR"] = art
+import subprocess
+import tempfile
+
+artifacts_dir = tempfile.mkdtemp(prefix="nki-rmsnorm-")
+os.environ["NKI_ARTIFACTS_DIR"] = artifacts_dir
 os.environ["NEURON_FRAMEWORK_DEBUG"] = "1"
-_ = nki.execute(nki_rmsnorm, X.float().numpy(), W.float().numpy())   # nki.execute: plain NumPy, no framework
-neffs = subprocess.run(["find", art, "-name", "*.neff"], capture_output=True, text=True).stdout.split()
-print("NEFF files:", neffs)
-if neffs:
-    subprocess.run(["neuron-explorer", "capture", "-n", neffs[0], "-s", f"{art}/profile.ntff",
-                    "--profile-nth-exec=2"], check=True)
-    print("open the profile with: neuron-explorer view --data-path", art)
+# nki.execute takes plain NumPy arrays, with no framework.
+_ = nki.execute(nki_rmsnorm, x_rms.float().numpy(), w_rms.float().numpy())
+find_result = subprocess.run(
+    ["find", artifacts_dir, "-name", "*.neff"], capture_output=True, text=True
+)
+neff_files = find_result.stdout.split()
+print("NEFF files:", neff_files)
+if neff_files:
+    subprocess.run(
+        [
+            "neuron-explorer",
+            "capture",
+            "-n",
+            neff_files[0],
+            "-s",
+            f"{artifacts_dir}/profile.ntff",
+            "--profile-nth-exec=2",
+        ],
+        check=True,
+    )
+    print("open the profile with: neuron-explorer view --data-path", artifacts_dir)
 
 %% md
-**What to look for in the profile.** Neuron Explorer shows one row for each engine and one for the DMA queues. For the RMSNorm kernel of this notebook, the profile can show the problem of Section 5. Each tile waits for its DMA, then ScalarE and VectorE work, then the next DMA starts. A faster kernel allocates two or three buffers for `xt` and loads the next tile while it computes on the current one (software pipelining). The NKI tutorials cover this in "Software pipelining".
+**What to look for in the profile.** Neuron Explorer shows one row for each engine and one for the DMA queues. For the RMSNorm kernel of this notebook, the profile can show the problem of Section 5. Each tile waits for its DMA, then ScalarE and VectorE work, then the next DMA starts. A faster kernel allocates two or three buffers for `x_tile` and loads the next tile while it computes on the current one (software pipelining). The NKI tutorials cover this in "Software pipelining".
 
 ### Serving a model with vLLM Neuron
 
@@ -922,27 +1199,69 @@ For a whole model, you do not write all kernels by hand. vLLM Neuron compiles th
 # or: git clone https://github.com/vllm-project/vllm-neuron && pip install --extra-index-url=https://pip.repos.neuron.amazonaws.com -e .).
 # Starts the OpenAI-compatible server in the background. The first start compiles the model (several minutes).
 # The server listens on localhost only. Do not open port 8000 in the security group.
-import json, urllib.request
-env = dict(os.environ, VLLM_NEURON_COMPILATION_TIMEOUT="1200", VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS="1200",
-           TORCH_DEVICE_BACKEND_AUTOLOAD="0")
+import json
+import urllib.request
+
+env = dict(
+    os.environ,
+    VLLM_NEURON_COMPILATION_TIMEOUT="1200",
+    VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS="1200",
+    TORCH_DEVICE_BACKEND_AUTOLOAD="0",
+)
 server = subprocess.Popen(
-    ["vllm", "serve", "TinyLlama/TinyLlama-1.1B-Chat-v1.0", "--host", "127.0.0.1", "--port", "8000",
-     "--tensor-parallel-size", "2", "--max-num-seqs", "1", "--max-model-len", "128",
-     "--max-num-batched-tokens", "128", "--no-enable-prefix-caching",
-     "--additional-config", json.dumps({"neuron_config": {"num_batched_tokens_buckets": [128], "num_seqs_buckets": [1]}})],
-    env=env)
-for _ in range(240):                                         # wait up to 40 minutes for the compile
+    [
+        "vllm",
+        "serve",
+        "TinyLlama/TinyLlama-1.1B-Chat-v1.0",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "8000",
+        "--tensor-parallel-size",
+        "2",
+        "--max-num-seqs",
+        "1",
+        "--max-model-len",
+        "128",
+        "--max-num-batched-tokens",
+        "128",
+        "--no-enable-prefix-caching",
+        "--additional-config",
+        json.dumps(
+            {
+                "neuron_config": {
+                    "num_batched_tokens_buckets": [128],
+                    "num_seqs_buckets": [1],
+                }
+            }
+        ),
+    ],
+    env=env,
+)
+for _ in range(240):  # wait up to 40 minutes for the compile
     try:
-        urllib.request.urlopen("http://127.0.0.1:8000/health", timeout=5); break
+        urllib.request.urlopen("http://127.0.0.1:8000/health", timeout=5)
+        break
     except Exception:
         time.sleep(10)
-req = urllib.request.Request("http://127.0.0.1:8000/v1/chat/completions", headers={"Content-Type": "application/json"},
-                             data=json.dumps({"model": "TinyLlama/TinyLlama-1.1B-Chat-v1.0", "max_tokens": 30, "temperature": 0,
-                                              "messages": [{"role": "user", "content": "What is a NeuronCore?"}]}).encode())
+req = urllib.request.Request(
+    "http://127.0.0.1:8000/v1/chat/completions",
+    headers={"Content-Type": "application/json"},
+    data=json.dumps(
+        {
+            "model": "TinyLlama/TinyLlama-1.1B-Chat-v1.0",
+            "max_tokens": 30,
+            "temperature": 0,
+            "messages": [{"role": "user", "content": "What is a NeuronCore?"}],
+        }
+    ).encode(),
+)
 t0 = time.time()
-print(json.load(urllib.request.urlopen(req))["choices"][0]["message"]["content"])
+response = json.load(urllib.request.urlopen(req))
+print(response["choices"][0]["message"]["content"])
 print(f"latency {time.time() - t0:.2f} s")
-server.terminate(); server.wait()
+server.terminate()
+server.wait()
 
 %% md
 ---

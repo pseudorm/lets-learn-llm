@@ -8,6 +8,7 @@ The model has hooks for interpretability (notebook 24): each block stores its
 input and output residual stream in ``block.last_in`` / ``block.last_out`` when
 ``model.cache_residuals = True``.
 """
+
 from __future__ import annotations
 
 import math
@@ -22,10 +23,10 @@ import torch.nn.functional as F
 @dataclass
 class GPTConfig:
     vocab_size: int = 65
-    block_size: int = 128     # maximum context length T
+    block_size: int = 128  # maximum context length T
     n_layer: int = 4
     n_head: int = 4
-    n_embd: int = 128         # d
+    n_embd: int = 128  # d
     dropout: float = 0.0
     bias: bool = False
 
@@ -42,9 +43,13 @@ class CausalSelfAttention(nn.Module):
     def forward(self, x):
         B, T, C = x.shape
         q, k, v = self.qkv(x).split(C, dim=2)
-        q, k, v = (t.view(B, T, self.n_head, C // self.n_head).transpose(1, 2) for t in (q, k, v))
-        y = F.scaled_dot_product_attention(q, k, v, is_causal=True,
-                                           dropout_p=self.dropout if self.training else 0.0)
+        q, k, v = (
+            t.view(B, T, self.n_head, C // self.n_head).transpose(1, 2)
+            for t in (q, k, v)
+        )
+        y = F.scaled_dot_product_attention(
+            q, k, v, is_causal=True, dropout_p=self.dropout if self.training else 0.0
+        )
         return self.proj(y.transpose(1, 2).contiguous().view(B, T, C))
 
 
@@ -88,10 +93,13 @@ class GPT(nn.Module):
         self.blocks = nn.ModuleList([Block(cfg) for _ in range(cfg.n_layer)])
         self.ln_f = nn.LayerNorm(cfg.n_embd, bias=cfg.bias)
         self.lm_head = nn.Linear(cfg.n_embd, cfg.vocab_size, bias=False)
-        self.lm_head.weight = self.wte.weight          # weight tying
+        self.lm_head.weight = self.wte.weight  # weight tying
         self.cache_residuals = False
         self.apply(self._init_weights)
-        for name, p in self.named_parameters():        # scaled init of the residual projections (GPT-2)
+        for (
+            name,
+            p,
+        ) in self.named_parameters():  # scaled init of the residual projections (GPT-2)
             if name.endswith("proj.weight"):
                 nn.init.normal_(p, mean=0.0, std=0.02 / math.sqrt(2 * cfg.n_layer))
 
@@ -110,7 +118,9 @@ class GPT(nn.Module):
 
     def forward(self, idx, targets=None):
         B, T = idx.shape
-        assert T <= self.cfg.block_size, f"sequence length {T} > block_size {self.cfg.block_size}"
+        assert (
+            self.cfg.block_size >= T
+        ), f"sequence length {T} > block_size {self.cfg.block_size}"
         pos = torch.arange(T, device=idx.device)
         x = self.drop(self.wte(idx) + self.wpe(pos))
         for blk in self.blocks:
@@ -118,7 +128,9 @@ class GPT(nn.Module):
         logits = self.lm_head(self.ln_f(x))
         loss = None
         if targets is not None:
-            loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), targets.reshape(-1))
+            loss = F.cross_entropy(
+                logits.reshape(-1, logits.size(-1)), targets.reshape(-1)
+            )
         return logits, loss
 
     @torch.no_grad()
@@ -126,7 +138,7 @@ class GPT(nn.Module):
         was_training = self.training
         self.eval()
         for _ in range(max_new_tokens):
-            logits, _ = self(idx[:, -self.cfg.block_size:])
+            logits, _ = self(idx[:, -self.cfg.block_size :])
             logits = logits[:, -1, :] / max(temperature, 1e-8)
             if top_k is not None:
                 v, _ = torch.topk(logits, min(top_k, logits.size(-1)))
@@ -151,11 +163,13 @@ class CharTokenizer:
         return "".join(self.chars[i] for i in ids)
 
 
-def get_batch(data: torch.Tensor, block_size: int, batch_size: int, device="cpu", generator=None):
+def get_batch(
+    data: torch.Tensor, block_size: int, batch_size: int, device="cpu", generator=None
+):
     """Random (x, y) windows from a 1-D token tensor. y is x shifted by one."""
     ix = torch.randint(len(data) - block_size - 1, (batch_size,), generator=generator)
-    x = torch.stack([data[i:i + block_size] for i in ix])
-    y = torch.stack([data[i + 1:i + 1 + block_size] for i in ix])
+    x = torch.stack([data[i : i + block_size] for i in ix])
+    y = torch.stack([data[i + 1 : i + 1 + block_size] for i in ix])
     return x.to(device), y.to(device)
 
 
@@ -163,13 +177,23 @@ def get_batch(data: torch.Tensor, block_size: int, batch_size: int, device="cpu"
 def estimate_loss(model, data, block_size, batch_size=32, iters=20, device="cpu"):
     model.eval()
     g = torch.Generator().manual_seed(1234)
-    losses = [model(*get_batch(data, block_size, batch_size, device, g))[1].item() for _ in range(iters)]
+    losses = [
+        model(*get_batch(data, block_size, batch_size, device, g))[1].item()
+        for _ in range(iters)
+    ]
     model.train()
     return sum(losses) / len(losses)
 
 
-def train_char_gpt(cfg: GPTConfig | None = None, steps: int = 600, batch_size: int = 32,
-                   lr: float = 3e-3, device="cpu", seed: int = 0, verbose: bool = True):
+def train_char_gpt(
+    cfg: GPTConfig | None = None,
+    steps: int = 600,
+    batch_size: int = 32,
+    lr: float = 3e-3,
+    device="cpu",
+    seed: int = 0,
+    verbose: bool = True,
+):
     """Train a small character GPT on Tiny Shakespeare. Returns (model, tokenizer, val_data).
 
     The default (about 0.8M parameters, 600 steps) runs in about a minute on a laptop CPU
@@ -185,8 +209,12 @@ def train_char_gpt(cfg: GPTConfig | None = None, steps: int = 600, batch_size: i
     train, val = data[:n], data[n:]
     cfg = cfg or GPTConfig(vocab_size=tok.vocab_size)
     model = GPT(cfg).to(device)
-    opt = torch.optim.AdamW(model.parameters(), lr=lr, betas=(0.9, 0.99), weight_decay=0.1)
-    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=lr, total_steps=steps, pct_start=0.1)
+    opt = torch.optim.AdamW(
+        model.parameters(), lr=lr, betas=(0.9, 0.99), weight_decay=0.1
+    )
+    sched = torch.optim.lr_scheduler.OneCycleLR(
+        opt, max_lr=lr, total_steps=steps, pct_start=0.1
+    )
     t0 = time.time()
     for step in range(1, steps + 1):
         x, y = get_batch(train, cfg.block_size, batch_size, device)
@@ -197,7 +225,9 @@ def train_char_gpt(cfg: GPTConfig | None = None, steps: int = 600, batch_size: i
         opt.step()
         sched.step()
         if verbose and (step % max(1, steps // 4) == 0 or step == steps):
-            print(f"step {step:5d} | train loss {loss.item():.3f} | val loss "
-                  f"{estimate_loss(model, val, cfg.block_size, device=device):.3f} | {time.time() - t0:.0f}s")
+            print(
+                f"step {step:5d} | train loss {loss.item():.3f} | val loss "
+                f"{estimate_loss(model, val, cfg.block_size, device=device):.3f} | {time.time() - t0:.0f}s"
+            )
     model.eval()
     return model, tok, val

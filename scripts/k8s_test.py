@@ -25,6 +25,7 @@ The cpu runner asks Karpenter for an on-demand c-family node (pool
 <CPU_NODEPOOL>). The gpu runner asks for an on-demand g6e node (1 L40S)
 in <GPU_NODEPOOL>. Both cost money while they exist: run "down" after use.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -47,30 +48,67 @@ KINDS = {
     "cpu": dict(IMAGE="python:3.12-slim", CPU="28", MEMORY="52Gi", STORAGE="60Gi"),
     # Fits a g6e.2xlarge (1 L40S, 8 vCPU, 64 GiB; about 7.9 vCPU and 61 GiB allocatable).
     # The devel image has g++ and nvcc (torch.compile and the CUDA kernel of notebook 12 need them).
-    "gpu": dict(IMAGE="pytorch/pytorch:2.16.0-cuda13.2-cudnn9-devel", CPU="6", MEMORY="48Gi", STORAGE="150Gi"),
+    "gpu": dict(
+        IMAGE="pytorch/pytorch:2.16.0-cuda13.2-cudnn9-devel",
+        CPU="6",
+        MEMORY="48Gi",
+        STORAGE="150Gi",
+    ),
 }
 # Defaults for the <CLUSTER> cluster. Override them with the command-line options.
-DEFAULTS = dict(context="<CLUSTER>", namespace="<NAMESPACE>", cpu_nodepool="<CPU_NODEPOOL>",
-                gpu_nodepool="<GPU_NODEPOOL>", profile="<AWS_PROFILE>",
-                kubeconfig=str(ROOT / ".cache" / "kubeconfig"))
+DEFAULTS = dict(
+    context="<CLUSTER>",
+    namespace="<NAMESPACE>",
+    cpu_nodepool="<CPU_NODEPOOL>",
+    gpu_nodepool="<GPU_NODEPOOL>",
+    profile="<AWS_PROFILE>",
+    kubeconfig=str(ROOT / ".cache" / "kubeconfig"),
+)
 # Files that the pod does not need. data/ is excluded because the pod has its own cache.
-EXCLUDE = {".venv", ".uv-cache", ".uv-python", ".cache", "data", ".git", "__pycache__", ".ipynb_checkpoints"}
+EXCLUDE = {
+    ".venv",
+    ".uv-cache",
+    ".uv-python",
+    ".cache",
+    "data",
+    ".git",
+    "__pycache__",
+    ".ipynb_checkpoints",
+}
 
 
 class Kube:
     def __init__(self, context: str, namespace: str, kubeconfig: str, profile: str):
-        self.base = ["kubectl", "--kubeconfig", kubeconfig, "--context", context, "--namespace", namespace]
+        self.base = [
+            "kubectl",
+            "--kubeconfig",
+            kubeconfig,
+            "--context",
+            context,
+            "--namespace",
+            namespace,
+        ]
         self.namespace = namespace
         # Use the named profile only. Old AWS_* keys in the environment take priority over it.
-        self.env = {k: v for k, v in os.environ.items()
-                    if k not in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN")}
+        self.env = {
+            k: v
+            for k, v in os.environ.items()
+            if k
+            not in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN")
+        }
         self.env["AWS_PROFILE"] = profile
 
     def __call__(self, *args, check=True, input=None, capture=False):
         cmd = self.base + list(args)
         print("+", " ".join(shlex.quote(c) for c in cmd), flush=True)
-        return subprocess.run(cmd, check=check, input=input, text=isinstance(input, str) or capture,
-                              capture_output=capture, env=self.env)
+        return subprocess.run(
+            cmd,
+            check=check,
+            input=input,
+            text=isinstance(input, str) or capture,
+            capture_output=capture,
+            env=self.env,
+        )
 
     def cp(self, src: str, dst: str, tries: int = 4):
         """kubectl cp with retries. A busy API server can time out a large copy."""
@@ -78,7 +116,10 @@ class Kube:
             r = self("cp", "--retries=5", src, dst, check=False)
             if r.returncode == 0:
                 return r
-            print(f"kubectl cp failed (attempt {attempt}/{tries}), retrying in {10 * attempt}s", flush=True)
+            print(
+                f"kubectl cp failed (attempt {attempt}/{tries}), retrying in {10 * attempt}s",
+                flush=True,
+            )
             time.sleep(10 * attempt)
         raise subprocess.CalledProcessError(r.returncode, ["kubectl", "cp", src, dst])
 
@@ -93,12 +134,20 @@ def render(kind: str, namespace: str, nodepool: str) -> str:
     tol = []
     if kind == "gpu":
         v["GPU_REQUEST"] = v["GPU_LIMIT"] = ', nvidia.com/gpu: "1"'
-        sel["karpenter.k8s.aws/instance-family"] = "g6e"      # L40S only, not A10G, A100, or H100
-        tol = [{"key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoSchedule"},
-               {"key": "ray.io/node-type", "operator": "Exists", "effect": "NoSchedule"}]
+        sel["karpenter.k8s.aws/instance-family"] = (
+            "g6e"  # L40S only, not A10G, A100, or H100
+        )
+        tol = [
+            {"key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoSchedule"},
+            {"key": "ray.io/node-type", "operator": "Exists", "effect": "NoSchedule"},
+        ]
     else:
         sel["kubernetes.io/arch"] = "amd64"
-    v["NODE_PLACEMENT"] = "nodeSelector: " + json.dumps(sel) + ("\n  tolerations: " + json.dumps(tol) if tol else "")
+    v["NODE_PLACEMENT"] = (
+        "nodeSelector: "
+        + json.dumps(sel)
+        + ("\n  tolerations: " + json.dumps(tol) if tol else "")
+    )
     return Template(TEMPLATE.read_text()).substitute(v)
 
 
@@ -106,10 +155,15 @@ def up(k: Kube, kind: str, nodepool: str | None) -> None:
     k("apply", "-f", "-", input=render(kind, k.namespace, nodepool))
     k("wait", "--for=condition=Ready", f"pod/llmlab-{kind}", "--timeout=20m")
     req = "requirements.txt"
-    torch_cmd = ("pip install --index-url https://download.pytorch.org/whl/cpu torch" if kind == "cpu"
-                 else "true  # the image already has CUDA torch")
+    torch_cmd = (
+        "pip install --index-url https://download.pytorch.org/whl/cpu torch"
+        if kind == "cpu"
+        else "true  # the image already has CUDA torch"
+    )
     k.cp(str(ROOT / req), f"llmlab-{kind}:/work/{req}")
-    k.sh(f"llmlab-{kind}", f"""set -e
+    k.sh(
+        f"llmlab-{kind}",
+        f"""set -e
 mkdir -p /work/home /work/repo
 if [ ! -f /work/venv/bin/activate ]; then rm -rf /work/venv; python -m venv {'--system-site-packages --without-pip' if kind == 'gpu' else ''} /work/venv; fi
 . /work/venv/bin/activate
@@ -117,7 +171,8 @@ if [ ! -f /work/venv/bin/activate ]; then rm -rf /work/venv; python -m venv {'--
 python -m pip install -r /work/{req}   # the gpu image has no ensurepip: its own pip installs into the venv
 {'nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv' if kind == 'gpu' else 'true'}
 python -c "import torch; print('torch', torch.__version__, 'cuda', torch.cuda.is_available()); assert torch.cuda.is_available() or '{kind}' == 'cpu', 'CUDA is not available: the node driver can be too old for CUDA 13.2'"
-""")
+""",
+    )
 
 
 def pack() -> Path:
@@ -152,11 +207,16 @@ def run(k: Kube, kind: str, notebooks: list[str], jobs: int) -> int:
     # The CPU cells are written for device = cpu, so they run on the CPU on both runners
     # (LLMLAB_DEVICE=cpu). The 🖥️ cells pick "cuda" themselves. TRITON_INTERPRET must stay off
     # on the GPU runner, so that the Triton kernels of the 🖥️ cells compile for the L40S.
-    gpu = ("export LLMLAB_DEVICE=cpu LLMLAB_RUN_GPU=1 LLMLAB_GPU_ONLY_FAST=1" if kind == "gpu"
-           else "export LLMLAB_DEVICE=cpu TRITON_INTERPRET=1")
+    gpu = (
+        "export LLMLAB_DEVICE=cpu LLMLAB_RUN_GPU=1 LLMLAB_GPU_ONLY_FAST=1"
+        if kind == "gpu"
+        else "export LLMLAB_DEVICE=cpu TRITON_INTERPRET=1"
+    )
     nbs = notebooks or [p.name[:2] for p in sorted((ROOT / "src").glob("*.nb"))]
     threads = max(1, int(KINDS[kind]["CPU"]) // max(1, min(jobs, len(nbs))))
-    res = k.sh(pod, f"""set -o pipefail
+    k.sh(
+        pod,
+        f"""set -o pipefail
 mkdir -p {rdir} && tar -xzf /work/repo-{run_id}.tar.gz -C {rdir} && rm /work/repo-{run_id}.tar.gz && cd {rdir}
 . /work/venv/bin/activate
 export PYTHONPATH={rdir} OMP_NUM_THREADS={threads} MKL_NUM_THREADS={threads} {gpu}
@@ -166,8 +226,13 @@ mkdir -p data && for d in hf tiktoken torch; do mkdir -p /work/$d; done
 cp -rn /work/shared-data/. data/ 2>/dev/null || true
 printf '%s\n' {" ".join(shlex.quote(n) for n in nbs)} | xargs -P {jobs} -I NB bash scripts/run_all.sh NB > {rdir}/run.log 2>&1
 cat {rdir}/run.log | grep -E '^(✅|❌|built )' || true
-""", check=False)
-    log = k("exec", pod, "--", "cat", f"{rdir}/run.log", capture=True, check=False).stdout or ""
+""",
+        check=False,
+    )
+    log = (
+        k("exec", pod, "--", "cat", f"{rdir}/run.log", capture=True, check=False).stdout
+        or ""
+    )
     passed = [line.split()[1] for line in log.splitlines() if line.startswith("✅")]
     # The CPU run is the source of the committed outputs. GPU runs go to .cache/gpu-solutions/.
     dest = ROOT / "solutions" if kind == "cpu" else ROOT / ".cache" / "gpu-solutions"
@@ -176,7 +241,9 @@ cat {rdir}/run.log | grep -E '^(✅|❌|built )' || true
         k.cp(f"{pod}:{rdir}/solutions/{name}", str(dest / name))
     failed = [line for line in log.splitlines() if line.startswith("❌")]
     (ROOT / ".cache" / f"k8s-{kind}-{run_id}.log").write_text(log)
-    print(f"\npassed: {len(passed)}  failed: {len(failed)}  full log: .cache/k8s-{kind}-{run_id}.log")
+    print(
+        f"\npassed: {len(passed)}  failed: {len(failed)}  full log: .cache/k8s-{kind}-{run_id}.log"
+    )
     for f in failed:
         print(" ", f)
     k.sh(pod, f"rm -rf {rdir}", check=False)
@@ -189,16 +256,25 @@ def down(k: Kube, kind: str) -> None:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     ap.add_argument("--context", default=DEFAULTS["context"])
     ap.add_argument("--namespace", default=DEFAULTS["namespace"])
-    ap.add_argument("--nodepool", help="Karpenter NodePool (default: <CPU_NODEPOOL> or <GPU_NODEPOOL>)")
-    ap.add_argument("--profile", default=DEFAULTS["profile"], help="AWS profile for the EKS token")
+    ap.add_argument(
+        "--nodepool",
+        help="Karpenter NodePool (default: <CPU_NODEPOOL> or <GPU_NODEPOOL>)",
+    )
+    ap.add_argument(
+        "--profile", default=DEFAULTS["profile"], help="AWS profile for the EKS token"
+    )
     ap.add_argument("--kubeconfig", default=DEFAULTS["kubeconfig"])
     ap.add_argument("action", choices=["up", "run", "down", "render", "status"])
     ap.add_argument("kind", choices=list(KINDS))
     ap.add_argument("notebooks", nargs="*", help="two-digit prefixes; none = all")
-    ap.add_argument("--jobs", type=int, default=4, help="notebooks to run in parallel in the pod")
+    ap.add_argument(
+        "--jobs", type=int, default=4, help="notebooks to run in parallel in the pod"
+    )
     a = ap.parse_args()
     nodepool = a.nodepool or DEFAULTS[f"{a.kind}_nodepool"]
     k = Kube(a.context, a.namespace, a.kubeconfig, a.profile)

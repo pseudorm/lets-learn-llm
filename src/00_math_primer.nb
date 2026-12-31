@@ -55,34 +55,47 @@ The dot product measures how much two vectors point in the same direction, multi
 
 ### ✍️ Exercise 1 ⭐ — cosine similarity for two sets of vectors
 
-`A` has shape `(n, d)` and `B` has shape `(m, d)`. Return the matrix `S` of shape `(n, m)` with `S[i, j] = cos(A[i], B[j])`. Use one matrix multiplication, not a Python loop.
+`A` has shape `(n, d)` and `B` has shape `(m, d)`. Return the matrix `S` of shape `(n, m)` with `S[i, j] = cos(A[i], B[j])`.
+
+Limits:
+* Use one matrix multiplication, not a Python loop.
+* A row of zeros has no direction. Its cosine with each other row must be 0, not NaN. The argument `eps` is the smallest length that the function divides by.
 
 %% code
 def cosine_matrix(A, B, eps=1e-8):
-    # A: (n, d), B: (m, d)  ->  (n, m)
+    """A: (n, d), B: (m, d). Returns S: (n, m) with S[i, j] = cos(A[i], B[j])."""
     # >>> EXERCISE 1: cosine similarity matrix
-    # TODO: divide each row of A and of B by its length (keep eps for zero rows),
-    # TODO: then multiply the normalized A by the transpose of the normalized B.
+    # TODO: return the (n, m) cosine matrix S. Use one matrix multiplication and no
+    #       Python loop. A zero row must give cosines of 0, not NaN.
     # ---
-    A = A / A.norm(dim=-1, keepdim=True).clamp_min(eps)
-    B = B / B.norm(dim=-1, keepdim=True).clamp_min(eps)
-    return A @ B.T
+    A_unit = A / A.norm(dim=-1, keepdim=True).clamp_min(eps)  # each row has length 1
+    B_unit = B / B.norm(dim=-1, keepdim=True).clamp_min(eps)
+    return A_unit @ B_unit.T  # (n, m)
     # <<<
 
 %% hint
-`A.norm(dim=-1, keepdim=True)` has the shape `(n, 1)`. Because of broadcasting, `A / A.norm(dim=-1, keepdim=True)` divides each row by its own length.
+The cosine is the dot product of the two vectors after you divide each vector by its length. Thus, if you first scale each row of `A` and of `B` to the length 1, only dot products remain. Entry `(i, j)` of a matrix product is the dot product of row `i` of the first matrix with column `j` of the second. Thus one matrix multiplication gives all $n \cdot m$ dot products at the same time.
 
 %% hint
-After you normalize the rows, the cosine is a plain dot product. All dot products of rows of `A` with rows of `B` are `A @ B.T`.
+Each row must be divided by its own length, so you need one length for each row, with the shape `(n, 1)`. Then broadcasting divides each row of the `(n, d)` matrix by its own length. `A.norm(dim=-1)` gives the shape `(n,)`. The argument `keepdim=True` keeps the reduced dimension as size 1. Without it, broadcasting matches `(n,)` against the last dimension `d`, which is wrong.
+
+%% hint
+A zero row has the length 0, and `0 / 0` is NaN. If you make each length at least `eps` (for example with `clamp_min`), then a zero row stays a zero row, and its dot products are 0. The other rows do not change, because their lengths are much larger than `eps`.
 
 %% code
 # ✅ Check Exercise 1
-_A, _B = torch.randn(5, 16), torch.randn(7, 16)
+_A = torch.randn(5, 16)
+_B = torch.randn(7, 16)
 _S = cosine_matrix(_A, _B)
 assert _S.shape == (5, 7), f"wrong shape {_S.shape}"
-_ref = F.cosine_similarity(_A[:, None, :], _B[None, :, :], dim=-1)
-assert torch.allclose(_S, _ref, atol=1e-5), "values do not match F.cosine_similarity"
-assert torch.allclose(cosine_matrix(_A, 3 * _A).diagonal(), torch.ones(5), atol=1e-5), "cos(x, 3x) must be 1"
+_expected = F.cosine_similarity(_A[:, None, :], _B[None, :, :], dim=-1)
+assert torch.allclose(
+    _S, _expected, atol=1e-5
+), "values do not match F.cosine_similarity"
+_same_direction = cosine_matrix(_A, 3 * _A).diagonal()
+assert torch.allclose(_same_direction, torch.ones(5), atol=1e-5), "cos(x, 3x) must be 1"
+_zero_row = cosine_matrix(torch.zeros(1, 16), _B)
+assert torch.equal(_zero_row, torch.zeros(1, 7)), "a zero row must give 0, not NaN"
 passed(1)
 
 %% md
@@ -102,16 +115,24 @@ Let $x_i, y_i$ be independent with mean 0 and variance 1. Then $\mathbb{E}[x_i y
 
 %% code
 dims = [4, 16, 64, 256, 1024, 4096]
-stds = []
+cosine_stds = []
 for d in dims:
-    S = cosine_matrix(torch.randn(500, d), torch.randn(500, d))
-    stds.append(S.std().item())
-    print(f"d = {d:5d}   std of cosine = {S.std():.4f}   1/sqrt(d) = {1 / math.sqrt(d):.4f}")
+    S = cosine_matrix(torch.randn(500, d), torch.randn(500, d))  # (500, 500)
+    cosine_std = S.std().item()
+    cosine_stds.append(cosine_std)
+    predicted_std = 1 / math.sqrt(d)
+    print(
+        f"d = {d:5d}   std of cosine = {cosine_std:.4f}   1/sqrt(d) = {predicted_std:.4f}"
+    )
 
 plt.figure(figsize=(5, 3))
-plt.loglog(dims, stds, "o-", label="measured")
+plt.loglog(dims, cosine_stds, "o-", label="measured")
 plt.loglog(dims, [1 / math.sqrt(d) for d in dims], "--", label="1/√d")
-plt.xlabel("dimension d"); plt.ylabel("std of cosine"); plt.legend(); plt.tight_layout(); plt.show()
+plt.xlabel("dimension d")
+plt.ylabel("std of cosine")
+plt.legend()
+plt.tight_layout()
+plt.show()
 
 %% md
 ### Shape rules for matrix multiplication and broadcasting
@@ -159,58 +180,74 @@ The leading dimensions (`...`) are batch dimensions. They follow the broadcastin
 
 ### ✍️ Exercise 2 ⭐⭐ — four contractions with `einsum`
 
-Write each function with **one** call to `torch.einsum`.
+Write each function with **one** call to `torch.einsum`. The docstring of each function gives the input shapes, the output shape, and the formula for one output entry. Do not use `@`, `.T`, or a Python loop.
 
 %% code
 def batched_matmul(A, B):
-    # A: (b, n, k), B: (b, k, m) -> (b, n, m)
+    """A: (b, n, k), B: (b, k, m). Returns C: (b, n, m), C[b] = A[b] @ B[b]."""
     # >>> EXERCISE 2a: batched matmul
-    # TODO: one torch.einsum call
+    # TODO: compute C with one torch.einsum call.
     # ---
     return torch.einsum("bnk,bkm->bnm", A, B)
     # <<<
 
+
 def attention_scores(q, k):
-    # q: (B, h, T, d), k: (B, h, S, d) -> (B, h, T, S), scores[b, h, t, s] = q[b, h, t] · k[b, h, s]
+    """q: (B, h, T, d), k: (B, h, S, d). Returns scores: (B, h, T, S).
+
+    scores[b, h, t, s] = q[b, h, t] · k[b, h, s] (a dot product over d).
+    """
     # >>> EXERCISE 2b: attention scores
-    # TODO: one torch.einsum call
+    # TODO: compute scores with one torch.einsum call. Do not transpose k.
     # ---
     return torch.einsum("bhtd,bhsd->bhts", q, k)
     # <<<
 
+
 def outer(x, y):
-    # x: (n,), y: (m,) -> (n, m), out[i, j] = x[i] * y[j]
+    """x: (n,), y: (m,). Returns out: (n, m), out[i, j] = x[i] * y[j]."""
     # >>> EXERCISE 2c: outer product
-    # TODO: one torch.einsum call
+    # TODO: compute out with one torch.einsum call.
     # ---
     return torch.einsum("i,j->ij", x, y)
     # <<<
 
+
 def bilinear(x, W, y):
-    # x: (b, n), W: (n, m), y: (b, m) -> (b,), out[b] = x[b] @ W @ y[b]
+    """x: (b, n), W: (n, m), y: (b, m). Returns out: (b,), out[b] = x[b] @ W @ y[b]."""
     # >>> EXERCISE 2d: batched bilinear form
-    # TODO: one torch.einsum call
+    # TODO: compute out with one torch.einsum call that takes all three inputs.
     # ---
     return torch.einsum("bn,nm,bm->b", x, W, y)
     # <<<
 
 %% hint
-Write the output indices after `->`. Each index that is in the inputs but not in the output is summed. For 2b, `d` is summed and `s` is kept.
+First write the formula for one output entry with explicit sums, for example $C_{bnm} = \sum_k A_{bnk} B_{bkm}$. The `einsum` string is this formula without the $\sum$: each input gets one letter for each of its dimensions, and the output indices come after `->`. An index that is in the inputs but not after `->` is summed, so you never write the sum yourself.
 
 %% hint
-`einsum` accepts more than two operands. For 2d, the string has three inputs: `"bn,nm,bm->b"`.
+The same letter in two inputs means "the same position in this dimension". Thus a shared index that you keep in the output (the batch index, or $b$ and $h$ in 2b) is a batch dimension, and a shared index that you drop is a contraction. In 2b, $k$ is stored as `(S, d)` and not as `(d, S)`. This does not matter, because `einsum` matches dimensions by letter, not by position. Thus no transpose is necessary.
+
+%% hint
+An index that is in only one input and also in the output is not summed and not shared, so each pair of values gets its own output entry. This is the outer product (2c). `einsum` also accepts more than two inputs, so that a chain such as $x W y$ (2d) is one sum over two indices, with no intermediate tensor in your code.
 
 %% code
 # ✅ Check Exercise 2
-_A, _B = torch.randn(3, 4, 5), torch.randn(3, 5, 6)
+_A = torch.randn(3, 4, 5)
+_B = torch.randn(3, 5, 6)
 assert torch.allclose(batched_matmul(_A, _B), _A @ _B, atol=1e-5), "2a is wrong"
-_q, _k = torch.randn(2, 4, 7, 8), torch.randn(2, 4, 9, 8)
-assert attention_scores(_q, _k).shape == (2, 4, 7, 9), "2b has the wrong shape"
-assert torch.allclose(attention_scores(_q, _k), _q @ _k.transpose(-2, -1), atol=1e-5), "2b is wrong"
-_x, _y = torch.randn(4), torch.randn(6)
+_q = torch.randn(2, 4, 7, 8)
+_k = torch.randn(2, 4, 9, 8)
+_scores = attention_scores(_q, _k)
+assert _scores.shape == (2, 4, 7, 9), "2b has the wrong shape"
+assert torch.allclose(_scores, _q @ _k.transpose(-2, -1), atol=1e-5), "2b is wrong"
+_x = torch.randn(4)
+_y = torch.randn(6)
 assert torch.allclose(outer(_x, _y), _x[:, None] * _y[None, :]), "2c is wrong"
-_x, _W, _y = torch.randn(5, 3), torch.randn(3, 4), torch.randn(5, 4)
-assert torch.allclose(bilinear(_x, _W, _y), ((_x @ _W) * _y).sum(-1), atol=1e-5), "2d is wrong"
+_x = torch.randn(5, 3)
+_W = torch.randn(3, 4)
+_y = torch.randn(5, 4)
+_expected = ((_x @ _W) * _y).sum(-1)
+assert torch.allclose(bilinear(_x, _W, _y), _expected, atol=1e-5), "2d is wrong"
 passed(2)
 
 %% md
@@ -239,54 +276,78 @@ In float32, `exp(x)` is `inf` when $x > 88.7$. A logit of 100 is normal at the s
 
 %% code
 def naive_softmax(z):
-    return z.exp() / z.exp().sum(-1, keepdim=True)
+    exponentials = z.exp()  # inf for each entry larger than about 88.7
+    return exponentials / exponentials.sum(-1, keepdim=True)
+
 
 z = torch.tensor([1000.0, 1001.0, 1002.0])
 print("naive softmax :", naive_softmax(z))
 print("torch.softmax :", torch.softmax(z, -1))
-print("largest x with finite exp(x) in float32 ≈", math.log(torch.finfo(torch.float32).max))
+largest_float32 = torch.finfo(torch.float32).max
+print("largest x with finite exp(x) in float32 ≈", math.log(largest_float32))
 
 %% md
 ### ✍️ Exercise 3 ⭐⭐ — a stable softmax and log-sum-exp
 
-Subtract the maximum before you call `exp`. Then the largest exponent is $e^0 = 1$ and no value overflows.
+Write `stable_logsumexp` and `stable_softmax` from the two facts above. Both functions work along the dimension `dim` of a tensor `z` of any shape.
 
-The functions must also work when some entries are `-inf`. Attention uses `-inf` to mask a position, and the masked position must get a probability of 0.
+Limits:
+* No intermediate value can overflow, also for logits of 1000.
+* `stable_softmax` returns a tensor with the same shape as `z`. `stable_logsumexp` returns a tensor without the dimension `dim`, the same as `torch.logsumexp`.
+* Some entries can be `-inf`. Attention uses `-inf` to mask a position, and the masked position must get a probability of 0. You can assume that each row has at least one finite entry.
+* Do not call `torch.softmax`, `torch.logsumexp`, or `torch.log_softmax`.
 
 %% code
 def stable_logsumexp(z, dim=-1):
+    """Returns log(sum(exp(z))) along dim, with dim removed. No overflow."""
     # >>> EXERCISE 3a: log-sum-exp
-    # TODO: m = the max along dim (keepdim=True)
-    # TODO: return m + log(sum(exp(z - m))), with the dim removed
+    # TODO: compute LSE(z) along dim. No intermediate value can overflow. The result
+    #       does not have the dimension dim.
     # ---
-    m = z.amax(dim=dim, keepdim=True)
-    return (m + (z - m).exp().sum(dim=dim, keepdim=True).log()).squeeze(dim)
+    z_max = z.amax(dim=dim, keepdim=True)  # the largest exponent becomes e^0 = 1
+    sum_of_exps = (z - z_max).exp().sum(dim=dim, keepdim=True)
+    lse = z_max + sum_of_exps.log()
+    return lse.squeeze(dim)
     # <<<
+
 
 def stable_softmax(z, dim=-1):
+    """Returns softmax(z) along dim, with the same shape as z. No overflow."""
     # >>> EXERCISE 3b: softmax
-    # TODO: subtract the max along dim, then exp, then divide by the sum
+    # TODO: compute softmax(z) along dim. No intermediate value can overflow, and an
+    #       entry of -inf gets the probability 0.
     # ---
-    e = (z - z.amax(dim=dim, keepdim=True)).exp()
-    return e / e.sum(dim=dim, keepdim=True)
+    z_max = z.amax(dim=dim, keepdim=True)
+    exps = (z - z_max).exp()  # each value is in [0, 1]
+    return exps / exps.sum(dim=dim, keepdim=True)
     # <<<
 
 %% hint
-Use `keepdim=True` for the max and for the sum, so that the shapes broadcast against `z`.
+`exp` overflows only when its input is large. Shift invariance lets you subtract any constant $c$ from all logits of a row, and the softmax does not change. If $c$ is the largest logit of the row, then each exponent is at most $e^0 = 1$, so no value can overflow. For LSE, the same shift gives $\operatorname{LSE}(\mathbf{z}) = c + \operatorname{LSE}(\mathbf{z} - c)$, so you must add $c$ back at the end.
 
 %% hint
-`exp(-inf - m)` is `exp(-inf) = 0`. Thus a masked entry gets the probability 0 with no extra code, if at least one entry in the row is finite.
+The maximum and the sum must be one value for each row, and the row is the dimension `dim`. If you keep this dimension as size 1 (`keepdim=True` in `amax` and in `sum`), then broadcasting subtracts and divides correctly for any `dim`. `torch.max` returns two tensors (the values and the indices), so `amax` is simpler here. Only `stable_logsumexp` must remove `dim` from its result, at the end (for example with `squeeze`).
+
+%% hint
+You do not need special code for `-inf`. If at least one entry of the row is finite, the maximum $c$ is finite, and $e^{-\infty - c} = 0$. Thus the masked entry adds 0 to the sum and gets the probability 0. If you replace `-inf` with a large negative number, the probability is small, but not exactly 0.
 
 %% code
 # ✅ Check Exercise 3
-_z = torch.tensor([[1000.0, 1001.0, 1002.0], [-5.0, 0.0, 5.0], [3.0, float("-inf"), 1.0]])
-assert torch.allclose(stable_softmax(_z), torch.softmax(_z, -1), atol=1e-6), "softmax is wrong"
-assert not stable_softmax(_z).isnan().any(), "softmax gives NaN"
-assert stable_softmax(_z)[2, 1] == 0, "a -inf logit must get probability 0"
-assert torch.allclose(stable_logsumexp(_z), torch.logsumexp(_z, -1)), "logsumexp is wrong"
-_z3 = torch.randn(2, 3, 4)
-assert torch.allclose(stable_softmax(_z3, dim=1), torch.softmax(_z3, dim=1), atol=1e-6), "use the dim argument"
-assert stable_logsumexp(_z3, dim=1).shape == (2, 4), "logsumexp must remove the dim"
+_z = torch.tensor(
+    [[1000.0, 1001.0, 1002.0], [-5.0, 0.0, 5.0], [3.0, float("-inf"), 1.0]]
+)
+_probs = stable_softmax(_z)
+assert torch.allclose(_probs, torch.softmax(_z, -1), atol=1e-6), "softmax is wrong"
+assert not _probs.isnan().any(), "softmax gives NaN"
+assert _probs[2, 1] == 0, "a -inf logit must get probability 0"
+assert torch.allclose(
+    stable_logsumexp(_z), torch.logsumexp(_z, -1)
+), "logsumexp is wrong"
+_z_3d = torch.randn(2, 3, 4)
+assert torch.allclose(
+    stable_softmax(_z_3d, dim=1), torch.softmax(_z_3d, dim=1), atol=1e-6
+), "use the dim argument"
+assert stable_logsumexp(_z_3d, dim=1).shape == (2, 4), "logsumexp must remove the dim"
 passed(3)
 
 %% md
@@ -321,11 +382,14 @@ When $\tau \to 0$, $\operatorname{softmax}(\mathbf{z}/\tau)$ becomes one-hot on 
 %% code
 z = torch.tensor([2.0, 1.0, 0.5, 0.0, -1.0])
 taus = [0.1, 0.5, 1.0, 2.0, 10.0]
-fig, ax = plt.subplots(1, len(taus), figsize=(13, 2.5), sharey=True)
-for a, t in zip(ax, taus):
-    p = stable_softmax(z / t)
-    a.bar(range(len(z)), p); a.set_title(f"τ = {t}"); a.set_ylim(0, 1)
-plt.tight_layout(); plt.show()
+fig, axes = plt.subplots(1, len(taus), figsize=(13, 2.5), sharey=True)
+for axis, tau in zip(axes, taus):
+    probs = stable_softmax(z / tau)
+    axis.bar(range(len(z)), probs)
+    axis.set_title(f"τ = {tau}")
+    axis.set_ylim(0, 1)
+plt.tight_layout()
+plt.show()
 
 %% md
 ---
@@ -352,49 +416,80 @@ The training loss of a language model is a cross-entropy. The target $p$ is one-
 * `entropy(p)` and `kl(p, q)` take probability vectors along the last dimension. They return one value for each row.
 * `cross_entropy_from_logits(logits, targets)` takes logits of shape `(N, V)` and integer targets of shape `(N,)`. It returns the **mean** negative log-likelihood, the same as `F.cross_entropy`. Use your `stable_logsumexp`, not `torch.log_softmax`.
 
+Limits:
+* An outcome with $p_i = 0$ adds 0 to the sum (the rule $0 \log 0 = 0$). The result must not be NaN.
+* The cross-entropy must stay finite for logits of size 1000 or more.
+* No Python loop over the rows.
+
 %% code
 def entropy(p):
+    """p: (..., V) probabilities. Returns H(p): (...,), in nats."""
     # >>> EXERCISE 4a: entropy
-    # TODO: -sum(p * log p) over the last dim; 0 * log 0 must be 0 (torch.xlogy helps)
+    # TODO: compute H(p) over the last dimension. An outcome with p = 0 adds 0, not NaN.
     # ---
-    return -torch.xlogy(p, p).sum(-1)
+    return -torch.xlogy(p, p).sum(-1)  # xlogy(0, 0) = 0
     # <<<
+
 
 def kl(p, q):
+    """p, q: (..., V) probabilities. Returns KL(p || q): (...,), in nats."""
     # >>> EXERCISE 4b: KL divergence
-    # TODO: sum(p * (log p - log q)) over the last dim; terms with p = 0 are 0
+    # TODO: compute KL(p || q) over the last dimension. An outcome with p = 0 adds 0,
+    #       also when q = 0 for that outcome.
     # ---
-    return (torch.xlogy(p, p) - torch.xlogy(p, q)).sum(-1)
+    p_log_p = torch.xlogy(p, p)
+    p_log_q = torch.xlogy(p, q)
+    return (p_log_p - p_log_q).sum(-1)
     # <<<
+
 
 def cross_entropy_from_logits(logits, targets):
-    # logits: (N, V), targets: (N,) integers -> scalar
+    """logits: (N, V), targets: (N,) integers. Returns the mean of -log q[n, targets[n]]."""
     # >>> EXERCISE 4c: cross-entropy from logits
-    # TODO: log q[y] = logits[n, y] - LSE(logits[n]); return the mean of -log q[y]
+    # TODO: return the mean negative log-likelihood of the targets, from the
+    #       log-softmax identity above. Use stable_logsumexp, and no Python loop.
     # ---
-    log_q_y = logits.gather(1, targets[:, None]).squeeze(1) - stable_logsumexp(logits, dim=-1)
-    return -log_q_y.mean()
+    target_logits = logits.gather(1, targets[:, None]).squeeze(1)  # (N,): z[n, y_n]
+    log_q_target = target_logits - stable_logsumexp(logits, dim=-1)  # (N,)
+    return -log_q_target.mean()
     # <<<
 
 %% hint
-`torch.xlogy(x, y)` computes `x * log(y)` and returns 0 when `x == 0`, also when `y == 0`.
+The plain formula `p * p.log()` gives `0 * (-inf) = NaN` for each outcome with $p_i = 0$. The math says that this term is 0, so you need an operation that knows the rule $0 \log 0 = 0$. `torch.xlogy(x, y)` computes $x \log y$ and returns 0 when $x = 0$, also when $y = 0$. This is exactly the term of each sum in this exercise.
 
 %% hint
-For 4c, `logits[torch.arange(N), targets]` or `logits.gather(1, targets[:, None])` selects the logit of the true token in each row.
+Write KL as one sum of two terms, $p_i \log p_i - p_i \log q_i$, so that each term is an `xlogy`. If you compute `xlogy(p, p / q)` instead, then $p_i = 0$ and $q_i = 0$ gives `0 / 0 = NaN` inside the call, and `xlogy` cannot repair it.
+
+%% hint
+For 4c, the target $p$ is one-hot, so the sum $-\sum_i p_i \log q_i$ keeps only one term: $-\log q_y = \operatorname{LSE}(\mathbf{z}) - z_y$. Thus you do not need the full softmax. You need two things for each row: the LSE of the row, and the logit of the true token. To select one entry from each row with an index tensor, use `logits.gather(1, ...)` or "advanced indexing" with a row index and a column index. `logits[:, targets]` is wrong: it selects all `N` columns for each row, so its shape is `(N, N)`.
 
 %% code
 # ✅ Check Exercise 4
 _p = torch.tensor([[0.5, 0.5, 0.0], [1.0, 0.0, 0.0], [0.2, 0.3, 0.5]])
 _q = torch.tensor([[0.4, 0.4, 0.2], [0.7, 0.2, 0.1], [0.2, 0.3, 0.5]])
-assert torch.allclose(entropy(_p), torch.tensor([math.log(2), 0.0, -(0.2 * math.log(0.2) + 0.3 * math.log(0.3) + 0.5 * math.log(0.5))])), "entropy is wrong"
+_entropy_of_third_row = -(
+    0.2 * math.log(0.2) + 0.3 * math.log(0.3) + 0.5 * math.log(0.5)
+)
+_expected_entropy = torch.tensor([math.log(2), 0.0, _entropy_of_third_row])
+assert torch.allclose(entropy(_p), _expected_entropy), "entropy is wrong"
 assert not entropy(_p).isnan().any(), "0 * log 0 must be 0, not NaN"
-assert torch.allclose(kl(_p, _q)[2], torch.tensor(0.0)), "KL(p, p) must be 0"
-assert (kl(_p, _q) >= 0).all(), "KL must be >= 0"
-_H_pq = -(torch.xlogy(_p, _q)).sum(-1)
-assert torch.allclose(_H_pq, entropy(_p) + kl(_p, _q), atol=1e-6), "H(p,q) = H(p) + KL(p||q) does not hold"
-_logits, _y = torch.randn(10, 7) * 5, torch.randint(0, 7, (10,))
-assert torch.allclose(cross_entropy_from_logits(_logits, _y), F.cross_entropy(_logits, _y), atol=1e-5), "cross-entropy does not match F.cross_entropy"
-assert torch.isfinite(cross_entropy_from_logits(_logits * 1000, _y)), "cross-entropy overflows: use stable_logsumexp"
+_kl = kl(_p, _q)
+assert torch.allclose(_kl[2], torch.tensor(0.0)), "KL(p, p) must be 0"
+assert (_kl >= 0).all(), "KL must be >= 0"
+_cross_entropy = -torch.xlogy(_p, _q).sum(-1)  # H(p, q) for each row
+assert torch.allclose(
+    _cross_entropy, entropy(_p) + _kl, atol=1e-6
+), "H(p,q) = H(p) + KL(p||q) does not hold"
+_logits = torch.randn(10, 7) * 5
+_targets = torch.randint(0, 7, (10,))
+assert torch.allclose(
+    cross_entropy_from_logits(_logits, _targets),
+    F.cross_entropy(_logits, _targets),
+    atol=1e-5,
+), "cross-entropy does not match F.cross_entropy"
+assert torch.isfinite(
+    cross_entropy_from_logits(_logits * 1000, _targets)
+), "cross-entropy overflows: use stable_logsumexp"
 passed(4)
 
 %% md
@@ -427,18 +522,27 @@ The cell takes 2000 samples from a hidden distribution. It then trains free logi
 %% code
 torch.manual_seed(0)
 p_true = torch.tensor([0.5, 0.25, 0.15, 0.07, 0.03])
-samples = torch.multinomial(p_true, 2000, replacement=True)
-freq = torch.bincount(samples, minlength=5).float() / len(samples)
+num_samples = 2000
+samples = torch.multinomial(p_true, num_samples, replacement=True)
+frequencies = torch.bincount(samples, minlength=5).float() / num_samples
 
-logits = torch.zeros(5, requires_grad=True)
-opt = torch.optim.SGD([logits], lr=1.0)
-for step in range(500):
-    loss = cross_entropy_from_logits(logits.expand(len(samples), 5), samples)
-    opt.zero_grad(); loss.backward(); opt.step()
+logits = torch.zeros(5, requires_grad=True)  # one free logit for each outcome
+optimizer = torch.optim.SGD([logits], lr=1.0)
+for _ in range(500):
+    # The same logits predict every sample, so repeat them into one row per sample.
+    logits_per_sample = logits.expand(num_samples, 5)  # (2000, 5)
+    loss = cross_entropy_from_logits(logits_per_sample, samples)
+    optimizer.zero_grad()
+    loss.backward()
+    optimizer.step()
 
-print("sample frequencies :", freq.numpy().round(4))
-print("learned softmax    :", torch.softmax(logits, -1).detach().numpy().round(4))
-print(f"final loss = {loss.item():.4f} nats, entropy of the frequencies = {entropy(freq).item():.4f} nats")
+learned_probs = torch.softmax(logits, -1).detach()
+print("sample frequencies :", frequencies.numpy().round(4))
+print("learned softmax    :", learned_probs.numpy().round(4))
+print(
+    f"final loss = {loss.item():.4f} nats, "
+    f"entropy of the frequencies = {entropy(frequencies).item():.4f} nats"
+)
 
 %% md
 ### Two numbers to remember for later notebooks
@@ -448,10 +552,18 @@ print(f"final loss = {loss.item():.4f} nats, entropy of the frequencies = {entro
 
 %% code
 V = 50257
-print(f"log V = {math.log(V):.3f} nats = {math.log2(V):.3f} bits, perplexity of a uniform model = {V}")
-_untrained = torch.nn.Linear(64, V)
-_loss0 = F.cross_entropy(_untrained(torch.randn(256, 64) * 0.1), torch.randint(0, V, (256,)))
-print(f"loss of an untrained linear head with small inputs: {_loss0.item():.3f} (close to log V)")
+print(
+    f"log V = {math.log(V):.3f} nats = {math.log2(V):.3f} bits, "
+    f"perplexity of a uniform model = {V}"
+)
+_untrained_head = torch.nn.Linear(64, V)
+_small_inputs = torch.randn(256, 64) * 0.1
+_random_targets = torch.randint(0, V, (256,))
+_initial_loss = F.cross_entropy(_untrained_head(_small_inputs), _random_targets)
+print(
+    f"loss of an untrained linear head with small inputs: "
+    f"{_initial_loss.item():.3f} (close to log V)"
+)
 
 %% md
 ---
@@ -481,14 +593,33 @@ Gradients **accumulate**. For this reason the engine uses `+=` and not `=`. It i
 
 Fill in the five `_backward` closures and the `backward` method. The other operations (`-`, `/`, `exp` of a sum, …) are built from these, so they work automatically.
 
+Each operation makes a new node `out` from one or two input nodes. These input nodes are the parents of `out`. The forward value is already in `out.data`. The table gives the local derivative of each operation:
+
+| Operation | Local derivatives |
+|---|---|
+| $v = a + b$ | $\partial v/\partial a = 1$, $\ \partial v/\partial b = 1$ |
+| $v = a \cdot b$ | $\partial v/\partial a = b$, $\ \partial v/\partial b = a$ |
+| $v = a^k$, $k$ a constant number | $\partial v/\partial a = k\,a^{k-1}$ |
+| $v = e^a$ | $\partial v/\partial a = e^a$ |
+| $v = \log a$ | $\partial v/\partial a = 1/a$ |
+
+The API of a node:
+* `node.data` is the value and `node.grad` is $\partial L / \partial \text{node}$. Each `grad` starts at 0.
+* `node._parents` is the set of parent nodes.
+* `node._backward()` adds the part of `node.grad` that goes to each parent into `parent.grad`. It reads `node.grad` when you call it, not when the node is made.
+
+`backward()` is called on the output node $L$. When it returns, each node in the graph has its correct `grad`.
+
 %% code
 class Value:
+    """A scalar node of a computation graph. It stores its value and dL/d(node)."""
+
     def __init__(self, data, _parents=(), _op=""):
         self.data = float(data)
         self.grad = 0.0
-        self._backward = lambda: None      # adds this node's gradient into its parents
+        self._backward = lambda: None  # adds this node's gradient into its parents
         self._parents = set(_parents)
-        self._op = _op
+        self._op = _op  # the name of the operation that made this node, for debugging
 
     def __repr__(self):
         return f"Value(data={self.data:.4f}, grad={self.grad:.4f})"
@@ -496,137 +627,199 @@ class Value:
     def __add__(self, other):
         other = other if isinstance(other, Value) else Value(other)
         out = Value(self.data + other.data, (self, other), "+")
+
         def _backward():
             # >>> EXERCISE 5a: backward of +
-            # TODO: d(out)/d(self) = 1 and d(out)/d(other) = 1. Add out.grad * local into each .grad
+            # TODO: add the gradient that out sends to self and to other.
             # ---
-            self.grad += out.grad
-            other.grad += out.grad
+            self.grad += 1.0 * out.grad
+            other.grad += 1.0 * out.grad
             # <<<
+
         out._backward = _backward
         return out
 
     def __mul__(self, other):
         other = other if isinstance(other, Value) else Value(other)
         out = Value(self.data * other.data, (self, other), "*")
+
         def _backward():
             # >>> EXERCISE 5b: backward of *
-            # TODO: d(out)/d(self) = other.data and d(out)/d(other) = self.data
+            # TODO: add the gradient that out sends to self and to other.
             # ---
             self.grad += other.data * out.grad
             other.grad += self.data * out.grad
             # <<<
+
         out._backward = _backward
         return out
 
     def __pow__(self, k):
         assert isinstance(k, (int, float)), "only a constant exponent"
-        out = Value(self.data ** k, (self,), f"**{k}")
+        out = Value(self.data**k, (self,), f"**{k}")
+
         def _backward():
             # >>> EXERCISE 5c: backward of x ** k
-            # TODO: d(x^k)/dx = k * x^(k-1)
+            # TODO: add the gradient that out sends to self. k is a number, not a node.
             # ---
-            self.grad += k * self.data ** (k - 1) * out.grad
+            local_derivative = k * self.data ** (k - 1)
+            self.grad += local_derivative * out.grad
             # <<<
+
         out._backward = _backward
         return out
 
     def exp(self):
         out = Value(math.exp(self.data), (self,), "exp")
+
         def _backward():
             # >>> EXERCISE 5d: backward of exp
-            # TODO: d(e^x)/dx = e^x, which is out.data
+            # TODO: add the gradient that out sends to self. Do not compute exp again.
             # ---
-            self.grad += out.data * out.grad
+            self.grad += out.data * out.grad  # out.data is already e^x
             # <<<
+
         out._backward = _backward
         return out
 
     def log(self):
         out = Value(math.log(self.data), (self,), "log")
+
         def _backward():
             # >>> EXERCISE 5e: backward of log
-            # TODO: d(log x)/dx = 1 / x
+            # TODO: add the gradient that out sends to self.
             # ---
             self.grad += (1.0 / self.data) * out.grad
             # <<<
+
         out._backward = _backward
         return out
 
     def tanh(self):
-        t = math.tanh(self.data)
-        out = Value(t, (self,), "tanh")
+        tanh_value = math.tanh(self.data)
+        out = Value(tanh_value, (self,), "tanh")
+
         def _backward():
-            self.grad += (1 - t * t) * out.grad
+            local_derivative = 1 - tanh_value * tanh_value
+            self.grad += local_derivative * out.grad
+
         out._backward = _backward
         return out
 
     def relu(self):
         out = Value(max(0.0, self.data), (self,), "relu")
+
         def _backward():
-            self.grad += (out.data > 0) * out.grad
+            local_derivative = 1.0 if out.data > 0 else 0.0
+            self.grad += local_derivative * out.grad
+
         out._backward = _backward
         return out
 
     def backward(self):
+        """Set .grad = dL/d(node) for each node of the graph, with L = self."""
         # >>> EXERCISE 5f: the backward pass
-        # TODO 1: build a list `topo` of all nodes, each node after all of its parents (use a DFS and a visited set)
-        # TODO 2: set self.grad = 1.0
-        # TODO 3: call node._backward() for each node in reversed(topo)
+        # TODO: do the three steps of "The backward pass" above. Each _backward must run
+        #       exactly one time, and only after all nodes that use its node are done.
         # ---
-        topo, visited = [], set()
-        def build(v):
-            if v not in visited:
-                visited.add(v)
-                for p in v._parents:
-                    build(p)
-                topo.append(v)
-        build(self)
-        self.grad = 1.0
-        for v in reversed(topo):
-            v._backward()
+        nodes_in_order = []  # topological order: each node after all of its parents
+        visited = set()
+
+        def add_after_parents(node):
+            if node in visited:
+                return
+            visited.add(node)
+            for parent in node._parents:
+                add_after_parents(parent)
+            nodes_in_order.append(node)
+
+        add_after_parents(self)
+        self.grad = 1.0  # dL/dL
+        for node in reversed(nodes_in_order):  # from L back to the inputs
+            node._backward()
         # <<<
 
     # Operations built from the ones above. They get correct gradients for free.
-    def __neg__(self): return self * -1
-    def __sub__(self, other): return self + (-other)
-    def __truediv__(self, other): return self * (other ** -1 if isinstance(other, Value) else 1.0 / other)
-    def __radd__(self, other): return self + other
-    def __rmul__(self, other): return self * other
-    def __rsub__(self, other): return Value(other) - self
-    def __rtruediv__(self, other): return Value(other) / self
+    def __neg__(self):
+        return self * -1
+
+    def __sub__(self, other):
+        return self + (-other)
+
+    def __truediv__(self, other):
+        if isinstance(other, Value):
+            return self * other**-1
+        return self * (1.0 / other)
+
+    def __radd__(self, other):
+        return self + other
+
+    def __rmul__(self, other):
+        return self * other
+
+    def __rsub__(self, other):
+        return Value(other) - self
+
+    def __rtruediv__(self, other):
+        return Value(other) / self
 
 %% hint
-For `+`, each input gets the upstream gradient unchanged: `self.grad += out.grad`. Use `+=`, because a node can be the parent of several nodes.
+Each `_backward` is one term of the chain rule: the parent gets (upstream gradient) × (local derivative). The upstream gradient is `out.grad`, and the local derivative comes from the table. Use `+=` and not `=`, because a parent can be used by several nodes. Each of these nodes adds its own term of the sum $\sum_j \frac{\partial L}{\partial v_j}\frac{\partial v_j}{\partial u}$. In the check cell, `a` is used three times, so `=` gives a wrong `a.grad`.
 
 %% hint
-In `backward`, a recursive function `build(v)` first visits all parents of `v`, then appends `v`. This gives the topological order. The output node is the last item.
+The closure can read the values of the forward pass, because it is defined inside the operation: `self`, `other`, `out`, and `k`. For `exp`, the local derivative $e^x$ is the forward result, so `out.data` already has it, and you do not compute `exp` a second time. For `x ** k`, `k` is a plain number, not a node. Thus only `self` gets a gradient.
+
+%% hint
+In `backward`, a node can send its gradient to its parents only when its own `grad` is complete. Its `grad` is complete when all nodes that use it are done. A topological order puts each node after its parents, so the reversed order puts each node after all nodes that use it. A depth-first search makes this order: a recursive function first visits all parents of a node, then appends the node. The output node is appended last.
+
+%% hint
+The `visited` set is necessary, because the same node can be reached on several paths (`a` in the check cell). If the list contains a node two times, its `_backward` runs two times, and it adds its gradient to its parents two times. The values are then too large, and the check against `torch.autograd` fails.
 
 %% code
 # ✅ Check Exercise 5: compare with torch.autograd on an expression that uses `a` three times
-a, b = Value(-2.0), Value(3.0)
-c = a * b + a ** 2
-d = (c / b).tanh() + (a * a).exp().log() - b.relu() / 2
-d.backward()
+_a = Value(-2.0)
+_b = Value(3.0)
+_c = _a * _b + _a**2
+_d = (_c / _b).tanh() + (_a * _a).exp().log() - _b.relu() / 2
+_d.backward()
 
-ta, tb = torch.tensor(-2.0, requires_grad=True), torch.tensor(3.0, requires_grad=True)
-tc = ta * tb + ta ** 2
-td = (tc / tb).tanh() + (ta * ta).exp().log() - tb.relu() / 2
-td.backward()
+_torch_a = torch.tensor(-2.0, requires_grad=True)
+_torch_b = torch.tensor(3.0, requires_grad=True)
+_torch_c = _torch_a * _torch_b + _torch_a**2
+_torch_d = (
+    (_torch_c / _torch_b).tanh()
+    + (_torch_a * _torch_a).exp().log()
+    - _torch_b.relu() / 2
+)
+_torch_d.backward()
 
-assert abs(d.data - td.item()) < 1e-6, "forward value is wrong"
-assert abs(a.grad - ta.grad.item()) < 1e-6, f"a.grad = {a.grad}, torch says {ta.grad.item()}. Do you use += ?"
-assert abs(b.grad - tb.grad.item()) < 1e-6, f"b.grad = {b.grad}, torch says {tb.grad.item()}"
+assert abs(_d.data - _torch_d.item()) < 1e-6, "forward value is wrong"
+assert (
+    abs(_a.grad - _torch_a.grad.item()) < 1e-6
+), f"a.grad = {_a.grad}, torch says {_torch_a.grad.item()}. Do you use += ?"
+assert (
+    abs(_b.grad - _torch_b.grad.item()) < 1e-6
+), f"b.grad = {_b.grad}, torch says {_torch_b.grad.item()}"
 
 # Softmax cross-entropy written with Value. The gradient must be softmax(z) - onehot(y).
-z = [Value(v) for v in [1.0, 2.0, 0.5]]
-lse = sum(zi.exp() for zi in z).log()
-loss = lse - z[1]
-loss.backward()
-expected = torch.softmax(torch.tensor([1.0, 2.0, 0.5]), -1) - torch.tensor([0.0, 1.0, 0.0])
-assert torch.allclose(torch.tensor([zi.grad for zi in z]), expected, atol=1e-6), "gradient of cross-entropy is wrong"
+_logit_values = [1.0, 2.0, 0.5]
+_target = 1
+_logits = [Value(value) for value in _logit_values]
+_lse = sum(logit.exp() for logit in _logits).log()
+_loss = _lse - _logits[_target]
+_loss.backward()
+_grads = torch.tensor([logit.grad for logit in _logits])
+_onehot = F.one_hot(torch.tensor(_target), num_classes=3).float()
+_expected = torch.softmax(torch.tensor(_logit_values), -1) - _onehot
+assert torch.allclose(
+    _grads, _expected, atol=1e-6
+), "gradient of cross-entropy is wrong"
 passed(5)
-print("d(loss)/d(logits) =", [round(zi.grad, 4) for zi in z], "= softmax(z) - onehot(y)")
+print(
+    "d(loss)/d(logits) =",
+    [round(logit.grad, 4) for logit in _logits],
+    "= softmax(z) - onehot(y)",
+)
 
 %% md
 The last test shows an important result. **The gradient of the cross-entropy with respect to the logits is $\operatorname{softmax}(\mathbf{z}) - \text{onehot}(y)$.** The gradient is bounded between −1 and 1, and it is zero only when the model gives the true token the probability 1.
@@ -637,16 +830,24 @@ The central difference $\dfrac{f(x+h) - f(x-h)}{2h}$ has an error of order $h^2$
 
 %% code
 def f(v):
-    return ((v * 3).tanh() * v + v.exp() / (v ** 2 + 1)).relu()
+    return ((v * 3).tanh() * v + v.exp() / (v**2 + 1)).relu()
+
+
+def central_difference(function, x, h):
+    """The slope of function at x, from the two points x - h and x + h."""
+    rise = function(Value(x + h)).data - function(Value(x - h)).data
+    return rise / (2 * h)
+
 
 x0 = 0.7
 leaf = Value(x0)
 f(leaf).backward()
-g = leaf.grad          # gradient from your autograd engine
-print(f"autograd gradient = {g:.10f}")
+autograd_grad = leaf.grad  # gradient from your autograd engine
+print(f"autograd gradient = {autograd_grad:.10f}")
 for h in [1e-1, 1e-2, 1e-3, 1e-4, 1e-6, 1e-9]:
-    fd = (f(Value(x0 + h)).data - f(Value(x0 - h)).data) / (2 * h)
-    print(f"h = {h:.0e}   finite difference = {fd:.10f}   error = {abs(fd - g):.2e}")
+    finite_diff = central_difference(f, x0, h)
+    error = abs(finite_diff - autograd_grad)
+    print(f"h = {h:.0e}   finite difference = {finite_diff:.10f}   error = {error:.2e}")
 
 %% md
 ### 🧭 Why reverse mode?
@@ -661,29 +862,65 @@ A loss has $m = 1$ output and $n$ = millions of weights. Thus reverse mode gets 
 
 %% code
 import warnings
+
 from torch.func import grad, jvp
 
-warnings.filterwarnings("ignore", message=".*torch.jit.script.*")   # a warning from inside torch.func
+# torch.func gives a warning from its own code. The warning is not about this cell.
+warnings.filterwarnings("ignore", message=".*torch.jit.script.*")
 torch.manual_seed(0)
 n = 300
 W = torch.randn(n, n) / math.sqrt(n)
-loss_fn = lambda w: torch.tanh(W @ torch.tanh(W @ w)).pow(2).sum()
+
+
+def loss_fn(w):
+    """A small two-layer function from R^n to one number."""
+    hidden = torch.tanh(W @ w)
+    output = torch.tanh(W @ hidden)
+    return output.pow(2).sum()
+
+
 w0 = torch.randn(n)
+
 
 def best_time(fn, repeats=5):
     """The fastest of several runs. The first run includes one-time setup costs."""
     times = []
     for _ in range(repeats):
-        t0 = time.perf_counter(); out = fn(); times.append(time.perf_counter() - t0)
-    return min(times), out
+        start = time.perf_counter()
+        result = fn()
+        times.append(time.perf_counter() - start)
+    return min(times), result
 
-eye = torch.eye(n)
-t_rev, g_rev = best_time(lambda: grad(loss_fn)(w0))
-t_fwd, g_fwd = best_time(lambda: torch.stack([jvp(loss_fn, (w0,), (eye[i],))[1] for i in range(n)]), repeats=2)
 
-assert torch.allclose(g_rev, g_fwd, atol=1e-4), "the two modes must give the same gradient"
-print(f"reverse mode: 1 pass, {t_rev * 1e3:.2f} ms | forward mode: {n} passes, {t_fwd * 1e3:.1f} ms")
-print(f"forward mode is about {10 ** round(math.log10(t_fwd / t_rev))}x slower (order of magnitude; the exact ratio changes from run to run)")
+def reverse_mode_gradient():
+    return grad(loss_fn)(w0)  # one backward pass
+
+
+def forward_mode_gradient():
+    """One forward pass (jvp) for each input direction e_i gives entry i of the gradient."""
+    basis = torch.eye(n)
+    entries = []
+    for i in range(n):
+        _, directional_derivative = jvp(loss_fn, (w0,), (basis[i],))
+        entries.append(directional_derivative)
+    return torch.stack(entries)
+
+
+time_reverse, grad_reverse = best_time(reverse_mode_gradient)
+time_forward, grad_forward = best_time(forward_mode_gradient, repeats=2)
+
+assert torch.allclose(
+    grad_reverse, grad_forward, atol=1e-4
+), "the two modes must give the same gradient"
+print(
+    f"reverse mode: 1 pass, {time_reverse * 1e3:.2f} ms | "
+    f"forward mode: {n} passes, {time_forward * 1e3:.1f} ms"
+)
+order_of_magnitude = 10 ** round(math.log10(time_forward / time_reverse))
+print(
+    f"forward mode is about {order_of_magnitude}x slower "
+    "(order of magnitude; the exact ratio changes from run to run)"
+)
 
 %% md
 ### Train something with your engine
@@ -696,15 +933,25 @@ import random
 random.seed(0)
 xs = [i / 10 for i in range(-10, 11)]
 ys = [2.0 * x + 1.0 + random.gauss(0, 0.1) for x in xs]
-w, b = Value(0.0), Value(0.0)
-for step in range(200):
-    loss = sum((w * x + b - y) ** 2 for x, y in zip(xs, ys)) / len(xs)   # forward + loss
-    w.grad = b.grad = 0.0                                               # zero the gradients
-    loss.backward()                                                     # backward
-    w.data -= 0.3 * w.grad; b.data -= 0.3 * b.grad                      # update
-    if step % 50 == 0 or step == 199:
+w = Value(0.0)
+b = Value(0.0)
+learning_rate = 0.3
+num_steps = 200
+for step in range(num_steps):
+    # forward + loss: the mean squared error over all points
+    squared_errors = [(w * x + b - y) ** 2 for x, y in zip(xs, ys)]
+    loss = sum(squared_errors) / len(xs)
+    # zero the gradients, because backward adds to them
+    w.grad = 0.0
+    b.grad = 0.0
+    loss.backward()
+    # update: one step against the gradient
+    w.data -= learning_rate * w.grad
+    b.data -= learning_rate * b.grad
+    if step % 50 == 0 or step == num_steps - 1:
         print(f"step {step:3d}  loss {loss.data:.5f}  w {w.data:.3f}  b {b.data:.3f}")
-assert abs(w.data - 2) < 0.1 and abs(b.data - 1) < 0.1
+assert abs(w.data - 2) < 0.1, "w must be close to 2"
+assert abs(b.data - 1) < 0.1, "b must be close to 1"
 
 %% md
 ---

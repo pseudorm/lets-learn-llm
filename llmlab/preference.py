@@ -23,6 +23,7 @@ Conventions: a "logp" is the log-probability of a full completion given its
 prompt, shape ``(B,)``. Chosen means preferred (``y_w``), rejected means
 dispreferred (``y_l``). All losses return the batch mean.
 """
+
 from __future__ import annotations
 
 import contextlib
@@ -36,8 +37,13 @@ import torch.nn.functional as F
 # ---------------------------------------------------------------------------
 # Data
 # ---------------------------------------------------------------------------
-def load_preference_pairs(n: int, split: str = "train_prefs", min_gap: float = 3.0, max_chars: int = 700,
-                          repo: str = "HuggingFaceH4/ultrafeedback_binarized") -> list[dict]:
+def load_preference_pairs(
+    n: int,
+    split: str = "train_prefs",
+    min_gap: float = 3.0,
+    max_chars: int = 700,
+    repo: str = "HuggingFaceH4/ultrafeedback_binarized",
+) -> list[dict]:
     """Stream the first ``n`` preference pairs that pass three filters.
 
     The filters: the score gap is at least ``min_gap`` (UltraFeedback scores
@@ -50,47 +56,65 @@ def load_preference_pairs(n: int, split: str = "train_prefs", min_gap: float = 3
     from .env import set_cache_dirs
 
     set_cache_dirs()
-    out = []
+    pairs = []
     for row in load_dataset(repo, split=split, streaming=True):
         gap = row["score_chosen"] - row["score_rejected"]
-        c, r = row["chosen"][-1]["content"], row["rejected"][-1]["content"]
-        if gap < min_gap or max(len(row["prompt"]), len(c), len(r)) > max_chars or not c.strip() or not r.strip():
+        chosen = row["chosen"][-1]["content"]  # the last assistant turn
+        rejected = row["rejected"][-1]["content"]
+        longest = max(len(row["prompt"]), len(chosen), len(rejected))
+        has_empty = not chosen.strip() or not rejected.strip()
+        if gap < min_gap or longest > max_chars or has_empty:
             continue
-        out.append(dict(prompt=row["prompt"], chosen=c, rejected=r, gap=gap))
-        if len(out) >= n:
+        pairs.append(
+            dict(prompt=row["prompt"], chosen=chosen, rejected=rejected, gap=gap)
+        )
+        if len(pairs) >= n:
             break
-    return out
+    return pairs
 
 
-def encode_completion(tok, prompt: str, completion: str, max_len: int = 256, eos: bool = True):
+def encode_completion(
+    tok, prompt: str, completion: str, max_len: int = 256, eos: bool = True
+):
     """Token ids of chat(prompt) + completion, and a 0/1 mask that is 1 on completion tokens.
 
     The prompt uses the chat template with the generation prompt. If the text is
     longer than ``max_len``, the end of the completion is cut.
     """
-    p = tok.apply_chat_template([{"role": "user", "content": prompt}], add_generation_prompt=True,
-                                tokenize=False)
-    p_ids = tok(p, add_special_tokens=False)["input_ids"]
-    c_ids = tok(completion, add_special_tokens=False)["input_ids"]
+    prompt_text = tok.apply_chat_template(
+        [{"role": "user", "content": prompt}],
+        add_generation_prompt=True,
+        tokenize=False,
+    )
+    prompt_ids = tok(prompt_text, add_special_tokens=False)["input_ids"]
+    completion_ids = tok(completion, add_special_tokens=False)["input_ids"]
     if eos:
-        c_ids = c_ids + [tok.eos_token_id]
-    p_ids = p_ids[-(max_len // 2):]                   # keep the end of a very long prompt
-    c_ids = c_ids[: max_len - len(p_ids)]
-    return p_ids + c_ids, [0] * len(p_ids) + [1] * len(c_ids)
+        completion_ids = completion_ids + [tok.eos_token_id]
+    prompt_ids = prompt_ids[-(max_len // 2) :]  # keep the end of a very long prompt
+    completion_ids = completion_ids[: max_len - len(prompt_ids)]
+    ids = prompt_ids + completion_ids
+    completion_mask = [0] * len(prompt_ids) + [1] * len(completion_ids)
+    return ids, completion_mask
 
 
 def pad_right(seqs: list[list[int]], value: int) -> torch.Tensor:
-    T = max(len(s) for s in seqs)
-    return torch.tensor([s + [value] * (T - len(s)) for s in seqs])
+    """Pad each list at the end with ``value`` to the longest length -> (B, T)."""
+    T = max(len(seq) for seq in seqs)
+    return torch.tensor([seq + [value] * (T - len(seq)) for seq in seqs])
 
 
 def batch_tensors(tok, items: list[tuple[str, str]], max_len: int = 256):
     """items: list of (prompt, completion) -> input_ids, attention_mask, completion_mask (B, T)."""
-    enc = [encode_completion(tok, p, c, max_len) for p, c in items]
-    ids = pad_right([e[0] for e in enc], tok.pad_token_id)
-    attn = pad_right([[1] * len(e[0]) for e in enc], 0)
-    comp = pad_right([e[1] for e in enc], 0)
-    return ids, attn, comp
+    encoded = [
+        encode_completion(tok, prompt, completion, max_len)
+        for prompt, completion in items
+    ]
+    id_lists = [ids for ids, _ in encoded]
+    mask_lists = [mask for _, mask in encoded]
+    input_ids = pad_right(id_lists, tok.pad_token_id)
+    attention_mask = pad_right([[1] * len(ids) for ids in id_lists], 0)
+    completion_mask = pad_right(mask_lists, 0)
+    return input_ids, attention_mask, completion_mask
 
 
 # ---------------------------------------------------------------------------
@@ -103,8 +127,9 @@ def bt_loss(r_chosen: torch.Tensor, r_rejected: torch.Tensor) -> torch.Tensor:
 
 def last_token_pool(hidden: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
     """hidden (B, T, d), attention_mask (B, T) with right padding -> the vector of the last real token (B, d)."""
-    last = attention_mask.sum(1) - 1
-    return hidden[torch.arange(hidden.size(0), device=hidden.device), last]
+    last_index = attention_mask.sum(1) - 1  # (B,)
+    rows = torch.arange(hidden.size(0), device=hidden.device)
+    return hidden[rows, last_index]
 
 
 class RewardHead(nn.Module):
@@ -115,81 +140,134 @@ class RewardHead(nn.Module):
         self.norm = nn.LayerNorm(d)
         self.lin = nn.Linear(d, 1)
 
-    def forward(self, h):
-        return self.lin(self.norm(h)).squeeze(-1)
+    def forward(self, hidden):
+        """hidden (B, d) -> rewards (B,)."""
+        return self.lin(self.norm(hidden)).squeeze(-1)
 
 
 # ---------------------------------------------------------------------------
 # Sequence log-probabilities
 # ---------------------------------------------------------------------------
-def sequence_logps(logits: torch.Tensor, input_ids: torch.Tensor, completion_mask: torch.Tensor,
-                   average: bool = False) -> torch.Tensor:
+def sequence_logps(
+    logits: torch.Tensor,
+    input_ids: torch.Tensor,
+    completion_mask: torch.Tensor,
+    average: bool = False,
+) -> torch.Tensor:
     """Sum (or mean) of log p(token_t | tokens_<t) over the completion tokens. -> (B,).
 
     logits[:, t] predicts input_ids[:, t + 1], so the targets are shifted by one.
     """
-    logp = torch.log_softmax(logits[:, :-1].float(), dim=-1)
-    tok_logp = logp.gather(-1, input_ids[:, 1:, None]).squeeze(-1)
-    mask = completion_mask[:, 1:].to(tok_logp.dtype)
-    total = (tok_logp * mask).sum(-1)
-    return total / mask.sum(-1).clamp_min(1) if average else total
+    log_probs = torch.log_softmax(logits[:, :-1].float(), dim=-1)  # (B, T-1, V)
+    targets = input_ids[:, 1:]  # (B, T-1)
+    token_logps = log_probs.gather(-1, targets.unsqueeze(-1)).squeeze(-1)
+    target_mask = completion_mask[:, 1:].to(token_logps.dtype)
+    total = (token_logps * target_mask).sum(-1)  # (B,)
+    if not average:
+        return total
+    return total / target_mask.sum(-1).clamp_min(1)
 
 
-def completion_logps(model, tok, items: list[tuple[str, str]], max_len: int = 128, hidden: bool = False) -> dict:
+def completion_logps(
+    model, tok, items: list[tuple[str, str]], max_len: int = 128, hidden: bool = False
+) -> dict:
     """One forward pass over (prompt, completion) items.
 
     Returns a dict: "sum" (B,) summed completion log-probabilities, "mean" (B,)
     the same divided by the completion length, "n_tokens" (B,), and with
     ``hidden=True`` also "hidden" (B, d), the last-layer vector of the last token.
     """
-    ids, attn, comp = batch_tensors(tok, items, max_len)
-    dev = next(model.parameters()).device
-    ids, attn, comp = ids.to(dev), attn.to(dev), comp.to(dev)
-    out = model(input_ids=ids, attention_mask=attn, output_hidden_states=hidden)
-    total = sequence_logps(out.logits, ids, comp)
-    n = comp[:, 1:].sum(-1).clamp_min(1)
-    res = {"sum": total, "mean": total / n, "n_tokens": n}
+    input_ids, attention_mask, completion_mask = batch_tensors(tok, items, max_len)
+    device = next(model.parameters()).device
+    input_ids = input_ids.to(device)
+    attention_mask = attention_mask.to(device)
+    completion_mask = completion_mask.to(device)
+    output = model(
+        input_ids=input_ids,
+        attention_mask=attention_mask,
+        output_hidden_states=hidden,
+    )
+    total = sequence_logps(output.logits, input_ids, completion_mask)
+    # the number of scored tokens (targets are shifted by one)
+    num_tokens = completion_mask[:, 1:].sum(-1).clamp_min(1)
+    result = {"sum": total, "mean": total / num_tokens, "n_tokens": num_tokens}
     if hidden:
-        res["hidden"] = last_token_pool(out.hidden_states[-1], attn)
-    return res
+        result["hidden"] = last_token_pool(output.hidden_states[-1], attention_mask)
+    return result
 
 
 @torch.no_grad()
-def score_pairs(model, tok, pairs: list[dict], max_len: int = 128, bs: int = 16, hidden: bool = True) -> dict:
+def score_pairs(
+    model, tok, pairs: list[dict], max_len: int = 128, bs: int = 16, hidden: bool = True
+) -> dict:
     """completion_logps for the chosen and the rejected response of each pair, in batches of ``bs`` pairs.
 
     Returns {"chosen": {...}, "rejected": {...}} with the keys of completion_logps.
     """
-    out = {"chosen": [], "rejected": []}
-    for i in range(0, len(pairs), bs):
-        chunk = pairs[i:i + bs]
-        items = [(p["prompt"], p["chosen"]) for p in chunk] + [(p["prompt"], p["rejected"]) for p in chunk]
-        res = completion_logps(model, tok, items, max_len, hidden)
-        k = len(chunk)
-        out["chosen"].append({key: v[:k] for key, v in res.items()})
-        out["rejected"].append({key: v[k:] for key, v in res.items()})
-    return {side: {key: torch.cat([r[key] for r in rows]).cpu() for key in rows[0]} for side, rows in out.items()}
+    batches = {"chosen": [], "rejected": []}
+    for start in range(0, len(pairs), bs):
+        chunk = pairs[start : start + bs]
+        chosen_items = [(pair["prompt"], pair["chosen"]) for pair in chunk]
+        rejected_items = [(pair["prompt"], pair["rejected"]) for pair in chunk]
+        # one forward pass: the chosen rows first, then the rejected rows
+        result = completion_logps(
+            model, tok, chosen_items + rejected_items, max_len, hidden
+        )
+        size = len(chunk)
+        batches["chosen"].append({key: value[:size] for key, value in result.items()})
+        batches["rejected"].append({key: value[size:] for key, value in result.items()})
+    merged = {}
+    for side, results in batches.items():
+        merged[side] = {
+            key: torch.cat([result[key] for result in results]).cpu()
+            for key in results[0]
+        }
+    return merged
 
 
 @torch.no_grad()
-def generate(model, tok, prompts: list[str], max_new_tokens: int = 64, temperature: float = 0.7,
-             seed: int = 0, bs: int = 16) -> list[str]:
+def generate(
+    model,
+    tok,
+    prompts: list[str],
+    max_new_tokens: int = 64,
+    temperature: float = 0.7,
+    seed: int = 0,
+    bs: int = 16,
+) -> list[str]:
     """Sample one response for each prompt with the chat template. Left padding, as generate needs."""
-    side, tok.padding_side = tok.padding_side, "left"
-    dev = next(model.parameters()).device
-    out = []
+    old_padding_side = tok.padding_side
+    tok.padding_side = "left"
+    device = next(model.parameters()).device
+    responses = []
     try:
-        for i in range(0, len(prompts), bs):
-            msgs = [[{"role": "user", "content": q}] for q in prompts[i:i + bs]]
-            enc = tok.apply_chat_template(msgs, add_generation_prompt=True, return_tensors="pt",
-                                          return_dict=True, padding=True).to(dev)
-            torch.manual_seed(seed + i)
-            g = model.generate(**enc, max_new_tokens=max_new_tokens, do_sample=True, temperature=temperature,
-                               pad_token_id=tok.pad_token_id)
-            out += [tok.decode(x[enc["input_ids"].shape[1]:], skip_special_tokens=True) for x in g]
+        for start in range(0, len(prompts), bs):
+            conversations = [
+                [{"role": "user", "content": prompt}]
+                for prompt in prompts[start : start + bs]
+            ]
+            encoded = tok.apply_chat_template(
+                conversations,
+                add_generation_prompt=True,
+                return_tensors="pt",
+                return_dict=True,
+                padding=True,
+            ).to(device)
+            torch.manual_seed(seed + start)
+            sequences = model.generate(
+                **encoded,
+                max_new_tokens=max_new_tokens,
+                do_sample=True,
+                temperature=temperature,
+                pad_token_id=tok.pad_token_id,
+            )
+            prompt_length = encoded["input_ids"].shape[1]
+            for sequence in sequences:
+                new_tokens = sequence[prompt_length:]
+                responses.append(tok.decode(new_tokens, skip_special_tokens=True))
     finally:
-        tok.padding_side = side
-    return out
+        tok.padding_side = old_padding_side
+    return responses
 
 
 # ---------------------------------------------------------------------------
@@ -200,15 +278,16 @@ def dpo_loss(pi_chosen, pi_rejected, ref_chosen, ref_rejected, beta: float = 0.1
 
     The implicit reward is beta * (log pi - log pi_ref). The rewards are detached.
     """
-    chosen = beta * (pi_chosen - ref_chosen)
-    rejected = beta * (pi_rejected - ref_rejected)
-    loss = -F.logsigmoid(chosen - rejected).mean()
-    return loss, chosen.detach(), rejected.detach()
+    chosen_rewards = beta * (pi_chosen - ref_chosen)
+    rejected_rewards = beta * (pi_rejected - ref_rejected)
+    loss = -F.logsigmoid(chosen_rewards - rejected_rewards).mean()
+    return loss, chosen_rewards.detach(), rejected_rewards.detach()
 
 
 def simpo_loss(pi_chosen_avg, pi_rejected_avg, beta: float = 2.0, gamma: float = 1.0):
     """SimPO (Meng et al. 2024, Eq. 6). Inputs are length-averaged log-probabilities (no reference model)."""
-    return -F.logsigmoid(beta * (pi_chosen_avg - pi_rejected_avg) - gamma).mean()
+    margin = beta * (pi_chosen_avg - pi_rejected_avg) - gamma
+    return -F.logsigmoid(margin).mean()
 
 
 def kto_kl_estimate(pi_mismatched, ref_mismatched) -> torch.Tensor:
@@ -216,23 +295,40 @@ def kto_kl_estimate(pi_mismatched, ref_mismatched) -> torch.Tensor:
     return (pi_mismatched - ref_mismatched).mean().clamp_min(0).detach()
 
 
-def kto_loss(pi_logps, ref_logps, desirable, z0, beta: float = 0.1, lam_d: float = 1.0, lam_u: float = 1.0):
+def kto_loss(
+    pi_logps,
+    ref_logps,
+    desirable,
+    z0,
+    beta: float = 0.1,
+    lam_d: float = 1.0,
+    lam_u: float = 1.0,
+):
     """KTO (Ethayarajh et al. 2024, Eq. 8): mean of lambda_y - v(x, y).
 
     desirable: a bool tensor (B,). z0: a scalar tensor that gets no gradient.
     """
-    r = pi_logps - ref_logps
-    v = torch.where(desirable, lam_d * torch.sigmoid(beta * (r - z0)), lam_u * torch.sigmoid(beta * (z0 - r)))
-    lam = torch.where(desirable, torch.full_like(r, lam_d), torch.full_like(r, lam_u))
-    return (lam - v).mean()
+    log_ratios = pi_logps - ref_logps  # r_theta
+    value_desirable = lam_d * torch.sigmoid(beta * (log_ratios - z0))
+    value_undesirable = lam_u * torch.sigmoid(beta * (z0 - log_ratios))
+    values = torch.where(desirable, value_desirable, value_undesirable)
+    lambdas = torch.where(
+        desirable,
+        torch.full_like(log_ratios, lam_d),
+        torch.full_like(log_ratios, lam_u),
+    )
+    return (lambdas - values).mean()
 
 
 # ---------------------------------------------------------------------------
 # The KL-constrained objective and its optimum (a discrete "bandit" view)
 # ---------------------------------------------------------------------------
-def optimal_policy(ref_probs: torch.Tensor, reward: torch.Tensor, beta: float) -> torch.Tensor:
+def optimal_policy(
+    ref_probs: torch.Tensor, reward: torch.Tensor, beta: float
+) -> torch.Tensor:
     """pi*(y) = pi_ref(y) exp(r(y) / beta) / Z (Rafailov et al. 2023, Eq. 4). Works along the last dim."""
-    return torch.softmax(torch.log(ref_probs) + reward / beta, dim=-1)
+    log_unnormalized = torch.log(ref_probs) + reward / beta
+    return torch.softmax(log_unnormalized, dim=-1)  # the softmax divides by Z
 
 
 def kl_regularized_objective(probs, ref_probs, reward, beta: float):
@@ -244,23 +340,35 @@ def kl_regularized_objective(probs, ref_probs, reward, beta: float):
 # ---------------------------------------------------------------------------
 # PPO pieces
 # ---------------------------------------------------------------------------
-def kl_shaped_rewards(score: torch.Tensor, logp: torch.Tensor, ref_logp: torch.Tensor, mask: torch.Tensor,
-                      beta: float) -> torch.Tensor:
+def kl_shaped_rewards(
+    score: torch.Tensor,
+    logp: torch.Tensor,
+    ref_logp: torch.Tensor,
+    mask: torch.Tensor,
+    beta: float,
+) -> torch.Tensor:
     """Per-token rewards: -beta * (log pi - log pi_ref) at each token, plus the reward-model score at the last token.
 
     score (B,), logp, ref_logp, mask (B, T) -> (B, T). The sum over t is r - beta * log(pi / pi_ref).
     """
     rewards = -beta * (logp - ref_logp) * mask
-    last = mask.long().cumsum(-1).argmax(-1)          # index of the last 1 in each row
-    rewards[torch.arange(score.size(0)), last] += score
+    # The running count is largest first at the last 1, and argmax returns the
+    # first position of the largest value: the index of the last 1 in each row.
+    last_index = mask.long().cumsum(-1).argmax(-1)
+    rows = torch.arange(score.size(0))
+    rewards[rows, last_index] += score
     return rewards
 
 
-def ppo_clip_loss(logp_new, logp_old, advantages, mask, eps: float = 0.2) -> torch.Tensor:
+def ppo_clip_loss(
+    logp_new, logp_old, advantages, mask, eps: float = 0.2
+) -> torch.Tensor:
     """Negative clipped surrogate (Schulman et al. 2017, Eq. 7), mean over the unmasked tokens."""
     ratio = torch.exp(logp_new - logp_old)
-    surr = torch.minimum(ratio * advantages, ratio.clamp(1 - eps, 1 + eps) * advantages)
-    return -(surr * mask).sum() / mask.sum()
+    unclipped = ratio * advantages
+    clipped = ratio.clamp(1 - eps, 1 + eps) * advantages
+    surrogate = torch.minimum(unclipped, clipped)
+    return -(surrogate * mask).sum() / mask.sum()
 
 
 # ---------------------------------------------------------------------------
@@ -272,43 +380,52 @@ class LoRALinear(nn.Module):
     def __init__(self, base: nn.Linear, r: int = 8, alpha: float = 16.0):
         super().__init__()
         self.base = base
-        for p in self.base.parameters():
-            p.requires_grad_(False)
-        w = base.weight
-        self.A = nn.Parameter(torch.randn(r, base.in_features, device=w.device, dtype=w.dtype) / math.sqrt(base.in_features))
-        self.B = nn.Parameter(torch.zeros(base.out_features, r, device=w.device, dtype=w.dtype))
+        for param in self.base.parameters():
+            param.requires_grad_(False)
+        weight = base.weight
+        init_A = torch.randn(
+            r, base.in_features, device=weight.device, dtype=weight.dtype
+        )
+        self.A = nn.Parameter(init_A / math.sqrt(base.in_features))
+        self.B = nn.Parameter(
+            torch.zeros(base.out_features, r, device=weight.device, dtype=weight.dtype)
+        )
         self.scale = alpha / r
         self.enabled = True
 
     def forward(self, x):
-        y = self.base(x)
+        output = self.base(x)
         if self.enabled:
-            y = y + (x @ self.A.T @ self.B.T) * self.scale
-        return y
+            output = output + (x @ self.A.T @ self.B.T) * self.scale
+        return output
 
 
-def add_lora(model: nn.Module, targets=("q_proj", "v_proj"), r: int = 8, alpha: float = 16.0) -> list[nn.Parameter]:
+def add_lora(
+    model: nn.Module, targets=("q_proj", "v_proj"), r: int = 8, alpha: float = 16.0
+) -> list[nn.Parameter]:
     """Freeze the model, wrap each nn.Linear whose name ends with a target, and return the new parameters."""
-    for p in model.parameters():
-        p.requires_grad_(False)
-    params = []
-    for name, mod in list(model.named_modules()):
-        for child_name, child in list(mod.named_children()):
+    for param in model.parameters():
+        param.requires_grad_(False)
+    lora_params = []
+    for parent in list(model.modules()):
+        for child_name, child in list(parent.named_children()):
             if isinstance(child, nn.Linear) and child_name in targets:
-                lora = LoRALinear(child, r, alpha)
-                setattr(mod, child_name, lora)
-                params += [lora.A, lora.B]
-    return params
+                lora_layer = LoRALinear(child, r, alpha)
+                setattr(parent, child_name, lora_layer)
+                lora_params += [lora_layer.A, lora_layer.B]
+    return lora_params
 
 
 @contextlib.contextmanager
 def lora_disabled(model: nn.Module):
     """Inside this block the model is the base model. DPO uses it as the reference model."""
-    mods = [m for m in model.modules() if isinstance(m, LoRALinear)]
-    for m in mods:
-        m.enabled = False
+    lora_layers = [
+        module for module in model.modules() if isinstance(module, LoRALinear)
+    ]
+    for layer in lora_layers:
+        layer.enabled = False
     try:
         yield model
     finally:
-        for m in mods:
-            m.enabled = True
+        for layer in lora_layers:
+            layer.enabled = True

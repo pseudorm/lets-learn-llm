@@ -39,11 +39,10 @@ The vLLM source paths in this notebook are from the tag **v0.36.0** (December 20
 ## 0. Setup
 
 %% code
-import llmlab  # first: it silences a tqdm warning that transformers triggers at import
+import llmlab  # noqa: F401, I001 (first, for its side effect: it silences a tqdm warning of transformers)
 import math
 import random
 import time
-from pathlib import Path
 
 import matplotlib.pyplot as plt
 import torch
@@ -59,11 +58,15 @@ hf_logging.disable_progress_bar()
 hf_logging.set_verbosity_error()
 
 hf, tok = load_small_lm("smollm2-135m")
-model = mv.MiniLlama.from_hf(hf)          # the same weights, in a model that reads a flat batch and a paged cache
+# The same weights, in a model that reads a flat batch and a paged cache.
+model = mv.MiniLlama.from_hf(hf)
 EOS = tok.eos_token_id
-print(f"SmolLM2-135M: {sum(p.numel() for p in model.parameters()) / 1e6:.1f} M parameters, "
-      f"{model.cfg.num_hidden_layers} layers, h = {model.cfg.num_attention_heads}, "
-      f"h_kv = {model.cfg.num_key_value_heads}, head_dim = {model.cfg.head_dim}")
+num_parameters = sum(parameter.numel() for parameter in model.parameters())
+print(
+    f"SmolLM2-135M: {num_parameters / 1e6:.1f} M parameters, "
+    f"{model.cfg.num_hidden_layers} layers, h = {model.cfg.num_attention_heads}, "
+    f"h_kv = {model.cfg.num_key_value_heads}, head_dim = {model.cfg.head_dim}"
+)
 
 %% md
 ---
@@ -77,22 +80,31 @@ print(f"SmolLM2-135M: {sum(p.numel() for p in model.parameters()) / 1e6:.1f} M p
 The 🔬 cell measures fact 1 on this model. Each "decode" request has 1 token in the step.
 
 %% code
-def step_ms(n_requests, reps=3):
-    """The best time of one engine step with n_requests decodes in it."""
-    eng = mv.EngineCore(model, mv.EngineConfig(num_blocks=64, max_num_batched_tokens=64, max_num_seqs=64))
-    for i in range(n_requests):
-        eng.add_request([100 + i], mv.SamplingParams(max_tokens=20, ignore_eos=True))
-    eng.step()                                         # the 1-token "prefills"
-    times = []
-    for _ in range(reps):
-        t0 = time.perf_counter()
-        eng.step()
-        times.append(time.perf_counter() - t0)
-    return min(times)
+def decode_step_seconds(num_requests, repeats=3):
+    """The best time of one engine step with num_requests decodes in it."""
+    engine = mv.EngineCore(
+        model,
+        mv.EngineConfig(num_blocks=64, max_num_batched_tokens=64, max_num_seqs=64),
+    )
+    for request_index in range(num_requests):
+        engine.add_request(
+            [100 + request_index], mv.SamplingParams(max_tokens=20, ignore_eos=True)
+        )
+    engine.step()  # the 1-token "prefills"
+    step_times = []
+    for _ in range(repeats):
+        start_time = time.perf_counter()
+        engine.step()
+        step_times.append(time.perf_counter() - start_time)
+    return min(step_times)
 
-for n in [1, 4, 16, 64]:
-    t = step_ms(n)
-    print(f"{n:3d} requests in one step: {t * 1e3:6.1f} ms per step, {n / t:7.0f} tokens/s")
+
+for num_requests in [1, 4, 16, 64]:
+    seconds = decode_step_seconds(num_requests)
+    print(
+        f"{num_requests:3d} requests in one step: {seconds * 1e3:6.1f} ms per step, "
+        f"{num_requests / seconds:7.0f} tokens/s"
+    )
 
 %% md
 **Result.** 64 requests in one step cost a few times the time of 1 request, not 64 times. Thus batching is the main source of throughput. The rest of this notebook is about how to batch well: which requests go into each step, and where their keys and values go.
@@ -127,32 +139,49 @@ Write `slot_mapping_for(block_ids, positions, block_size)`. It returns one slot 
 
 %% code
 def slot_mapping_for(block_ids, positions, block_size):
-    """block_ids: the block table of one request. positions: a list of positions in that request."""
+    """block_ids: the block table of one request (physical block ids, in order).
+    positions: positions p in that request. Returns one slot (an int) for each position.
+    """
     # >>> EXERCISE 1: the slot of each position
-    # TODO: for each position p: find the logical block p // block_size and the offset p % block_size
-    # TODO: the slot is (physical block id of that logical block) * block_size + offset
+    # TODO: return the slot of each position, as the 📐 Notation table defines it.
     # ---
-    return [block_ids[p // block_size] * block_size + p % block_size for p in positions]
+    slots = []
+    for position in positions:
+        logical_block = position // block_size
+        offset = position % block_size
+        physical_block = block_ids[logical_block]
+        slots.append(physical_block * block_size + offset)
+    return slots
     # <<<
 
 %% hint
-The physical block id of logical block `j` is `block_ids[j]`.
+A position has two coordinates in a paged cache: the block of the request that holds it, and its place inside that block. Integer division by $b$ gives the first, and the remainder gives the second, because each block holds exactly $b$ consecutive positions.
 
 %% hint
-A list comprehension is enough: `[block_ids[p // block_size] * block_size + p % block_size for p in positions]`.
+The block number from the division is a **logical** block: block 0 of this request, block 1, and so on. The cache knows only **physical** blocks, so translate the logical number through the block table first. If you multiply the logical number by $b$, then two requests write to the same slots. The uniqueness test of the check finds this.
 
 %% code
 # ✅ Check Exercise 1
-assert slot_mapping_for([7, 2], [0, 1, 15, 16, 17], 16) == [112, 113, 127, 32, 33], "the slot of the first token of block 7 is 7 * 16 = 112"
+assert slot_mapping_for([7, 2], [0, 1, 15, 16, 17], 16) == [
+    112,
+    113,
+    127,
+    32,
+    33,
+], "the slot of the first token of block 7 is 7 * 16 = 112"
 _rng = random.Random(0)
 for _ in range(50):
-    _bs = _rng.choice([1, 4, 16])
-    _ids = _rng.sample(range(100), 10)
-    _pos = [_rng.randrange(10 * _bs) for _ in range(20)]
-    assert slot_mapping_for(_ids, _pos, _bs) == mv.slot_mapping_for(_ids, _pos, _bs)
+    _block_size = _rng.choice([1, 4, 16])
+    _block_ids = _rng.sample(range(100), 10)
+    _positions = [_rng.randrange(10 * _block_size) for _ in range(20)]
+    _expected = mv.slot_mapping_for(_block_ids, _positions, _block_size)
+    assert slot_mapping_for(_block_ids, _positions, _block_size) == _expected
 # Each slot is unique for each (request, position): two requests with different blocks never collide.
-_slots = slot_mapping_for([3, 9], range(32), 16) + slot_mapping_for([0, 5], range(32), 16)
-assert len(set(_slots)) == 64, "two requests with different blocks must use different slots"
+_slots_a = slot_mapping_for([3, 9], range(32), 16)
+_slots_b = slot_mapping_for([0, 5], range(32), 16)
+assert (
+    len(set(_slots_a + _slots_b)) == 64
+), "two requests with different blocks must use different slots"
 passed(1)
 
 %% md
@@ -165,13 +194,25 @@ The cell takes 500 random requests (prompts of 20 to 400 tokens, outputs of 10 t
 %% code
 _rng = random.Random(0)
 lengths = [_rng.randint(20, 400) + _rng.randint(10, 500) for _ in range(500)]
-used = sum(lengths)
+used_slots = sum(lengths)
+
+
+def paged_reserved_slots(length, block_size):
+    """A request of `length` tokens reserves its blocks in full: ceil(length / b) * b slots."""
+    num_blocks = math.ceil(length / block_size)
+    return num_blocks * block_size
+
+
 rows = [("contiguous, reserve 2048", 2048 * len(lengths))]
-for b in [1, 16, 64, 256]:
-    rows.append((f"paged, block size {b:3d}", sum(-(-n // b) * b for n in lengths)))
-for name, reserved in rows:
-    print(f"{name:26s}  slots that hold a token: {used / reserved:6.1%}   "
-          f"requests that fit in 64k slots: {65536 * len(lengths) // reserved:4d}")
+for block_size in [1, 16, 64, 256]:
+    reserved = sum(paged_reserved_slots(length, block_size) for length in lengths)
+    rows.append((f"paged, block size {block_size:3d}", reserved))
+for name, reserved_slots in rows:
+    requests_that_fit = 65536 * len(lengths) // reserved_slots
+    print(
+        f"{name:26s}  slots that hold a token: {used_slots / reserved_slots:6.1%}   "
+        f"requests that fit in 64k slots: {requests_that_fit:4d}"
+    )
 
 %% md
 **Result.** The contiguous reservation uses about a quarter of its memory, in the range that PagedAttention reports. With 16-token blocks, about 98% of the reserved slots hold a token, so more than 4 times as many requests fit in the same memory. With block size 1 the waste is zero, but the next sections show why a block size of 1 is slow.
@@ -206,89 +247,134 @@ Each step, the model gets a **flat batch**: the new tokens of all scheduled requ
 
 ### ✍️ Exercise 2 ⭐⭐⭐ — paged attention in plain PyTorch
 
-A real kernel follows the block table inside the GPU program and never copies the blocks. In PyTorch you can **gather** the blocks of each request into a contiguous tensor, then call `F.scaled_dot_product_attention` with a mask. Do these steps:
+A real kernel follows the block table inside the GPU program and never copies the blocks. In PyTorch you can **gather** the blocks of each request into a contiguous tensor, then call `F.scaled_dot_product_attention` with a mask. The plan has four parts:
 
-1. Gather: `k_cache[block_tables]` has shape `(R, max_blocks, b, h_kv, d_k)`. Flatten the two block dimensions into one key axis of length $S = $ `max_blocks * b`. Key $j$ of request $r$ is then position $j$ of that request.
-2. Put the flat queries into a padded tensor `(R, max_query_len, h, d_k)`. Remember the position of each query.
-3. Mask: query (position $p$) of request $r$ can read key $j$ if $j \le p$ and $j <$ `seq_lens[r]`.
-4. Call `F.scaled_dot_product_attention` with `enable_gqa=True` (the 9 query heads share 3 key/value heads). Unpad the result back to `(N, h, d_k)`.
+1. **Gather.** Make, for each request $r$, a key tensor and a value tensor of length $S = $ `max_blocks * b`, where key $j$ is position $j$ of request $r$.
+2. **Pad the queries.** Put the flat queries into a tensor `(R, max_query_len, h, d_k)`, and keep the position of each query.
+3. **Mask.** Query (position $p$) of request $r$ can read key $j$ if $j \le p$ and $j <$ `seq_lens[r]`.
+4. **Attend and unpad.** Return a `(N, h, d_k)` tensor, in the order of the flat batch.
+
+The cell gives you two helper tensors: `request_of_token[t]` is the request of flat token $t$, and `index_in_request[t]` is its index among the new tokens of that request. `F.scaled_dot_product_attention` accepts `enable_gqa=True`: then 9 query heads can share 3 key/value heads.
 
 %% code
 def my_paged_attention(q, k_cache, v_cache, md, positions, scale):
-    """q: (N, h, d). k_cache, v_cache: (num_blocks, b, h_kv, d). md: mv.AttentionMetadata. Returns (N, h, d)."""
+    """Causal attention of the flat queries over the paged cache.
+
+    q: (N, h, d). k_cache, v_cache: (num_blocks, b, h_kv, d). md: mv.AttentionMetadata.
+    positions: (N,). Returns (N, h, d).
+    """
     R = md.block_tables.size(0)
     N, h, d = q.shape
-    q_lens = md.query_start_loc[1:] - md.query_start_loc[:-1]                    # (R,)
-    req = torch.repeat_interleave(torch.arange(R), q_lens)                        # (N,) the request of each token
-    local = torch.arange(N) - md.query_start_loc[req]                             # (N,) its index inside the request
+    query_lens = md.query_start_loc[1:] - md.query_start_loc[:-1]  # (R,)
+    request_of_token = torch.repeat_interleave(torch.arange(R), query_lens)  # (N,)
+    index_in_request = torch.arange(N) - md.query_start_loc[request_of_token]  # (N,)
     # >>> EXERCISE 2: paged attention
-    # TODO step 1: k = k_cache[md.block_tables].flatten(1, 2), the same for v       -> (R, S, h_kv, d)
-    # TODO step 2: qp = zeros (R, md.max_query_len, h, d), qp[req, local] = q. pos = zeros (R, max_query_len), pos[req, local] = positions
-    # TODO step 3: mask (R, max_query_len, S): key j <= pos, and key j < md.seq_lens[r]
-    # TODO step 4: out = F.scaled_dot_product_attention on (R, heads, len, d) tensors, attn_mask=mask[:, None],
-    #              scale=scale, enable_gqa=True. Return out (R, max_query_len, h, d) at [req, local]
+    # TODO: compute the attention of each query over the keys of its own request, with
+    #       the mask rule above. Use tensor operations only: no Python loop over the
+    #       requests or the tokens. Return (N, h, d) in flat-batch order.
     # ---
+    # 1. Gather: (R, max_blocks, b, h_kv, d) -> (R, S, h_kv, d). Key j is position j.
     k = k_cache[md.block_tables].flatten(1, 2)
     v = v_cache[md.block_tables].flatten(1, 2)
     S = k.size(1)
-    qp = q.new_zeros(R, md.max_query_len, h, d)
-    qp[req, local] = q
-    pos = torch.zeros(R, md.max_query_len, dtype=torch.long)
-    pos[req, local] = positions
-    j = torch.arange(S)
-    mask = (j[None, None, :] <= pos[:, :, None]) & (j[None, None, :] < md.seq_lens[:, None, None])
-    out = F.scaled_dot_product_attention(qp.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2),
-                                         attn_mask=mask[:, None], scale=scale, enable_gqa=True)
-    return out.transpose(1, 2)[req, local]
+    # 2. Pad the queries. A padded row keeps position 0, so it can read key 0.
+    padded_q = q.new_zeros(R, md.max_query_len, h, d)
+    padded_q[request_of_token, index_in_request] = q
+    query_positions = torch.zeros(R, md.max_query_len, dtype=torch.long)
+    query_positions[request_of_token, index_in_request] = positions
+    # 3. Mask (R, max_query_len, S): causal, and only the keys in the cache.
+    key_positions = torch.arange(S)[None, None, :]
+    is_causal = key_positions <= query_positions[:, :, None]
+    is_in_cache = key_positions < md.seq_lens[:, None, None]
+    mask = is_causal & is_in_cache
+    # 4. Attend with the heads before the length, as SDPA expects. Then unpad.
+    attended = F.scaled_dot_product_attention(
+        padded_q.transpose(1, 2),
+        k.transpose(1, 2),
+        v.transpose(1, 2),
+        attn_mask=mask[:, None],  # the same mask for each head
+        scale=scale,
+        enable_gqa=True,
+    )
+    return attended.transpose(1, 2)[request_of_token, index_in_request]
     # <<<
 
 %% hint
-`F.scaled_dot_product_attention` wants `(R, heads, length, d)`. Your tensors are `(R, length, heads, d)`, so call `.transpose(1, 2)` on the inputs and on the output.
+The blocks of a request are anywhere in the cache, but its block table lists them in order. If you index the cache with the full `(R, max_blocks)` table at once, then you get the blocks of each request in order, side by side. After that, only the shape is wrong: two block axes must become one key axis, so that key $j$ is position $j$.
 
 %% hint
-A padded query row (a request with fewer new tokens than `max_query_len`) gets position 0, so it can read key 0 and its softmax has no empty row. You drop these rows at the end with `[req, local]`.
+SDPA needs a rectangular batch, but each request has a different number of new queries. Thus put the flat queries into a zero tensor with advanced indexing: the pair `(request_of_token, index_in_request)` names the row of each flat token. The same pair, used to read, unpads the output at the end. Give each padded row position 0, so that it can read key 0. If a row can read no key, then its softmax divides by zero and gives NaN.
 
 %% hint
-The mask is a boolean tensor: `True` means "can read". With `j = torch.arange(S)`: `(j[None, None, :] <= pos[:, :, None]) & (j[None, None, :] < md.seq_lens[:, None, None])`.
+Build the mask by broadcasting, not with a loop. Compare a `(1, 1, S)` tensor of key positions with the `(R, max_query_len, 1)` query positions and with the `(R, 1, 1)` `seq_lens`, then combine the two with `&`. The keys after `seq_lens[r]` are padding: the padded block-table entries point to block 0, which holds keys of another request. For a real query the causal test already removes them, but a real kernel uses `seq_lens` as its loop bound, so keep the test explicit. Also remember that SDPA expects `(R, heads, length, d)`, so the head axis must come before the length axis.
 
 %% code
 # ✅ Check Exercise 2
 # Part 1: random requests, random block tables. Compare with causal attention on each request alone.
 torch.manual_seed(0)
-_bs, _M, _hkv, _h, _d = 4, 40, 2, 6, 8
-_kc, _vc = torch.randn(_M, _bs, _hkv, _d), torch.randn(_M, _bs, _hkv, _d)
-_ctx, _new = [3, 0, 9], [1, 5, 4]                          # tokens in the cache before the step, new tokens
-_nb = [-(-(c + n) // _bs) for c, n in zip(_ctx, _new)]                  # blocks of each request
-_free = random.Random(1).sample(range(_M), sum(_nb))                       # distinct physical blocks, in random order
-_tables = [_free[sum(_nb[:r]):sum(_nb[:r + 1])] for r in range(3)]
-_maxb = max(map(len, _tables))
+_block_size, _num_blocks, _h_kv, _h, _d = 4, 40, 2, 6, 8
+_k_cache = torch.randn(_num_blocks, _block_size, _h_kv, _d)
+_v_cache = torch.randn(_num_blocks, _block_size, _h_kv, _d)
+_context_lens = [3, 0, 9]  # tokens in the cache before the step
+_new_lens = [1, 5, 4]  # new tokens in the step
+_seq_lens = [context + new for context, new in zip(_context_lens, _new_lens)]
+_blocks_per_request = [math.ceil(length / _block_size) for length in _seq_lens]
+# Distinct physical blocks, in random order, cut into one block table per request.
+_free = random.Random(1).sample(range(_num_blocks), sum(_blocks_per_request))
+_tables = []
+for _num_request_blocks in _blocks_per_request:
+    _tables.append(_free[:_num_request_blocks])
+    _free = _free[_num_request_blocks:]
+_max_blocks = max(len(table) for table in _tables)
+_padded_tables = [table + [0] * (_max_blocks - len(table)) for table in _tables]
 _md = mv.AttentionMetadata(
-    slot_mapping=torch.zeros(sum(_new), dtype=torch.long),
-    block_tables=torch.tensor([t + [0] * (_maxb - len(t)) for t in _tables]),
-    seq_lens=torch.tensor([c + n for c, n in zip(_ctx, _new)]),
-    query_start_loc=torch.tensor([0, 1, 6, 10]), max_query_len=5)
-_pos = torch.tensor([p for c, n in zip(_ctx, _new) for p in range(c, c + n)])
-_q = torch.randn(sum(_new), _h, _d)
-_out = my_paged_attention(_q, _kc, _vc, _md, _pos, 0.3)
+    slot_mapping=torch.zeros(sum(_new_lens), dtype=torch.long),
+    block_tables=torch.tensor(_padded_tables),
+    seq_lens=torch.tensor(_seq_lens),
+    query_start_loc=torch.tensor([0, 1, 6, 10]),
+    max_query_len=5,
+)
+_positions = torch.tensor(
+    [
+        position
+        for context, length in zip(_context_lens, _seq_lens)
+        for position in range(context, length)
+    ]
+)
+_q = torch.randn(sum(_new_lens), _h, _d)
+_out = my_paged_attention(_q, _k_cache, _v_cache, _md, _positions, 0.3)
 assert _out.shape == (10, _h, _d), f"wrong shape {tuple(_out.shape)}"
-for r, (c, n) in enumerate(zip(_ctx, _new)):
-    slots = torch.tensor(mv.slot_mapping_for(_tables[r], list(range(c + n)), _bs))
-    K, V = _kc.view(-1, _hkv, _d)[slots], _vc.view(-1, _hkv, _d)[slots]          # (c+n, h_kv, d) in order
-    K, V = K.repeat_interleave(_h // _hkv, 1), V.repeat_interleave(_h // _hkv, 1)
-    qr = _q[_md.query_start_loc[r]:_md.query_start_loc[r + 1]]
-    mask = torch.arange(c + n)[None, :] <= torch.arange(c, c + n)[:, None]
-    ref = F.scaled_dot_product_attention(qr.transpose(0, 1), K.transpose(0, 1), V.transpose(0, 1),
-                                         attn_mask=mask, scale=0.3).transpose(0, 1)
-    assert torch.allclose(_out[_md.query_start_loc[r]:_md.query_start_loc[r + 1]], ref, atol=1e-5), f"request {r} is wrong"
+for _r, (_context, _length) in enumerate(zip(_context_lens, _seq_lens)):
+    _first, _last = _md.query_start_loc[_r], _md.query_start_loc[_r + 1]
+    # The keys and values of request r in position order: (length, h_kv, d).
+    _slots = torch.tensor(mv.slot_mapping_for(_tables[_r], range(_length), _block_size))
+    _K = _k_cache.view(-1, _h_kv, _d)[_slots]
+    _V = _v_cache.view(-1, _h_kv, _d)[_slots]
+    # Repeat each key/value head for its group of query heads (GQA).
+    _K = _K.repeat_interleave(_h // _h_kv, dim=1)
+    _V = _V.repeat_interleave(_h // _h_kv, dim=1)
+    _causal = torch.arange(_length)[None, :] <= torch.arange(_context, _length)[:, None]
+    _reference = F.scaled_dot_product_attention(
+        _q[_first:_last].transpose(0, 1),
+        _K.transpose(0, 1),
+        _V.transpose(0, 1),
+        attn_mask=_causal,
+        scale=0.3,
+    ).transpose(0, 1)
+    assert torch.allclose(
+        _out[_first:_last], _reference, atol=1e-5
+    ), f"request {_r} is wrong"
 
 # Part 2: your function inside the real model gives the logits of transformers.
 model.attn_fn = my_paged_attention
 _ids = tok("The capital of France is Paris, and the capital of Italy is").input_ids
 with torch.no_grad():
-    _ref = hf(torch.tensor([_ids])).logits[0]
-_diff = (mv.logits_contiguous(model, _ids) - _ref).abs().max().item()
+    _hf_logits = hf(torch.tensor([_ids])).logits[0]
+_diff = (mv.logits_contiguous(model, _ids) - _hf_logits).abs().max().item()
 print(f"max |logit difference| to transformers: {_diff:.1e}")
-assert _diff < 1e-3, "the model with your attention must give the logits of transformers"
+assert (
+    _diff < 1e-3
+), "the model with your attention must give the logits of transformers"
 model.attn_fn = mv.paged_attention
 passed(2)
 
@@ -325,36 +411,53 @@ The vLLM design document for prefix caching says: "we hash each kv-cache block b
 
 ### ✍️ Exercise 3 ⭐ — chained block hashes
 
-Write `block_hashes(token_ids, block_size)`. It returns the hash of each **full** block, in order. Use `mv.hash_block_tokens(parent_hash, block_token_ids)`. Give `None` as the parent of block 0.
+Write `block_hashes(token_ids, block_size)`. It returns the hash $H_j$ of each **full** block, in order. The API: `mv.hash_block_tokens(parent_hash, block_token_ids)` returns the hash of one block. A parent of `None` means $H_{-1}$.
 
 %% code
 def block_hashes(token_ids, block_size=16):
-    """The chained hashes of the full blocks of token_ids. A partial last block has no hash."""
+    """token_ids: a list of ints. Returns the list of hashes H_0, H_1, ... of the full
+    blocks of token_ids. A partial last block has no hash.
+    """
     # >>> EXERCISE 3: chained block hashes
-    # TODO: loop over the full blocks only. Each hash uses the hash of the block before it as its parent.
+    # TODO: return H_j for each full block j, with the formula of the 📐 Notation table.
     # ---
-    hashes, parent = [], None
-    for start in range(0, len(token_ids) - block_size + 1, block_size):
-        parent = mv.hash_block_tokens(parent, token_ids[start:start + block_size])
-        hashes.append(parent)
+    hashes = []
+    parent_hash = None  # H_{-1}
+    num_full_blocks = len(token_ids) // block_size
+    for block_index in range(num_full_blocks):
+        start = block_index * block_size
+        block_tokens = token_ids[start : start + block_size]
+        parent_hash = mv.hash_block_tokens(parent_hash, block_tokens)
+        hashes.append(parent_hash)
     return hashes
     # <<<
 
 %% hint
-The full blocks start at `0, block_size, 2 * block_size, ...`, and the last start is `len(token_ids) - block_size`. Thus `range(0, len(token_ids) - block_size + 1, block_size)`.
+The chain is what makes the hash describe the whole prefix: $H_j$ includes $H_{j-1}$, which includes $H_{j-2}$, and so on. Thus the loop must carry one value from each block to the next block, and it must visit the blocks in order.
+
+%% hint
+Only full blocks get a hash, because the keys of a partial block change when the request adds tokens to it. Integer division of the length by the block size gives the number of full blocks. If your loop also hashes the partial last block, then the first assertion of the check fails.
 
 %% code
 # ✅ Check Exercise 3
-_a = list(range(100, 150))                                   # 50 tokens: 3 full blocks and 2 extra tokens
-_h = block_hashes(_a)
-assert len(_h) == 3, "only full blocks get a hash"
-assert _h == mv.hash_request_blocks(_a), "the hashes must be the same as the reference"
-_b = [7] + _a[1:]                                             # change only the FIRST token
-assert all(x != y for x, y in zip(block_hashes(_b), _h)), "a change in block 0 must change the hash of each later block"
-_c = _a[:40] + [9] * 10                                       # change only the end
-assert block_hashes(_c)[:2] == _h[:2] and block_hashes(_c)[2] != _h[2], "the same prefix must give the same hashes"
-_d = _a[16:32] + _a[16:32]                                    # the same 16 tokens twice
-assert block_hashes(_d)[0] != block_hashes(_d)[1], "equal tokens at different places must get different hashes"
+_tokens = list(range(100, 150))  # 50 tokens: 3 full blocks and 2 extra tokens
+_hashes = block_hashes(_tokens)
+assert len(_hashes) == 3, "only full blocks get a hash"
+assert _hashes == mv.hash_request_blocks(
+    _tokens
+), "the hashes must be the same as the reference"
+_new_first_token = [7] + _tokens[1:]  # change only the FIRST token
+assert all(
+    new != old for new, old in zip(block_hashes(_new_first_token), _hashes)
+), "a change in block 0 must change the hash of each later block"
+_new_end = block_hashes(_tokens[:40] + [9] * 10)  # change only the end
+assert (
+    _new_end[:2] == _hashes[:2] and _new_end[2] != _hashes[2]
+), "the same prefix must give the same hashes"
+_repeated = block_hashes(_tokens[16:32] + _tokens[16:32])  # the same 16 tokens twice
+assert (
+    _repeated[0] != _repeated[1]
+), "equal tokens at different places must get different hashes"
 passed(3)
 
 %% md
@@ -362,60 +465,98 @@ The last assertion is the reason for the chain. Keys and values depend on the po
 
 ### ✍️ Exercise 4 ⭐⭐ — the longest cached prefix
 
-When the scheduler admits a new request, it asks the manager: "which blocks of this prompt are in the cache already?" Write `get_computed_blocks(request)` in a subclass of `mv.KVCacheManager`:
+When the scheduler admits a new request, it asks the manager: "which blocks of this prompt are in the cache already?" Write `get_computed_blocks(request)` in a subclass of `mv.KVCacheManager`. The specification:
 
-1. If `self.enable_caching` is False, return `([], 0)`.
-2. At least one token of the request must run through the model, because the logits of the last token give the first output token. Thus a hit covers at most `request.num_tokens - 1` tokens, in full blocks: `max_blocks = (request.num_tokens - 1) // self.block_size`.
-3. Walk through `request.block_hashes[:max_blocks]`. Look up each hash with `self.block_pool.get_cached_block(h)`. Stop at the first miss.
-4. Return `(blocks, number of cached tokens)`.
+* It returns the blocks of the **longest prefix** of the request whose full blocks are all in the cache, and the number of tokens in these blocks.
+* At least one token of the request must run through the model, because the logits of the last token give the first output token. Thus a hit covers at most `request.num_tokens - 1` tokens, in full blocks.
+* If `self.enable_caching` is False, it returns `([], 0)`.
+
+The API: `request.block_hashes` is the list $H_0, H_1, \dots$ of the request (Exercise 3). `self.block_pool.get_cached_block(block_hash)` returns the cached `KVCacheBlock`, or `None`. `self.block_size` is $b$.
 
 %% code
 class MyKVCacheManager(mv.KVCacheManager):
     def get_computed_blocks(self, request):
         """Return (the cached blocks of the longest cached prefix, the number of tokens in them)."""
         # >>> EXERCISE 4: the longest cached prefix
-        # TODO: no caching -> ([], 0). Compute max_blocks. Collect the cached blocks until the first miss.
+        # TODO: return (blocks, num_cached_tokens) as the specification above says.
         # ---
         if not self.enable_caching:
             return [], 0
-        max_blocks = (request.num_tokens - 1) // self.block_size
-        blocks = []
-        for h in request.block_hashes[:max_blocks]:
-            b = self.block_pool.get_cached_block(h)
-            if b is None:
-                break
-            blocks.append(b)
-        return blocks, len(blocks) * self.block_size
+        # Keep at least one token to compute: its logits give the next token.
+        max_cached_tokens = request.num_tokens - 1
+        max_blocks = max_cached_tokens // self.block_size
+        cached_blocks = []
+        for block_hash in request.block_hashes[:max_blocks]:
+            block = self.block_pool.get_cached_block(block_hash)
+            if block is None:
+                break  # the chain is broken: no later block can match
+            cached_blocks.append(block)
+        return cached_blocks, len(cached_blocks) * self.block_size
         # <<<
 
 %% hint
-Why stop at the first miss? Because the hashes are chained, a hit after a miss is impossible: $H_j$ depends on all tokens before block $j$.
+A prefix hit must be a **prefix**: block $j$ is useful only if blocks $0 \dots j-1$ are also in the cache, because the keys of block $j$ were computed after them. The chained hashes make this automatic. $H_j$ includes all tokens before block $j$, so after the first miss no later hash can be in the map. Thus the search can stop at the first miss.
 
 %% hint
-A prompt of exactly 32 tokens has 2 full blocks, but `max_blocks = 31 // 16 = 1`. The second block is computed again, so that its last token can give the logits.
+The limit of `num_tokens - 1` tokens must be rounded **down** to full blocks, because the manager shares only full blocks. A prompt of exactly 32 tokens has 2 full blocks, but $\lfloor 31/16 \rfloor = 1$. The second block is computed again, so that its last token can give the logits. The check tests this case with request `c`.
 
 %% code
 # ✅ Check Exercise 4
 _kv = MyKVCacheManager(num_blocks=8, block_size=16)
-_shared = list(range(1000, 1040))                               # 40 tokens: 2 full blocks
-_r1 = mv.Request("a", _shared + [1, 2, 3])
-assert _kv.get_computed_blocks(_r1) == ([], 0), "an empty cache has no hit"
-_kv.allocate_slots(_r1, _r1.num_tokens)                         # the prefill of request a: it caches 2 full blocks
-_r2 = mv.Request("b", _shared + [4, 5])
-_blocks, _n = _kv.get_computed_blocks(_r2)
-assert _n == 32 and [b.block_id for b in _blocks] == _kv.get_block_ids("a")[:2], "request b must reuse the 2 blocks of a"
-assert _kv.get_computed_blocks(mv.Request("c", _shared[:32]))[1] == 16, "a hit must leave at least 1 token to compute"
-assert _kv.get_computed_blocks(mv.Request("d", [5] + _shared[1:]))[1] == 0, "a different first token: no hit"
-assert _kv.get_computed_blocks(mv.Request("e", _shared, cache_salt="alice"))[1] == 0, "another salt: no hit"
-assert MyKVCacheManager(8, 16, enable_prefix_caching=False).get_computed_blocks(_r2) == ([], 0)
+_shared = list(range(1000, 1040))  # 40 tokens: 2 full blocks
+_request_a = mv.Request("a", _shared + [1, 2, 3])
+assert _kv.get_computed_blocks(_request_a) == ([], 0), "an empty cache has no hit"
+# The prefill of request a: it caches 2 full blocks.
+_kv.allocate_slots(_request_a, _request_a.num_tokens)
+_request_b = mv.Request("b", _shared + [4, 5])
+_blocks, _num_cached = _kv.get_computed_blocks(_request_b)
+_hit_ids = [block.block_id for block in _blocks]
+assert (
+    _num_cached == 32 and _hit_ids == _kv.get_block_ids("a")[:2]
+), "request b must reuse the 2 blocks of a"
+
+
+def _num_cached_tokens(manager, request):
+    return manager.get_computed_blocks(request)[1]
+
+
+assert (
+    _num_cached_tokens(_kv, mv.Request("c", _shared[:32])) == 16
+), "a hit must leave at least 1 token to compute"
+assert (
+    _num_cached_tokens(_kv, mv.Request("d", [5] + _shared[1:])) == 0
+), "a different first token: no hit"
+assert (
+    _num_cached_tokens(_kv, mv.Request("e", _shared, cache_salt="alice")) == 0
+), "another salt: no hit"
+_no_caching = MyKVCacheManager(8, 16, enable_prefix_caching=False)
+assert _no_caching.get_computed_blocks(_request_b) == ([], 0)
 # The full engine with your manager: 4 prompts with a shared 50-token prefix give the right tokens.
-_pre = tok("You are a careful assistant. Answer in one short sentence, and do not repeat the question.").input_ids
-_ps = [_pre + tok(f" Question {i}: what is {i} plus {i}?").input_ids for i in range(4)]
-_ref = [mv.naive_generate(model, p, 6, EOS) for p in _ps]
-_llm = mv.LLM(model, mv.EngineConfig(num_blocks=64), EOS, kv_cache_manager_cls=MyKVCacheManager)
-_out = _llm.generate(_ps[:1], mv.SamplingParams(max_tokens=6)) + _llm.generate(_ps[1:], mv.SamplingParams(max_tokens=6))
-assert [r.output_token_ids for r in _out] == _ref, "the tokens must not change with the prefix cache"
-print("cached prompt tokens of each request:", [r.num_cached_tokens for r in _out], "of", [r.num_prompt_tokens for r in _out])
+_prefix = tok(
+    "You are a careful assistant. Answer in one short sentence, and do not repeat the question."
+).input_ids
+_prompts_with_prefix = [
+    _prefix + tok(f" Question {i}: what is {i} plus {i}?").input_ids for i in range(4)
+]
+_expected = [
+    mv.naive_generate(model, prompt, 6, EOS) for prompt in _prompts_with_prefix
+]
+_llm = mv.LLM(
+    model, mv.EngineConfig(num_blocks=64), EOS, kv_cache_manager_cls=MyKVCacheManager
+)
+_params = mv.SamplingParams(max_tokens=6)
+# The first request alone fills the cache. The next three can then hit it.
+_out = _llm.generate(_prompts_with_prefix[:1], _params)
+_out += _llm.generate(_prompts_with_prefix[1:], _params)
+assert [
+    request.output_token_ids for request in _out
+] == _expected, "the tokens must not change with the prefix cache"
+print(
+    "cached prompt tokens of each request:",
+    [request.num_cached_tokens for request in _out],
+    "of",
+    [request.num_prompt_tokens for request in _out],
+)
 passed(4)
 
 %% md
@@ -435,22 +576,45 @@ The vLLM design document gives two rules for the order. Freed blocks "are added 
 Chat servers send the same long system prompt with each question. The cell sends one request first. Then it sends 7 more requests with the same system prompt and a different question. It counts the prompt tokens that the model must compute, with and without prefix caching.
 
 %% code
-system_prompt = tok("You are a helpful assistant. Answer each question with care and give one short reason. " * 8).input_ids
-questions = [tok(f" Question {i}: why is the sky blue on day {i}?").input_ids for i in range(8)]
+system_prompt = tok(
+    "You are a helpful assistant. Answer each question with care and give one short reason. "
+    * 8
+).input_ids
+questions = [
+    tok(f" Question {i}: why is the sky blue on day {i}?").input_ids for i in range(8)
+]
+
+
+def run_until_done(engine):
+    while engine.has_unfinished_requests():
+        engine.step()
+
+
 for caching in [False, True]:
-    eng = mv.EngineCore(model, mv.EngineConfig(num_blocks=256, max_num_batched_tokens=1024, enable_prefix_caching=caching), EOS)
-    eng.add_request(system_prompt + questions[0], mv.SamplingParams(max_tokens=4))
-    while eng.has_unfinished_requests():
-        eng.step()
-    t0 = time.perf_counter()
-    reqs = [eng.add_request(system_prompt + q, mv.SamplingParams(max_tokens=4)) for q in questions[1:]]
-    while eng.has_unfinished_requests():
-        eng.step()
-    dt = time.perf_counter() - t0
-    computed = sum(r.num_prompt_tokens - r.num_cached_tokens for r in reqs)
-    total = sum(r.num_prompt_tokens for r in reqs)
-    print(f"prefix caching {str(caching):5s}: computed {computed:4d} of {total} prompt tokens, "
-          f"{dt * 1e3:6.0f} ms for 7 requests, hit rate {eng.kv_cache_manager.prefix_cache_hits / max(1, eng.kv_cache_manager.prefix_cache_queries):.0%}")
+    engine = mv.EngineCore(
+        model,
+        mv.EngineConfig(
+            num_blocks=256, max_num_batched_tokens=1024, enable_prefix_caching=caching
+        ),
+        EOS,
+    )
+    engine.add_request(system_prompt + questions[0], mv.SamplingParams(max_tokens=4))
+    run_until_done(engine)
+    start_time = time.perf_counter()
+    requests = [
+        engine.add_request(system_prompt + question, mv.SamplingParams(max_tokens=4))
+        for question in questions[1:]
+    ]
+    run_until_done(engine)
+    elapsed = time.perf_counter() - start_time
+    computed = sum(req.num_prompt_tokens - req.num_cached_tokens for req in requests)
+    total = sum(req.num_prompt_tokens for req in requests)
+    manager = engine.kv_cache_manager
+    hit_rate = manager.prefix_cache_hits / max(1, manager.prefix_cache_queries)
+    print(
+        f"prefix caching {str(caching):5s}: computed {computed:4d} of {total} prompt tokens, "
+        f"{elapsed * 1e3:6.0f} ms for 7 requests, hit rate {hit_rate:.0%}"
+    )
 
 %% md
 **Result.** With prefix caching, the model computes only the question and the end of the last partial block of the system prompt. The time goes down too, but less than the token count: each request also has its decode steps, and each step has a fixed cost. The hit rate counts the first request too, which has no hit. vLLM reports the same two counters as the Prometheus metrics `vllm:prefix_cache_queries` and `vllm:prefix_cache_hits`. The GPU lab at the end reads them from a real server.
@@ -479,19 +643,19 @@ The vLLM V1 scheduler has no prefill phase and no decode phase. A comment in `sc
 
 ### ✍️ Exercise 5 ⭐⭐⭐ — `schedule()` with a token budget
 
-Write `schedule()` in a subclass of `mv.Scheduler`. The helpers do the small parts:
+Write `schedule()` in a subclass of `mv.Scheduler`. It returns a `mv.SchedulerOutput`: the plan of one step. The helpers that exist (the API):
 
 * `self.num_new_tokens(req, num_computed, token_budget)`: what is left of the request, capped by `long_prefill_token_threshold` and by the budget.
 * `self.allocate_or_preempt(req, n, out)`: allocate blocks for `n` new tokens of a running request. If the pool is full, it preempts the newest running request and tries again. It returns False if `req` itself was preempted.
-* `self.kv_cache_manager.get_computed_blocks(req)` and `self.kv_cache_manager.allocate_slots(req, n, cached_blocks)`: the prefix hit and the allocation of a new request. `allocate_slots` returns `None` if the pool is too full.
+* `self.kv_cache_manager.get_computed_blocks(req)` (your Exercise 4) and `self.kv_cache_manager.allocate_slots(req, n, cached_blocks)`: the prefix hit and the allocation of a new request. `allocate_slots` returns `None` if the pool is too full, and then it changes nothing.
 * `self.admit(req, num_cached, n, out)`: move the first waiting request to `running`.
-* For each scheduled request: `out.num_scheduled_tokens[req.request_id] = n` and `out.scheduled_requests.append(req)`.
+* `self.static_batch_is_closed()`: True if the static-batching baseline of Section 7 must admit no new request in this step. For continuous batching it is always False.
+* The plan: `out.num_scheduled_tokens` maps a request id to its new tokens, and `out.scheduled_requests` lists the requests in flat-batch order. `out.preempted` lists the requests that were preempted in this step.
 
-The order is the order of vLLM:
+The algorithm of vLLM:
 
-1. **The running requests first**, in queue order, while the budget is not 0. Skip a request whose status is not `RUNNING` (an earlier request of this loop preempted it). If `allocate_or_preempt` returns False, stop the loop.
-2. **Then the waiting requests**, first come first served, while `self.waiting` is not empty, the budget is not 0, nothing was preempted in this step, and `len(self.running) < self.max_num_seqs`. If `allocate_slots` returns `None`, stop.
-Between the two loops, `if self.static_batch_is_closed(): return out`. This line makes the static-batching baseline of Section 7. For continuous batching it is always False.
+1. **The running requests first**, in queue order, until the budget is used. Skip a request that an earlier request of this loop preempted. If the current request itself is preempted, stop.
+2. **Then the waiting requests**, first come first served. Admit no new request if the static batch is closed, or if this step preempted a request, or if `running` already has `max_num_seqs` requests. Stop at the first request that does not fit in the pool.
 
 %% code
 class MyScheduler(mv.Scheduler):
@@ -499,70 +663,108 @@ class MyScheduler(mv.Scheduler):
         out = mv.SchedulerOutput()
         token_budget = self.max_num_batched_tokens
         # >>> EXERCISE 5: the scheduler
-        # TODO 1) for req in list(self.running): stop if token_budget == 0. Skip if req.status != mv.RequestStatus.RUNNING.
-        #         n = self.num_new_tokens(req, req.num_computed_tokens, token_budget).
-        #         If not self.allocate_or_preempt(req, n, out): break. Record req and n in out. Subtract n from the budget.
-        # TODO 2) the static-batching baseline: if self.static_batch_is_closed(): return out
-        # TODO 3) while waiting requests can be admitted (see the conditions above):
-        #         req = self.waiting[0], cached_blocks, num_cached = get_computed_blocks(req), n = num_new_tokens(req, num_cached, budget).
-        #         If allocate_slots(req, n, cached_blocks) is None: break. self.admit(...). Record req and n. Subtract n.
+        # TODO: fill `out` with the algorithm above: the running requests first, then the
+        #       waiting requests. The new tokens of the step must not exceed token_budget.
         # ---
-        for req in list(self.running):
+        # 1) Running requests: decodes, and the next chunk of a chunked prefill.
+        for req in list(self.running):  # a copy: preemption changes self.running
             if token_budget == 0:
                 break
             if req.status != mv.RequestStatus.RUNNING:
-                continue
-            n = self.num_new_tokens(req, req.num_computed_tokens, token_budget)
-            if not self.allocate_or_preempt(req, n, out):
-                break
-            out.num_scheduled_tokens[req.request_id] = n
+                continue  # an earlier request of this loop preempted it
+            num_new = self.num_new_tokens(req, req.num_computed_tokens, token_budget)
+            if not self.allocate_or_preempt(req, num_new, out):
+                break  # req itself was preempted
+            out.num_scheduled_tokens[req.request_id] = num_new
             out.scheduled_requests.append(req)
-            token_budget -= n
+            token_budget -= num_new
+
+        # 2) Waiting requests: new prompts, first come first served.
         if self.static_batch_is_closed():
             return out
-        while self.waiting and token_budget > 0 and not out.preempted and len(self.running) < self.max_num_seqs:
+        while (
+            self.waiting
+            and token_budget > 0
+            and not out.preempted
+            and len(self.running) < self.max_num_seqs
+        ):
             req = self.waiting[0]
             cached_blocks, num_cached = self.kv_cache_manager.get_computed_blocks(req)
-            n = self.num_new_tokens(req, num_cached, token_budget)
-            if self.kv_cache_manager.allocate_slots(req, n, cached_blocks) is None:
-                break
-            self.admit(req, num_cached, n, out)
-            out.num_scheduled_tokens[req.request_id] = n
+            num_new = self.num_new_tokens(req, num_cached, token_budget)
+            if (
+                self.kv_cache_manager.allocate_slots(req, num_new, cached_blocks)
+                is None
+            ):
+                break  # the pool is full: wait until a request finishes
+            self.admit(req, num_cached, num_new, out)
+            out.num_scheduled_tokens[req.request_id] = num_new
             out.scheduled_requests.append(req)
-            token_budget -= n
+            token_budget -= num_new
         # <<<
         return out
 
 %% hint
-The first loop iterates over `list(self.running)`, a copy, because `allocate_or_preempt` can remove requests from `self.running` while the loop runs.
+The running requests go first because they already hold blocks and a user already sees their stream. If a new prompt takes the budget first, then each decode waits, which is the generation stall of Sarathi-Serve. Thus the budget goes to the decodes first, and the prefill chunks get what is left. `num_new_tokens` caps each request by the budget that is left, so the budget never goes below 0.
 
 %% hint
-`num_new_tokens` already caps `n` by the budget. Thus `token_budget` never goes below 0, and the loop stops when it reaches 0.
+`allocate_or_preempt` can remove requests from `self.running` while your first loop runs. If you loop over `self.running` itself, then the list changes while Python walks through it, and the loop can miss requests. Loop over a copy, and skip each request whose status is no longer `RUNNING`: an earlier request of the loop preempted it.
 
 %% hint
-In the second loop, `admit` takes the request from the front of `self.waiting`. Call it only after `allocate_slots` succeeds, so that a request that does not fit stays in the queue.
+In the second loop, the order of the calls matters, because `admit` takes the request from the front of `self.waiting`. Ask for the prefix hit first, because a hit reduces the tokens to compute. Then allocate, and call `admit` only after the allocation succeeds, so that a request that does not fit stays in the queue. A step that preempted a request admits nothing: otherwise the new request takes the blocks that the preemption freed, and the preempted request waits again.
 
 %% code
 # ✅ Check Exercise 5
 _rng = random.Random(0)
-_m = mv.make_tiny_model()                                   # a random 2-layer model: fast, and its tokens are not trivial
-_prompts = [[_rng.randrange(1, 128) for _ in range(_rng.randint(3, 60))] for _ in range(12)]
-_lens = [_rng.randint(1, 30) for _ in _prompts]
-_ref = [mv.naive_generate(_m, p, n) for p, n in zip(_prompts, _lens)]
-_params = [mv.SamplingParams(max_tokens=n, ignore_eos=True) for n in _lens]
-for _cfg in [dict(), dict(max_num_batched_tokens=16), dict(long_prefill_token_threshold=8),
-             dict(num_blocks=12, max_num_batched_tokens=64), dict(static_batching=True, max_num_seqs=4)]:
-    _llm = mv.LLM(_m, mv.EngineConfig(**{"num_blocks": 64, **_cfg}), scheduler_cls=MyScheduler)
+# A random 2-layer model: fast, and its tokens are not trivial.
+tiny_model = mv.make_tiny_model()
+_prompts = [
+    [_rng.randrange(1, 128) for _ in range(_rng.randint(3, 60))] for _ in range(12)
+]
+_output_lens = [_rng.randint(1, 30) for _ in _prompts]
+_expected = [
+    mv.naive_generate(tiny_model, prompt, num_out)
+    for prompt, num_out in zip(_prompts, _output_lens)
+]
+_params = [mv.SamplingParams(max_tokens=n, ignore_eos=True) for n in _output_lens]
+for _settings in [
+    dict(),
+    dict(max_num_batched_tokens=16),
+    dict(long_prefill_token_threshold=8),
+    dict(num_blocks=12, max_num_batched_tokens=64),
+    dict(static_batching=True, max_num_seqs=4),
+]:
+    _config = mv.EngineConfig(**{"num_blocks": 64, **_settings})
+    _llm = mv.LLM(tiny_model, _config, scheduler_cls=MyScheduler)
     _out = _llm.generate(_prompts, _params)
-    assert [r.output_token_ids for r in _out] == _ref, f"wrong tokens with {_cfg}"
-    _st = _llm.engine.stats
-    assert max(s.num_tokens for s in _st) <= _llm.engine.config.max_num_batched_tokens, "a step is over the token budget"
-    assert _llm.engine.kv_cache_manager.num_free_blocks == _llm.engine.config.num_blocks, "all blocks must be free at the end"
-    print(f"{str(_cfg):50s} steps {len(_st):3d}, preemptions {_llm.engine.scheduler.num_preemptions:2d}, "
-          f"steps with prefill and decode together {sum(s.num_prefill_tokens > 0 and s.num_decode_tokens > 0 for s in _st):3d}")
-_one = mv.LLM(_m, mv.EngineConfig(num_blocks=64, max_num_batched_tokens=16), scheduler_cls=MyScheduler)
+    assert [
+        request.output_token_ids for request in _out
+    ] == _expected, f"wrong tokens with {_settings}"
+    _stats = _llm.engine.stats
+    assert (
+        max(step.num_tokens for step in _stats) <= _config.max_num_batched_tokens
+    ), "a step is over the token budget"
+    assert (
+        _llm.engine.kv_cache_manager.num_free_blocks == _config.num_blocks
+    ), "all blocks must be free at the end"
+    _num_mixed_steps = sum(
+        step.num_prefill_tokens > 0 and step.num_decode_tokens > 0 for step in _stats
+    )
+    print(
+        f"{str(_settings):50s} steps {len(_stats):3d}, "
+        f"preemptions {_llm.engine.scheduler.num_preemptions:2d}, "
+        f"steps with prefill and decode together {_num_mixed_steps:3d}"
+    )
+_one = mv.LLM(
+    tiny_model,
+    mv.EngineConfig(num_blocks=64, max_num_batched_tokens=16),
+    scheduler_cls=MyScheduler,
+)
 _one.generate([_prompts[0] * 2], mv.SamplingParams(max_tokens=2, ignore_eos=True))
-assert [s.num_tokens for s in _one.engine.stats[:2]] == [16, 16], "a long prompt must be split into chunks of the budget"
+_first_two_steps = [step.num_tokens for step in _one.engine.stats[:2]]
+assert _first_two_steps == [
+    16,
+    16,
+], "a long prompt must be split into chunks of the budget"
 passed(5)
 
 %% md
@@ -579,21 +781,41 @@ PagedAttention §4.5 compares two methods to recover a preempted request: **swap
 Four requests are in the decode phase. Then a request with a 700-token prompt arrives. The cell measures the time between two tokens (ITL, inter-token latency) of the four old requests, and the time to the first token (TTFT) of the new request. It does this twice: with a budget that takes the full prompt in one step, and with a budget of 128 tokens.
 
 %% code
-short = [tok(f"Item {i}: the weather today is").input_ids for i in range(4)]
-long_prompt = tok(" ".join(["The history of the city is long and complex."] * 70)).input_ids
+short_prompts = [tok(f"Item {i}: the weather today is").input_ids for i in range(4)]
+long_prompt = tok(
+    " ".join(["The history of the city is long and complex."] * 70)
+).input_ids
 print("tokens in the long prompt:", len(long_prompt))
+
+
+def inter_token_gaps(request):
+    """The time between each two consecutive output tokens of a request, in seconds."""
+    times = request.token_times
+    return [later - earlier for earlier, later in zip(times, times[1:])]
+
+
 for name, budget in [("no chunks, budget 1024", 1024), ("chunks, budget 128", 128)]:
-    eng = mv.EngineCore(model, mv.EngineConfig(num_blocks=128, max_num_batched_tokens=budget), EOS)
-    old = [eng.add_request(p, mv.SamplingParams(max_tokens=30, ignore_eos=True)) for p in short]
+    engine = mv.EngineCore(
+        model, mv.EngineConfig(num_blocks=128, max_num_batched_tokens=budget), EOS
+    )
+    old_requests = [
+        engine.add_request(prompt, mv.SamplingParams(max_tokens=30, ignore_eos=True))
+        for prompt in short_prompts
+    ]
     for _ in range(5):
-        eng.step()
-    new = eng.add_request(long_prompt, mv.SamplingParams(max_tokens=4, ignore_eos=True))
-    t_arrive = time.perf_counter()
-    while eng.has_unfinished_requests():
-        eng.step()
-    gaps = sorted(b - a for r in old for a, b in zip(r.token_times, r.token_times[1:]))
-    print(f"{name:24s} ITL of the old requests: max {gaps[-1] * 1e3:5.0f} ms, median {gaps[len(gaps) // 2] * 1e3:4.0f} ms."
-          f"  TTFT of the long request: {(new.first_token_time - t_arrive) * 1e3:5.0f} ms")
+        engine.step()
+    long_request = engine.add_request(
+        long_prompt, mv.SamplingParams(max_tokens=4, ignore_eos=True)
+    )
+    arrival_time = time.perf_counter()
+    run_until_done(engine)
+    gaps = sorted(gap for req in old_requests for gap in inter_token_gaps(req))
+    max_gap, median_gap = gaps[-1], gaps[len(gaps) // 2]
+    ttft = long_request.first_token_time - arrival_time
+    print(
+        f"{name:24s} ITL of the old requests: max {max_gap * 1e3:5.0f} ms, "
+        f"median {median_gap * 1e3:4.0f} ms.  TTFT of the long request: {ttft * 1e3:5.0f} ms"
+    )
 
 %% md
 **Result.** Without chunks, the 700-token prefill runs in one step, and each old request waits for that full step: its largest gap between two tokens is the full prefill time. With a budget of 128, the prefill runs in chunks of 124 tokens (the budget minus the 4 decodes). Each chunk shares a step with the 4 decodes, so the largest gap is several times smaller. The median gap does not change, because most steps have no chunk. The TTFT of the long request changes little on this CPU: the chunks do the same prefill work in 6 steps. On a GPU, a small chunk uses the GPU less well than one large prefill, so the TTFT grows when the budget is too small. Sarathi-Serve §4.3 selects the budget for this trade-off.
@@ -605,70 +827,124 @@ The scheduler returns a plan: `{request_id: number of new tokens}`. The model ru
 
 ### ✍️ Exercise 6 ⭐⭐ — `prepare_inputs`
 
-For each scheduled request, in plan order, with `n` new tokens and `start = req.num_computed_tokens`:
+Fill eight Python lists. `mv.pack_model_input(...)` then turns them into tensors. A request with `n` new tokens in the plan computes its tokens `num_computed_tokens ... num_computed_tokens + n - 1` in this step. The lists, in plan order (`out.scheduled_requests`):
 
-* `ids`: the new tokens `req.all_token_ids[start:start + n]`. `pos`: the positions `start ... start + n - 1`.
-* `slots`: the slots of those positions (your Exercise 1). `tables`: the block table `block_ids_of(req.request_id)`.
-* `seq_lens`: `start + n`. `starts`: the running total of new tokens, which begins with `[0]`.
-* If `start + n == req.num_tokens`, the step reaches the last token of the request, so the request samples: put the flat index of its last token into `logits_idx`, and `req` into `samplers`. A request in the middle of a chunked prefill does not sample.
+| List | One entry for each | Content |
+|---|---|---|
+| `token_ids` | new token | the token id (from `req.all_token_ids`) |
+| `positions` | new token | its position $p$ in its request |
+| `slots` | new token | its slot (your Exercise 1) |
+| `block_tables` | request | its block table, from `block_ids_of(req.request_id)` |
+| `seq_lens` | request | its tokens in the cache after this step |
+| `query_start_loc` | request, plus one | the 📐 table of Section 3. It starts with `[0]`. |
+| `logits_indices` | request that samples | the flat index of its last new token |
+| `sample_requests` | request that samples | the `Request` |
 
-`mv.pack_model_input(...)` turns the lists into tensors.
+A request **samples** only if this step reaches its last token (`req.num_tokens`). A request in the middle of a chunked prefill does not sample.
 
 %% code
 def my_prepare_inputs(out, block_ids_of, block_size, device="cpu"):
-    ids, pos, slots, tables, seq_lens, starts, logits_idx, samplers = [], [], [], [], [], [0], [], []
+    """out: a mv.SchedulerOutput. block_ids_of(request_id): the block table of a request.
+    Returns a mv.ModelInput for one forward pass over the flat batch.
+    """
+    token_ids = []
+    positions = []
+    slots = []
+    block_tables = []
+    seq_lens = []
+    query_start_loc = [0]
+    logits_indices = []
+    sample_requests = []
     # >>> EXERCISE 6: flatten the batch
-    # TODO: fill the 8 lists for each request of out.scheduled_requests (see the list above)
+    # TODO: fill the 8 lists, as the table above defines them.
     # ---
     for req in out.scheduled_requests:
-        n = out.num_scheduled_tokens[req.request_id]
+        num_new = out.num_scheduled_tokens[req.request_id]
         start = req.num_computed_tokens
-        bids = block_ids_of(req.request_id)
-        p = list(range(start, start + n))
-        ids += req.all_token_ids[start:start + n]
-        pos += p
-        slots += slot_mapping_for(bids, p, block_size)
-        tables.append(bids)
-        seq_lens.append(start + n)
-        starts.append(starts[-1] + n)
-        if start + n == req.num_tokens:
-            logits_idx.append(starts[-1] - 1)
-            samplers.append(req)
+        end = start + num_new  # the tokens in the cache after this step
+        block_ids = block_ids_of(req.request_id)
+        new_positions = list(range(start, end))
+        token_ids += req.all_token_ids[start:end]
+        positions += new_positions
+        slots += slot_mapping_for(block_ids, new_positions, block_size)
+        block_tables.append(block_ids)
+        seq_lens.append(end)
+        query_start_loc.append(query_start_loc[-1] + num_new)
+        if end == req.num_tokens:  # the step reaches the last token: sample
+            last_flat_index = query_start_loc[-1] - 1
+            logits_indices.append(last_flat_index)
+            sample_requests.append(req)
     # <<<
-    return mv.pack_model_input(ids, pos, slots, tables, seq_lens, starts, logits_idx, samplers, device)
+    return mv.pack_model_input(
+        token_ids,
+        positions,
+        slots,
+        block_tables,
+        seq_lens,
+        query_start_loc,
+        logits_indices,
+        sample_requests,
+        device,
+    )
 
 %% hint
-After you append the new total to `starts`, the flat index of the last token of this request is `starts[-1] - 1`.
+`num_computed_tokens` is the boundary between the old tokens and the new tokens of a request: the old ones are in the cache already, and the step computes the next `n`. Thus the same range of positions gives the token ids, the positions, and the slots. Compute that range once per request, and use it three times.
+
+%% hint
+`query_start_loc` is a running sum of the new tokens. After you add the current request, its last element is the end of this request in the flat batch, so the index of its last new token is one less. If you append to `logits_indices` before you update `query_start_loc`, then each index points to the last token of the request BEFORE it. The check compares `logits_indices` with the reference and finds this.
 
 %% code
 # ✅ Check Exercise 6
-_eng = mv.EngineCore(_m, mv.EngineConfig(num_blocks=64, max_num_batched_tokens=24))
-for _p in _prompts[:5]:
-    _eng.add_request(_p, mv.SamplingParams(max_tokens=5, ignore_eos=True))
-_checked = 0
-while _eng.has_unfinished_requests():
-    _plan = _eng.scheduler.schedule()
-    _mine = my_prepare_inputs(_plan, _eng.kv_cache_manager.get_block_ids, 16)
-    _ref = mv.prepare_inputs(_plan, _eng.kv_cache_manager.get_block_ids, 16)
-    for _f in ["input_ids", "positions", "logits_indices"]:
-        assert torch.equal(getattr(_mine, _f), getattr(_ref, _f)), f"{_f} is wrong"
-    for _f in ["slot_mapping", "block_tables", "seq_lens", "query_start_loc"]:
-        assert torch.equal(getattr(_mine.attn_metadata, _f), getattr(_ref.attn_metadata, _f)), f"{_f} is wrong"
-    assert [r.request_id for r in _mine.sample_requests] == [r.request_id for r in _ref.sample_requests]
-    _sampled = _eng.model_runner.execute_model(_plan, _eng.kv_cache_manager.get_block_ids)
-    _eng.scheduler.update_from_output(_plan, _sampled)
-    _checked += 1
-print(f"checked {_checked} steps. The first step of a plan looks like this:")
-_eng = mv.EngineCore(_m, mv.EngineConfig(num_blocks=64, max_num_batched_tokens=12))
-_eng.add_request([5, 6, 7], mv.SamplingParams(max_tokens=3)); _eng.step()
-_eng.add_request(list(range(20, 40)), mv.SamplingParams(max_tokens=3))
-_plan = _eng.scheduler.schedule()
-_mi = my_prepare_inputs(_plan, _eng.kv_cache_manager.get_block_ids, 16)
+_engine = mv.EngineCore(
+    tiny_model, mv.EngineConfig(num_blocks=64, max_num_batched_tokens=24)
+)
+for _prompt in _prompts[:5]:
+    _engine.add_request(_prompt, mv.SamplingParams(max_tokens=5, ignore_eos=True))
+_block_ids_of = _engine.kv_cache_manager.get_block_ids
+_num_checked = 0
+while _engine.has_unfinished_requests():
+    _plan = _engine.scheduler.schedule()
+    _mine = my_prepare_inputs(_plan, _block_ids_of, 16)
+    _reference = mv.prepare_inputs(_plan, _block_ids_of, 16)
+    for _field in ["input_ids", "positions", "logits_indices"]:
+        assert torch.equal(
+            getattr(_mine, _field), getattr(_reference, _field)
+        ), f"{_field} is wrong"
+    for _field in ["slot_mapping", "block_tables", "seq_lens", "query_start_loc"]:
+        assert torch.equal(
+            getattr(_mine.attn_metadata, _field),
+            getattr(_reference.attn_metadata, _field),
+        ), f"{_field} is wrong"
+    _mine_ids = [request.request_id for request in _mine.sample_requests]
+    _reference_ids = [request.request_id for request in _reference.sample_requests]
+    assert _mine_ids == _reference_ids, "sample_requests is wrong"
+    _sampled = _engine.model_runner.execute_model(_plan, _block_ids_of)
+    _engine.scheduler.update_from_output(_plan, _sampled)
+    _num_checked += 1
+print(f"checked {_num_checked} steps. The first step of a plan looks like this:")
+_engine = mv.EngineCore(
+    tiny_model, mv.EngineConfig(num_blocks=64, max_num_batched_tokens=12)
+)
+_engine.add_request([5, 6, 7], mv.SamplingParams(max_tokens=3))
+_engine.step()
+_engine.add_request(list(range(20, 40)), mv.SamplingParams(max_tokens=3))
+_plan = _engine.scheduler.schedule()
+_model_input = my_prepare_inputs(_plan, _engine.kv_cache_manager.get_block_ids, 16)
+_metadata = _model_input.attn_metadata
 print("  new tokens per request:", _plan.num_scheduled_tokens)
-print("  positions      :", _mi.positions.tolist())
-print("  slot_mapping   :", _mi.attn_metadata.slot_mapping.tolist())
-print("  block_tables   :", _mi.attn_metadata.block_tables.tolist(), "  query_start_loc:", _mi.attn_metadata.query_start_loc.tolist())
-print("  logits_indices :", _mi.logits_indices.tolist(), "(only the decode samples: the prefill is a chunk)")
+print("  positions      :", _model_input.positions.tolist())
+print("  slot_mapping   :", _metadata.slot_mapping.tolist())
+print(
+    "  block_tables   :",
+    _metadata.block_tables.tolist(),
+    "  query_start_loc:",
+    _metadata.query_start_loc.tolist(),
+)
+print(
+    "  logits_indices :",
+    _model_input.logits_indices.tolist(),
+    "(only the decode samples: the prefill is a chunk)",
+)
 passed(6)
 
 %% md
@@ -683,33 +959,58 @@ The sampler (`llmlab/minivllm/sampler.py`, vLLM: `vllm/v1/worker/gpu/sample/samp
 
 ### ✍️ Exercise 7 ⭐ — one step
 
-`EngineCore.step()` in vLLM (`vllm/v1/engine/core.py`) has three parts: `self.scheduler.schedule()`, then `self.model_executor.execute_model(...)`, then `self.scheduler.update_from_output(...)`. Write the same in three lines. The other lines record the statistics.
+`EngineCore.step()` in vLLM (`vllm/v1/engine/core.py`) has three parts: schedule, execute, update. Write the same with the parts of the mini-vLLM. The API:
+
+* `self.scheduler.schedule()` returns the plan (your Exercise 5).
+* `self.model_runner.execute_model(plan, block_ids_of)` runs the model and returns `{request_id: sampled token}`. `block_ids_of` is `self.kv_cache_manager.get_block_ids`.
+* `self.scheduler.update_from_output(plan, sampled)` advances the requests and returns the list of finished requests.
+* `self.count_decode_tokens(plan)` counts the decode tokens of the plan, for the statistics.
 
 %% code
 class MyEngineCore(mv.EngineCore):
     def step(self):
-        t0 = time.perf_counter()
+        start_time = time.perf_counter()
         # >>> EXERCISE 7: schedule -> execute -> update
-        # TODO: out = the plan of the scheduler. n_decode = self.count_decode_tokens(out) (before the update).
-        # TODO: sampled = self.model_runner.execute_model(out, self.kv_cache_manager.get_block_ids)
-        # TODO: finished = self.scheduler.update_from_output(out, sampled)
+        # TODO: do one engine step. Set plan, sampled, finished, and num_decode for the
+        #       statistics line below.
         # ---
-        out = self.scheduler.schedule()
-        n_decode = self.count_decode_tokens(out)
-        sampled = self.model_runner.execute_model(out, self.kv_cache_manager.get_block_ids)
-        finished = self.scheduler.update_from_output(out, sampled)
+        plan = self.scheduler.schedule()
+        num_decode = self.count_decode_tokens(plan)  # before the update changes it
+        sampled = self.model_runner.execute_model(
+            plan, self.kv_cache_manager.get_block_ids
+        )
+        finished = self.scheduler.update_from_output(plan, sampled)
         # <<<
-        return self.finish_step(out, sampled, finished, n_decode, t0)
+        return self.finish_step(plan, sampled, finished, num_decode, start_time)
+
+%% hint
+The three parts must run in this order, because each part needs the result of the part before it. The model runner needs the plan to know which tokens to compute. The update needs the sampled tokens to append them and to find the finished requests.
+
+%% hint
+`count_decode_tokens` compares `num_computed_tokens` with the prompt length of each request. `update_from_output` increases `num_computed_tokens`. If you count after the update, then the last prefill chunk of a request counts as decode tokens. The tokens are still correct, so the check passes, but the statistics of the 🔬 cells are wrong.
 
 %% code
 # ✅ Check Exercise 7: your step, with your scheduler and your manager, against the reference engine
-_mine = mv.LLM(_m, mv.EngineConfig(num_blocks=24, max_num_batched_tokens=32), engine_cls=MyEngineCore,
-               scheduler_cls=MyScheduler, kv_cache_manager_cls=MyKVCacheManager)
+_mine = mv.LLM(
+    tiny_model,
+    mv.EngineConfig(num_blocks=24, max_num_batched_tokens=32),
+    engine_cls=MyEngineCore,
+    scheduler_cls=MyScheduler,
+    kv_cache_manager_cls=MyKVCacheManager,
+)
 _out = _mine.generate(_prompts, _params)
-_ref_tokens = [mv.naive_generate(_m, p, n) for p, n in zip(_prompts, _lens)]
-assert [r.output_token_ids for r in _out] == _ref_tokens, "your engine gives other tokens than naive generation"
-assert all(s.num_tokens <= 32 for s in _mine.engine.stats)
-print(f"{len(_mine.engine.stats)} steps, {_mine.engine.scheduler.num_preemptions} preemptions, all tokens correct")
+_expected = [
+    mv.naive_generate(tiny_model, prompt, num_out)
+    for prompt, num_out in zip(_prompts, _output_lens)
+]
+assert [
+    request.output_token_ids for request in _out
+] == _expected, "your engine gives other tokens than naive generation"
+assert all(step.num_tokens <= 32 for step in _mine.engine.stats)
+print(
+    f"{len(_mine.engine.stats)} steps, {_mine.engine.scheduler.num_preemptions} preemptions, "
+    "all tokens correct"
+)
 passed(7)
 
 %% md
@@ -735,44 +1036,80 @@ This is a shortened copy of the code in v0.36.0. `mv.EngineCoreProc` has the sam
 The cell runs 6 prompts with `transformers` greedy generation (`hf.generate`, `do_sample=False`), one prompt at a time. Then it runs the same prompts through the mini-vLLM in four configurations. Each configuration changes how the work is split: small chunks, a small pool that forces preemptions, and a shared prefix in the cache.
 
 %% code
-prompts_text = ["The capital of France is", "def fibonacci(n):", "Once upon a time, there was a",
-                "The three primary colors are", "In 1969, the first person to walk on the moon was", "Water boils at"]
-prompt_ids = [tok(p).input_ids for p in prompts_text]
+prompts_text = [
+    "The capital of France is",
+    "def fibonacci(n):",
+    "Once upon a time, there was a",
+    "The three primary colors are",
+    "In 1969, the first person to walk on the moon was",
+    "Water boils at",
+]
+prompt_ids = [tok(text).input_ids for text in prompts_text]
 N_OUT = 24
-with torch.no_grad():
-    hf_out = [hf.generate(torch.tensor([p]), max_new_tokens=N_OUT, do_sample=False, pad_token_id=EOS)[0, len(p):].tolist()
-              for p in prompt_ids]
+
+
+@torch.no_grad()
+def hf_greedy(hf_model, prompt, max_new_tokens, device="cpu"):
+    """Greedy generation with transformers. Returns only the new token ids."""
+    input_ids = torch.tensor([prompt], device=device)
+    generated = hf_model.generate(
+        input_ids, max_new_tokens=max_new_tokens, do_sample=False, pad_token_id=EOS
+    )
+    return generated[0, len(prompt) :].tolist()
+
+
+hf_out = [hf_greedy(hf, prompt, N_OUT) for prompt in prompt_ids]
 configs = {
-    "default (budget 512)":           mv.EngineConfig(num_blocks=64),
-    "chunked prefill, budget 8":      mv.EngineConfig(num_blocks=64, max_num_batched_tokens=8),
-    "small pool: 6 blocks":           mv.EngineConfig(num_blocks=6, max_num_batched_tokens=64),
-    "prefix cache warm":              mv.EngineConfig(num_blocks=64),
+    "default (budget 512)": mv.EngineConfig(num_blocks=64),
+    "chunked prefill, budget 8": mv.EngineConfig(
+        num_blocks=64, max_num_batched_tokens=8
+    ),
+    "small pool: 6 blocks": mv.EngineConfig(num_blocks=6, max_num_batched_tokens=64),
+    "prefix cache warm": mv.EngineConfig(num_blocks=64),
 }
-for name, cfg in configs.items():
-    llm = mv.LLM(model, cfg, EOS)
+
+
+def count_identical(requests, expected_outputs):
+    """The number of requests whose output tokens are equal to the expected tokens."""
+    return sum(
+        request.output_token_ids == expected
+        for request, expected in zip(requests, expected_outputs)
+    )
+
+
+for name, config in configs.items():
+    llm = mv.LLM(model, config, EOS)
     if name == "prefix cache warm":
-        llm.generate(prompt_ids, mv.SamplingParams(max_tokens=N_OUT))              # fill the cache first
+        llm.generate(prompt_ids, mv.SamplingParams(max_tokens=N_OUT))  # fill the cache
     steps_before = len(llm.engine.stats)
-    reqs = llm.generate(prompt_ids, mv.SamplingParams(max_tokens=N_OUT))
-    same = sum(r.output_token_ids == h for r, h in zip(reqs, hf_out))
-    print(f"{name:28s} identical to transformers: {same} of {len(reqs)}   steps {len(llm.engine.stats) - steps_before:3d}   "
-          f"preemptions {llm.engine.scheduler.num_preemptions}   cached prompt tokens {sum(r.num_cached_tokens for r in reqs)}")
-print("\nexample:", repr(prompts_text[1] + tok.decode(reqs[1].output_token_ids)))
+    requests = llm.generate(prompt_ids, mv.SamplingParams(max_tokens=N_OUT))
+    num_steps = len(llm.engine.stats) - steps_before
+    num_cached = sum(request.num_cached_tokens for request in requests)
+    print(
+        f"{name:28s} identical to transformers: {count_identical(requests, hf_out)} "
+        f"of {len(requests)}   steps {num_steps:3d}   "
+        f"preemptions {llm.engine.scheduler.num_preemptions}   "
+        f"cached prompt tokens {num_cached}"
+    )
+example_text = prompts_text[1] + tok.decode(requests[1].output_token_ids)
+print("\nexample:", repr(example_text))
 
 %% md
 **Result.** Each configuration gives the same tokens as `transformers`, for each prompt. The paged cache, the chunks, and the preemptions change only **where** and **when** the keys and values are computed, not their values. These prompts are shorter than one block, so the "warm" run finds no full block to reuse. The next cell tests the prefix cache with long prompts.
 
 %% code
-long_ids = [system_prompt + q for q in questions[:4]]
-with torch.no_grad():
-    hf_long = [hf.generate(torch.tensor([p]), max_new_tokens=12, do_sample=False, pad_token_id=EOS)[0, len(p):].tolist()
-               for p in long_ids]
+long_ids = [system_prompt + question for question in questions[:4]]
+hf_long = [hf_greedy(hf, prompt, 12) for prompt in long_ids]
 llm = mv.LLM(model, mv.EngineConfig(num_blocks=128, max_num_batched_tokens=64), EOS)
 cold = llm.generate(long_ids, mv.SamplingParams(max_tokens=12))
 warm = llm.generate(long_ids, mv.SamplingParams(max_tokens=12))
-for tag, reqs in [("cold", cold), ("warm", warm)]:
-    print(f"{tag}: identical to transformers {sum(r.output_token_ids == h for r, h in zip(reqs, hf_long))} of 4, "
-          f"cached prompt tokens {[r.num_cached_tokens for r in reqs]} of {[r.num_prompt_tokens for r in reqs]}")
+for tag, requests in [("cold", cold), ("warm", warm)]:
+    cached = [request.num_cached_tokens for request in requests]
+    prompt_lens = [request.num_prompt_tokens for request in requests]
+    print(
+        f"{tag}: identical to transformers {count_identical(requests, hf_long)} of 4, "
+        f"cached prompt tokens {cached} of {prompt_lens}"
+    )
 
 %% md
 In the cold run, the first request computes the system prompt, and the requests that are admitted in later steps can reuse its full blocks. In the warm run, each request reuses all full blocks of its own earlier copy. The tokens are the same in both runs.
@@ -783,11 +1120,19 @@ This equality has limits. In float32 on a CPU the logits agree to about $10^{-4}
 
 %% code
 story = tok("Once upon a time").input_ids
-sp = mv.SamplingParams(max_tokens=30, temperature=0.8, top_p=0.9, seed=1234)
-alone = mv.LLM(model, mv.EngineConfig(num_blocks=64), EOS).generate([story], sp)[0].output_token_ids
+story_params = mv.SamplingParams(max_tokens=30, temperature=0.8, top_p=0.9, seed=1234)
+alone_llm = mv.LLM(model, mv.EngineConfig(num_blocks=64), EOS)
+alone = alone_llm.generate([story], story_params)[0].output_token_ids
+
 others = [tok(f"Story number {i}: in a land far away").input_ids for i in range(6)]
-crowd = mv.LLM(model, mv.EngineConfig(num_blocks=64, max_num_batched_tokens=24), EOS).generate(
-    [story] + others, [sp] + [mv.SamplingParams(max_tokens=30, temperature=1.0, seed=i) for i in range(6)])[0].output_token_ids
+other_params = [
+    mv.SamplingParams(max_tokens=30, temperature=1.0, seed=i) for i in range(6)
+]
+crowd_llm = mv.LLM(
+    model, mv.EngineConfig(num_blocks=64, max_num_batched_tokens=24), EOS
+)
+crowd_requests = crowd_llm.generate([story] + others, [story_params] + other_params)
+crowd = crowd_requests[0].output_token_ids
 print("alone and in a batch of 7 with chunks: the same tokens?", alone == crowd)
 print(repr("Once upon a time" + tok.decode(alone)))
 
@@ -800,24 +1145,53 @@ The most useful number is **output tokens for each step**. It does not depend on
 
 %% code
 _rng = random.Random(0)
-words = "the a model token cache block memory request batch prefill decode server user".split()
-load = [tok(" ".join(_rng.choice(words) for _ in range(_rng.randint(8, 40)))).input_ids for _ in range(24)]
+words = [
+    "the", "a", "model", "token", "cache", "block", "memory",
+    "request", "batch", "prefill", "decode", "server", "user",
+]  # fmt: skip
+
+
+def random_text(rng):
+    num_words = rng.randint(8, 40)
+    return " ".join(rng.choice(words) for _ in range(num_words))
+
+
+load = [tok(random_text(_rng)).input_ids for _ in range(24)]
 out_lens = [_rng.choice([4, 8, 16, 64]) for _ in load]
-results = {}
+load_params = [mv.SamplingParams(max_tokens=n, ignore_eos=True) for n in out_lens]
+running_per_step = {}
 for name, static in [("static batching", True), ("continuous batching", False)]:
-    llm = mv.LLM(model, mv.EngineConfig(num_blocks=128, max_num_batched_tokens=256, max_num_seqs=8, static_batching=static), EOS)
-    t0 = time.perf_counter()
-    reqs = llm.generate(load, [mv.SamplingParams(max_tokens=n, ignore_eos=True) for n in out_lens])
-    dt = time.perf_counter() - t0
-    st = llm.engine.stats
-    n_out = sum(len(r.output_token_ids) for r in reqs)
-    results[name] = [s.num_running for s in st]
-    print(f"{name:20s} {len(st):4d} steps, {n_out / len(st):5.2f} output tokens per step, "
-          f"{n_out / dt:6.1f} output tokens/s, mean running requests {sum(results[name]) / len(st):4.2f}")
+    llm = mv.LLM(
+        model,
+        mv.EngineConfig(
+            num_blocks=128,
+            max_num_batched_tokens=256,
+            max_num_seqs=8,
+            static_batching=static,
+        ),
+        EOS,
+    )
+    start_time = time.perf_counter()
+    requests = llm.generate(load, load_params)
+    elapsed = time.perf_counter() - start_time
+    stats = llm.engine.stats
+    num_steps = len(stats)
+    num_output = sum(len(request.output_token_ids) for request in requests)
+    running_per_step[name] = [step.num_running for step in stats]
+    mean_running = sum(running_per_step[name]) / num_steps
+    print(
+        f"{name:20s} {num_steps:4d} steps, {num_output / num_steps:5.2f} output tokens per step, "
+        f"{num_output / elapsed:6.1f} output tokens/s, mean running requests {mean_running:4.2f}"
+    )
 plt.figure(figsize=(7, 2.6))
-for name, run in results.items():
-    plt.plot(run, label=name)
-plt.xlabel("step"); plt.ylabel("running requests"); plt.ylim(0, 9); plt.legend(); plt.tight_layout(); plt.show()
+for name, running in running_per_step.items():
+    plt.plot(running, label=name)
+plt.xlabel("step")
+plt.ylabel("running requests")
+plt.ylim(0, 9)
+plt.legend()
+plt.tight_layout()
+plt.show()
 
 %% md
 **Result.** Continuous batching needs fewer than half the steps for the same work, because it keeps the batch close to its limit of 8 requests. Static batching starts with 8 requests, and then the batch empties while the longest request (64 tokens) runs alone: the plot shows the steps with 1 or 2 requests. The wall-clock throughput follows the number of steps, because a step with 8 decodes costs not much more than a step with 1 (Section 1).
@@ -866,18 +1240,32 @@ Step by step, for one request in v0.36.0:
 %% code
 from llmlab.minivllm.zmq_server import EngineCoreClient
 
-zmq_prompts = {f"user-{i}": p for i, p in enumerate(_prompts[:6])}
-zmq_ref = {rid: mv.naive_generate(_m, p, 12) for rid, p in zmq_prompts.items()}
-t0 = time.perf_counter()
-client = EngineCoreClient(mv.make_tiny_model, mv.EngineConfig(num_blocks=64, max_num_batched_tokens=32),
-                          repo_root() / ".cache" / "minivllm-zmq")
-t_ready = time.perf_counter() - t0
+zmq_prompts = {f"user-{i}": prompt for i, prompt in enumerate(_prompts[:6])}
+zmq_expected = {
+    request_id: mv.naive_generate(tiny_model, prompt, 12)
+    for request_id, prompt in zmq_prompts.items()
+}
+start_time = time.perf_counter()
+# The process builds its own copy of the tiny model: make_tiny_model has a fixed seed.
+client = EngineCoreClient(
+    mv.make_tiny_model,
+    mv.EngineConfig(num_blocks=64, max_num_batched_tokens=32),
+    repo_root() / ".cache" / "minivllm-zmq",
+)
+ready_seconds = time.perf_counter() - start_time
 try:
-    got = client.generate(zmq_prompts, mv.SamplingParams(max_tokens=12, ignore_eos=True))
+    zmq_outputs = client.generate(
+        zmq_prompts, mv.SamplingParams(max_tokens=12, ignore_eos=True)
+    )
 finally:
     client.shutdown()
-print(f"engine core process ready after {t_ready:.1f} s (process start + model build)")
-print("tokens from the other process are identical to naive generation:", got == zmq_ref)
+print(
+    f"engine core process ready after {ready_seconds:.1f} s (process start + model build)"
+)
+print(
+    "tokens from the other process are identical to naive generation:",
+    zmq_outputs == zmq_expected,
+)
 print("socket addresses:", client.input_addr, client.output_addr)
 
 %% md
@@ -917,19 +1305,37 @@ The first cell runs the throughput test of Section 7 on the GPU with more reques
 %% code gpu
 # Needs: 1 CUDA GPU. About 1 minute. The mini-vLLM in bfloat16 on the GPU.
 gpu = torch.device("cuda")
-gmodel = mv.MiniLlama.from_hf(hf).to(gpu, torch.bfloat16)
+gpu_model = mv.MiniLlama.from_hf(hf).to(gpu, torch.bfloat16)
 _rng = random.Random(1)
-gload = [[_rng.randrange(100, 40000) for _ in range(_rng.randint(64, 512))] for _ in range(128)]
-glens = [_rng.choice([16, 64, 128, 256]) for _ in gload]
+gpu_load = [
+    [_rng.randrange(100, 40000) for _ in range(_rng.randint(64, 512))]
+    for _ in range(128)
+]
+gpu_out_lens = [_rng.choice([16, 64, 128, 256]) for _ in gpu_load]
+gpu_params = [mv.SamplingParams(max_tokens=n, ignore_eos=True) for n in gpu_out_lens]
 for name, static in [("static batching", True), ("continuous batching", False)]:
-    llm = mv.LLM(gmodel, mv.EngineConfig(num_blocks=8192, max_num_batched_tokens=2048, max_num_seqs=64, static_batching=static), EOS)
-    torch.cuda.synchronize(); t0 = time.perf_counter()
-    reqs = llm.generate(gload, [mv.SamplingParams(max_tokens=n, ignore_eos=True) for n in glens])
-    torch.cuda.synchronize(); dt = time.perf_counter() - t0
-    n_out = sum(len(r.output_token_ids) for r in reqs)
-    print(f"mini-vLLM {name:20s}: {len(llm.engine.stats):5d} steps, {n_out / dt:8.0f} output tokens/s")
-minivllm_gpu_tok_s = n_out / dt
-del llm, gmodel                                    # free the 3 GB KV cache before vllm serve starts
+    llm = mv.LLM(
+        gpu_model,
+        mv.EngineConfig(
+            num_blocks=8192,
+            max_num_batched_tokens=2048,
+            max_num_seqs=64,
+            static_batching=static,
+        ),
+        EOS,
+    )
+    torch.cuda.synchronize()
+    start_time = time.perf_counter()
+    requests = llm.generate(gpu_load, gpu_params)
+    torch.cuda.synchronize()
+    elapsed = time.perf_counter() - start_time
+    num_output = sum(len(request.output_token_ids) for request in requests)
+    print(
+        f"mini-vLLM {name:20s}: {len(llm.engine.stats):5d} steps, "
+        f"{num_output / elapsed:8.0f} output tokens/s"
+    )
+minivllm_gpu_tok_s = num_output / elapsed  # the last run: continuous batching
+del llm, gpu_model  # free the 3 GB KV cache before vllm serve starts
 torch.cuda.empty_cache()
 
 %% md
@@ -947,70 +1353,162 @@ import urllib.request
 venv = repo_root() / "data" / "16_vllm_venv"
 if not (venv / "bin" / "vllm").exists():
     subprocess.run([sys.executable, "-m", "venv", str(venv)], check=True)
-    subprocess.run([str(venv / "bin" / "pip"), "install", "-q", "vllm[bench]==0.36.0"], check=True)
+    subprocess.run(
+        [str(venv / "bin" / "pip"), "install", "-q", "vllm[bench]==0.36.0"], check=True
+    )
 PORT = 8016
-serve_log = open(repo_root() / "data" / "16_vllm_serve.log", "w")
+# The log stays open while the server runs. The next cell closes it.
+serve_log_path = repo_root() / "data" / "16_vllm_serve.log"
+serve_log = open(serve_log_path, "w")  # noqa: SIM115 (it stays open across cells)
 server = subprocess.Popen(
-    [str(venv / "bin" / "vllm"), "serve", "HuggingFaceTB/SmolLM2-135M", "--host", "127.0.0.1", "--port", str(PORT),
-     "--max-model-len", "2048", "--gpu-memory-utilization", "0.5", "--block-size", "16"],
-    stdout=serve_log, stderr=subprocess.STDOUT, env={**os.environ, "HF_HOME": os.environ["HF_HOME"]})
+    [
+        str(venv / "bin" / "vllm"),
+        "serve",
+        "HuggingFaceTB/SmolLM2-135M",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(PORT),
+        "--max-model-len",
+        "2048",
+        "--gpu-memory-utilization",
+        "0.5",
+        "--block-size",
+        "16",
+    ],
+    stdout=serve_log,
+    stderr=subprocess.STDOUT,
+    env={**os.environ, "HF_HOME": os.environ["HF_HOME"]},
+)
+
 
 def http(path, body=None):
-    req = urllib.request.Request(f"http://127.0.0.1:{PORT}{path}", data=None if body is None else json.dumps(body).encode(),
-                                 headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=60) as r:
-        return r.read().decode()
+    """GET `path` (or POST `body` as JSON) on the local server. Returns the text."""
+    data = None if body is None else json.dumps(body).encode()
+    http_request = urllib.request.Request(
+        f"http://127.0.0.1:{PORT}{path}",
+        data=data,
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(http_request, timeout=60) as response:
+        return response.read().decode()
 
-for _ in range(600):                                  # wait up to 10 minutes for the model load and the CUDA graphs
+
+for _ in range(600):  # wait up to 10 minutes for the model load and the CUDA graphs
     try:
-        http("/health"); break
+        http("/health")
+        break
     except Exception:
         assert server.poll() is None, "vllm serve stopped: read data/16_vllm_serve.log"
         time.sleep(1)
 print("vllm serve is ready")
 hf_gpu = hf.to(gpu, torch.bfloat16)
-same = 0
+num_same = 0
 for text, ids in zip(prompts_text, prompt_ids):
-    v = json.loads(http("/v1/completions", {"model": "HuggingFaceTB/SmolLM2-135M", "prompt": text,
-                                            "max_tokens": N_OUT, "temperature": 0}))["choices"][0]["text"]
-    with torch.no_grad():
-        h = tok.decode(hf_gpu.generate(torch.tensor([ids], device=gpu), max_new_tokens=N_OUT, do_sample=False,
-                                       pad_token_id=EOS)[0, len(ids):])
-    same += v == h
-    print(f"{text!r:55s} vLLM: {v[:40]!r}")
-print(f"identical greedy text to transformers (both bfloat16): {same} of {len(prompts_text)}")
+    completion_request = {
+        "model": "HuggingFaceTB/SmolLM2-135M",
+        "prompt": text,
+        "max_tokens": N_OUT,
+        "temperature": 0,
+    }
+    completion = json.loads(http("/v1/completions", completion_request))
+    vllm_text = completion["choices"][0]["text"]
+    hf_text = tok.decode(hf_greedy(hf_gpu, ids, N_OUT, device=gpu))
+    num_same += vllm_text == hf_text
+    print(f"{text!r:55s} vLLM: {vllm_text[:40]!r}")
+print(
+    f"identical greedy text to transformers (both bfloat16): {num_same} of {len(prompts_text)}"
+)
 
 %% md
 The third cell runs the benchmark client of vLLM (`vllm bench serve`) with random prompts. Then it runs a second benchmark with a shared 512-token prefix in each prompt, and reads the prefix cache counters from `/metrics`.
 
 %% code gpu
 # Needs: the server of the cell before. About 2 minutes.
-def bench(tag, extra):
+def bench(tag, extra_args):
+    """Run `vllm bench serve` against the server and print the main results."""
     out_dir = repo_root() / "data" / "16_bench"
     out_dir.mkdir(parents=True, exist_ok=True)
-    subprocess.run([str(venv / "bin" / "vllm"), "bench", "serve", "--host", "127.0.0.1", "--port", str(PORT),
-                    "--model", "HuggingFaceTB/SmolLM2-135M", "--dataset-name", "random", "--num-prompts", "128",
-                    "--random-input-len", "256", "--random-output-len", "128", "--ignore-eos", "--request-rate", "inf",
-                    "--max-concurrency", "64", "--save-result", "--result-dir", str(out_dir),
-                    "--result-filename", f"{tag}.json", *extra],
-                   check=True, stdout=open(out_dir.parent / f"16_bench_{tag}.log", "w"), stderr=subprocess.STDOUT)
-    r = json.loads((out_dir / f"{tag}.json").read_text())
-    print(f"{tag:16s} completed {r['completed']}, output {r['output_throughput']:8.0f} tokens/s, "
-          f"mean TTFT {r['mean_ttft_ms']:6.1f} ms, mean ITL {r['mean_itl_ms']:5.2f} ms")
+    bench_log = out_dir.parent / f"16_bench_{tag}.log"
+    with open(bench_log, "w") as log_file:
+        run_bench(tag, extra_args, out_dir, log_file)
+    result = json.loads((out_dir / f"{tag}.json").read_text())
+    print(
+        f"{tag:16s} completed {result['completed']}, "
+        f"output {result['output_throughput']:8.0f} tokens/s, "
+        f"mean TTFT {result['mean_ttft_ms']:6.1f} ms, mean ITL {result['mean_itl_ms']:5.2f} ms"
+    )
+
+
+def run_bench(tag, extra_args, out_dir, log_file):
+    subprocess.run(
+        [
+            str(venv / "bin" / "vllm"),
+            "bench",
+            "serve",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(PORT),
+            "--model",
+            "HuggingFaceTB/SmolLM2-135M",
+            "--dataset-name",
+            "random",
+            "--num-prompts",
+            "128",
+            "--random-input-len",
+            "256",
+            "--random-output-len",
+            "128",
+            "--ignore-eos",
+            "--request-rate",
+            "inf",
+            "--max-concurrency",
+            "64",
+            "--save-result",
+            "--result-dir",
+            str(out_dir),
+            "--result-filename",
+            f"{tag}.json",
+            *extra_args,
+        ],
+        check=True,
+        stdout=log_file,
+        stderr=subprocess.STDOUT,
+    )
+
 
 def prefix_counters():
-    lines = [l for l in http("/metrics").splitlines() if l.startswith("vllm:prefix_cache_") and "_total" in l.split("{")[0]]
-    return {l.split("{")[0]: float(l.split()[-1]) for l in lines}
+    """The prefix cache counters of the server: {metric name: value}."""
+    counters = {}
+    for line in http("/metrics").splitlines():
+        metric_name = line.split("{")[0]
+        if line.startswith("vllm:prefix_cache_") and "_total" in metric_name:
+            counters[metric_name] = float(line.split()[-1])
+    return counters
+
+
+def counter_sum(counters, word):
+    """The sum of the counters whose name contains `word`."""
+    return sum(value for name, value in counters.items() if word in name)
+
 
 bench("random", [])
 before = prefix_counters()
 bench("shared-prefix", ["--random-prefix-len", "512"])
 after = prefix_counters()
-q = sum(v for k, v in after.items() if "queries" in k) - sum(v for k, v in before.items() if "queries" in k)
-h = sum(v for k, v in after.items() if "hits" in k) - sum(v for k, v in before.items() if "hits" in k)
-print(f"prefix cache in the shared-prefix run: {h:.0f} hit tokens of {q:.0f} queried ({h / max(q, 1):.0%})")
-print(f"for comparison, the mini-vLLM above: {minivllm_gpu_tok_s:.0f} output tokens/s (a different load and no HTTP: a rough comparison only)")
-server.terminate(); server.wait(timeout=60); serve_log.close()
+queried = counter_sum(after, "queries") - counter_sum(before, "queries")
+hits = counter_sum(after, "hits") - counter_sum(before, "hits")
+print(
+    f"prefix cache in the shared-prefix run: {hits:.0f} hit tokens of {queried:.0f} "
+    f"queried ({hits / max(queried, 1):.0%})"
+)
+print(
+    f"for comparison, the mini-vLLM above: {minivllm_gpu_tok_s:.0f} output tokens/s (a different load and no HTTP: a rough comparison only)"
+)
+server.terminate()
+server.wait(timeout=60)
+serve_log.close()
 del hf_gpu
 
 %% md

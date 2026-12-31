@@ -105,54 +105,78 @@ By induction on the position: when the rule reaches position $i$, the tokens bef
 
 Write `accept_or_resample(p, q, x, u)`. It returns `(token, accepted)`.
 * `p`, `q`: 1-D probability tensors of length $V$. `x`: the draft token (an int). `u`: a float in $[0, 1)$.
-* Accept $x$ if `u * q[x] < p[x]`. This test is the same as $u < p(x)/q(x)$, without a division by zero.
-* Otherwise sample a token from the residual distribution with `torch.multinomial(r, 1, generator=generator)`.
+* Accept $x$ if $u \cdot q(x) < p(x)$. This test is the same as $u < p(x)/q(x)$, without a division by zero.
+* Otherwise, return a token sampled from the residual distribution $r$. `token` is a Python int.
+* Use `generator` for each random call, so that the check can repeat your samples.
 
 %% code
 def accept_or_resample(p, q, x, u, generator=None):
-    """One step of speculative sampling. Returns (token, accepted)."""
+    """One step of speculative sampling.
+
+    p, q: (V,) target and drafter distributions. x: the draft token, sampled from q.
+    u: a uniform number in [0, 1). Returns (token, accepted): an int and a bool.
+    """
     # >>> EXERCISE 1: accept or resample
-    # TODO: if u * q[x] < p[x], return (x, True)
-    # TODO: otherwise r = max(0, p - q), normalized to sum 1. Return (a token sampled from r, False)
+    # TODO: apply the rule above: accept x, or sample a new token from the residual
+    #       distribution r. No division by q[x].
     # ---
     if u * q[x] < p[x]:
         return int(x), True
-    r = (p - q).clamp_min(0)
-    r = r / r.sum()
-    return int(torch.multinomial(r, 1, generator=generator)), False
+    residual = (p - q).clamp_min(0)  # max(0, p - q) for each token
+    residual = residual / residual.sum()
+    new_token = torch.multinomial(residual, 1, generator=generator)
+    return int(new_token), False
     # <<<
 
 %% hint
-`(p - q).clamp_min(0)` is $\max(0, p - q)$ for each token. Divide it by its sum.
+The accept path already gives each token $x$ the mass $\min(p(x), q(x))$. The part of $p$ that is still missing is $\max(0,\ p(x) - q(x))$. Thus the resample must give tokens in proportion to this difference, so that the two paths add up to $p$ exactly.
 
 %% hint
-A rejection can only happen when $q(x) > p(x)$ for the draft $x$. Then $p \neq q$, and $p - q$ has a positive entry, so the sum of $r$ is not zero.
+`clamp_min(0)` computes $\max(0, \cdot)$ for each entry of a tensor, so one tensor operation gives the residual for all $V$ tokens. Divide by the sum, so that $r$ is a distribution. `torch.multinomial` then samples one index from $r$, and it takes a `generator` argument.
+
+%% hint
+Do you think that the sum of $r$ can be zero? A rejection happens only when $q(x) > p(x)$ for the draft $x$. Then $p \neq q$, so $p - q$ has a positive entry, and the sum is not zero. If you compute `u < p[x] / q[x]`, then a token with $q(x) = 0$ gives a division by zero. The form $u \cdot q(x) < p(x)$ prevents this.
 
 %% code
 # ✅ Check Exercise 1: the exact output distribution, with the uniform u integrated out
-g = torch.Generator().manual_seed(0)
-for trial in range(20):
-    V = int(torch.randint(2, 9, (1,), generator=g))
-    p = torch.rand(V, generator=g) ** 3; p /= p.sum()
-    q = torch.rand(V, generator=g) ** 3; q /= q.sum()
-    out = torch.zeros(V, dtype=torch.float64)
-    for x in range(V):                                    # draft x with probability q[x]
-        a = min(1.0, (p[x] / q[x]).item())                # P(accept | x)
-        tok, ok = accept_or_resample(p, q, x, u=0.999999 * a - 1e-9 if a > 0 else 0.5, generator=g)
-        assert ok == (a > 0) and (tok == x or not ok), "a u below p[x]/q[x] must accept x"
-        if a < 1:
-            tok, ok = accept_or_resample(p, q, x, u=min(0.9999999, a + 1e-6))
-            assert not ok, "a u above p[x]/q[x] must reject x"
-        out[x] += q[x] * a
-    r = sd.residual_distribution(p, q).double()
-    out += (1 - out.sum()) * r                            # P(reject) * residual
-    assert torch.allclose(out, p.double(), atol=1e-6), "accepted + resampled mass must equal p"
+_gen = torch.Generator().manual_seed(0)
+for _trial in range(20):
+    _vocab = int(torch.randint(2, 9, (1,), generator=_gen))
+    _p = torch.rand(_vocab, generator=_gen) ** 3
+    _p /= _p.sum()
+    _q = torch.rand(_vocab, generator=_gen) ** 3
+    _q /= _q.sum()
+    _out_probs = torch.zeros(_vocab, dtype=torch.float64)
+    for _draft in range(_vocab):  # the drafter proposes _draft with probability q
+        _accept_prob = min(1.0, (_p[_draft] / _q[_draft]).item())  # P(accept | x)
+        # A u just below p[x]/q[x] must accept x. If p[x] = 0, no u accepts x.
+        _u_low = 0.999999 * _accept_prob - 1e-9 if _accept_prob > 0 else 0.5
+        _token, _accepted = accept_or_resample(_p, _q, _draft, _u_low, generator=_gen)
+        assert _accepted == (_accept_prob > 0), "a u below p[x]/q[x] must accept x"
+        assert _token == _draft or not _accepted, "an accepted token must be x"
+        if _accept_prob < 1:
+            _u_high = min(0.9999999, _accept_prob + 1e-6)
+            _token, _accepted = accept_or_resample(_p, _q, _draft, _u_high)
+            assert not _accepted, "a u above p[x]/q[x] must reject x"
+        _out_probs[_draft] += _q[_draft] * _accept_prob
+    _residual = sd.residual_distribution(_p, _q).double()
+    _reject_prob = 1 - _out_probs.sum()
+    _out_probs += _reject_prob * _residual
+    assert torch.allclose(
+        _out_probs, _p.double(), atol=1e-6
+    ), "accepted + resampled mass must equal p"
+
+# u = 1 always rejects token 0, so each sample comes from the residual.
 _counts = torch.zeros(4)
-_p, _q = torch.tensor([0.1, 0.2, 0.3, 0.4]), torch.tensor([0.7, 0.1, 0.1, 0.1])
+_p = torch.tensor([0.1, 0.2, 0.3, 0.4])
+_q = torch.tensor([0.7, 0.1, 0.1, 0.1])
 for _ in range(4000):
-    t, ok = accept_or_resample(_p, _q, 0, u=1.0, generator=g)     # u = 1 always rejects token 0
-    _counts[t] += 1
-assert _counts[0] == 0 and abs(_counts[1] / 4000 - 0.1 / 0.6) < 0.03, "the resample must come from norm(max(0, p - q))"
+    _token, _accepted = accept_or_resample(_p, _q, 0, u=1.0, generator=_gen)
+    _counts[_token] += 1
+assert _counts[0] == 0, "the resample must never give a token with p <= q"
+assert (
+    abs(_counts[1] / 4000 - 0.1 / 0.6) < 0.03
+), "the resample must come from norm(max(0, p - q))"
 passed(1)
 
 %% md
@@ -165,36 +189,55 @@ The proof is exact. The test checks it with samples, at the level of whole **seq
 * A Pearson chi-square test compares the counts with the exact probabilities. A p-value above 0.01 means that the test finds no difference. The cell also gives the total-variation (TV) distance. For comparison, it runs a **wrong** rule that accepts each draft and never resamples.
 
 %% code
-def verify_with_yours(draft, qs, ps, generator):
-    out = []
+def verify_with_yours(draft, draft_probs, target_probs, generator):
+    """Verify a chain of drafts with your accept_or_resample. Returns the new tokens."""
+    new_tokens = []
     for i, x in enumerate(draft.tolist()):
-        tok, ok = accept_or_resample(ps[i], qs[i], x, torch.rand((), generator=generator).item(), generator)
-        out.append(tok)
-        if not ok:
-            return out
-    return out + [int(torch.multinomial(ps[len(draft)], 1, generator=generator))]
+        u = torch.rand((), generator=generator).item()
+        token, accepted = accept_or_resample(
+            target_probs[i], draft_probs[i], x, u, generator
+        )
+        new_tokens.append(token)
+        if not accepted:
+            return new_tokens
+    bonus = torch.multinomial(target_probs[len(draft)], 1, generator=generator)
+    return new_tokens + [int(bonus)]
 
-def verify_naive(draft, qs, ps, generator):           # WRONG: keep every draft token
-    return draft.tolist() + [int(torch.multinomial(ps[len(draft)], 1, generator=generator))]
+
+def verify_naive(draft, draft_probs, target_probs, generator):
+    """WRONG on purpose: keep every draft token, then add a bonus token."""
+    bonus = torch.multinomial(target_probs[len(draft)], 1, generator=generator)
+    return draft.tolist() + [int(bonus)]
+
 
 g = torch.Generator().manual_seed(1)
 V, n_tok, n_samples = 6, 3, 20_000
 P = sd.random_markov_lm(V, 2.0, g)
 Q = sd.random_markov_lm(V, 2.0, g)
-exact = sd.exact_joint(P, start=0, n=n_tok)
+exact = sd.exact_joint(P, start=0, n=n_tok)  # shape (V, V, V)
 beta = torch.minimum(P, Q).sum(-1)
-print(f"acceptance rate beta of Q for each previous token: {[round(b, 2) for b in beta.tolist()]}")
+beta_rounded = [round(b, 2) for b in beta.tolist()]
+print(f"acceptance rate beta of Q for each previous token: {beta_rounded}")
 for name, rule in [("your rule", verify_with_yours), ("naive rule", verify_naive)]:
-    counts, calls = torch.zeros(V ** n_tok), 0
+    counts = torch.zeros(V**n_tok)
+    total_calls = 0
     for _ in range(n_samples):
-        seq, c = sd.spec_sample_markov(P, Q, 0, n_tok, gamma=2, generator=g, verify=rule)
-        counts[seq[0] * V * V + seq[1] * V + seq[2]] += 1
-        calls += c
+        seq, calls = sd.spec_sample_markov(
+            P, Q, 0, n_tok, gamma=2, generator=g, verify=rule
+        )
+        seq_index = seq[0] * V * V + seq[1] * V + seq[2]  # index into exact.flatten()
+        counts[seq_index] += 1
+        total_calls += calls
     chi2, dof, pval, tv = sd.chi_square_tv(counts, exact)
-    print(f"{name:10s}: chi2 = {chi2:7.1f} (dof {dof}), p-value = {pval:.3f}, TV = {tv:.3f}, "
-          f"target calls per sequence = {calls / n_samples:.2f}")
-print(f"TV of 20,000 samples drawn directly from P, for scale: "
-      f"{sd.chi_square_tv(torch.bincount(torch.multinomial(exact.flatten(), n_samples, True, generator=g), minlength=V**3).float(), exact)[3]:.3f}")
+    print(
+        f"{name:10s}: chi2 = {chi2:7.1f} (dof {dof}), p-value = {pval:.3f}, TV = {tv:.3f}, "
+        f"target calls per sequence = {total_calls / n_samples:.2f}"
+    )
+
+direct_samples = torch.multinomial(exact.flatten(), n_samples, True, generator=g)
+direct_counts = torch.bincount(direct_samples, minlength=V**3).float()
+_, _, _, direct_tv = sd.chi_square_tv(direct_counts, exact)
+print(f"TV of 20,000 samples drawn directly from P, for scale: {direct_tv:.3f}")
 
 %% md
 **Result.** With your rule, the chi-square test finds no difference from the target (p-value well above 0.01), and the TV distance is at the level of a direct sample from $P$. The naive rule gives a very different distribution, even though it uses the same drafts. The drafter is bad ($\beta$ from 0.1 to 0.5), so the cost is only speed: each 3-token sequence needs about 2.6 target calls instead of 3. A bad drafter makes speculative decoding slow, never wrong.
@@ -209,35 +252,52 @@ Write `expected_tokens(alpha, gamma)`, the expected value of $N$. Use the sum $E
 
 %% code
 def expected_tokens(alpha, gamma):
-    """E[tokens per target call] for an i.i.d. acceptance rate alpha and gamma draft tokens."""
+    """E[tokens per target call] for an i.i.d. acceptance rate alpha and gamma drafts.
+
+    alpha: a float in [0, 1]. gamma: an int >= 1. Returns a float in [1, gamma + 1].
+    """
     # >>> EXERCISE 2: the expected acceptance length
-    # TODO: return (1 - alpha^(gamma+1)) / (1 - alpha). Handle alpha == 1 (the limit is gamma + 1).
+    # TODO: return E[N] in closed form, with no loop. alpha = 1 must give gamma + 1.
     # ---
     if alpha == 1:
-        return gamma + 1.0
+        return gamma + 1.0  # the limit of the geometric sum
     return (1 - alpha ** (gamma + 1)) / (1 - alpha)
     # <<<
 
 %% hint
-$P(N > k)$ is the probability that the first $k$ drafts are all accepted, which is $\alpha^k$. The sum is a geometric series.
+$P(N > k)$ is the probability that the first $k$ drafts are all accepted. The drafts are independent, so this probability is $\alpha^k$. Thus $E[N]$ is a finite geometric series with $\gamma + 1$ terms, and a geometric series has a closed form.
+
+%% hint
+The closed form has $1 - \alpha$ in the denominator, so it divides by zero at $\alpha = 1$. In this case, each term of the sum is 1, so the value is $\gamma + 1$. Return this value directly.
 
 %% code
 # ✅ Check Exercise 2
-for a in [0.0, 0.3, 0.6, 0.9, 0.99, 1.0]:
-    for gm in [1, 3, 5, 15]:
-        ref = sum(a ** k for k in range(gm + 1))
-        assert abs(expected_tokens(a, gm) - ref) < 1e-9, f"wrong value for alpha={a}, gamma={gm}"
-g = torch.Generator().manual_seed(0)
-accept = torch.rand(200_000, 7, generator=g) < 0.7          # 7 drafts, alpha = 0.7
-sim = (accept.long().cumprod(1).sum(1) + 1).float().mean()
-assert abs(sim - expected_tokens(0.7, 7)) < 0.02, "the formula must match a simulation"
+for _alpha in [0.0, 0.3, 0.6, 0.9, 0.99, 1.0]:
+    for _gamma in [1, 3, 5, 15]:
+        _reference = sum(_alpha**k for k in range(_gamma + 1))
+        assert (
+            abs(expected_tokens(_alpha, _gamma) - _reference) < 1e-9
+        ), f"wrong value for alpha={_alpha}, gamma={_gamma}"
+_gen = torch.Generator().manual_seed(0)
+_accepted = torch.rand(200_000, 7, generator=_gen) < 0.7  # 7 drafts, alpha = 0.7
+# A step keeps the drafts up to the first rejection, plus one bonus token.
+_tokens_per_step = _accepted.long().cumprod(1).sum(1) + 1
+_simulated = _tokens_per_step.float().mean()
+assert (
+    abs(_simulated - expected_tokens(0.7, 7)) < 0.02
+), "the formula must match a simulation"
 passed(2)
 
 alphas = torch.linspace(0.3, 0.98, 50)
 plt.figure(figsize=(6, 3))
-for gm in [1, 3, 7, 15]:
-    plt.plot(alphas, [expected_tokens(a.item(), gm) for a in alphas], label=f"gamma = {gm}")
-plt.xlabel("acceptance rate alpha"); plt.ylabel("tokens per target call (tau)"); plt.legend(); plt.tight_layout(); plt.show()
+for gamma in [1, 3, 7, 15]:
+    taus = [expected_tokens(alpha.item(), gamma) for alpha in alphas]
+    plt.plot(alphas, taus, label=f"gamma = {gamma}")
+plt.xlabel("acceptance rate alpha")
+plt.ylabel("tokens per target call (tau)")
+plt.legend()
+plt.tight_layout()
+plt.show()
 
 %% md
 A longer draft helps only when $\alpha$ is high. At $\alpha = 0.6$, the curve for $\gamma = 15$ is almost the same as the curve for $\gamma = 3$: the expected value is at most $1/(1-\alpha) = 2.5$. This limit is the reason that DFlash puts its effort into a better drafter, and not only into a longer block.
@@ -305,55 +365,83 @@ Example with $P = 2$ and two branches `a→b` and `c→d` (`parents = [-1, 0, -1
 
 ### ✍️ Exercise 3 ⭐⭐⭐ — the tree attention mask
 
-Write `tree_mask(parents, prefix_len)`. It returns `(mask, pos)` as described above. Nodes come after their parents in the list, so you can build each row from the row of its parent.
+Write `tree_mask(parents, prefix_len)`. It returns `(mask, pos)` as described above. Nodes come after their parents in the list.
 
 %% code
 def tree_mask(parents, prefix_len):
-    """Attention mask (P+N, P+N) bool and position ids (P+N,) for one pass over a token tree."""
+    """The attention mask and the position ids for one pass over a token tree.
+
+    parents: a list of N ints (parents[i] < i, or -1). prefix_len: P.
+    Returns mask (P+N, P+N) bool (True = can attend) and pos (P+N,) long.
+    """
     P, N = prefix_len, len(parents)
     # >>> EXERCISE 3: the tree attention mask
-    # TODO: start with an all-False (P+N, P+N) bool mask. Fill the causal mask of the prefix rows.
-    # TODO: each node row sees all P prefix columns and itself. If it has a parent, OR in the parent's row.
-    # TODO: depth[i] = depth[parent] + 1 (0 without a parent). pos = [0 .. P-1] followed by P + depth
+    # TODO: build M and pos from the three rules above. One pass over the nodes is
+    #       enough. Do not walk up the tree from each node.
     # ---
     mask = torch.zeros(P + N, P + N, dtype=torch.bool)
-    mask[:P, :P] = torch.ones(P, P, dtype=torch.bool).tril()
+    mask[:P, :P] = torch.ones(P, P, dtype=torch.bool).tril()  # causal prefix
     depth = torch.zeros(N, dtype=torch.long)
-    for i, par in enumerate(parents):
-        mask[P + i, :P] = True
-        mask[P + i, P + i] = True
-        if par >= 0:
-            mask[P + i] |= mask[P + par]
-            depth[i] = depth[par] + 1
+    for node, parent in enumerate(parents):
+        row = P + node
+        mask[row, :P] = True  # each node sees the whole prefix
+        mask[row, row] = True  # and itself
+        if parent >= 0:
+            mask[row] |= mask[P + parent]  # and everything that its parent sees
+            depth[node] = depth[parent] + 1
     pos = torch.cat([torch.arange(P), P + depth])
     # <<<
     return mask, pos
 
 %% hint
-Because the parent of node $i$ comes before node $i$, the row of the parent is complete when you reach node $i$. `mask[P + i] |= mask[P + par]` copies all the ancestors at once.
+The ancestors of node $i$ are its parent and the ancestors of its parent. Thus the set of columns that row $i$ sees is the set of the parent row, plus column $i$. The parent comes before node $i$ in the list, so the parent row is complete when you reach node $i$. Build the rows in list order and reuse the parent row.
 
 %% hint
-The prefix block is `torch.ones(P, P, dtype=torch.bool).tril()`. The upper-right block (prefix rows, node columns) stays False.
+A bool tensor supports the in-place OR operator `|=`, so that one expression copies all the True entries of the parent row into the row of node $i$. The depth follows the same pattern: the depth of a node is the depth of its parent plus one.
+
+%% hint
+The prefix rows must not see any node, because the nodes come after the prefix in the text. If you start from an all-False mask, then only the lower-left block (node rows, prefix columns), the causal prefix block, and the node block become True. The check prints a message if a node sees a sibling.
 
 %% code
 # ✅ Check Exercise 3: compare with the reference, then with a brute-force definition
-_m, _pos = tree_mask([-1, 0, -1, 2], 2)
-assert _m.shape == (6, 6) and _m.dtype == torch.bool, "mask must be a (P+N, P+N) bool tensor"
-assert _pos.tolist() == [0, 1, 2, 3, 2, 3], f"siblings get the same position: got {_pos.tolist()}"
-assert _m[3].tolist() == [True, True, True, True, False, False], "node b sees p0, p1, a, and itself"
-assert _m[4].tolist() == [True, True, False, False, True, False], "node c must not see branch a-b"
-g = torch.Generator().manual_seed(0)
+_mask, _pos = tree_mask([-1, 0, -1, 2], 2)
+assert _mask.shape == (6, 6), "mask must be a (P+N, P+N) tensor"
+assert _mask.dtype == torch.bool, "mask must be a bool tensor"
+assert _pos.tolist() == [
+    0,
+    1,
+    2,
+    3,
+    2,
+    3,
+], f"siblings get the same position: got {_pos.tolist()}"
+_row_b = [True, True, True, True, False, False]
+assert _mask[3].tolist() == _row_b, "node b sees p0, p1, a, and itself"
+_row_c = [True, True, False, False, True, False]
+assert _mask[4].tolist() == _row_c, "node c must not see branch a-b"
+
+_gen = torch.Generator().manual_seed(0)
 for _ in range(30):
-    N = int(torch.randint(1, 12, (1,), generator=g)); P = int(torch.randint(1, 6, (1,), generator=g))
-    parents = [int(torch.randint(-1, i, (1,), generator=g)) for i in range(N)]
-    m1, p1 = tree_mask(parents, P)
-    m2, p2 = sd.tree_attention_mask(parents, P)
-    assert torch.equal(m1, m2) and torch.equal(p1, p2), f"differs from the reference for parents={parents}"
-    for i in range(N):                                   # brute force: j is visible iff j is i or an ancestor of i
-        anc, j = set(), i
-        while j != -1:
-            anc.add(j); j = parents[j]
-        assert set(torch.nonzero(m1[P + i, P:]).flatten().tolist()) == anc, "a node sees exactly its ancestors"
+    _num_nodes = int(torch.randint(1, 12, (1,), generator=_gen))
+    _prefix_len = int(torch.randint(1, 6, (1,), generator=_gen))
+    _parents = [
+        int(torch.randint(-1, i, (1,), generator=_gen)) for i in range(_num_nodes)
+    ]
+    _mask, _pos = tree_mask(_parents, _prefix_len)
+    _ref_mask, _ref_pos = sd.tree_attention_mask(_parents, _prefix_len)
+    assert torch.equal(_mask, _ref_mask) and torch.equal(
+        _pos, _ref_pos
+    ), f"differs from the reference for parents={_parents}"
+    # Brute force: node j is visible to node i if and only if j is i or an ancestor of i.
+    for _node in range(_num_nodes):
+        _ancestors, _walk = set(), _node
+        while _walk != -1:
+            _ancestors.add(_walk)
+            _walk = _parents[_walk]
+        _visible = torch.nonzero(_mask[_prefix_len + _node, _prefix_len:])
+        assert (
+            set(_visible.flatten().tolist()) == _ancestors
+        ), "a node sees exactly its ancestors"
 passed(3)
 
 %% md
@@ -365,33 +453,59 @@ The cell loads the target (SmolLM2-135M) and builds a Medusa-style tree: the Car
 from llmlab.hf import load_small_lm
 
 target, tok = load_small_lm("smollm2-135m")
-for p_ in target.parameters():
-    p_.requires_grad_(False)
-prompt = tok("To be, or not to be, that is the question:", return_tensors="pt").input_ids[0]
+for param in target.parameters():
+    param.requires_grad_(False)
+prompt_text = "To be, or not to be, that is the question:"
+prompt = tok(prompt_text, return_tensors="pt").input_ids[0]
 P = prompt.numel()
 with torch.no_grad():
-    top = target(prompt[None]).logits[0, -1].topk(3).indices.tolist()
-parents, tree_tokens = sd.cartesian_tree([top, [tok.encode(" and")[0], tok.encode(",")[0]], [tok.encode(" the")[0]]])
+    top3 = target(prompt[None]).logits[0, -1].topk(3).indices.tolist()
+depth2_tokens = [tok.encode(" and")[0], tok.encode(",")[0]]
+depth3_tokens = [tok.encode(" the")[0]]
+parents, tree_tokens = sd.cartesian_tree([top3, depth2_tokens, depth3_tokens])
 print(f"prefix length P = {P}, tree nodes N = {len(parents)}")
 
+
+def to_float_mask(bool_mask):
+    """A bool mask (L, L) -> an additive float mask (1, 1, L, L) with -inf = blocked."""
+    float_mask = torch.zeros(bool_mask.shape).masked_fill(~bool_mask, float("-inf"))
+    return float_mask[None, None]
+
+
+def path_to(node, parents):
+    """The node indices from the root down to node (both included)."""
+    path = []
+    while node != -1:
+        path.insert(0, node)
+        node = parents[node]
+    return path
+
+
 mask, pos = tree_mask(parents, P)
-float_mask = torch.zeros(mask.shape).masked_fill(~mask, float("-inf"))[None, None]
+tree_input = torch.cat([prompt, torch.tensor(tree_tokens)])
 with torch.no_grad():
-    t = time.perf_counter()
-    tree_logits = target(torch.cat([prompt, torch.tensor(tree_tokens)])[None],
-                         attention_mask=float_mask, position_ids=pos[None]).logits[0, P:]
-    t_tree = time.perf_counter() - t
-    leaves = [i for i in range(len(parents)) if i not in parents]
-    max_err, t = 0.0, time.perf_counter()
+    start = time.perf_counter()
+    tree_logits = target(
+        tree_input[None],
+        attention_mask=to_float_mask(mask),
+        position_ids=pos[None],
+    ).logits[0, P:]
+    t_tree = time.perf_counter() - start
+
+    leaves = [node for node in range(len(parents)) if node not in parents]
+    max_err = 0.0
+    start = time.perf_counter()
     for leaf in leaves:
-        path, j = [], leaf
-        while j != -1:
-            path.insert(0, j); j = parents[j]
-        out = target(torch.cat([prompt, torch.tensor([tree_tokens[k] for k in path])])[None]).logits[0, P:]
-        max_err = max(max_err, (out - tree_logits[path]).abs().max().item())
-    t_seq = time.perf_counter() - t
+        path = path_to(leaf, parents)
+        branch_tokens = torch.tensor([tree_tokens[node] for node in path])
+        branch_logits = target(torch.cat([prompt, branch_tokens])[None]).logits[0, P:]
+        branch_err = (branch_logits - tree_logits[path]).abs().max().item()
+        max_err = max(max_err, branch_err)
+    t_seq = time.perf_counter() - start
 print(f"{len(leaves)} branches. Largest difference of the logits: {max_err:.1e}")
-print(f"time: one tree pass {1000 * t_tree:.0f} ms, one pass for each branch {1000 * t_seq:.0f} ms")
+print(
+    f"time: one tree pass {1000 * t_tree:.0f} ms, one pass for each branch {1000 * t_seq:.0f} ms"
+)
 
 %% md
 **Result.** One pass with the tree mask gives the same logits as a separate pass for each branch. The difference is at the level of float32 rounding. The tree pass is also much faster, because it reads the weights once for all 15 nodes. Notice that a tree adds **verification** work: 15 tokens instead of the 3 tokens of one chain. Section 7 shows why this cost matters when the batch is large.
@@ -407,24 +521,36 @@ Write `greedy_tree_accept(parents, tokens, root_pred, node_preds)`. It returns `
 
 %% code
 def greedy_tree_accept(parents, tokens, root_pred, node_preds):
-    """Greedy verification of a token tree. Returns (accepted node indices, bonus token)."""
+    """Greedy verification of a token tree.
+
+    parents, tokens: lists of N ints. root_pred: an int. node_preds: a list of N ints.
+    Returns (path, bonus): the accepted node indices from the root down, and an int.
+    """
     # >>> EXERCISE 4: greedy acceptance in a tree
-    # TODO: node = -1 (the root), want = root_pred, path = []
-    # TODO: loop: find a child c of node (parents[c] == node) with tokens[c] == want.
-    # TODO:   if none: return path, want. Else append c, node = c, want = node_preds[c]
+    # TODO: walk down the tree from the root as described above. Return the accepted
+    #       nodes and the bonus token. A tree with no matching child gives ([], root_pred).
     # ---
-    path, node, want = [], -1, root_pred
+    path = []
+    node = -1  # the root: the last prefix token
+    wanted = root_pred  # the token that the target predicts after node
     while True:
-        nxt = [c for c, par in enumerate(parents) if par == node and tokens[c] == want]
-        if not nxt:
-            return path, want
-        node = nxt[0]
+        matches = [
+            child
+            for child, parent in enumerate(parents)
+            if parent == node and tokens[child] == wanted
+        ]
+        if not matches:
+            return path, wanted  # the target's own prediction is the bonus token
+        node = matches[0]
         path.append(node)
-        want = node_preds[node]
+        wanted = node_preds[node]
     # <<<
 
 %% hint
-Two siblings never have the same token in a well-formed tree, so at most one child matches.
+Greedy verification accepts a draft token only if it is equal to the argmax of the target. The argmax after a node depends on the path to that node, so the walk must go down one level at a time. At each level, only the children of the current node are candidates, because the other nodes continue a different path.
+
+%% hint
+In a well-formed tree, two siblings never have the same token, so at most one child matches. A loop that stops when no child matches is enough. When it stops, the token that the target wanted at that point is the bonus token, so that each step gives `len(path) + 1` tokens.
 
 %% code
 # ✅ Check Exercise 4: on the tree of the last cell, compare with plain greedy decoding
@@ -432,15 +558,31 @@ with torch.no_grad():
     root_pred = int(target(prompt[None]).logits[0, -1].argmax())
 node_preds = tree_logits.argmax(-1).tolist()
 path, bonus = greedy_tree_accept(parents, tree_tokens, root_pred, node_preds)
-assert (path, bonus) == sd.tree_greedy_accept(parents, tree_tokens, root_pred, node_preds), "differs from the reference"
-greedy = target.generate(prompt[None], max_new_tokens=len(path) + 1, do_sample=False,
-                         attention_mask=torch.ones(1, P, dtype=torch.long), pad_token_id=tok.eos_token_id)[0, P:].tolist()
-assert [tree_tokens[i] for i in path] + [bonus] == greedy, "accepted tokens + bonus must equal greedy decoding"
-assert greedy_tree_accept([-1, 0, -1], [5, 6, 7], 7, [0, 0, 9]) == ([2], 9), "the second branch must be found"
-assert greedy_tree_accept([-1, 0], [5, 6], 3, [6, 1]) == ([], 3), "no match: bonus is root_pred"
+_reference = sd.tree_greedy_accept(parents, tree_tokens, root_pred, node_preds)
+assert (path, bonus) == _reference, "differs from the reference"
+greedy = target.generate(
+    prompt[None],
+    max_new_tokens=len(path) + 1,
+    do_sample=False,
+    attention_mask=torch.ones(1, P, dtype=torch.long),
+    pad_token_id=tok.eos_token_id,
+)[0, P:].tolist()
+accepted_tokens = [tree_tokens[node] for node in path]
+assert (
+    accepted_tokens + [bonus] == greedy
+), "accepted tokens + bonus must equal greedy decoding"
+_result = greedy_tree_accept([-1, 0, -1], [5, 6, 7], 7, [0, 0, 9])
+assert _result == ([2], 9), "the second branch must be found"
+_result = greedy_tree_accept([-1, 0], [5, 6], 3, [6, 1])
+assert _result == ([], 3), "no match: bonus is root_pred"
 passed(4)
-print("accepted:", repr(tok.decode([tree_tokens[i] for i in path])), "| bonus:", repr(tok.decode([bonus])),
-      f"| tokens from one target pass: {len(path) + 1}")
+print(
+    "accepted:",
+    repr(tok.decode(accepted_tokens)),
+    "| bonus:",
+    repr(tok.decode([bonus])),
+    f"| tokens from one target pass: {len(path) + 1}",
+)
 
 %% md
 ### 🔬 Test the claim: a tree accepts more tokens than a chain
@@ -460,31 +602,61 @@ text_ids = torch.tensor(tok(tiny_shakespeare()[:20000], verbose=False).input_ids
 g = torch.Generator().manual_seed(0)
 starts = torch.randint(0, len(text_ids) - 64, (40,), generator=g).tolist()
 
+
 @torch.no_grad()
-def tau_chain_vs_tree(noise, depth=3, width=3):
-    res = {"chain": [], "tree": []}
-    for s in starts:
-        ctx = text_ids[s:s + 48]
-        root = int(target(ctx[None]).logits[0, -1].argmax())
-        # The noisy drafter proposes depth tokens after root. It reads the target's logits on its own guesses.
-        cands, seq = [], ctx.tolist() + [root]
-        for _ in range(depth):
-            lg = target(torch.tensor([seq])).logits[0, -1]
-            lg = lg + noise * torch.randn(lg.shape, generator=g)
-            top = lg.topk(width).indices.tolist()
-            cands.append(top); seq.append(top[0])
+def noisy_draft_candidates(target, context, root, noise, depth, width):
+    """The top-width candidates of a noisy copy of the target, at each of depth levels.
+
+    The drafter follows its own top-1 guess, so it reads the target's logits on its
+    own guesses. Returns a list of depth lists of width tokens.
+    """
+    candidates = []
+    seq = context.tolist() + [root]
+    for _ in range(depth):
+        logits = target(torch.tensor([seq])).logits[0, -1]
+        logits = logits + noise * torch.randn(logits.shape, generator=g)
+        top = logits.topk(width).indices.tolist()
+        candidates.append(top)
+        seq.append(top[0])
+    return candidates
+
+
+@torch.no_grad()
+def tree_accept_length(target, context, root, candidates, widths):
+    """Tokens from one greedy target pass over a topk_tree of the candidates."""
+    parents, node_tokens = sd.topk_tree(candidates, widths)
+    # The root token is the last prefix token, so the prefix has len(context) + 1 tokens.
+    prefix_len = len(context) + 1
+    mask, pos = tree_mask(parents, prefix_len)
+    sequence = torch.cat([context, torch.tensor([root] + node_tokens)])
+    logits = target(
+        sequence[None], attention_mask=to_float_mask(mask), position_ids=pos[None]
+    ).logits[0]
+    root_pred = int(logits[prefix_len - 1].argmax())
+    node_preds = logits[prefix_len:].argmax(-1).tolist()
+    path, _ = greedy_tree_accept(parents, node_tokens, root_pred, node_preds)
+    return len(path) + 1
+
+
+@torch.no_grad()
+def tau_chain_vs_tree(target, noise, depth=3, width=3):
+    accept_lengths = {"chain": [], "tree": []}
+    for start in starts:
+        context = text_ids[start : start + 48]
+        root = int(target(context[None]).logits[0, -1].argmax())
+        candidates = noisy_draft_candidates(target, context, root, noise, depth, width)
         for name, widths in [("chain", [1] * depth), ("tree", [width] * depth)]:
-            par, toks_ = sd.topk_tree(cands, widths)
-            m_, pos_ = tree_mask(par, len(ctx) + 1)
-            fm = torch.zeros(m_.shape).masked_fill(~m_, float("-inf"))[None, None]
-            lg = target(torch.cat([ctx, torch.tensor([root] + toks_)])[None], attention_mask=fm, position_ids=pos_[None]).logits[0]
-            path, _ = greedy_tree_accept(par, toks_, int(lg[len(ctx)].argmax()), lg[len(ctx) + 1:].argmax(-1).tolist())
-            res[name].append(len(path) + 1)
-    return {k: sum(v) / len(v) for k, v in res.items()}
+            length = tree_accept_length(target, context, root, candidates, widths)
+            accept_lengths[name].append(length)
+    return {name: sum(v) / len(v) for name, v in accept_lengths.items()}
+
 
 for noise in [1.0, 3.0, 6.0]:
-    r = tau_chain_vs_tree(noise)
-    print(f"drafter noise {noise:3.1f}: tau chain (3 nodes) = {r['chain']:.2f}   tau tree (9 nodes) = {r['tree']:.2f}")
+    tau = tau_chain_vs_tree(target, noise)
+    print(
+        f"drafter noise {noise:3.1f}: tau chain (3 nodes) = {tau['chain']:.2f}   "
+        f"tau tree (9 nodes) = {tau['tree']:.2f}"
+    )
 
 %% md
 **Result.** With the same drafter, the tree accepts more tokens than the chain at each noise level. The gain is largest for a fairly good drafter: when its top-1 guess is wrong, the correct token is often its second or third guess. A very bad drafter (noise 6) gains almost nothing, because the correct token is rarely in its top 3. The price is verification: 9 nodes instead of 3.
@@ -533,58 +705,94 @@ with $H_t = \operatorname{RMSNorm}(W_c[H^{(l_1)}; \dots; H^{(l_5)}])$. The targe
 
 ### ✍️ Exercise 5 ⭐⭐ — KV injection
 
-Write the attention of one draft layer. The keys and values use the **same** projections `k_proj` and `v_proj` for the target features and for the draft tokens. Apply RoPE (`sd.rope`) to the queries and to the keys, with their positions, before the dot product.
+Write the attention of one draft layer, with the formula of DFlash Appendix A.3 above. The API facts:
+* `q_proj`, `k_proj`, `v_proj`, `o_proj` are `nn.Linear(d, d)` layers. The keys and values use the **same** `k_proj` and `v_proj` for the target features and for the draft tokens.
+* `sd.rope(x, pos)` applies RoPE to `x` of shape `(..., len, hd)` with positions `pos` of shape `(..., len)`. Apply it to the queries and to the keys, before the dot product.
+* `F.scaled_dot_product_attention(q, k, v, attn_mask=...)` takes a bool mask where True means "can attend".
 
 %% code
-def kv_injection_attention(h, ctx, q_proj, k_proj, v_proj, o_proj, n_head, allowed, pos_q, pos_k):
-    """Draft queries attend to [target features; draft tokens]. Returns (B, T, d)."""
+def kv_injection_attention(
+    h, ctx, q_proj, k_proj, v_proj, o_proj, n_head, allowed, pos_q, pos_k
+):
+    """Draft queries attend to [target features; draft tokens].
+
+    h: (B, T, d) draft hidden states. ctx: (B, C, d) projected target features.
+    allowed: (B, T, C + T) bool. pos_q: (B, T). pos_k: (B, C + T). Returns (B, T, d).
+    """
     B, T, d = h.shape
-    hd = d // n_head
+    head_dim = d // n_head
     # >>> EXERCISE 5: KV injection
-    # TODO: kv_in = concat(ctx, h) along the sequence dimension             -> (B, C + T, d)
-    # TODO: q = q_proj(h), k = k_proj(kv_in), v = v_proj(kv_in), split into heads: (B, n_head, len, hd)
-    # TODO: q = sd.rope(q, pos_q[:, None]), k = sd.rope(k, pos_k[:, None])
-    # TODO: y = F.scaled_dot_product_attention(q, k, v, attn_mask=allowed[:, None]); merge heads; return o_proj(y)
+    # TODO: compute multi-head attention with n_head heads. Queries come from h only,
+    #       keys and values from [ctx; h]. Use RoPE and the mask `allowed`.
     # ---
-    kv_in = torch.cat([ctx, h], 1)
-    q = q_proj(h).view(B, T, n_head, hd).transpose(1, 2)
-    k = k_proj(kv_in).view(B, -1, n_head, hd).transpose(1, 2)
-    v = v_proj(kv_in).view(B, -1, n_head, hd).transpose(1, 2)
-    q, k = sd.rope(q, pos_q[:, None]), sd.rope(k, pos_k[:, None])
-    y = F.scaled_dot_product_attention(q, k, v, attn_mask=allowed[:, None])
-    return o_proj(y.transpose(1, 2).reshape(B, T, d))
+    kv_input = torch.cat([ctx, h], dim=1)  # (B, C + T, d)
+    # q: (B, n_head, T, hd). k and v: (B, n_head, C + T, hd).
+    q = q_proj(h).view(B, T, n_head, head_dim).transpose(1, 2)
+    k = k_proj(kv_input).view(B, -1, n_head, head_dim).transpose(1, 2)
+    v = v_proj(kv_input).view(B, -1, n_head, head_dim).transpose(1, 2)
+    q = sd.rope(q, pos_q[:, None])  # pos (B, 1, T) broadcasts over the heads
+    k = sd.rope(k, pos_k[:, None])
+    heads = F.scaled_dot_product_attention(q, k, v, attn_mask=allowed[:, None])
+    merged = heads.transpose(1, 2).reshape(B, T, d)  # undo the head split
+    return o_proj(merged)
     # <<<
 
 %% hint
-`view(B, -1, n_head, hd).transpose(1, 2)` splits the heads. The key length is $C + T$, so use `-1` for it.
+The target features get no query, because the drafter does not update them: they "only serve as additional KV entries". Thus the queries have length $T$, and the keys and values have length $C + T$. Concatenate `ctx` and `h` on the sequence dimension before the key and value projections, so that one projection handles both parts with the same weights.
 
 %% hint
-`allowed[:, None]` adds the head dimension, so that the mask broadcasts to `(B, n_head, T, C + T)`. A True entry means "may attend" for `F.scaled_dot_product_attention`.
+Split each projection into heads with the shape `(B, n_head, length, hd)`, because `F.scaled_dot_product_attention` treats all dimensions before the last two as batch dimensions. The key length is $C + T$, not $T$, so let `view` find it with `-1`. The mask `allowed` has no head dimension. Index it with `[:, None]`, so that it broadcasts to `(B, n_head, T, C + T)`. The positions need the same extra dimension for `sd.rope`.
+
+%% hint
+A query and a key must get the RoPE of their own positions. If you give the keys `pos_q`, or apply RoPE after the dot product, then the shapes can still fit, but the check against the direct softmax fails. To merge the heads, move the head dimension back next to `hd` before the reshape.
 
 %% code
 # ✅ Check Exercise 5: against the reference, and against a direct softmax over [ctx; h]
 torch.manual_seed(0)
-_d, _nh, _B, _C, _T = 32, 4, 2, 7, 5
-_lins = [nn.Linear(_d, _d, bias=False) for _ in range(4)]
-_h, _ctx = torch.randn(_B, _T, _d), torch.randn(_B, _C, _d)
-_allowed = torch.rand(_B, _T, _C + _T) > 0.3
-_allowed[..., 0] = True                                          # each query sees at least one key
-_pq = torch.arange(_C, _C + _T)[None].repeat(_B, 1)
-_pk = torch.arange(_C + _T)[None].repeat(_B, 1)
-_out = kv_injection_attention(_h, _ctx, *_lins, _nh, _allowed, _pq, _pk)
-assert _out.shape == (_B, _T, _d), "output must be (B, T, d)"
-assert torch.allclose(_out, sd.kv_injection_attention(_h, _ctx, *_lins, _nh, _allowed, _pq, _pk), atol=1e-5), "differs from the reference"
-_q = sd.rope(_lins[0](_h).view(_B, _T, _nh, 8).transpose(1, 2), _pq[:, None])
-_k = sd.rope(_lins[1](torch.cat([_ctx, _h], 1)).view(_B, -1, _nh, 8).transpose(1, 2), _pk[:, None])
-_v = _lins[2](torch.cat([_ctx, _h], 1)).view(_B, -1, _nh, 8).transpose(1, 2)
-_w = (_q @ _k.transpose(-1, -2) / math.sqrt(8)).masked_fill(~_allowed[:, None], float("-inf")).softmax(-1)
-assert torch.allclose(_out, _lins[3]((_w @ _v).transpose(1, 2).reshape(_B, _T, _d)), atol=1e-5), "attention math is wrong"
-_ctx2 = _ctx.clone(); _ctx2[:, 3] += 10.0
-_mask_out = _allowed.clone(); _mask_out[..., 3] = False
-assert torch.allclose(kv_injection_attention(_h, _ctx, *_lins, _nh, _mask_out, _pq, _pk),
-                      kv_injection_attention(_h, _ctx2, *_lins, _nh, _mask_out, _pq, _pk), atol=1e-5), "a blocked context feature must have no effect"
+_d_model, _n_head, _batch, _ctx_len, _draft_len = 32, 4, 2, 7, 5
+_head_dim = _d_model // _n_head
+_projections = [nn.Linear(_d_model, _d_model, bias=False) for _ in range(4)]
+_q_proj, _k_proj, _v_proj, _o_proj = _projections
+_h = torch.randn(_batch, _draft_len, _d_model)
+_ctx = torch.randn(_batch, _ctx_len, _d_model)
+_allowed = torch.rand(_batch, _draft_len, _ctx_len + _draft_len) > 0.3
+_allowed[..., 0] = True  # each query sees at least one key
+_pos_q = torch.arange(_ctx_len, _ctx_len + _draft_len)[None].repeat(_batch, 1)
+_pos_k = torch.arange(_ctx_len + _draft_len)[None].repeat(_batch, 1)
+_args = (_n_head, _allowed, _pos_q, _pos_k)
+_out = kv_injection_attention(_h, _ctx, *_projections, *_args)
+assert _out.shape == (_batch, _draft_len, _d_model), "output must be (B, T, d)"
+_reference = sd.kv_injection_attention(_h, _ctx, *_projections, *_args)
+assert torch.allclose(_out, _reference, atol=1e-5), "differs from the reference"
+
+
+def _split_heads(x):
+    return x.view(_batch, -1, _n_head, _head_dim).transpose(1, 2)
+
+
+# A direct computation: softmax(q k^T / sqrt(hd)) v over the keys [ctx; h].
+_kv_input = torch.cat([_ctx, _h], 1)
+_q = sd.rope(_split_heads(_q_proj(_h)), _pos_q[:, None])
+_k = sd.rope(_split_heads(_k_proj(_kv_input)), _pos_k[:, None])
+_v = _split_heads(_v_proj(_kv_input))
+_scores = _q @ _k.transpose(-1, -2) / math.sqrt(_head_dim)
+_weights = _scores.masked_fill(~_allowed[:, None], float("-inf")).softmax(-1)
+_merged = (_weights @ _v).transpose(1, 2).reshape(_batch, _draft_len, _d_model)
+assert torch.allclose(_out, _o_proj(_merged), atol=1e-5), "attention math is wrong"
+
+# If the mask blocks context feature 3, then a change of feature 3 has no effect.
+_ctx_changed = _ctx.clone()
+_ctx_changed[:, 3] += 10.0
+_blocked = _allowed.clone()
+_blocked[..., 3] = False
+_blocked_args = (_n_head, _blocked, _pos_q, _pos_k)
+assert torch.allclose(
+    kv_injection_attention(_h, _ctx, *_projections, *_blocked_args),
+    kv_injection_attention(_h, _ctx_changed, *_projections, *_blocked_args),
+    atol=1e-5,
+), "a blocked context feature must have no effect"
 passed(5)
-sd.kv_injection_attention = kv_injection_attention              # the drafters below use your function
+sd.kv_injection_attention = kv_injection_attention  # the drafters below use yours
 
 %% md
 ---
@@ -613,68 +821,115 @@ Appendix A.1 sets $\gamma_w = 7$ for block size 16, 5 for block size 10, and 4 f
 
 %% code
 def dflash_train_mask(anchors, L, block_size, max_ctx, causal=False):
-    """(S, m*B, L + m*B) bool: each block sees the context before its anchor and its own block only."""
+    """The DFlash training mask.
+
+    anchors: (S, m) long. Returns (S, m*B, L + m*B) bool. Each block sees the context
+    before its anchor (at most max_ctx positions) and its own block only.
+    """
     S, m = anchors.shape
     B, T = block_size, m * block_size
     # >>> EXERCISE 6a: the training mask
-    # TODO: a = the anchor of each query row: anchors.repeat_interleave(B, 1), shape (S, T), then add a last dim
-    # TODO: context part (S, T, L): column c is allowed iff a - max_ctx <= c < a
-    # TODO: block part (T, T): allowed iff the two rows are in the same block (row // B). If causal, also col <= row
-    # TODO: return the concat of the two parts on the last dimension (expand the block part to S)
+    # TODO: build the mask from the rules above, with broadcasting and no Python loop.
+    #       Query row j*B + i is position i of block j.
     # ---
-    a = anchors.repeat_interleave(B, 1)[..., None]
-    col = torch.arange(L)[None, None]
-    ctx_part = (col < a) & (col >= a - max_ctx)
-    blk = torch.arange(T) // B
-    same = blk[:, None] == blk[None, :]
+    row_anchor = anchors.repeat_interleave(B, dim=1)[..., None]  # (S, T, 1)
+    ctx_col = torch.arange(L)[None, None]  # (1, 1, L)
+    before_anchor = ctx_col < row_anchor
+    inside_window = ctx_col >= row_anchor - max_ctx
+    ctx_part = before_anchor & inside_window  # (S, T, L)
+
+    draft_index = torch.arange(T)
+    block_id = draft_index // B
+    same_block = block_id[:, None] == block_id[None, :]  # (T, T)
     if causal:
-        same &= torch.arange(T)[None, :] <= torch.arange(T)[:, None]
-    return torch.cat([ctx_part, same[None].expand(S, T, T)], -1)
+        not_later = draft_index[None, :] <= draft_index[:, None]
+        same_block = same_block & not_later
+    block_part = same_block[None].expand(S, T, T)
+    return torch.cat([ctx_part, block_part], dim=-1)
     # <<<
 
 
 def block_loss(logits, targets, gamma):
-    """Cross-entropy with the weight exp(-(k-1)/gamma) for block position k = 1 .. B-1."""
+    """The position-weighted cross-entropy of DFlash Eq. 4.
+
+    logits: (..., K, V_d). targets: (..., K) long, with -100 = ignore. gamma: a float
+    or None. Returns a scalar: the weighted mean over the valid targets.
+    """
     # >>> EXERCISE 6b: the position-weighted loss
-    # TODO: k = 1 .. K (K = targets.size(-1)); w = exp(-(k-1)/gamma), or ones if gamma is None
-    # TODO: ce = F.cross_entropy(..., ignore_index=-100, reduction="none"), reshaped to targets.shape
-    # TODO: weight = w * (targets != -100). Return (ce * weight).sum() / weight.sum()
+    # TODO: return sum(w_k * CE_k) / sum(w_k) over the valid targets, with w_k from
+    #       Eq. 4 (k = 1 .. K). An ignored target adds nothing to either sum.
     # ---
     K = targets.size(-1)
-    k = torch.arange(1, K + 1, dtype=torch.float32)
-    w = torch.ones(K) if gamma is None else torch.exp(-(k - 1) / gamma)
-    ce = F.cross_entropy(logits.reshape(-1, logits.size(-1)), targets.reshape(-1),
-                         ignore_index=-100, reduction="none").view(targets.shape)
-    wv = w * (targets != -100).float()
-    return (ce * wv).sum() / wv.sum().clamp_min(1)
+    k = torch.arange(1, K + 1, dtype=torch.float32)  # block positions 1 .. K
+    no_decay = gamma is None
+    position_weight = torch.ones(K) if no_decay else torch.exp(-(k - 1) / gamma)
+    num_classes = logits.size(-1)
+    ce = F.cross_entropy(
+        logits.reshape(-1, num_classes),
+        targets.reshape(-1),
+        ignore_index=-100,
+        reduction="none",
+    ).view(targets.shape)
+    valid = (targets != -100).float()
+    weight = position_weight * valid  # broadcasts (K,) over the leading dimensions
+    return (ce * weight).sum() / weight.sum().clamp_min(1)
     # <<<
 
 %% hint
-For 6a, broadcasting does the work. `a` has shape `(S, T, 1)` and `col` has shape `(1, 1, L)`, so `(col < a)` has shape `(S, T, L)`.
+For 6a: each query row needs its own anchor $a$, because the context columns that it can see depend on $a$. All $B$ rows of one block share one anchor. If you give each row its anchor as a tensor of shape `(S, T, 1)` and the column indices as shape `(1, 1, L)`, then one comparison gives the whole `(S, T, L)` context part by broadcasting. `repeat_interleave` repeats each anchor $B$ times in place, which is the row order.
 
 %% hint
-For 6b, the weights have shape `(K,)` and broadcast over the leading dimensions of `targets`. `ce` at an ignored target is 0, but you must also drop its weight from the sum of the weights.
+For 6a: the draft part does not depend on the anchors, so it is the same `(T, T)` matrix for each sequence. Two rows are in the same block if their indices give the same value of integer division by $B$. For `causal=True`, also require column $\le$ row. This rule is a lower triangle, and inside one block it gives the causal mask of that block. Expand the result to `S` sequences before the concatenation.
+
+%% hint
+For 6b: the weight of a position must not depend on the other dimensions, so build $w$ with shape `(K,)`, and let it broadcast over the leading dimensions of `targets`. With `reduction="none"`, `F.cross_entropy` gives one value for each target, and it gives 0 at an ignored target. But the denominator must also drop the weight of an ignored target. If not, the loss is too small, and the check finds it.
 
 %% code
 # ✅ Check Exercise 6a and 6b
-_a = torch.tensor([[3, 9], [5, 6]])
-_M = dflash_train_mask(_a, 14, 4, max_ctx=4)
-assert _M.shape == (2, 8, 22), "shape must be (S, m*B, L + m*B)"
-assert torch.equal(_M, sd.dflash_train_mask(_a, 14, 4, 4)), "differs from the reference"
-assert _M[0, 0, :14].nonzero().flatten().tolist() == [0, 1, 2], "block 0 (anchor 3) sees positions 0, 1, 2"
-assert _M[0, 5, :14].nonzero().flatten().tolist() == [5, 6, 7, 8], "block 1 (anchor 9) sees 4 positions before it"
-assert _M[0, 1, 14:].tolist() == [True] * 4 + [False] * 4, "a query sees its own block, bidirectional, and no other block"
-assert torch.equal(dflash_train_mask(_a, 14, 4, 4, causal=True), sd.dflash_train_mask(_a, 14, 4, 4, causal=True)), "causal version is wrong"
-assert dflash_train_mask(_a, 14, 4, 4, causal=True)[0, 1, 14:18].tolist() == [True, True, False, False], "causal: only earlier positions"
+_anchors = torch.tensor([[3, 9], [5, 6]])  # S = 2 sequences, m = 2 blocks each
+_seq_len, _block_size = 14, 4
+_mask = dflash_train_mask(_anchors, _seq_len, _block_size, max_ctx=4)
+assert _mask.shape == (2, 8, 22), "shape must be (S, m*B, L + m*B)"
+_reference = sd.dflash_train_mask(_anchors, _seq_len, _block_size, 4)
+assert torch.equal(_mask, _reference), "differs from the reference"
+_ctx_cols_row0 = _mask[0, 0, :_seq_len].nonzero().flatten().tolist()
+assert _ctx_cols_row0 == [0, 1, 2], "block 0 (anchor 3) sees positions 0, 1, 2"
+_ctx_cols_row5 = _mask[0, 5, :_seq_len].nonzero().flatten().tolist()
+assert _ctx_cols_row5 == [5, 6, 7, 8], "block 1 (anchor 9) sees 4 positions before it"
+assert (
+    _mask[0, 1, _seq_len:].tolist() == [True] * 4 + [False] * 4
+), "a query sees its own block, bidirectional, and no other block"
+_causal = dflash_train_mask(_anchors, _seq_len, _block_size, 4, causal=True)
+_causal_reference = sd.dflash_train_mask(
+    _anchors, _seq_len, _block_size, 4, causal=True
+)
+assert torch.equal(_causal, _causal_reference), "causal version is wrong"
+assert _causal[0, 1, 14:18].tolist() == [
+    True,
+    True,
+    False,
+    False,
+], "causal: only earlier positions"
+
 torch.manual_seed(0)
-_lg, _tg = torch.randn(3, 5, 7, 11), torch.randint(0, 11, (3, 5, 7))
-_tg[0, 0, 2] = -100
-for _gm in [None, 4.0, 7.0]:
-    assert torch.allclose(block_loss(_lg, _tg, _gm), sd.block_loss_ref(_lg, _tg, _gm), atol=1e-6), f"loss differs for gamma={_gm}"
-assert torch.allclose(block_loss(_lg, _tg, None), F.cross_entropy(_lg.reshape(-1, 11), _tg.reshape(-1), ignore_index=-100), atol=1e-6), "gamma=None must be the plain mean CE"
+_logits = torch.randn(3, 5, 7, 11)
+_targets = torch.randint(0, 11, (3, 5, 7))
+_targets[0, 0, 2] = -100
+for _gamma in [None, 4.0, 7.0]:
+    assert torch.allclose(
+        block_loss(_logits, _targets, _gamma),
+        sd.block_loss_ref(_logits, _targets, _gamma),
+        atol=1e-6,
+    ), f"loss differs for gamma={_gamma}"
+_plain_ce = F.cross_entropy(
+    _logits.reshape(-1, 11), _targets.reshape(-1), ignore_index=-100
+)
+assert torch.allclose(
+    block_loss(_logits, _targets, None), _plain_ce, atol=1e-6
+), "gamma=None must be the plain mean CE"
 passed("6a")
 passed("6b")
-sd.dflash_train_mask = dflash_train_mask                         # the training below uses your functions
+sd.dflash_train_mask = dflash_train_mask  # the training below uses your functions
 sd.block_loss_ref = block_loss
 
 %% md
@@ -694,29 +949,57 @@ Each drafter trains for 700 steps of 8 sequences with 12 anchors each, with your
 
 %% code
 layer_ids = sd.build_target_layer_ids(target.config.num_hidden_layers, 3)
-shakespeare_ids = torch.tensor(tok(tiny_shakespeare()[:400000], verbose=False).input_ids)
+shakespeare_ids = torch.tensor(
+    tok(tiny_shakespeare()[:400000], verbose=False).input_ids
+)
 g = torch.Generator().manual_seed(0)
 starts = torch.randint(0, len(shakespeare_ids) - 40, (480,), generator=g)
-prompts = torch.stack([shakespeare_ids[s:s + 24] for s in starts])
-t = time.time()
-toks, feats = sd.make_target_data(target, prompts, 64, layer_ids, batch_size=64)
-print(f"target layers {layer_ids}, data {tuple(toks.shape)} tokens and {tuple(feats.shape)} features in {time.time() - t:.0f} s")
-tr_t, tr_f, te_t, te_f = toks[:448], feats[:448], toks[448:], feats[448:]
-vocab = torch.bincount(tr_t.flatten(), minlength=target.config.vocab_size).argsort(descending=True)[:4096].sort().values
-E, H = target.model.embed_tokens.weight, target.lm_head.weight
-no_target = lambda t_: E[t_].repeat(1, 1, len(layer_ids)).half()   # same width, but only the token embeddings
+prompts = torch.stack([shakespeare_ids[start : start + 24] for start in starts])
+start_time = time.time()
+seq_tokens, seq_features = sd.make_target_data(
+    target, prompts, 64, layer_ids, batch_size=64
+)
+print(
+    f"target layers {layer_ids}, data {tuple(seq_tokens.shape)} tokens and "
+    f"{tuple(seq_features.shape)} features in {time.time() - start_time:.0f} s"
+)
+train_tokens, train_features = seq_tokens[:448], seq_features[:448]
+test_tokens, test_features = seq_tokens[448:], seq_features[448:]
+
+# The draft vocabulary: the 4096 most frequent training tokens, in token-id order.
+token_counts = torch.bincount(
+    train_tokens.flatten(), minlength=target.config.vocab_size
+)
+draft_vocab = token_counts.argsort(descending=True)[:4096].sort().values
+embed_weight = target.model.embed_tokens.weight
+head_weight = target.lm_head.weight
+
+
+def embeddings_only(tokens):
+    """Fake 'target features': the token embedding, repeated to the same width."""
+    return embed_weight[tokens].repeat(1, 1, len(layer_ids)).half()
+
 
 drafters, train_time = {}, {}
-for name, causal, F_train in [("mini-DFlash", False, tr_f), ("AR + KV injection", True, tr_f),
-                              ("block, no target features", False, no_target(tr_t))]:
+for name, causal, train_inputs in [
+    ("mini-DFlash", False, train_features),
+    ("AR + KV injection", True, train_features),
+    ("block, no target features", False, embeddings_only(train_tokens)),
+]:
     torch.manual_seed(0)
-    d = sd.BlockDrafter(sd.DrafterConfig(causal=causal, block_size=8), E, H, vocab)
-    t = time.time()
-    losses = sd.train_drafter(d, F_train, tr_t, steps=700, gamma=4.0, loss_fn=block_loss)
-    train_time[name] = time.time() - t
-    drafters[name] = d
-    print(f"{name:26s}: {d.num_trainable() / 1e6:.1f}M trainable, final loss {sum(losses[-50:]) / 50:.2f}, "
-          f"{train_time[name]:.0f} s")
+    config = sd.DrafterConfig(causal=causal, block_size=8)
+    drafter = sd.BlockDrafter(config, embed_weight, head_weight, draft_vocab)
+    start_time = time.time()
+    losses = sd.train_drafter(
+        drafter, train_inputs, train_tokens, steps=700, gamma=4.0, loss_fn=block_loss
+    )
+    train_time[name] = time.time() - start_time
+    drafters[name] = drafter
+    final_loss = sum(losses[-50:]) / 50
+    print(
+        f"{name:26s}: {drafter.num_trainable() / 1e6:.1f}M trainable, "
+        f"final loss {final_loss:.2f}, {train_time[name]:.0f} s"
+    )
 
 %% md
 ### 🔬 Test the claim: target features raise the acceptance length
@@ -726,18 +1009,29 @@ for name, causal, F_train in [("mini-DFlash", False, tr_f), ("AR + KV injection"
 **The test.** For 12 random positions in each of the 32 test sequences, each drafter drafts 7 tokens after the anchor. The test sequences are greedy outputs of the target, so the target's greedy continuation of a prefix is the rest of the sequence. Thus the number of accepted tokens is the length of the common prefix of the draft and the true continuation (`offline_accept_lengths`). This measurement is exact for greedy decoding and it needs no target pass. The cell also times one draft call of each drafter.
 
 %% code
-F_test = {"block, no target features": no_target(te_t)}
-tau_off = {}
-for name, d in drafters.items():
-    acc = sd.offline_accept_lengths(d, F_test.get(name, te_f), te_t, anchors_per_seq=12, lo=20)
-    ctx = te_f[0, :60].float()
-    t = time.perf_counter()
+test_inputs = {
+    "mini-DFlash": test_features,
+    "AR + KV injection": test_features,
+    "block, no target features": embeddings_only(test_tokens),
+}
+tau_offline = {}
+for name, drafter in drafters.items():
+    accept_lengths = sd.offline_accept_lengths(
+        drafter, test_inputs[name], test_tokens, anchors_per_seq=12, lo=20
+    )
+    tau_offline[name] = accept_lengths
+    # Time 10 draft calls from position 60 of the first test sequence.
+    context = test_features[0, :60].float()
+    anchor = int(test_tokens[0, 60])
+    start = time.perf_counter()
     for _ in range(10):
-        d.draft(ctx, int(te_t[0, 60]), 60)
-    tau_off[name] = acc
-    hist = torch.bincount(acc.long(), minlength=9)[1:].tolist()
-    print(f"{name:26s}: tau = {acc.mean():.2f} (of at most 8), one draft call = {100 * (time.perf_counter() - t):.1f} ms, "
-          f"histogram of tau 1..8: {hist}")
+        drafter.draft(context, anchor, 60)
+    ms_per_call = 1000 * (time.perf_counter() - start) / 10
+    histogram = torch.bincount(accept_lengths.long(), minlength=9)[1:].tolist()
+    print(
+        f"{name:26s}: tau = {accept_lengths.mean():.2f} (of at most 8), "
+        f"one draft call = {ms_per_call:.1f} ms, histogram of tau 1..8: {histogram}"
+    )
 
 %% md
 **Result.** All three drafters use the same network and the same training steps. The target features raise $\tau$: mini-DFlash accepts more tokens than the block drafter that sees only the token embeddings. The gap is small here. Our target has 135M parameters and the drafter trained for 700 steps, while DFlash Table 10 compares drafters of large targets after full training.
@@ -753,41 +1047,69 @@ DFlash Eq. 1 gives the time per token: $L = (T_{\text{draft}} + T_{\text{verify}
 
 %% code
 @torch.no_grad()
-def time_pass(n_tokens, ctx=64, reps=7):
+def time_pass(target, n_tokens, ctx=64, reps=7):
     """Median time of one target pass of n_tokens new tokens, with a KV cache of ctx tokens."""
     from transformers import DynamicCache
-    cache = DynamicCache(config=target.config)
-    target(te_t[0, :ctx][None], cache=cache, use_cache=True)
-    x, pos, ts = te_t[0, ctx:ctx + n_tokens][None], torch.arange(ctx, ctx + n_tokens)[None], []
-    for _ in range(reps):
-        t = time.perf_counter()
-        target(x, cache=cache, use_cache=True, position_ids=pos, output_hidden_states=True)
-        ts.append(time.perf_counter() - t)
-        sd._crop(cache, ctx)
-    return sorted(ts)[reps // 2]
 
-t1, t8 = time_pass(1), time_pass(8)
-print(f"one target pass on this CPU: 1 token {1e3 * t1:.1f} ms, 8 tokens {1e3 * t8:.1f} ms (ratio {t8 / t1:.2f})")
+    cache = DynamicCache(config=target.config)
+    target(test_tokens[0, :ctx][None], cache=cache, use_cache=True)
+    new_tokens = test_tokens[0, ctx : ctx + n_tokens][None]
+    positions = torch.arange(ctx, ctx + n_tokens)[None]
+    times = []
+    for _ in range(reps):
+        start = time.perf_counter()
+        target(
+            new_tokens,
+            cache=cache,
+            use_cache=True,
+            position_ids=positions,
+            output_hidden_states=True,
+        )
+        times.append(time.perf_counter() - start)
+        sd._crop(cache, ctx)  # remove the new tokens, so each rep sees the same cache
+    return sorted(times)[reps // 2]
+
+
+t1, t8 = time_pass(target, 1), time_pass(target, 8)
+print(
+    f"one target pass on this CPU: 1 token {1e3 * t1:.1f} ms, "
+    f"8 tokens {1e3 * t8:.1f} ms (ratio {t8 / t1:.2f})"
+)
+num_prompts, new_per_prompt = 6, 48
+total_new = num_prompts * new_per_prompt  # 288 generated tokens per drafter
 e2e = {}
 for name in ["mini-DFlash", "AR + KV injection"]:
-    t_base = t_spec = t_draft = t_ver = 0.0
-    taus = []
-    for i in range(6):
-        pr = te_t[i, :24]
-        base, tb = sd.target_greedy(target, pr, 48)
-        st = sd.spec_generate_greedy(target, drafters[name], pr, 48, layer_ids)
-        assert torch.equal(st.tokens, base), "speculative decoding must give exactly the greedy output"
-        t_base += tb; t_spec += st.seconds; t_draft += st.draft_seconds; t_ver += st.verify_seconds
-        taus += st.accept_lengths
-    tau = sum(taus) / len(taus)
+    t_base = t_spec = t_draft = t_verify = 0.0
+    accept_lengths = []
+    for i in range(num_prompts):
+        prompt_tokens = test_tokens[i, :24]
+        base_tokens, base_seconds = sd.target_greedy(
+            target, prompt_tokens, new_per_prompt
+        )
+        stats = sd.spec_generate_greedy(
+            target, drafters[name], prompt_tokens, new_per_prompt, layer_ids
+        )
+        assert torch.equal(
+            stats.tokens, base_tokens
+        ), "speculative decoding must give exactly the greedy output"
+        t_base += base_seconds
+        t_spec += stats.seconds
+        t_draft += stats.draft_seconds
+        t_verify += stats.verify_seconds
+        accept_lengths += stats.accept_lengths
+    tau = sum(accept_lengths) / len(accept_lengths)
     e2e[name] = (tau, t_base / t_spec)
-    print(f"{name:18s}: identical output | tau = {tau:.2f} | per token: plain {1e3 * t_base / 288:.1f} ms, "
-          f"spec {1e3 * t_spec / 288:.1f} ms (draft {1e3 * t_draft / 288:.1f} + verify {1e3 * t_ver / 288:.1f}) "
-          f"| wall-clock speedup {t_base / t_spec:.2f}x")
+    print(
+        f"{name:18s}: identical output | tau = {tau:.2f} | per token: "
+        f"plain {1e3 * t_base / total_new:.1f} ms, "
+        f"spec {1e3 * t_spec / total_new:.1f} ms "
+        f"(draft {1e3 * t_draft / total_new:.1f} + verify {1e3 * t_verify / total_new:.1f}) "
+        f"| wall-clock speedup {t_base / t_spec:.2f}x"
+    )
 
 %% md
-**Result.** Both drafters give **exactly** the greedy output of the target, so the method is lossless. On a CPU, the wall-clock speedup is close to 1: in different runs of this notebook it was between about 0.7× and 1.1×. The times change from run to run, so the order of the two drafters can change too. The measured terms explain why the speedup is small:
-* A pass of 8 tokens costs about 1.5 to 2 times a pass of 1 token on this CPU. PyTorch uses a matrix-vector kernel for one token, which is faster than the matrix-matrix kernel (notebook 11 measured the same effect). Thus a speedup needs $\tau$ above about 2, plus the draft time. The briefly trained drafters reach $\tau$ of about 1.7 to 2.3 on these prompts, so there is little left after the extra cost of the larger pass.
+**Result.** Both drafters give **exactly** the greedy output of the target, so the method is lossless. On a CPU, the wall-clock speedup is close to 1: in different runs of this notebook it was between about 0.6× and 1.1×. The times change from run to run, so the order of the two drafters can change too. The measured terms explain why the speedup is small:
+* A pass of 8 tokens costs about 1.4 to 2.2 times a pass of 1 token on this CPU. PyTorch uses a matrix-vector kernel for one token, which is faster than the matrix-matrix kernel (notebook 11 measured the same effect). Thus a speedup needs $\tau$ above about 2, plus the draft time. The briefly trained drafters reach $\tau$ of about 1.7 to 2.3 on these prompts, so there is little left after the extra cost of the larger pass.
 * The AR drafter has the higher $\tau$, so it needs fewer verification passes. But its draft time is a large part of each token. The block drafter spends several times less time on drafting. This is the argument of DFlash §3.2: $T_{\text{draft}} = \gamma \cdot t_{\text{step}}$ for an AR drafter, and $t_{\text{parallel}}$ for a block drafter.
 * The $\tau$ here is lower than in the offline test of the last cell. This test uses only 6 of the 32 test sequences, and the anchors are the positions that the generation reaches, not random positions. Thus it measures a different, smaller sample.
 
@@ -828,36 +1150,52 @@ Write `forward_time(model, hw, batch, new_tokens, ctx_len)` with the formula abo
 
 %% code
 def forward_time(model, hw, batch, new_tokens, ctx_len):
-    """Roofline time of one forward pass in seconds."""
+    """Roofline time of one forward pass, in seconds.
+
+    batch requests, each with new_tokens new tokens and ctx_len tokens in its KV cache.
+    """
     # >>> EXERCISE 7: the roofline time
-    # TODO: flops = 2 * n_params * batch * new_tokens
-    # TODO: bytes = n_params * bytes_per_param + batch * ctx_len * kv_bytes_per_token
-    # TODO: return the max of flops / (peak_flops * efficiency) and bytes / mem_bw
+    # TODO: return t(B, n) from the formula above, with B = batch, n = new_tokens,
+    #       and c = ctx_len.
     # ---
     flops = 2 * model.n_params * batch * new_tokens
-    nbytes = model.n_params * model.bytes_per_param + batch * ctx_len * model.kv_bytes_per_token
-    return max(flops / (hw.peak_flops * hw.efficiency), nbytes / hw.mem_bw)
+    weight_bytes = model.n_params * model.bytes_per_param
+    kv_bytes = batch * ctx_len * model.kv_bytes_per_token
+    compute_time = flops / (hw.peak_flops * hw.efficiency)
+    memory_time = (weight_bytes + kv_bytes) / hw.mem_bw
+    return max(compute_time, memory_time)  # the slower resource sets the time
     # <<<
 
 %% hint
-The weights are read once for the whole batch. The KV cache is read once for each request, because each request has its own cache.
+A pass must do all its arithmetic and also move all its bytes. The two can overlap, so the roofline time is the slower of the two, not their sum. Compute the compute time and the memory time separately, then take the larger one.
+
+%% hint
+Each token multiplies each parameter once, and one multiply-add is 2 FLOPs. Thus the FLOPs grow with $B \cdot n$. The bytes are different: the weights are read once for the whole batch, but the KV cache is read once for each request, because each request has its own cache. Thus only the KV term grows with $B$.
 
 %% code
 # ✅ Check Exercise 7
 from dataclasses import replace
 
-for _B in [1, 7, 64, 300]:
-    for _n in [1, 4, 16]:
-        for _eff in [1.0, 0.4]:
-            _hw = replace(sd.L40S, efficiency=_eff)
-            assert math.isclose(forward_time(sd.QWEN3_8B, _hw, _B, _n, 2048),
-                                sd.forward_time(sd.QWEN3_8B, _hw, _B, _n, 2048), rel_tol=1e-9), "differs from the reference"
-_t1 = forward_time(sd.QWEN3_8B, sd.L40S, 1, 1, 0)
-assert math.isclose(_t1, sd.QWEN3_8B.n_params * 2 / 864e9, rel_tol=1e-9), "batch 1 must be memory-bound: weight bytes / bandwidth"
+for _batch in [1, 7, 64, 300]:
+    for _new_tokens in [1, 4, 16]:
+        for _efficiency in [1.0, 0.4]:
+            _hw = replace(sd.L40S, efficiency=_efficiency)
+            assert math.isclose(
+                forward_time(sd.QWEN3_8B, _hw, _batch, _new_tokens, 2048),
+                sd.forward_time(sd.QWEN3_8B, _hw, _batch, _new_tokens, 2048),
+                rel_tol=1e-9,
+            ), "differs from the reference"
+_decode_time = forward_time(sd.QWEN3_8B, sd.L40S, 1, 1, 0)
+_weight_read_time = sd.QWEN3_8B.n_params * 2 / 864e9
+assert math.isclose(
+    _decode_time, _weight_read_time, rel_tol=1e-9
+), "batch 1 must be memory-bound: weight bytes / bandwidth"
 passed(7)
 sd.forward_time = forward_time
-print(f"Qwen3-8B on an L40S: one decode step at batch 1 takes at least {1e3 * _t1:.1f} ms "
-      f"(at most {1 / _t1:.0f} tokens/s)")
+print(
+    "Qwen3-8B on an L40S: one decode step at batch 1 takes at least "
+    f"{1e3 * _decode_time:.1f} ms (at most {1 / _decode_time:.0f} tokens/s)"
+)
 
 %% md
 ### 🔬 Test the claim: the cost model predicts a smaller speedup at a larger batch
@@ -869,27 +1207,58 @@ The cell computes the speedup of two drafters for Qwen3-8B on an L40S, at a cont
 Real kernels do not reach the peak, so the cell gives two efficiency values, $\epsilon = 1$ and $\epsilon = 0.5$.
 
 %% code
-layer_8b = 4096 * 4096 * 2 + 4096 * 1024 * 2 + 3 * 4096 * 12288      # q,o + k,v (8 KV heads x 128) + SwiGLU MLP
-dflash_8b = sd.ModelShape(n_params=5 * layer_8b + 4096 * 151936 + 5 * 4096 * 4096, n_layer=5,
-                          kv_bytes_per_token=5 * 2 * 8 * 128 * 2)
-eagle3_8b = sd.ModelShape(n_params=layer_8b + 4096 * 32000 + 3 * 4096 * 4096, n_layer=1,
-                          kv_bytes_per_token=2 * 8 * 128 * 2)
-print(f"drafter sizes: DFlash {dflash_8b.n_params / 1e9:.2f}B, EAGLE-3 {eagle3_8b.n_params / 1e9:.2f}B parameters per token, "
-      f"target {sd.QWEN3_8B.n_params / 1e9:.2f}B")
+hidden, kv_width, mlp_width = 4096, 8 * 128, 12288  # Qwen3-8B: 8 KV heads of dim 128
+attention_params = 2 * hidden * hidden + 2 * hidden * kv_width  # W_q, W_o + W_k, W_v
+mlp_params = 3 * hidden * mlp_width  # SwiGLU: gate, up, down
+layer_8b = attention_params + mlp_params
+kv_bytes_per_layer = 2 * kv_width * 2  # K and V, bf16
+dflash_8b = sd.ModelShape(
+    # 5 layers + the shared LM head + the fusion layer W_c (5 features -> 1)
+    n_params=5 * layer_8b + hidden * 151936 + 5 * hidden * hidden,
+    n_layer=5,
+    kv_bytes_per_token=5 * kv_bytes_per_layer,
+)
+eagle3_8b = sd.ModelShape(
+    # 1 layer + an LM head over 32,000 draft tokens + the FC layer (3 features -> 1)
+    n_params=layer_8b + hidden * 32000 + 3 * hidden * hidden,
+    n_layer=1,
+    kv_bytes_per_token=kv_bytes_per_layer,
+)
+print(
+    f"drafter sizes: DFlash {dflash_8b.n_params / 1e9:.2f}B, "
+    f"EAGLE-3 {eagle3_8b.n_params / 1e9:.2f}B parameters per token, "
+    f"target {sd.QWEN3_8B.n_params / 1e9:.2f}B"
+)
 batches = [1, 2, 4, 8, 16, 32, 64, 128]
+ctx_len, n_draft = 1024, 15
 curves = {}
-for eff in [1.0, 0.5]:
-    hw = replace(sd.L40S, efficiency=eff)
-    curves[("DFlash", eff)] = [sd.spec_speedup(sd.QWEN3_8B, hw, B, 6.54, 15, 1024, dflash_8b, 1, 16) for B in batches]
-    curves[("EAGLE-3", eff)] = [sd.spec_speedup(sd.QWEN3_8B, hw, B, 3.23, 15, 1024, eagle3_8b, 7, 1) for B in batches]
-print("batch       " + "".join(f"{B:>7d}" for B in batches))
-for (name, eff), sp in curves.items():
-    print(f"{name:8s} e={eff:.1f}" + "".join(f"{s:7.2f}" for s in sp))
+for efficiency in [1.0, 0.5]:
+    hw = replace(sd.L40S, efficiency=efficiency)
+    # DFlash: tau = 6.54, one pass of 16 tokens. EAGLE-3: tau = 3.23, 7 passes of 1 token.
+    curves[("DFlash", efficiency)] = [
+        sd.spec_speedup(
+            sd.QWEN3_8B, hw, batch, 6.54, n_draft, ctx_len, dflash_8b, 1, 16
+        )
+        for batch in batches
+    ]
+    curves[("EAGLE-3", efficiency)] = [
+        sd.spec_speedup(sd.QWEN3_8B, hw, batch, 3.23, n_draft, ctx_len, eagle3_8b, 7, 1)
+        for batch in batches
+    ]
+print("batch       " + "".join(f"{batch:>7d}" for batch in batches))
+for (name, efficiency), speedups in curves.items():
+    row = "".join(f"{speedup:7.2f}" for speedup in speedups)
+    print(f"{name:8s} e={efficiency:.1f}" + row)
 plt.figure(figsize=(6, 3))
-for (name, eff), sp in curves.items():
-    plt.semilogx(batches, sp, "o-" if eff == 1 else "s--", label=f"{name}, efficiency {eff}")
+for (name, efficiency), speedups in curves.items():
+    style = "o-" if efficiency == 1 else "s--"
+    plt.semilogx(batches, speedups, style, label=f"{name}, efficiency {efficiency}")
 plt.axhline(1, c="gray", lw=0.8)
-plt.xlabel("batch size B"); plt.ylabel("predicted speedup"); plt.legend(fontsize=8); plt.tight_layout(); plt.show()
+plt.xlabel("batch size B")
+plt.ylabel("predicted speedup")
+plt.legend(fontsize=8)
+plt.tight_layout()
+plt.show()
 
 %% md
 **Result.** At small batches, both curves are flat: the passes are memory-bound, so the speedup is about $\tau$ divided by the extra cost of the drafter. DFlash gets a higher value because its $\tau$ is twice as large, even though its drafter is larger. When $B \cdot 16$ tokens make the pass compute-bound on the L40S, the verification of 16 tokens becomes compute-bound, and both curves fall. With $\epsilon = 0.5$, the fall starts at a smaller batch, and EAGLE-3 with 16 verified tokens falls below 1.0. This trend agrees with the measurements of EAGLE-3 Table 3, DFlash Table 5, and DFlash Table 12. The model ignores attention cost and scheduling, so it gives only the shape of the curve.
@@ -903,23 +1272,36 @@ The cost model says that the ratio $t(B, \gamma + 1) / t(B, 1)$ is near 1 while 
 
 %% code
 @torch.no_grad()
-def batch_pass_time(B, n, ctx=64, reps=7):
+def batch_pass_time(target, B, n, ctx=64, reps=7):
+    """Median time of one target pass of n new tokens for B requests, cache of ctx."""
     from transformers import DynamicCache
+
     cache = DynamicCache(config=target.config)
-    target(toks[:B, :ctx], cache=cache, use_cache=True)
-    x, pos, ts = toks[:B, ctx:ctx + n], torch.arange(ctx, ctx + n)[None].expand(B, n), []
+    target(seq_tokens[:B, :ctx], cache=cache, use_cache=True)
+    new_tokens = seq_tokens[:B, ctx : ctx + n]
+    positions = torch.arange(ctx, ctx + n)[None].expand(B, n)
+    times = []
     for _ in range(reps):
-        t = time.perf_counter()
-        target(x, cache=cache, use_cache=True, position_ids=pos)
-        ts.append(time.perf_counter() - t)
+        start = time.perf_counter()
+        target(new_tokens, cache=cache, use_cache=True, position_ids=positions)
+        times.append(time.perf_counter() - start)
         sd._crop(cache, ctx)
-    return sorted(ts)[reps // 2]
+    return sorted(times)[reps // 2]
+
 
 tau_dflash = e2e["mini-DFlash"][0]
-print(f"{'batch':>5s} {'t(B,1) ms':>10s} {'t(B,8) ms':>10s} {'ratio':>6s} {'speedup bound':>14s}")
+print(
+    f"{'batch':>5s} {'t(B,1) ms':>10s} {'t(B,8) ms':>10s} {'ratio':>6s} "
+    f"{'speedup bound':>14s}"
+)
 for B in [1, 2, 4, 8, 16, 32, 64]:
-    a, b = batch_pass_time(B, 1), batch_pass_time(B, 8)
-    print(f"{B:5d} {1e3 * a:10.1f} {1e3 * b:10.1f} {b / a:6.2f} {tau_dflash * a / b:14.2f}")
+    time_1 = batch_pass_time(target, B, 1)
+    time_8 = batch_pass_time(target, B, 8)
+    ratio = time_8 / time_1
+    print(
+        f"{B:5d} {1e3 * time_1:10.1f} {1e3 * time_8:10.1f} {ratio:6.2f} "
+        f"{tau_dflash * time_1 / time_8:14.2f}"
+    )
 
 %% md
 **Result.** The ratio grows with the batch, as the cost model predicts: at batch 64, 8 tokens per request cost several times as much as 1 token. At batch 1 the ratio is also high, but for a different reason: PyTorch uses a faster kernel for a single row (the 1-token pass of one request), so the 1-token baseline is unusually cheap. The machine is shared with other jobs, so each number is noisy. Read the trend from batch 2 to batch 64, not the single values.
@@ -948,60 +1330,128 @@ The configurations come from the model cards and the vLLM docs (checked in Decem
 %% code gpu
 # Needs: 1 NVIDIA GPU with >= 40 GB (L40S, 48 GB), a recent vLLM with DFlash support (pip install -U vllm),
 # about 20 GB of downloads (Qwen3-8B and the two drafters), and about 30 minutes.
-import json, os, subprocess, urllib.request
+import json
+import subprocess
+import urllib.request
 from pathlib import Path
+
 from datasets import load_dataset
 
 MODEL = "Qwen/Qwen3-8B"
 RUNS = {
     "baseline": None,
-    "eagle3": {"method": "eagle3", "model": "AngelSlim/Qwen3-8B_eagle3", "num_speculative_tokens": 3},
-    "dflash": {"method": "dflash", "model": "z-lab/Qwen3-8B-DFlash-b16", "num_speculative_tokens": 15},
+    "eagle3": {
+        "method": "eagle3",
+        "model": "AngelSlim/Qwen3-8B_eagle3",
+        "num_speculative_tokens": 3,
+    },
+    "dflash": {
+        "method": "dflash",
+        "model": "z-lab/Qwen3-8B-DFlash-b16",
+        "num_speculative_tokens": 15,
+    },
 }
-out_dir = Path("data/19_vllm"); out_dir.mkdir(parents=True, exist_ok=True)
-prompts = out_dir / "gsm8k.jsonl"
-with prompts.open("w") as f:
+out_dir = Path("data/19_vllm")
+out_dir.mkdir(parents=True, exist_ok=True)
+prompts_path = out_dir / "gsm8k.jsonl"
+with prompts_path.open("w") as prompts_file:
     for row in load_dataset("openai/gsm8k", "main", split="test[:128]"):
-        f.write(json.dumps({"prompt": row["question"] + "\nAnswer step by step."}) + "\n")
+        prompt = row["question"] + "\nAnswer step by step."
+        prompts_file.write(json.dumps({"prompt": prompt}) + "\n")
+
 
 def wait_ready(proc, url="http://127.0.0.1:8000/v1/models", tries=180):
     for _ in range(tries):
         if proc.poll() is not None:
             raise RuntimeError("vllm serve exited: read its log")
         try:
-            urllib.request.urlopen(url, timeout=2); return
+            urllib.request.urlopen(url, timeout=2)
+            return
         except Exception:
             time.sleep(5)
     raise TimeoutError("vllm serve did not start")
 
+
 results = {}
 for name, spec in RUNS.items():
-    cmd = ["vllm", "serve", MODEL, "--host", "127.0.0.1", "--port", "8000", "--max-model-len", "4096",
-           "--gpu-memory-utilization", "0.9", "--default-chat-template-kwargs", '{"enable_thinking": false}']
+    cmd = [
+        "vllm",
+        "serve",
+        MODEL,
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "8000",
+        "--max-model-len",
+        "4096",
+        "--gpu-memory-utilization",
+        "0.9",
+        "--default-chat-template-kwargs",
+        '{"enable_thinking": false}',
+    ]
     if spec is not None:
         cmd += ["--speculative-config", json.dumps(spec)]
     if name == "dflash":
-        cmd += ["--attention-backend", "flash_attn", "--max-num-batched-tokens", "32768"]
-    log = open(out_dir / f"serve_{name}.log", "w")
-    server = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
-    try:
-        wait_ready(server)
-        for conc in [1, 4, 16, 32]:
-            fname = f"{name}_c{conc}.json"
-            subprocess.run(["vllm", "bench", "serve", "--backend", "openai-chat", "--endpoint", "/v1/chat/completions",
-                            "--host", "127.0.0.1", "--port", "8000", "--model", MODEL,
-                            "--dataset-name", "custom", "--dataset-path", str(prompts), "--custom-output-len", "256",
-                            "--num-prompts", "128", "--max-concurrency", str(conc), "--temperature", "0",
-                            "--save-result", "--result-dir", str(out_dir), "--result-filename", fname], check=True)
-            results[(name, conc)] = json.loads((out_dir / fname).read_text())
-    finally:
-        server.terminate(); server.wait(); log.close()
+        cmd += [
+            "--attention-backend",
+            "flash_attn",
+            "--max-num-batched-tokens",
+            "32768",
+        ]
+    with open(out_dir / f"serve_{name}.log", "w") as log:
+        server = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
+        try:
+            wait_ready(server)
+            for concurrency in [1, 4, 16, 32]:
+                result_name = f"{name}_c{concurrency}.json"
+                bench_cmd = [
+                    "vllm",
+                    "bench",
+                    "serve",
+                    "--backend",
+                    "openai-chat",
+                    "--endpoint",
+                    "/v1/chat/completions",
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    "8000",
+                    "--model",
+                    MODEL,
+                    "--dataset-name",
+                    "custom",
+                    "--dataset-path",
+                    str(prompts_path),
+                    "--custom-output-len",
+                    "256",
+                    "--num-prompts",
+                    "128",
+                    "--max-concurrency",
+                    str(concurrency),
+                    "--temperature",
+                    "0",
+                    "--save-result",
+                    "--result-dir",
+                    str(out_dir),
+                    "--result-filename",
+                    result_name,
+                ]
+                subprocess.run(bench_cmd, check=True)
+                result_text = (out_dir / result_name).read_text()
+                results[(name, concurrency)] = json.loads(result_text)
+        finally:
+            server.terminate()  # stop the server, also after an error
+            server.wait()
 
 print(f"{'run':9s} {'conc':>4s} {'out tok/s':>10s} {'speedup':>8s} {'tau':>6s}")
-for (name, conc), r in results.items():
-    base = results[("baseline", conc)]["output_throughput"]
-    tau = r.get("spec_decode_acceptance_length", float("nan"))
-    print(f"{name:9s} {conc:4d} {r['output_throughput']:10.1f} {r['output_throughput'] / base:8.2f} {tau:6.2f}")
+for (name, concurrency), result in results.items():
+    throughput = result["output_throughput"]
+    base_throughput = results[("baseline", concurrency)]["output_throughput"]
+    tau = result.get("spec_decode_acceptance_length", float("nan"))
+    print(
+        f"{name:9s} {concurrency:4d} {throughput:10.1f} "
+        f"{throughput / base_throughput:8.2f} {tau:6.2f}"
+    )
 
 %% code
 del target, drafters

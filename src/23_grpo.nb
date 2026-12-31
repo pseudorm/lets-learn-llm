@@ -33,7 +33,7 @@ Notebook 22 explains PPO and the KL-constrained objective. This notebook repeats
 %% code
 import copy
 import math
-import random
+import re
 import time
 
 import matplotlib.pyplot as plt
@@ -65,17 +65,25 @@ RL improves a model that can already solve some problems. If the model never giv
 
 %% code
 task = rl.AdditionTask()
-eval_problems = task.problems(400, seed=123)           # a fixed test set
+eval_problems = task.problems(400, seed=123)  # a fixed test set
 
 t0 = time.time()
 sft_model = rl.sft_addition_gpt(task, steps=200, device=device)
-print(f"SFT model: {sum(p.numel() for p in sft_model.parameters()):,} parameters, trained in {time.time() - t0:.1f} s")
-print(f"accuracy, greedy decoding        : {rl.accuracy(sft_model, task, eval_problems, greedy=True):.1%}")
-print(f"accuracy, one sample at τ = 1     : {rl.accuracy(sft_model, task, eval_problems, greedy=False):.1%}")
+num_params = sum(param.numel() for param in sft_model.parameters())
+print(f"SFT model: {num_params:,} parameters, trained in {time.time() - t0:.1f} s")
+greedy_acc = rl.accuracy(sft_model, task, eval_problems, greedy=True)
+sample_acc = rl.accuracy(sft_model, task, eval_problems, greedy=False)
+print(f"accuracy, greedy decoding        : {greedy_acc:.1%}")
+print(f"accuracy, one sample at τ = 1     : {sample_acc:.1%}")
 
-g = torch.Generator().manual_seed(0)
-ro = rl.sample_groups(sft_model, task, [(47, 85)], G=8, generator=g)
-print("\n8 samples for '47+85=' :", ro.texts, " rewards:", [task.reward(t, 47, 85) for t in ro.texts])
+generator = torch.Generator().manual_seed(0)
+rollout = rl.sample_groups(sft_model, task, [(47, 85)], G=8, generator=generator)
+print(
+    "\n8 samples for '47+85=' :",
+    rollout.texts,
+    " rewards:",
+    [task.reward(text, 47, 85) for text in rollout.texts],
+)
 
 %% md
 The samples for one prompt differ: some are correct, and some are wrong. GRPO uses this difference. It compares the samples of one prompt with each other.
@@ -118,36 +126,55 @@ Write `group_advantages(rewards, G, scale_std=True)`:
 
 %% code
 def group_advantages(rewards, G, scale_std=True, eps=1e-4):
-    """rewards (B * G,) -> advantages (B * G,). Each group of G rows is normalized on its own."""
+    """rewards: (B * G,), the G rewards of one question next to each other.
+
+    Returns the advantages, shape (B * G,), in the same order as the rewards.
+    """
     # >>> EXERCISE 1: the group-relative advantage
-    # TODO: reshape rewards to (B, G) and subtract the mean of each row
-    # TODO: if scale_std, divide each row by its std (torch.std, unbiased) plus eps
-    # TODO: return a (B * G,) tensor
+    # TODO: compute A_i = (r_i - mean(r)) / (std(r) + eps) separately for each group of
+    #       G rewards. Use the sample std. If scale_std is False, only center.
     # ---
-    r = rewards.view(-1, G)
-    adv = r - r.mean(dim=1, keepdim=True)
+    group_rewards = rewards.view(-1, G)  # (B, G): one row for each question
+    group_mean = group_rewards.mean(dim=1, keepdim=True)  # (B, 1)
+    advantages = group_rewards - group_mean
     if scale_std:
-        adv = adv / (r.std(dim=1, keepdim=True) + eps)
-    return adv.reshape(-1)
+        group_std = group_rewards.std(dim=1, keepdim=True)  # sample std (Bessel)
+        advantages = advantages / (group_std + eps)
+    return advantages.reshape(-1)
     # <<<
 
 %% hint
-`r.mean(dim=1, keepdim=True)` has shape `(B, 1)`. It broadcasts against `r` with shape `(B, G)`.
+Each question has its own baseline, so the statistics must come from the $G$ rewards of that question only, not from the full batch. The $G$ outputs of one question are next to each other in `rewards`, so a reshape to `(B, G)` puts each group in one row. Then a reduction over `dim=1` gives one value for each question.
 
 %% hint
-A group with equal rewards has `std = 0`. Then the numerator is also 0, so the advantage is 0, not NaN, because of `eps`.
+If you reduce with `keepdim=True`, then the mean has the shape `(B, 1)`, so it broadcasts against `(B, G)` with no loop. At the end, flatten the result back to `(B * G,)`, because each later step expects one advantage for each row of the rollout.
+
+%% hint
+The check expects the sample std (it divides by $G - 1$). `torch.std` uses this correction by default, and `numpy.std` does not. A group with equal rewards has the std 0 and the numerator 0, so the `eps` makes its advantage 0 and not NaN.
 
 %% code
 # ✅ Check Exercise 1
-_r = torch.tensor([1.0, 0, 0, 1,   0, 0, 0, 0,   1, 0, 0, 0])
-_a = group_advantages(_r, 4)
-assert _a.shape == (12,), "the output must have the same shape as the rewards"
-assert torch.allclose(_a[:4], torch.tensor([1.0, -1, -1, 1]) * 0.5 / (math.sqrt(1 / 3) + 1e-4), atol=1e-6), "group 0 is wrong (use the sample std)"
-assert torch.all(_a[4:8] == 0), "a group with equal rewards must get the advantage 0"
-assert torch.allclose(_a[8:].sum(), torch.tensor(0.0), atol=1e-6), "the advantages of a group must sum to 0"
-assert torch.allclose(group_advantages(_r, 4, scale_std=False), rl.group_advantages(_r, 4, scale_std=False)), "scale_std=False must only center"
-_rr = torch.rand(40)
-assert torch.allclose(group_advantages(_rr, 8), rl.group_advantages(_rr, 8), atol=1e-6), "does not match the reference"
+_rewards = torch.tensor([1.0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0])
+_adv = group_advantages(_rewards, 4)
+assert _adv.shape == (12,), "the output must have the same shape as the rewards"
+_group0_std = math.sqrt(1 / 3)  # sample std of (1, 0, 0, 1)
+assert torch.allclose(
+    _adv[:4], torch.tensor([1.0, -1, -1, 1]) * 0.5 / (_group0_std + 1e-4), atol=1e-6
+), "group 0 is wrong (use the sample std)"
+assert torch.all(_adv[4:8] == 0), "a group with equal rewards must get the advantage 0"
+assert torch.allclose(
+    _adv[8:].sum(), torch.tensor(0.0), atol=1e-6
+), "the advantages of a group must sum to 0"
+assert torch.allclose(
+    group_advantages(_rewards, 4, scale_std=False),
+    rl.group_advantages(_rewards, 4, scale_std=False),
+), "scale_std=False must only center"
+_random_rewards = torch.rand(40)
+assert torch.allclose(
+    group_advantages(_random_rewards, 8),
+    rl.group_advantages(_random_rewards, 8),
+    atol=1e-6,
+), "does not match the reference"
 passed(1)
 
 %% md
@@ -175,22 +202,47 @@ The cell estimates the policy gradient $-\nabla_\theta \frac1N\sum_i A_i \log\pi
 It reports the cosine between the mean gradient of each choice and the mean gradient for $r$, and the mean squared distance of a single estimate from its mean (the noise).
 
 %% code
-_probs, _G = task.problems(8, seed=5), 8
+def score_rollout(rollout, problems, G):
+    """The 0/1 reward of each row. Row j of the rollout belongs to problems[j // G]."""
+    row_problems = [problem for problem in problems for _ in range(G)]
+    rewards = [
+        task.reward(text, a, b) for text, (a, b) in zip(rollout.texts, row_problems)
+    ]
+    return torch.tensor(rewards)
+
+
+def flat_gradient(loss, params):
+    """The gradient of loss with respect to params, as one flat vector."""
+    grads = torch.autograd.grad(loss, params, retain_graph=True)
+    return torch.cat([grad.reshape(-1) for grad in grads])
+
+
+_problems, _G = task.problems(8, seed=5), 8
 _params = list(sft_model.parameters())
-_gen = torch.Generator().manual_seed(0)
+_generator = torch.Generator().manual_seed(0)
 grads = {"r": [], "r + 1": [], "r - group mean": []}
 for _ in range(100):
-    _ro = rl.sample_groups(sft_model, task, _probs, _G, generator=_gen)
-    _rew = torch.tensor([task.reward(t, a, b) for t, (a, b) in zip(_ro.texts, [p for p in _probs for _ in range(_G)])])
-    _lp = (rl.token_logps(sft_model, _ro.ids, task.prompt_len) * _ro.mask).sum(1)       # log pi(o_i)
-    for name, A in [("r", _rew), ("r + 1", _rew + 1), ("r - group mean", group_advantages(_rew, _G, scale_std=False))]:
-        g = torch.autograd.grad(-(_lp * A).mean(), _params, retain_graph=True)
-        grads[name].append(torch.cat([x.reshape(-1) for x in g]))
-_ref_mean = torch.stack(grads["r"]).mean(0)
+    _rollout = rl.sample_groups(sft_model, task, _problems, _G, generator=_generator)
+    _rewards = score_rollout(_rollout, _problems, _G)
+    _token_logps = rl.token_logps(sft_model, _rollout.ids, task.prompt_len)
+    _seq_logp = (_token_logps * _rollout.mask).sum(1)  # log pi(o_i), shape (N,)
+    _advantage_choices = {
+        "r": _rewards,
+        "r + 1": _rewards + 1,
+        "r - group mean": group_advantages(_rewards, _G, scale_std=False),
+    }
+    for name, advantages in _advantage_choices.items():
+        _loss = -(_seq_logp * advantages).mean()
+        grads[name].append(flat_gradient(_loss, _params))
+
+_mean_grad_r = torch.stack(grads["r"]).mean(0)
 print(f"{'advantage':16s} {'cos(mean, mean for r)':>22s} {'noise E|g - mean|^2':>20s}")
-for name, gs in grads.items():
-    gs = torch.stack(gs); mu = gs.mean(0)
-    print(f"{name:16s} {F.cosine_similarity(mu, _ref_mean, dim=0).item():22.3f} {((gs - mu) ** 2).sum(1).mean().item():20.2f}")
+for name, grad_list in grads.items():
+    estimates = torch.stack(grad_list)  # (100, number of weights)
+    mean_grad = estimates.mean(0)
+    cosine = F.cosine_similarity(mean_grad, _mean_grad_r, dim=0).item()
+    noise = ((estimates - mean_grad) ** 2).sum(1).mean().item()
+    print(f"{name:16s} {cosine:22.3f} {noise:20.2f}")
 
 %% md
 **Result.** All three choices point in almost the same mean direction (cosine near 1): the baseline does not change the expected gradient. The shift by 1 makes the noise much larger, because each sample now pushes up its own probability, correct or not. The group mean removes the shift: the advantage for $r + 1$ is the same as for $r$. Here $r$ without a baseline is about as quiet as the centered version. The reason is that most rewards are 0, and 0 is already near the mean. A reward of $\pm 1$ (DAPO Eq. 7 uses $\pm 1$) needs the baseline.
@@ -212,35 +264,50 @@ Write `clipped_surrogate(ratio, adv, eps_low, eps_high)`. `ratio` has shape `(N,
 
 %% code
 def clipped_surrogate(ratio, adv, eps_low=0.2, eps_high=0.2):
-    """ratio (N, L), adv (N,) -> min(ratio * A, clip(ratio, 1 - eps_low, 1 + eps_high) * A), shape (N, L)."""
+    """ratio: (N, L), one value for each token. adv: (N,), one value for each output.
+
+    Returns s_{i,t}, shape (N, L).
+    """
     # >>> EXERCISE 2: the clipped surrogate
-    # TODO: give adv a token dimension, so that it broadcasts against ratio
-    # TODO: return the elementwise minimum of the unclipped and the clipped term
+    # TODO: compute s_{i,t} from the formula above for all tokens at once (no Python loop).
+    #       Each token of output i uses the advantage adv[i].
     # ---
-    a = adv[:, None]
-    return torch.minimum(ratio * a, ratio.clamp(1 - eps_low, 1 + eps_high) * a)
+    token_adv = adv[:, None]  # (N, 1): the same advantage for each token of an output
+    unclipped = ratio * token_adv
+    clipped = ratio.clamp(1 - eps_low, 1 + eps_high) * token_adv
+    return torch.minimum(unclipped, clipped)
     # <<<
 
 %% hint
-`adv[:, None]` has shape `(N, 1)`. Use `ratio.clamp(lo, hi)` and `torch.minimum`.
+The advantage belongs to a full output, and the ratio belongs to one token. Thus `adv` needs a token dimension of size 1, so that it broadcasts over the `L` tokens of its row. Indexing with `None` adds such a dimension.
 
 %% hint
-Do not clip `adv`. Only the ratio is clipped. The `min` is over the two products.
+The `min` must compare the two **products**, not the two ratios. The sign of $\hat A$ decides which ratio gives the smaller product, so the same `min` limits the ratio from above when $\hat A > 0$ and from below when $\hat A < 0$. An elementwise minimum of two tensors is `torch.minimum`. The function `torch.min` with one tensor reduces it instead.
+
+%% hint
+Clip only the ratio, never the advantage. The check also tests the gradient: it must be 0 exactly where the clipped product wins, and 1 (times $\hat A$) elsewhere. `clamp` gives the gradient 0 outside its range and 1 inside it, so the clipped product has the correct gradient. If you `.detach()` the clipped product, then the values stay correct, but inside the range the gradient is only one half: the two products are equal there, and `torch.minimum` splits the gradient between them.
 
 %% code
 # ✅ Check Exercise 2: values and gradients
 _ratio = torch.tensor([[1.1, 1.3, 0.7, 0.9]], requires_grad=True).repeat(2, 1)
 _ratio.retain_grad()
 _adv = torch.tensor([1.0, -1.0])
-_s = clipped_surrogate(_ratio, _adv, 0.2, 0.2)
-assert _s.shape == (2, 4), "wrong shape"
-assert torch.allclose(_s[0], torch.tensor([1.1, 1.2, 0.7, 0.9])), "A > 0: the ratio is capped at 1 + eps from above only"
-assert torch.allclose(_s[1], torch.tensor([-1.1, -1.3, -0.8, -0.9])), "A < 0: the ratio is capped at 1 - eps from below only"
-_s.sum().backward()
-assert torch.allclose(_ratio.grad, torch.tensor([[1.0, 0.0, 1.0, 1.0], [-1.0, -1.0, 0.0, -1.0]])), \
-    "the gradient must be 0 exactly where the clipped term wins"
-assert torch.allclose(clipped_surrogate(torch.tensor([[1.25]]), torch.tensor([1.0]), 0.2, 0.28), torch.tensor([[1.25]])), \
-    "eps_high = 0.28 must allow a ratio of 1.25"
+_surrogate = clipped_surrogate(_ratio, _adv, 0.2, 0.2)
+assert _surrogate.shape == (2, 4), "wrong shape"
+assert torch.allclose(
+    _surrogate[0], torch.tensor([1.1, 1.2, 0.7, 0.9])
+), "A > 0: the ratio is capped at 1 + eps from above only"
+assert torch.allclose(
+    _surrogate[1], torch.tensor([-1.1, -1.3, -0.8, -0.9])
+), "A < 0: the ratio is capped at 1 - eps from below only"
+_surrogate.sum().backward()
+assert torch.allclose(
+    _ratio.grad, torch.tensor([[1.0, 0.0, 1.0, 1.0], [-1.0, -1.0, 0.0, -1.0]])
+), "the gradient must be 0 exactly where the clipped term wins"
+assert torch.allclose(
+    clipped_surrogate(torch.tensor([[1.25]]), torch.tensor([1.0]), 0.2, 0.28),
+    torch.tensor([[1.25]]),
+), "eps_high = 0.28 must allow a ratio of 1.25"
 passed(2)
 
 %% md
@@ -250,8 +317,13 @@ DAPO §3.1 gives an example. With $\varepsilon = 0.2$ and $\hat A > 0$, a token 
 
 %% code
 for p_old in [0.001, 0.01, 0.1, 0.5, 0.9]:
-    print(f"pi_old = {p_old:5.3f}   max pi_new with eps_high = 0.2: {min(1.0, p_old * 1.2):.4f} "
-          f"(+{p_old * 0.2:.4f})   with eps_high = 0.28: {min(1.0, p_old * 1.28):.4f} (+{p_old * 0.28:.4f})")
+    max_new_02 = min(1.0, p_old * 1.2)  # a probability cannot be larger than 1
+    max_new_028 = min(1.0, p_old * 1.28)
+    print(
+        f"pi_old = {p_old:5.3f}   max pi_new with eps_high = 0.2: {max_new_02:.4f} "
+        f"(+{p_old * 0.2:.4f})   with eps_high = 0.28: {max_new_028:.4f} "
+        f"(+{p_old * 0.28:.4f})"
+    )
 
 %% md
 The absolute increase is proportional to $\pi_{\theta_{old}}$. A rare token can grow only a little in each update, and a larger $\varepsilon_{high}$ gives it more room. DAPO reports that this change "effectively enhances the policy's entropy" (§3.1, Figure 2). The paper keeps $\varepsilon_{low}$ small "because increasing it will suppress the probability of these tokens to 0".
@@ -272,24 +344,36 @@ Write `k3_kl(logp, ref_logp)` from the log-probabilities of the sampled tokens. 
 
 %% code
 def k3_kl(logp, ref_logp):
-    """Per-token k3 estimate of KL(pi || pi_ref). logp, ref_logp: log-probs of the sampled tokens, same shape."""
+    """Per-token k3 estimate of KL(pi || pi_ref).
+
+    logp, ref_logp: the log-probabilities of the sampled tokens under pi and pi_ref,
+    any shape (the same for both). Returns a tensor of that shape.
+    """
     # >>> EXERCISE 3: the k3 estimator (DeepSeekMath Eq. 4)
-    # TODO: x = ref_logp - logp is log(pi_ref / pi)
-    # TODO: return exp(x) - x - 1
+    # TODO: compute Eq. 4 for each token from the two log-probabilities only. Do not
+    #       compute a probability with exp(logp) on its own.
     # ---
-    x = ref_logp - logp
-    return torch.exp(x) - x - 1
+    log_ratio = ref_logp - logp  # log(pi_ref / pi)
+    return torch.exp(log_ratio) - log_ratio - 1
     # <<<
 
 %% hint
-The function $e^x - x - 1$ has its minimum 0 at $x = 0$. Thus each value is $\ge 0$, and it is 0 where the two policies agree on the token.
+Eq. 4 uses the ratio $\pi_{ref}/\pi_\theta$ twice: once as it is and once in a log. If you name its log first, then the formula is one short line, because the ratio itself is the exp of that log. This also keeps the computation stable: a probability of a rare token can be smaller than the smallest float, but the difference of two log-probabilities is a normal number.
+
+%% hint
+The result has the form $e^x - x - 1$. This function has its minimum 0 at $x = 0$, so each value is $\ge 0$. It is 0 where the two policies give the token the same probability. If your values can be negative, then the sign of $x$ or of a term is wrong.
 
 %% code
 # ✅ Check Exercise 3
-_lp, _rlp = torch.log(torch.tensor([0.5, 0.25, 0.1])), torch.log(torch.tensor([0.5, 0.5, 0.05]))
-_k = k3_kl(_lp, _rlp)
-assert torch.allclose(_k, torch.tensor([0.0, 2 - math.log(2) - 1, 0.5 - math.log(0.5) - 1]), atol=1e-6), "wrong values"
-assert (k3_kl(torch.randn(1000), torch.randn(1000)) >= 0).all(), "k3 must never be negative"
+_logp = torch.log(torch.tensor([0.5, 0.25, 0.1]))
+_ref_logp = torch.log(torch.tensor([0.5, 0.5, 0.05]))
+_kl = k3_kl(_logp, _ref_logp)
+# the ratios pi_ref / pi are 1, 2, and 0.5
+_want = torch.tensor([0.0, 2 - math.log(2) - 1, 0.5 - math.log(0.5) - 1])
+assert torch.allclose(_kl, _want, atol=1e-6), "wrong values"
+assert (
+    k3_kl(torch.randn(1000), torch.randn(1000)) >= 0
+).all(), "k3 must never be negative"
 passed(3)
 
 %% md
@@ -312,27 +396,39 @@ The cell takes a random $\pi_\theta$ and $\pi_{ref}$ over 6 tokens. It samples 1
 
 %% code
 torch.manual_seed(0)
-_ref = torch.softmax(torch.randn(6), 0)
+_ref_probs = torch.softmax(torch.randn(6), 0)  # pi_ref over 6 tokens
+_ref_logp = _ref_probs.log()
 _logits = torch.randn(6, requires_grad=True)
-_pi = torch.softmax(_logits, 0)
+_probs = torch.softmax(_logits, 0)  # pi_theta
 _logp = torch.log_softmax(_logits, 0)
-kl_fwd = (_pi * (_logp - _ref.log())).sum()          # KL(pi || ref): the target of Eq. 3
-kl_rev = (_ref * (_ref.log() - _logp)).sum()         # KL(ref || pi)
-_x = torch.multinomial(_pi.detach(), 100_000, replacement=True)
-estimators = {"k1": _logp - _ref.log(), "k2": 0.5 * (_logp - _ref.log()) ** 2, "k3": k3_kl(_logp, _ref.log())}
-print(f"true KL(pi || ref) = {kl_fwd.item():.4f}")
-for name, k in estimators.items():
-    s = k.detach()[_x]
-    print(f"{name}: mean of samples = {s.mean():.4f}   std of one sample = {s.std():.4f}")
+kl_forward = (_probs * (_logp - _ref_logp)).sum()  # KL(pi || ref): the target of Eq. 3
+kl_reverse = (_ref_probs * (_ref_logp - _logp)).sum()  # KL(ref || pi)
+_samples = torch.multinomial(_probs.detach(), 100_000, replacement=True)
+estimators = {  # the value of each estimator for each of the 6 tokens
+    "k1": _logp - _ref_logp,
+    "k2": 0.5 * (_logp - _ref_logp) ** 2,
+    "k3": k3_kl(_logp, _ref_logp),
+}
+print(f"true KL(pi || ref) = {kl_forward.item():.4f}")
+for name, estimate in estimators.items():
+    values = estimate.detach()[_samples]  # one value for each sampled token
+    print(
+        f"{name}: mean of samples = {values.mean():.4f}"
+        f"   std of one sample = {values.std():.4f}"
+    )
 
-# The loss that GRPO differentiates: the mean of k3 over tokens sampled from pi (the sampling itself has no gradient).
-_loss_k3 = (_pi.detach() * estimators["k3"]).sum()
-g_k3, = torch.autograd.grad(_loss_k3, _logits, retain_graph=True)
-g_fwd, = torch.autograd.grad(kl_fwd, _logits, retain_graph=True)
-g_rev, = torch.autograd.grad(kl_rev, _logits, retain_graph=True)
-print(f"\ncos(grad of the k3 loss, grad KL(pi || ref)) = {F.cosine_similarity(g_k3, g_fwd, dim=0):.3f}")
-print(f"cos(grad of the k3 loss, grad KL(ref || pi)) = {F.cosine_similarity(g_k3, g_rev, dim=0):.3f}")
-print(f"max |grad k3 loss - grad KL(ref || pi)|     = {(g_k3 - g_rev).abs().max():.1e}")
+# The loss that GRPO differentiates: the mean of k3 over tokens sampled from pi.
+# The sampling itself has no gradient, so the weights pi are detached.
+_loss_k3 = (_probs.detach() * estimators["k3"]).sum()
+(grad_k3,) = torch.autograd.grad(_loss_k3, _logits, retain_graph=True)
+(grad_forward,) = torch.autograd.grad(kl_forward, _logits, retain_graph=True)
+(grad_reverse,) = torch.autograd.grad(kl_reverse, _logits, retain_graph=True)
+cos_forward = F.cosine_similarity(grad_k3, grad_forward, dim=0)
+cos_reverse = F.cosine_similarity(grad_k3, grad_reverse, dim=0)
+max_difference = (grad_k3 - grad_reverse).abs().max()
+print(f"\ncos(grad of the k3 loss, grad KL(pi || ref)) = {cos_forward:.3f}")
+print(f"cos(grad of the k3 loss, grad KL(ref || pi)) = {cos_reverse:.3f}")
+print(f"max |grad k3 loss - grad KL(ref || pi)|     = {max_difference:.1e}")
 
 %% md
 **Result.** k1 and k3 are both unbiased, and k3 is much less noisy. k2 is biased upward here. The second result is a surprise. As a **value**, k3 estimates $\mathrm{KL}(\pi_\theta\Vert\pi_{ref})$. But the **gradient** of the k3 loss with on-policy samples is exactly the gradient of the other direction, $\mathrm{KL}(\pi_{ref}\Vert\pi_\theta)$. You can derive it: $\nabla \sum_x \pi(x)\,[\pi_{ref}(x)/\pi(x) - \log\pi_{ref}(x) + \log\pi(x)]$ with $\pi$ held fixed outside the bracket gives $\sum_x \nabla\pi(x)\,(1 - \pi_{ref}(x)/\pi(x))$, which is $\nabla\,\mathrm{KL}(\pi_{ref}\Vert\pi)$. Tang and Munos (2025, "On a few pitfalls in KL divergence gradient estimation for RL") study this class of errors. Both directions are 0 only at $\pi_\theta = \pi_{ref}$, so the penalty still pulls the policy back to the reference.
@@ -362,37 +458,64 @@ Write `aggregate(per_token, mask, mode, max_len)`. `per_token` and `mask` have s
 
 %% code
 def aggregate(per_token, mask, mode="seq", max_len=None):
-    """Reduce a (N, L) per-token loss to a scalar: "seq" (GRPO), "token" (DAPO), or "constant" (Dr. GRPO)."""
+    """Reduce a per-token loss to a scalar.
+
+    per_token, mask: (N, L). mask is 1 for a real token and 0 for padding.
+    mode: "seq" (GRPO), "token" (DAPO), or "constant" (Dr. GRPO).
+    max_len: L_max for "constant". If it is None, use L.
+    Returns a scalar tensor. An unknown mode raises ValueError.
+    """
     # >>> EXERCISE 4: three ways to average the loss
-    # TODO: x = per_token * mask (padding contributes 0)
-    # TODO: "seq": the sum of each row / the number of real tokens in that row, then the mean over rows
-    # TODO: "token": the sum of x / the number of real tokens in the batch
-    # TODO: "constant": the sum of x / (N * max_len). If max_len is None, use L.
+    # TODO: implement the three formulas of the table above. Padding must not change
+    #       the result, and a row with no real token must not give NaN.
     # ---
-    x = per_token * mask
+    masked_loss = per_token * mask  # padding contributes 0
     if mode == "seq":
-        return (x.sum(-1) / mask.sum(-1).clamp(min=1)).mean()
+        lengths = mask.sum(-1).clamp(min=1)  # |o_i|, shape (N,)
+        return (masked_loss.sum(-1) / lengths).mean()
     if mode == "token":
-        return x.sum() / mask.sum().clamp(min=1)
+        num_tokens = mask.sum().clamp(min=1)
+        return masked_loss.sum() / num_tokens
     if mode == "constant":
-        return x.sum() / (mask.size(0) * (max_len or mask.size(1)))
+        num_outputs = mask.size(0)
+        budget = max_len or mask.size(1)
+        return masked_loss.sum() / (num_outputs * budget)
     raise ValueError(mode)
     # <<<
 
 %% hint
-`mask.sum(-1)` gives the length of each output. Use `.clamp(min=1)` so that an empty row does not divide by 0.
+All three modes divide the same sum of the per-token losses. They differ only in the divisor. Thus first multiply by the mask, so that each padding position is 0 and adds nothing to a sum. Then each mode is one division: by the length of each row, by the number of real tokens in the batch, or by a constant.
+
+%% hint
+The mask also counts: the sum of a row of the mask is $\lvert o_i\rvert$, and the sum of the full mask is $\sum_i \lvert o_i\rvert$. Do not divide by `L` in `"seq"` or `"token"` mode, because `L` includes the padding. Then the check on the second row (one real token) fails.
+
+%% hint
+A row with no real token has the length 0, and $0/0$ is NaN. One NaN in the loss makes all gradients NaN. A lower limit of 1 on the divisor (`.clamp(min=1)`) prevents this and does not change the other rows.
 
 %% code
 # ✅ Check Exercise 4
-_l = torch.tensor([[1.0, 2.0, 3.0], [4.0, 9.0, 9.0]])
-_m = torch.tensor([[1.0, 1.0, 1.0], [1.0, 0.0, 0.0]])
-assert torch.allclose(aggregate(_l, _m, "seq"), torch.tensor((2.0 + 4.0) / 2)), "seq: mean of (mean of row 0 = 2, mean of row 1 = 4)"
-assert torch.allclose(aggregate(_l, _m, "token"), torch.tensor(10.0 / 4)), "token: (1 + 2 + 3 + 4) / 4 real tokens"
-assert torch.allclose(aggregate(_l, _m, "constant", max_len=5), torch.tensor(10.0 / (2 * 5))), "constant: 10 / (N * max_len)"
-assert torch.allclose(aggregate(_l, _m, "constant"), torch.tensor(10.0 / 6)), "constant without max_len uses L = 3"
+_per_token = torch.tensor([[1.0, 2.0, 3.0], [4.0, 9.0, 9.0]])
+_mask = torch.tensor([[1.0, 1.0, 1.0], [1.0, 0.0, 0.0]])
+assert torch.allclose(
+    aggregate(_per_token, _mask, "seq"), torch.tensor((2.0 + 4.0) / 2)
+), "seq: mean of (mean of row 0 = 2, mean of row 1 = 4)"
+assert torch.allclose(
+    aggregate(_per_token, _mask, "token"), torch.tensor(10.0 / 4)
+), "token: (1 + 2 + 3 + 4) / 4 real tokens"
+assert torch.allclose(
+    aggregate(_per_token, _mask, "constant", max_len=5), torch.tensor(10.0 / (2 * 5))
+), "constant: 10 / (N * max_len)"
+assert torch.allclose(
+    aggregate(_per_token, _mask, "constant"), torch.tensor(10.0 / 6)
+), "constant without max_len uses L = 3"
 for _mode in ["seq", "token", "constant"]:
-    _x, _mm = torch.randn(7, 9), (torch.rand(7, 9) > 0.3).float()
-    assert torch.allclose(aggregate(_x, _mm, _mode, 12), rl.aggregate(_x, _mm, _mode, 12), atol=1e-6), f"{_mode} does not match the reference"
+    _random_loss = torch.randn(7, 9)
+    _random_mask = (torch.rand(7, 9) > 0.3).float()
+    assert torch.allclose(
+        aggregate(_random_loss, _random_mask, _mode, 12),
+        rl.aggregate(_random_loss, _random_mask, _mode, 12),
+        atol=1e-6,
+    ), f"{_mode} does not match the reference"
 passed(4)
 
 %% md
@@ -410,42 +533,77 @@ The next cell puts the three parts together. You do not write it: it only calls 
 The three modes give different numbers for the same data. With $\beta = 0.1$ and $\pi_{ref}/\pi_\theta = 2$ on the first token, k3 adds $0.1\,(2 - \ln 2 - 1) = 0.0307$ to that token, and the `"token"` mean divides it by 3.
 
 %% code
-def grpo_loss(logp, old_logp, ref_logp, adv, mask, eps_low=0.2, eps_high=0.2, beta=0.04, mode="seq", max_len=None):
-    """The negative GRPO objective (Eq. 3) built from Exercises 2-4. Returns (loss, stats)."""
-    ratio = torch.exp(logp - old_logp)
+def grpo_loss(
+    logp,
+    old_logp,
+    ref_logp,
+    adv,
+    mask,
+    eps_low=0.2,
+    eps_high=0.2,
+    beta=0.04,
+    mode="seq",
+    max_len=None,
+):
+    """The negative GRPO objective (Eq. 3) built from Exercises 2-4.
+
+    logp, old_logp, ref_logp, mask: (N, L). adv: (N,). ref_logp can be None if beta = 0.
+    Returns (loss, stats). stats has the mean KL and the fraction of clipped tokens.
+    """
+    ratio = torch.exp(logp - old_logp)  # rho_{i,t}
     per_token = -clipped_surrogate(ratio, adv, eps_low, eps_high)
     kl = torch.zeros_like(logp)
     if beta != 0.0:
         kl = k3_kl(logp, ref_logp)
         per_token = per_token + beta * kl
-    a = adv[:, None]
-    clipped = ((ratio < 1 - eps_low) & (a < 0)) | ((ratio > 1 + eps_high) & (a > 0))
-    n = mask.sum().clamp(min=1)
-    stats = dict(kl=((kl * mask).sum() / n).item(), clip_frac=((clipped.float() * mask).sum() / n).item())
+
+    # A token is clipped where the clipped term wins the min, so its gradient is 0.
+    token_adv = adv[:, None]
+    clipped_low = (ratio < 1 - eps_low) & (token_adv < 0)
+    clipped_high = (ratio > 1 + eps_high) & (token_adv > 0)
+    clipped = clipped_low | clipped_high
+    num_tokens = mask.sum().clamp(min=1)
+    stats = dict(
+        kl=((kl * mask).sum() / num_tokens).item(),
+        clip_frac=((clipped.float() * mask).sum() / num_tokens).item(),
+    )
     return aggregate(per_token, mask, mode, max_len), stats
 
 
 # the hand example
 _adv = group_advantages(torch.tensor([1.0, 0.0]), 2)
-_old = torch.zeros(2, 2)
-_new = torch.log(torch.tensor([[1.1, 1.3], [0.7, 1.0]]))
+_old_logp = torch.zeros(2, 2)
+_logp = torch.log(torch.tensor([[1.1, 1.3], [0.7, 1.0]]))  # the ratios, as log-probs
 _mask = torch.tensor([[1.0, 1.0], [1.0, 0.0]])
 for _mode, _want in [("seq", -0.1237), ("token", -0.3536), ("constant", -0.2652)]:
-    _loss, _st = grpo_loss(_new, _old, None, _adv, _mask, beta=0.0, mode=_mode, max_len=2)
-    print(f"{_mode:8s}: loss = {_loss.item():+.4f}   (by hand: {_want:+.4f})   clipped tokens: {_st['clip_frac']:.0%}")
+    _loss, _stats = grpo_loss(
+        _logp, _old_logp, None, _adv, _mask, beta=0.0, mode=_mode, max_len=2
+    )
+    print(
+        f"{_mode:8s}: loss = {_loss.item():+.4f}   (by hand: {_want:+.4f})"
+        f"   clipped tokens: {_stats['clip_frac']:.0%}"
+    )
     assert abs(_loss.item() - _want) < 1e-3
-_ref = _new.clone(); _ref[0, 0] += math.log(2)
-_loss_kl, _ = grpo_loss(_new, _old, _ref, _adv, _mask, beta=0.1, mode="token")
-print(f"token mode with beta = 0.1: {_loss_kl.item():+.4f}  (by hand: {-0.3536 + 0.1 * (1 - math.log(2)) / 3:+.4f})")
-assert abs(_loss_kl.item() - (-0.3536 + 0.1 * (1 - math.log(2)) / 3)) < 1e-3
+
+_ref_logp = _logp.clone()
+_ref_logp[0, 0] += math.log(2)  # pi_ref / pi = 2 on the first token
+_loss_kl, _ = grpo_loss(
+    _logp, _old_logp, _ref_logp, _adv, _mask, beta=0.1, mode="token"
+)
+_want_kl = -0.3536 + 0.1 * (1 - math.log(2)) / 3
+print(f"token mode with beta = 0.1: {_loss_kl.item():+.4f}  (by hand: {_want_kl:+.4f})")
+assert abs(_loss_kl.item() - _want_kl) < 1e-3
 
 # the same function as the reference on random data
 _N, _L = 12, 5
-_lp, _olp, _rlp = -torch.rand(3, _N, _L)
-_a, _mk = torch.randn(_N), (torch.rand(_N, _L) > 0.2).float()
+_logp, _old_logp, _ref_logp = -torch.rand(3, _N, _L)
+_adv = torch.randn(_N)
+_mask = (torch.rand(_N, _L) > 0.2).float()
+_args = (_logp, _old_logp, _ref_logp, _adv, _mask, 0.2, 0.28, 0.04)
 for _mode in ["seq", "token", "constant"]:
-    assert torch.allclose(grpo_loss(_lp, _olp, _rlp, _a, _mk, 0.2, 0.28, 0.04, _mode, 5)[0],
-                          rl.grpo_loss(_lp, _olp, _rlp, _a, _mk, 0.2, 0.28, 0.04, _mode, 5)[0], atol=1e-6)
+    _mine, _ = grpo_loss(*_args, _mode, 5)
+    _reference, _ = rl.grpo_loss(*_args, _mode, 5)
+    assert torch.allclose(_mine, _reference, atol=1e-6)
 print("grpo_loss matches llmlab.rl.grpo_loss in all three modes")
 
 %% md
@@ -469,64 +627,114 @@ DeepSeekMath reports that GRPO is better than online RFT (§5.2.1, Figure 5), an
 ### ✍️ Exercise 5 ⭐⭐⭐ — one GRPO step
 
 Write `grpo_step`. It does one iteration of the inner loop of DeepSeekMath Algorithm 1:
-1. Sample `cfg.G` outputs for each problem with the current policy: `rl.sample_groups(...)`. The policy is $\pi_{\theta_{old}}$ for this step.
-2. Score each output with `task.reward(text, a, b)`.
-3. Compute the advantages with your `group_advantages`.
-4. Without gradients, compute `old_logp` (policy) and `ref_logp` (reference) with `rl.token_logps(model, ids, task.prompt_len, cfg.temperature)`.
-5. Do `cfg.mu` updates: compute `logp` with the gradient, the loss with `grpo_loss`, then `zero_grad`, `backward`, gradient clipping to norm 1.0, and `opt.step()`.
+1. Sample a group of $G$ outputs for each question with the current policy. For this step, the current policy is $\pi_{\theta_{old}}$.
+2. Compute the reward of each output with the rule.
+3. Compute the group-relative advantage of each output.
+4. Compute the log-probabilities of the sampled tokens under $\pi_{\theta_{old}}$ and $\pi_{ref}$.
+5. Do $\mu$ gradient updates of $\pi_\theta$ on the GRPO loss.
 
 Return a dict with the keys `reward` (the mean reward of the samples), `kl`, and `clip_frac` (from the stats of the last update).
 
+The API that you need:
+* `rl.sample_groups(model, task, problems, G, max_new, temperature, generator, device)` returns a rollout with `.ids` (prompt and completion tokens, shape `(N, P + L)`), `.mask` (`(N, L)`), and `.texts` (the $N$ completions as text). Row $j$ belongs to `problems[j // G]`.
+* `task.reward(text, a, b)` gives 0.0 or 1.0. `task.prompt_len` is the prompt length $P$.
+* `rl.token_logps(model, ids, prompt_len, temperature)` returns $\log\pi(o_{i,t})$ for each completion token, shape `(N, L)`.
+* `cfg` is an `rl.GRPOConfig`. It has the fields `G`, `mu`, `max_new`, `temperature`, `scale_std`, `eps_low`, `eps_high`, `beta`, and `mode`. Use `cfg.max_new` as $L_{max}$ of the `"constant"` mode.
+* Clip the gradient norm of the policy to 1.0 before each optimizer step, as the reference `rl.grpo_step` does.
+
 %% code
 def grpo_step(policy, ref, opt, task, problems, cfg, generator=None, device="cpu"):
-    """One GRPO step on a list of (a, b) problems. Returns dict(reward=..., kl=..., clip_frac=...)."""
+    """One GRPO step on the questions in problems, a list of (a, b) pairs.
+
+    policy is trained in place with opt. ref is the frozen reference policy.
+    generator is the random generator for the sampling.
+    Returns dict(reward=..., kl=..., clip_frac=...).
+    """
     # >>> EXERCISE 5: one GRPO step
-    # TODO: ro = rl.sample_groups(policy, task, problems, cfg.G, cfg.max_new, cfg.temperature, generator, device)
-    # TODO: rewards: one float for each row of ro. Row j belongs to problems[j // cfg.G].
-    # TODO: adv = group_advantages(rewards, cfg.G, cfg.scale_std)
-    # TODO: old_logp and ref_logp under torch.no_grad() with rl.token_logps
-    # TODO: cfg.mu times: logp, loss (grpo_loss with cfg.eps_low, cfg.eps_high, cfg.beta, cfg.mode, cfg.max_new), update
+    # TODO: do steps 1-5 of the list above with the API that it gives. Sample only once:
+    #       all cfg.mu updates use the same outputs and the same pi_old.
     # ---
-    ro = rl.sample_groups(policy, task, problems, cfg.G, cfg.max_new, cfg.temperature, generator, device)
-    owners = [p for p in problems for _ in range(cfg.G)]
-    rewards = torch.tensor([task.reward(t, a, b) for t, (a, b) in zip(ro.texts, owners)])
+    # 1. sample a group of G outputs for each question
+    rollout = rl.sample_groups(
+        policy, task, problems, cfg.G, cfg.max_new, cfg.temperature, generator, device
+    )
+    # 2. score each output. Row j belongs to problems[j // G].
+    row_problems = [problem for problem in problems for _ in range(cfg.G)]
+    rewards = torch.tensor(
+        [task.reward(text, a, b) for text, (a, b) in zip(rollout.texts, row_problems)]
+    )
+    # 3. the group-relative advantages
     adv = group_advantages(rewards, cfg.G, cfg.scale_std)
-    P = task.prompt_len
+    # 4. pi_old and pi_ref are constants for all mu updates
+    prompt_len = task.prompt_len
     with torch.no_grad():
-        old_logp = rl.token_logps(policy, ro.ids, P, cfg.temperature)
-        ref_logp = rl.token_logps(ref, ro.ids, P, cfg.temperature)
+        old_logp = rl.token_logps(policy, rollout.ids, prompt_len, cfg.temperature)
+        ref_logp = rl.token_logps(ref, rollout.ids, prompt_len, cfg.temperature)
+    # 5. mu gradient updates on the same samples
     for _ in range(cfg.mu):
-        logp = rl.token_logps(policy, ro.ids, P, cfg.temperature)
-        loss, stats = grpo_loss(logp, old_logp, ref_logp, adv, ro.mask, cfg.eps_low, cfg.eps_high,
-                                cfg.beta, cfg.mode, cfg.max_new)
+        logp = rl.token_logps(policy, rollout.ids, prompt_len, cfg.temperature)
+        loss, stats = grpo_loss(
+            logp,
+            old_logp,
+            ref_logp,
+            adv,
+            rollout.mask,
+            cfg.eps_low,
+            cfg.eps_high,
+            cfg.beta,
+            cfg.mode,
+            cfg.max_new,
+        )
         opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(policy.parameters(), 1.0)
         opt.step()
-    return dict(reward=rewards.mean().item(), kl=stats["kl"], clip_frac=stats["clip_frac"])
+    return dict(
+        reward=rewards.mean().item(), kl=stats["kl"], clip_frac=stats["clip_frac"]
+    )
     # <<<
 
 %% hint
-`owners = [p for p in problems for _ in range(cfg.G)]` repeats each problem G times, in the same order as the rows of `ro`.
+The ratio $\rho = \pi_\theta/\pi_{\theta_{old}}$ is only correct if $\pi_{\theta_{old}}$ is the policy that sampled the outputs. Thus compute the old log-probabilities once, after the sampling and before the first update, and do not change them in the $\mu$ updates. They are constants of the loss, so compute them (and the reference log-probabilities) without a gradient. Only the log-probabilities inside the update loop need a gradient.
 
 %% hint
-`old_logp` must not change during the `mu` updates. Compute it once, before the loop, under `torch.no_grad()`. Only `logp` inside the loop has a gradient.
+The sampler returns the outputs in groups: row $j$ belongs to question $j // G$. The rewards must be in the same order, because `group_advantages` takes each $G$ neighbors as one group. A list that repeats each question $G$ times, in the order of the questions, gives the correct question for each row.
+
+%% hint
+In each update, first set the old gradients to zero, then compute the new ones. Then clip the gradient norm, and then do the optimizer step. A different order changes the weights, so the check against `rl.grpo_step` fails. If the check says that the mean reward is wrong, then a row is scored with the wrong question. If the reward is correct and the weights are not, then look at `old_logp` and at the number of updates.
 
 %% code
 # ✅ Check Exercise 5: one step with your code and one step with the reference give the same weights
+def flat_weights(model):
+    """All weights of model as one flat vector."""
+    return torch.cat([param.detach().reshape(-1) for param in model.parameters()])
+
+
 _cfg = rl.GRPOConfig(G=8, mu=2, lr=1e-3, beta=0.04)
-_probs = task.problems(4, seed=11)
-_runs = []
-for _fn in [grpo_step, rl.grpo_step]:
-    _pol, _ref = copy.deepcopy(sft_model).train(), copy.deepcopy(sft_model).eval()
-    _opt = torch.optim.AdamW(_pol.parameters(), lr=_cfg.lr, betas=(0.9, 0.99), weight_decay=0.0)
-    _st = _fn(_pol, _ref, _opt, task, _probs, _cfg, torch.Generator().manual_seed(3), device)
-    _runs.append((_st, torch.cat([p.detach().reshape(-1) for p in _pol.parameters()])))
-(_mine, _w1), (_theirs, _w2) = _runs
-assert set(["reward", "kl", "clip_frac"]) <= set(_mine), "return reward, kl, and clip_frac"
-assert abs(_mine["reward"] - _theirs["reward"]) < 1e-6, "the mean reward is wrong (is row j scored with problems[j // G]?)"
-assert not torch.allclose(_w1, torch.cat([p.reshape(-1) for p in sft_model.parameters()])), "the step did not change the weights"
-assert torch.allclose(_w1, _w2, atol=1e-5), "the weights after the step differ from the reference (old_logp fixed? mu updates?)"
+_problems = task.problems(4, seed=11)
+_results = []
+for _step_fn in [grpo_step, rl.grpo_step]:
+    _policy = copy.deepcopy(sft_model).train()
+    _ref_model = copy.deepcopy(sft_model).eval()
+    _opt = torch.optim.AdamW(
+        _policy.parameters(), lr=_cfg.lr, betas=(0.9, 0.99), weight_decay=0.0
+    )
+    _generator = torch.Generator().manual_seed(3)  # the same samples for both runs
+    _stats = _step_fn(
+        _policy, _ref_model, _opt, task, _problems, _cfg, _generator, device
+    )
+    _results.append((_stats, flat_weights(_policy)))
+(_mine, _my_weights), (_reference, _reference_weights) = _results
+assert {"reward", "kl", "clip_frac"} <= set(_mine), "return reward, kl, and clip_frac"
+assert (
+    abs(_mine["reward"] - _reference["reward"]) < 1e-6
+), "the mean reward is wrong (is row j scored with problems[j // G]?)"
+assert not torch.allclose(
+    _my_weights, flat_weights(sft_model)
+), "the step did not change the weights"
+assert torch.allclose(
+    _my_weights, _reference_weights, atol=1e-5
+), "the weights after the step differ from the reference (old_logp fixed? mu updates?)"
 assert _mine["kl"] > 0, "after mu = 2 updates the KL to the reference must be positive"
 passed(5)
 
@@ -536,24 +744,55 @@ passed(5)
 The cell trains a copy of the SFT model with your `grpo_step`. The settings: 150 steps, 16 problems for each step, $G = 16$, $\mu = 2$, learning rate $3\cdot10^{-4}$, $\beta = 0.04$, $\varepsilon = 0.2$. Each step uses new random problems. Every 10 steps the cell measures the greedy accuracy on the fixed test set of 400 problems, which the training never sees. This is a short run on a toy task, and it takes some seconds on a CPU.
 
 %% code
-cfg = rl.GRPOConfig(steps=150, prompts_per_step=16, G=16, lr=3e-4, mu=2, beta=0.04, eps_low=0.2, eps_high=0.2)
+cfg = rl.GRPOConfig(
+    steps=150,
+    prompts_per_step=16,
+    G=16,
+    lr=3e-4,
+    mu=2,
+    beta=0.04,
+    eps_low=0.2,
+    eps_high=0.2,
+)
 policy = copy.deepcopy(sft_model)
 t0 = time.time()
-history = rl.grpo_train(policy, task, cfg, eval_problems=eval_problems, device=device, log_every=25, step_fn=grpo_step)
+history = rl.grpo_train(
+    policy,
+    task,
+    cfg,
+    eval_problems=eval_problems,
+    device=device,
+    log_every=25,
+    step_fn=grpo_step,
+)
 print(f"\n{cfg.steps} GRPO steps in {time.time() - t0:.0f} s")
 print(f"{'':28s} {'SFT model':>10s} {'after GRPO':>11s}")
-print(f"{'accuracy, greedy':28s} {rl.accuracy(sft_model, task, eval_problems):10.1%} {rl.accuracy(policy, task, eval_problems):11.1%}")
-print(f"{'accuracy, one sample, τ = 1':28s} {rl.accuracy(sft_model, task, eval_problems, greedy=False):10.1%} "
-      f"{rl.accuracy(policy, task, eval_problems, greedy=False):11.1%}")
+_greedy_sft = rl.accuracy(sft_model, task, eval_problems)
+_greedy_grpo = rl.accuracy(policy, task, eval_problems)
+print(f"{'accuracy, greedy':28s} {_greedy_sft:10.1%} {_greedy_grpo:11.1%}")
+_sample_sft = rl.accuracy(sft_model, task, eval_problems, greedy=False)
+_sample_grpo = rl.accuracy(policy, task, eval_problems, greedy=False)
+print(f"{'accuracy, one sample, τ = 1':28s} {_sample_sft:10.1%} {_sample_grpo:11.1%}")
 
-_rew = torch.tensor([h["reward"] for h in history])
-_smooth = torch.nn.functional.avg_pool1d(_rew[None, None], 10, 1).squeeze()
+_rewards = torch.tensor([record["reward"] for record in history])
+_window = 10
+_smooth = F.avg_pool1d(_rewards[None, None], _window, 1).squeeze()  # running mean
+_eval_points = [
+    (step, record["eval_greedy"])
+    for step, record in enumerate(history)
+    if "eval_greedy" in record
+]
 fig, ax = plt.subplots(1, 2, figsize=(11, 3))
-ax[0].plot(_rew, alpha=0.3, label="mean reward of the samples"); ax[0].plot(range(9, len(_rew)), _smooth, label="mean of 10 steps")
-_ev = [(i, h["eval_greedy"]) for i, h in enumerate(history) if "eval_greedy" in h]
-ax[0].plot(*zip(*_ev), "o-", label="test accuracy, greedy"); ax[0].set_xlabel("GRPO step"); ax[0].legend(fontsize=8)
-ax[1].plot([h["kl"] for h in history]); ax[1].set_xlabel("GRPO step"); ax[1].set_ylabel("mean k3 KL to the reference")
-plt.tight_layout(); plt.show()
+ax[0].plot(_rewards, alpha=0.3, label="mean reward of the samples")
+ax[0].plot(range(_window - 1, len(_rewards)), _smooth, label="mean of 10 steps")
+ax[0].plot(*zip(*_eval_points), "o-", label="test accuracy, greedy")
+ax[0].set_xlabel("GRPO step")
+ax[0].legend(fontsize=8)
+ax[1].plot([record["kl"] for record in history])
+ax[1].set_xlabel("GRPO step")
+ax[1].set_ylabel("mean k3 KL to the reference")
+plt.tight_layout()
+plt.show()
 
 %% md
 **Result.** The mean reward of the training samples goes up, and the accuracy on the unseen test problems also goes up, for both greedy decoding and sampling. The test accuracy during training is noisy from one measurement to the next, because each GRPO step uses only 16 problems. The KL to the reference grows: the policy moves away from the SFT model, and $\beta$ limits how far. The reward goes up without a value model, without a reward model, and without one example of a solution. The only signal is the 0/1 rule.
@@ -590,31 +829,52 @@ DAPO adds this penalty to the correctness reward. In §4.1, $L_{max} = 16{,}384$
 
 %% code
 def overlong_penalty(length, l_max, l_cache):
-    """DAPO Eq. 13. length: a tensor of output lengths -> a tensor of penalties in [-1, 0]."""
+    """DAPO Eq. 13.
+
+    length: the output lengths |y|, a tensor of any shape.
+    Returns R_length for each length, a float tensor of the same shape, in [-1, 0].
+    """
     length = torch.as_tensor(length, dtype=torch.float32)
     # >>> EXERCISE 6: the soft overlong punishment
-    # TODO: 0 up to l_max - l_cache, a linear ramp from 0 down to -1 at l_max, then -1
+    # TODO: compute Eq. 13 for all lengths at once, with no Python loop and no `if` on
+    #       a tensor. The three cases of Eq. 13 decide the value of each length.
     # ---
-    ramp = ((l_max - l_cache) - length) / l_cache
-    out = torch.where(length <= l_max - l_cache, torch.zeros_like(length), ramp)
-    return torch.where(length > l_max, torch.full_like(length, -1.0), out)
+    soft_limit = l_max - l_cache  # the penalty starts after this length
+    ramp = (soft_limit - length) / l_cache  # 0 at soft_limit, -1 at l_max
+    penalty = torch.where(length <= soft_limit, torch.zeros_like(length), ramp)
+    return torch.where(length > l_max, torch.full_like(length, -1.0), penalty)
     # <<<
 
 %% hint
-Compute the ramp for all lengths, then pick the correct branch with two `torch.where` calls.
+A Python `if` on a tensor works only for one value, but `length` holds many lengths. Thus compute the value of each case for all lengths, and then select the correct case for each element. `torch.where(condition, a, b)` does this select elementwise, and two calls cover three cases.
+
+%% hint
+Check the ramp at its two ends: it must be 0 at $L_{max} - L_{cache}$ and $-1$ at $L_{max}$. The boundaries also matter: a length of exactly $L_{max}$ is still on the ramp (it gives $-1$), and the check tests the lengths 12,288 and 16,384.
 
 %% code
 # ✅ Check Exercise 6
-_len = torch.tensor([100, 12288, 13312, 14336, 16384, 16385, 30000])
-_pen = overlong_penalty(_len, 16384, 4096)
-assert torch.allclose(_pen, torch.tensor([0.0, 0.0, -0.25, -0.5, -1.0, -1.0, -1.0])), f"wrong values: {_pen}"
-assert torch.allclose(overlong_penalty(torch.arange(0, 40), 20, 8), rl.overlong_penalty(torch.arange(0, 40), 20, 8))
+_lengths = torch.tensor([100, 12288, 13312, 14336, 16384, 16385, 30000])
+_penalty = overlong_penalty(_lengths, 16384, 4096)
+assert torch.allclose(
+    _penalty, torch.tensor([0.0, 0.0, -0.25, -0.5, -1.0, -1.0, -1.0])
+), f"wrong values: {_penalty}"
+_all_lengths = torch.arange(0, 40)
+assert torch.allclose(
+    overlong_penalty(_all_lengths, 20, 8),
+    rl.overlong_penalty(_all_lengths, 20, 8),
+)
 passed(6)
 
 plt.figure(figsize=(5, 2.4))
-_l = torch.arange(10000, 22000, 50)
-plt.plot(_l, overlong_penalty(_l, 16384, 4096)); plt.axvline(16384 - 4096, ls=":"); plt.axvline(16384, ls=":")
-plt.xlabel("output length |y| (tokens)"); plt.ylabel("R_length"); plt.title("DAPO Eq. 13"); plt.tight_layout(); plt.show()
+_lengths = torch.arange(10000, 22000, 50)
+plt.plot(_lengths, overlong_penalty(_lengths, 16384, 4096))
+plt.axvline(16384 - 4096, ls=":")
+plt.axvline(16384, ls=":")
+plt.xlabel("output length |y| (tokens)")
+plt.ylabel("R_length")
+plt.title("DAPO Eq. 13")
+plt.tight_layout()
+plt.show()
 
 %% md
 ### 🔬 Test the claim: the division by $\lvert o_i\rvert$ makes wrong outputs longer
@@ -624,28 +884,51 @@ The addition task has outputs of 3 or 4 tokens, so it cannot show a length effec
 The cell measures the expected gradient step on each stop logit (the mean of 400 batches of 512 outputs, $G = 16$, centered advantages) for each aggregation mode. A positive value makes the outputs shorter, and a negative value makes them longer. An unbiased loss must give 0, because the length has no effect on the reward.
 
 %% code
+def sample_lengths(stop_logit, L_max):
+    """Lengths of outputs that stop at each token with probability sigmoid(stop_logit)."""
+    stop_prob = torch.sigmoid(stop_logit)
+    num_continues = torch.distributions.Geometric(stop_prob).sample().long()
+    return (num_continues + 1).clamp(max=L_max)
+
+
 def length_drift(mode, reps=400, N=512, G=16, L_max=60):
-    th = torch.full((2,), -2.0, requires_grad=True)           # stop logits for [wrong, correct] outputs
+    """The expected descent step on the two stop logits, and its standard error.
+
+    Index 0 is the stop logit of the wrong outputs, index 1 of the correct outputs.
+    """
+    stop_logits = torch.full((2,), -2.0, requires_grad=True)  # [wrong, correct]
+    positions = torch.arange(L_max)[None]  # (1, L_max)
     grads = []
     for _ in range(reps):
-        c = (torch.rand(N) < 0.5).long()                        # correct or not: independent of the length
+        # correct or not: a fair coin, independent of the length
+        is_correct = (torch.rand(N) < 0.5).long()
+        output_logits = stop_logits[is_correct]  # (N,): the stop logit of each output
         with torch.no_grad():
-            L = (torch.distributions.Geometric(torch.sigmoid(th[c])).sample().long() + 1).clamp(max=L_max)
-        t = torch.arange(L_max)[None]
-        mask = (t < L[:, None]).float()
-        is_stop = (t == L[:, None] - 1) & (L[:, None] < L_max)
-        logp = torch.where(is_stop, F.logsigmoid(th[c])[:, None], F.logsigmoid(-th[c])[:, None])
-        adv = group_advantages(c.float(), G, scale_std=False)
+            lengths = sample_lengths(output_logits, L_max)[:, None]  # (N, 1)
+        mask = (positions < lengths).float()
+        # the last token stops, unless the output hit the limit L_max (truncated)
+        is_stop = (positions == lengths - 1) & (lengths < L_max)
+        logp_stop = F.logsigmoid(output_logits)[:, None]
+        logp_continue = F.logsigmoid(-output_logits)[:, None]
+        logp = torch.where(is_stop, logp_stop, logp_continue)  # (N, L_max)
+        adv = group_advantages(is_correct.float(), G, scale_std=False)
         loss = aggregate(-adv[:, None] * logp, mask, mode, L_max)
-        grads.append(torch.autograd.grad(loss, th)[0])
-    g = torch.stack(grads)
-    return -g.mean(0), g.std(0) / math.sqrt(reps)              # a descent step moves th by -lr * grad
+        grads.append(torch.autograd.grad(loss, stop_logits)[0])
+    grads = torch.stack(grads)  # (reps, 2)
+    # a descent step moves the logits by -lr * grad
+    return -grads.mean(0), grads.std(0) / math.sqrt(reps)
+
 
 torch.manual_seed(0)
-print(f"{'mode':9s} {'step on the stop logit, wrong outputs':>40s} {'correct outputs':>24s}")
+print(
+    f"{'mode':9s} {'step on the stop logit, wrong outputs':>40s} {'correct outputs':>24s}"
+)
 for mode in ["seq", "token", "constant"]:
-    m, se = length_drift(mode)
-    print(f"{mode:9s} {m[0]:+32.4f} ± {se[0]:.4f} {m[1]:+16.4f} ± {se[1]:.4f}")
+    step, std_error = length_drift(mode)
+    print(
+        f"{mode:9s} {step[0]:+32.4f} ± {std_error[0]:.4f}"
+        f" {step[1]:+16.4f} ± {std_error[1]:.4f}"
+    )
 
 %% md
 **Result.** With the GRPO mean over each output (`"seq"`), the step on the stop logit of wrong outputs is negative: wrong outputs become **longer**. The step for correct outputs is positive: correct outputs become shorter. This is the length bias that Dr. GRPO describes, measured with a reward that does not depend on the length. The constant normalizer of Dr. GRPO gives 0 (within the error). The token-level mean of DAPO also gives 0 here, because one normalizer is shared by all outputs of the batch, so it acts like a constant. Liu et al. (Figure 5) report the consequence at scale: with GRPO, the incorrect outputs keep getting longer during training, and Dr. GRPO prevents this.
@@ -657,17 +940,34 @@ A group gives no gradient when all its rewards are equal. If one question has th
 %% code
 weak_model = rl.sft_addition_gpt(task, steps=150, device=device)
 
+
 @torch.no_grad()
 def success_rates(model, problems, n=64, seed=1):
-    ro = rl.sample_groups(model, task, problems, n, generator=torch.Generator().manual_seed(seed))
-    return torch.tensor([sum(task.reward(t, a, b) for t in ro.texts[i * n:(i + 1) * n]) / n for i, (a, b) in enumerate(problems)])
+    """The fraction of n samples that are correct, for each problem. Shape (len(problems),)."""
+    generator = torch.Generator().manual_seed(seed)
+    rollout = rl.sample_groups(model, task, problems, n, generator=generator)
+    rates = []
+    for index, (a, b) in enumerate(problems):
+        texts = rollout.texts[index * n : (index + 1) * n]  # the n samples of problem
+        num_correct = sum(task.reward(text, a, b) for text in texts)
+        rates.append(num_correct / n)
+    return torch.tensor(rates)
+
 
 _G = 16
-for name, m in [("weak SFT (150 steps)", weak_model), ("SFT (200 steps)", sft_model), ("after GRPO", policy)]:
-    p = success_rates(m, eval_problems[:200])
-    frac = (p ** _G + (1 - p) ** _G).mean()
-    print(f"{name:22s} mean success rate {p.mean():6.1%}   all wrong: {((1 - p) ** _G).mean():5.1%}"
-          f"   all correct: {(p ** _G).mean():5.1%}   -> useless groups: {frac:5.1%}")
+for name, model in [
+    ("weak SFT (150 steps)", weak_model),
+    ("SFT (200 steps)", sft_model),
+    ("after GRPO", policy),
+]:
+    p = success_rates(model, eval_problems[:200])  # p for each question
+    all_wrong = ((1 - p) ** _G).mean()
+    all_correct = (p**_G).mean()
+    useless = (p**_G + (1 - p) ** _G).mean()
+    print(
+        f"{name:22s} mean success rate {p.mean():6.1%}   all wrong: {all_wrong:5.1%}"
+        f"   all correct: {all_correct:5.1%}   -> useless groups: {useless:5.1%}"
+    )
 
 %% md
 **Result.** For the weak model, about half of the groups are all wrong, so half of the samples give no gradient. The GRPO policy has few useless groups on this task. DAPO reports the other end: during training, "the number of samples with accuracy equal to 1 continues to increase" (§3.2, Figure 3b). Dynamic sampling pays for a full batch with more sampling. The next cell measures this cost.
@@ -689,16 +989,24 @@ variants = {
     "DAPO": dict(beta=0.0, eps_high=0.28, mode="token", dynamic_sampling=True),
     "Online RFT": dict(advantage="rft"),
 }
-print(f"{'variant':12s} {'seed':>4s} {'train reward, last 20':>22s} {'test greedy':>12s} {'questions sampled':>18s}")
+print(
+    f"{'variant':12s} {'seed':>4s} {'train reward, last 20':>22s} {'test greedy':>12s} {'questions sampled':>18s}"
+)
 t0 = time.time()
 results = {}
-for name, kw in variants.items():
+for name, overrides in variants.items():
     for seed in [0, 1]:
-        m = copy.deepcopy(sft_model)
-        h = rl.grpo_train(m, task, rl.GRPOConfig(steps=100, lr=3e-4, mu=2, seed=seed, **kw), verbose=False)
-        acc = rl.accuracy(m, task, eval_problems)
+        model = copy.deepcopy(sft_model)
+        variant_cfg = rl.GRPOConfig(steps=100, lr=3e-4, mu=2, seed=seed, **overrides)
+        variant_history = rl.grpo_train(model, task, variant_cfg, verbose=False)
+        acc = rl.accuracy(model, task, eval_problems)
         results.setdefault(name, []).append(acc)
-        print(f"{name:12s} {seed:4d} {sum(x['reward'] for x in h[-20:]) / 20:22.3f} {acc:12.1%} {sum(x['n_sampled'] for x in h):18d}")
+        last_rewards = [record["reward"] for record in variant_history[-20:]]
+        num_sampled = sum(record["n_sampled"] for record in variant_history)
+        print(
+            f"{name:12s} {seed:4d} {sum(last_rewards) / 20:22.3f} {acc:12.1%}"
+            f" {num_sampled:18d}"
+        )
 print(f"({time.time() - t0:.0f} s)")
 
 %% md
@@ -722,36 +1030,58 @@ The fraction is the probability that $k$ answers, drawn without replacement from
 
 %% code
 def pass_at_k(n, c, k):
-    """Unbiased pass@k from n samples with c correct (Chen et al. 2021, Eq. 1)."""
+    """Unbiased pass@k from n samples with c correct (Chen et al. 2021, Eq. 1).
+
+    n, c, k: integers with 0 <= c <= n and 1 <= k <= n. Returns a float in [0, 1].
+    """
     # >>> EXERCISE 7: the unbiased pass@k estimator
-    # TODO: if n - c < k, each choice of k samples contains a correct one: return 1.0
-    # TODO: else return 1 - prod_{i = n - c + 1}^{n} (1 - k / i)
+    # TODO: compute Eq. 1 with the stable product form above. Do not compute a binomial
+    #       coefficient. Handle the case where each choice of k samples has a correct one.
     # ---
-    if n - c < k:
-        return 1.0
-    return 1.0 - math.prod(1.0 - k / i for i in range(n - c + 1, n + 1))
+    num_wrong = n - c
+    if num_wrong < k:
+        return 1.0  # each choice of k samples contains a correct one
+    all_wrong = math.prod(1.0 - k / i for i in range(num_wrong + 1, n + 1))
+    return 1.0 - all_wrong
     # <<<
 
 %% hint
-`math.prod(1.0 - k / i for i in range(n - c + 1, n + 1))` is the product. It has $c$ factors.
+The fraction $\binom{n-c}{k}/\binom{n}{k}$ is the probability that all $k$ draws are wrong. For $n = 200$ the binomial coefficients have more than 50 digits, so a float division of the two loses precision or overflows. The product form multiplies $c$ numbers between 0 and 1, so it stays small and exact enough.
 
 %% hint
-When $c = 0$, the product is empty (it equals 1), so pass@k is 0.
+If there are fewer than $k$ wrong samples, then each choice of $k$ samples contains a correct one, and $\binom{n-c}{k} = 0$. The product form was derived for $n - c \ge k$. In the other case, the factor for $i = k$ is exactly 0 and some other factors are negative, so the result depends on one exact zero. Thus test this case first and return 1.0, so that the code says what it means.
+
+%% hint
+The product runs over $i = n - c + 1, \dots, n$, so it has $c$ factors. A Python `range` excludes its end, so the end must be $n + 1$. When $c = 0$, the product is empty and equals 1, so pass@k is 0. `math.prod` of an empty sequence gives 1.
 
 %% code
 # ✅ Check Exercise 7
-for _n, _c, _k in [(10, 3, 1), (10, 3, 4), (200, 7, 50), (20, 0, 5), (20, 18, 3), (5, 5, 5)]:
+for _n, _c, _k in [
+    (10, 3, 1),
+    (10, 3, 4),
+    (200, 7, 50),
+    (20, 0, 5),
+    (20, 18, 3),
+    (5, 5, 5),
+]:
     _want = 1 - math.comb(_n - _c, _k) / math.comb(_n, _k)
-    assert abs(pass_at_k(_n, _c, _k) - _want) < 1e-9, f"pass_at_k({_n}, {_c}, {_k}) must be {_want}"
+    assert (
+        abs(pass_at_k(_n, _c, _k) - _want) < 1e-9
+    ), f"pass_at_k({_n}, {_c}, {_k}) must be {_want}"
 assert abs(pass_at_k(10, 3, 1) - 0.3) < 1e-12, "pass@1 must be c / n"
 # unbiased: the exact expectation over c ~ Binomial(n, p) is 1 - (1 - p)^k
 _n, _p = 16, 0.15
-_pmf = [math.comb(_n, c) * _p ** c * (1 - _p) ** (_n - c) for c in range(_n + 1)]
+# the probability of c correct samples, for c = 0 ... n
+_pmf = [math.comb(_n, c) * _p**c * (1 - _p) ** (_n - c) for c in range(_n + 1)]
 for _k in [1, 4, 8]:
-    _exp = sum(w * pass_at_k(_n, c, _k) for c, w in enumerate(_pmf))
-    _plugin = sum(w * (1 - (1 - c / _n) ** _k) for c, w in enumerate(_pmf))
-    print(f"k = {_k}: true pass@k = {1 - (1 - _p) ** _k:.4f}   E[unbiased] = {_exp:.4f}   E[plug-in 1-(1-c/n)^k] = {_plugin:.4f}")
-    assert abs(_exp - (1 - (1 - _p) ** _k)) < 1e-9, "the estimator must be unbiased"
+    _true = 1 - (1 - _p) ** _k
+    _expected = sum(prob * pass_at_k(_n, c, _k) for c, prob in enumerate(_pmf))
+    _plugin = sum(prob * (1 - (1 - c / _n) ** _k) for c, prob in enumerate(_pmf))
+    print(
+        f"k = {_k}: true pass@k = {_true:.4f}   E[unbiased] = {_expected:.4f}"
+        f"   E[plug-in 1-(1-c/n)^k] = {_plugin:.4f}"
+    )
+    assert abs(_expected - _true) < 1e-9, "the estimator must be unbiased"
 passed(7)
 
 %% md
@@ -769,31 +1099,57 @@ The cell samples $N = 64$ answers for each of 200 test problems, from the SFT mo
 %% code
 @torch.no_grad()
 def test_time_curves(model, problems, N=64, ks=(1, 2, 4, 8, 16, 32, 64), seed=1):
-    ro = rl.sample_groups(model, task, problems, N, generator=torch.Generator().manual_seed(seed))
-    seq_logp = (rl.token_logps(model, ro.ids, task.prompt_len) * ro.mask).sum(1).view(len(problems), N)
-    out = {k: [0.0, 0.0, 0.0] for k in ks}
-    for i, (a, b) in enumerate(problems):
-        texts = ro.texts[i * N:(i + 1) * N]
-        correct = [task.reward(t, a, b) for t in texts]
-        answers = [task.answer_of(t) for t in texts]
+    """For each k: [pass@k, maj@k, best-of-k by log pi], each a mean over problems."""
+    generator = torch.Generator().manual_seed(seed)
+    rollout = rl.sample_groups(model, task, problems, N, generator=generator)
+    token_logp = rl.token_logps(model, rollout.ids, task.prompt_len)
+    # log pi(o) of each sample, one row for each problem
+    seq_logp = (token_logp * rollout.mask).sum(1).view(len(problems), N)
+    totals = {k: [0.0, 0.0, 0.0] for k in ks}
+    for index, (a, b) in enumerate(problems):
+        texts = rollout.texts[index * N : (index + 1) * N]
+        correct = [task.reward(text, a, b) for text in texts]
+        answers = [task.answer_of(text) for text in texts]
+        num_correct = int(sum(correct))
         for k in ks:
-            out[k][0] += pass_at_k(N, int(sum(correct)), k)
-            out[k][1] += float(rl.majority_vote(answers[:k]) == str(a + b))
-            out[k][2] += correct[int(seq_logp[i, :k].argmax())]
-    return {k: [v / len(problems) for v in vals] for k, vals in out.items()}
+            most_likely = int(seq_logp[index, :k].argmax())  # among the first k samples
+            totals[k][0] += pass_at_k(N, num_correct, k)
+            totals[k][1] += float(rl.majority_vote(answers[:k]) == str(a + b))
+            totals[k][2] += correct[most_likely]
+    return {
+        k: [total / len(problems) for total in values] for k, values in totals.items()
+    }
 
-curves = {name: test_time_curves(m, eval_problems[:200]) for name, m in [("SFT", sft_model), ("GRPO", policy)]}
-print(f"{'k':>3s} | {'pass@k SFT':>10s} {'GRPO':>6s} {'gap':>6s} | {'maj@k SFT':>9s} {'GRPO':>6s} {'gap':>6s} | {'best logp SFT':>13s} {'GRPO':>6s}")
+
+curves = {
+    name: test_time_curves(model, eval_problems[:200])
+    for name, model in [("SFT", sft_model), ("GRPO", policy)]
+}
+print(
+    f"{'k':>3s} | {'pass@k SFT':>10s} {'GRPO':>6s} {'gap':>6s}"
+    f" | {'maj@k SFT':>9s} {'GRPO':>6s} {'gap':>6s}"
+    f" | {'best logp SFT':>13s} {'GRPO':>6s}"
+)
 for k in curves["SFT"]:
-    s, g = curves["SFT"][k], curves["GRPO"][k]
-    print(f"{k:3d} | {s[0]:10.1%} {g[0]:6.1%} {g[0] - s[0]:+6.1%} | {s[1]:9.1%} {g[1]:6.1%} {g[1] - s[1]:+6.1%} | {s[2]:13.1%} {g[2]:6.1%}")
+    sft_pass, sft_maj, sft_best = curves["SFT"][k]
+    grpo_pass, grpo_maj, grpo_best = curves["GRPO"][k]
+    print(
+        f"{k:3d} | {sft_pass:10.1%} {grpo_pass:6.1%} {grpo_pass - sft_pass:+6.1%}"
+        f" | {sft_maj:9.1%} {grpo_maj:6.1%} {grpo_maj - sft_maj:+6.1%}"
+        f" | {sft_best:13.1%} {grpo_best:6.1%}"
+    )
 
 fig, ax = plt.subplots(1, 2, figsize=(10, 3), sharey=True)
-for j, title in enumerate(["pass@k (perfect verifier)", "maj@k (majority vote)"]):
-    for name in curves:
-        ks = list(curves[name]); ax[j].plot(ks, [curves[name][k][j] for k in ks], "o-", label=name)
-    ax[j].set_xscale("log", base=2); ax[j].set_xlabel("k (samples per problem)"); ax[j].set_title(title); ax[j].legend()
-plt.tight_layout(); plt.show()
+for column, title in enumerate(["pass@k (perfect verifier)", "maj@k (majority vote)"]):
+    for name, curve in curves.items():
+        ks = list(curve)
+        ax[column].plot(ks, [curve[k][column] for k in ks], "o-", label=name)
+    ax[column].set_xscale("log", base=2)
+    ax[column].set_xlabel("k (samples per problem)")
+    ax[column].set_title(title)
+    ax[column].legend()
+plt.tight_layout()
+plt.show()
 
 %% md
 **Result.** At $k = 1$, GRPO is much better than SFT. As $k$ grows, the pass@k gap gets small: with 64 samples and a perfect verifier, the SFT model solves almost as many problems as the GRPO policy. Thus GRPO did not teach many new solutions. It moved probability to the correct answers that the SFT model already sampled sometimes. The maj@k gap stays large, because voting needs the correct answer to be the **most frequent** one, and RL makes it more frequent. This matches DeepSeekMath Figure 7 on a much smaller scale.
@@ -810,39 +1166,81 @@ The same measurement with `SmolLM2-135M-Instruct` (135M parameters). The prompt 
 
 %% code
 from llmlab.hf import load_small_lm
-import re
 
-lm, lm_tok = load_small_lm("smollm2-135m-instruct", device=device)
-lm_tok.padding_side = "left"
-lm_probs = task.problems(30, seed=7)
-chats = [lm_tok.apply_chat_template([{"role": "user", "content": f"What is {a} + {b}? Reply with only the number."}],
-                                    tokenize=False, add_generation_prompt=True) for a, b in lm_probs]
-enc = lm_tok(chats, return_tensors="pt", padding=True).to(device)
+lm, lm_tokenizer = load_small_lm("smollm2-135m-instruct", device=device)
+lm_tokenizer.padding_side = "left"
+lm_problems = task.problems(30, seed=7)
+
+
+def chat_prompt(a, b):
+    question = f"What is {a} + {b}? Reply with only the number."
+    messages = [{"role": "user", "content": question}]
+    return lm_tokenizer.apply_chat_template(
+        messages, tokenize=False, add_generation_prompt=True
+    )
+
+
+chats = [chat_prompt(a, b) for a, b in lm_problems]
+encoded = lm_tokenizer(chats, return_tensors="pt", padding=True).to(device)
+
 
 def last_number(text):
-    nums = re.findall(r"-?\d+", text)
-    return nums[-1] if nums else None
+    numbers = re.findall(r"-?\d+", text)
+    return numbers[-1] if numbers else None
+
 
 N = 16
 torch.manual_seed(0)
 t0 = time.time()
 with torch.no_grad():
-    greedy = lm.generate(**enc, do_sample=False, max_new_tokens=24, pad_token_id=lm_tok.pad_token_id)
-    sampled = lm.generate(**enc, do_sample=True, temperature=0.7, top_p=1.0, top_k=0, max_new_tokens=24,
-                          num_return_sequences=N, pad_token_id=lm_tok.pad_token_id)
-P_len = enc.input_ids.shape[1]
-g_text = lm_tok.batch_decode(greedy[:, P_len:], skip_special_tokens=True)
-s_text = lm_tok.batch_decode(sampled[:, P_len:], skip_special_tokens=True)
-print(f"generation: {time.time() - t0:.0f} s. Two samples: {s_text[0]!r}, {s_text[3]!r}")
-print(f"samples with no number in the output: {sum(last_number(t) is None for t in s_text) / len(s_text):.1%}")
-print(f"greedy accuracy: {sum(last_number(t) == str(a + b) for t, (a, b) in zip(g_text, lm_probs)) / len(lm_probs):.1%}")
+    greedy = lm.generate(
+        **encoded,
+        do_sample=False,
+        max_new_tokens=24,
+        pad_token_id=lm_tokenizer.pad_token_id,
+    )
+    sampled = lm.generate(
+        **encoded,
+        do_sample=True,
+        temperature=0.7,
+        top_p=1.0,
+        top_k=0,
+        max_new_tokens=24,
+        num_return_sequences=N,
+        pad_token_id=lm_tokenizer.pad_token_id,
+    )
+prompt_len = encoded.input_ids.shape[1]  # left padding: all prompts end here
+greedy_texts = lm_tokenizer.batch_decode(
+    greedy[:, prompt_len:], skip_special_tokens=True
+)
+sampled_texts = lm_tokenizer.batch_decode(
+    sampled[:, prompt_len:], skip_special_tokens=True
+)
+print(
+    f"generation: {time.time() - t0:.0f} s."
+    f" Two samples: {sampled_texts[0]!r}, {sampled_texts[3]!r}"
+)
+num_without_number = sum(last_number(text) is None for text in sampled_texts)
+print(
+    f"samples with no number in the output: {num_without_number / len(sampled_texts):.1%}"
+)
+num_greedy_correct = sum(
+    last_number(text) == str(a + b) for text, (a, b) in zip(greedy_texts, lm_problems)
+)
+print(f"greedy accuracy: {num_greedy_correct / len(lm_problems):.1%}")
 for k in [1, 2, 4, 8, 16]:
-    pk = mk = 0.0
-    for i, (a, b) in enumerate(lm_probs):
-        ans = [last_number(t) for t in s_text[i * N:(i + 1) * N]]
-        pk += pass_at_k(N, sum(x == str(a + b) for x in ans), k)
-        mk += rl.majority_vote(ans[:k]) == str(a + b)
-    print(f"k = {k:2d}: pass@k = {pk / len(lm_probs):6.1%}   maj@k = {mk / len(lm_probs):6.1%}")
+    pass_total = maj_total = 0.0
+    for index, (a, b) in enumerate(lm_problems):
+        answers = [
+            last_number(text) for text in sampled_texts[index * N : (index + 1) * N]
+        ]
+        num_correct = sum(answer == str(a + b) for answer in answers)
+        pass_total += pass_at_k(N, num_correct, k)
+        maj_total += rl.majority_vote(answers[:k]) == str(a + b)
+    print(
+        f"k = {k:2d}: pass@k = {pass_total / len(lm_problems):6.1%}"
+        f"   maj@k = {maj_total / len(lm_problems):6.1%}"
+    )
 del lm
 
 %% md
@@ -872,25 +1270,47 @@ Two small experiments test two parts of the recipe:
 %% code
 zero_model = rl.sft_addition_gpt(task, steps=1, device=device)
 zero_rl = copy.deepcopy(zero_model)
-h0 = rl.grpo_train(zero_rl, task, rl.GRPOConfig(steps=20, lr=3e-4, mu=2), verbose=False)
-print(f"RL from a model with 1 SFT step: mean reward of 20 steps {sum(x['reward'] for x in h0) / len(h0):.3f}, "
-      f"largest reward of a step {max(x['reward'] for x in h0):.3f}, "
-      f"groups with zero advantage {sum(x['frac_zero_adv'] for x in h0) / len(h0):.1%}")
+zero_history = rl.grpo_train(
+    zero_rl, task, rl.GRPOConfig(steps=20, lr=3e-4, mu=2), verbose=False
+)
+zero_rewards = [record["reward"] for record in zero_history]
+zero_adv_fractions = [record["frac_zero_adv"] for record in zero_history]
+print(
+    f"RL from a model with 1 SFT step: mean reward of 20 steps"
+    f" {sum(zero_rewards) / len(zero_rewards):.3f},"
+    f" largest reward of a step {max(zero_rewards):.3f},"
+    f" groups with zero advantage {sum(zero_adv_fractions) / len(zero_adv_fractions):.1%}"
+)
+
+
+def print_accuracy_row(label, model, kept="", distinct=""):
+    greedy_acc = rl.accuracy(model, task, eval_problems)
+    sample_acc = rl.accuracy(model, task, eval_problems, greedy=False)
+    print(f"{label:16s} {kept:>6} {distinct:>18} {greedy_acc:12.1%} {sample_acc:12.1%}")
+
 
 rs_problems = task.problems(512, seed=999)
-print(f"\n{'SFT data from':16s} {'kept':>6s} {'distinct problems':>18s} {'test greedy':>12s} {'test sample':>12s}")
-print(f"{'(no RS, start)':16s} {'':>6s} {'':>18s} {rl.accuracy(sft_model, task, eval_problems):12.1%} "
-      f"{rl.accuracy(sft_model, task, eval_problems, greedy=False):12.1%}")
+print(
+    f"\n{'SFT data from':16s} {'kept':>6s} {'distinct problems':>18s}"
+    f" {'test greedy':>12s} {'test sample':>12s}"
+)
+print_accuracy_row("(no RS, start)", sft_model)
 for name, teacher in [("SFT model", sft_model), ("GRPO policy", policy)]:
-    ro = rl.sample_groups(teacher, task, rs_problems, 8, generator=torch.Generator().manual_seed(5))
-    owners = [p for p in rs_problems for _ in range(8)]
-    keep = [f"{a}+{b}={t}" for t, (a, b) in zip(ro.texts, owners) if task.reward(t, a, b) > 0]
-    student = rl.finetune_on_texts(copy.deepcopy(sft_model), task, keep, steps=150, lr=1e-3)
-    print(f"{name:16s} {len(keep):6d} {len(set(k.split('=')[0] for k in keep)):18d} "
-          f"{rl.accuracy(student, task, eval_problems):12.1%} {rl.accuracy(student, task, eval_problems, greedy=False):12.1%}")
-for name, m in [("GRPO policy", policy)]:
-    print(f"{'(the teacher)':16s} {'':>6s} {'':>18s} {rl.accuracy(m, task, eval_problems):12.1%} "
-          f"{rl.accuracy(m, task, eval_problems, greedy=False):12.1%}")
+    generator = torch.Generator().manual_seed(5)
+    rollout = rl.sample_groups(teacher, task, rs_problems, 8, generator=generator)
+    row_problems = [problem for problem in rs_problems for _ in range(8)]
+    # rejection sampling: keep only the correct samples, as full "a+b=s." strings
+    kept_texts = [
+        f"{a}+{b}={text}"
+        for text, (a, b) in zip(rollout.texts, row_problems)
+        if task.reward(text, a, b) > 0
+    ]
+    student = rl.finetune_on_texts(
+        copy.deepcopy(sft_model), task, kept_texts, steps=150, lr=1e-3
+    )
+    distinct_prompts = {text.split("=")[0] for text in kept_texts}
+    print_accuracy_row(name, student, len(kept_texts), len(distinct_prompts))
+print_accuracy_row("(the teacher)", policy)
 
 %% md
 **Result.**
@@ -906,37 +1326,70 @@ The cell trains `Qwen/Qwen2.5-0.5B-Instruct` on GSM8K with the TRL `GRPOTrainer`
 %% code gpu
 # Needs: 1 NVIDIA GPU with at least 24 GB (tested target: L40S, 48 GB) and TRL >= 1.0.
 # Downloads Qwen2.5-0.5B-Instruct (about 1 GB) and 2,000 GSM8K questions. 50 steps for a quick test.
-import re
 from datasets import load_dataset
-from trl import GRPOConfig as TRLGRPOConfig, GRPOTrainer
+from trl import GRPOConfig as TRLGRPOConfig
+from trl import GRPOTrainer
+
 from llmlab.env import repo_root
 
 SYSTEM = "Solve the math problem step by step. At the end, write the final answer as a number after '####'."
 gsm = load_dataset("openai/gsm8k", "main", split="train[:2000]")
-gsm = gsm.map(lambda row: {"prompt": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": row["question"]}],
-                           "answer": row["answer"].split("####")[-1].strip().replace(",", "")},
-              remove_columns=gsm.column_names)
+gsm = gsm.map(
+    lambda row: {
+        "prompt": [
+            {"role": "system", "content": SYSTEM},
+            {"role": "user", "content": row["question"]},
+        ],
+        "answer": row["answer"].split("####")[-1].strip().replace(",", ""),
+    },
+    remove_columns=gsm.column_names,
+)
+
 
 def correctness_reward(completions, answer, **kwargs):
     """1.0 if the last number in the completion equals the reference answer."""
-    out = []
-    for comp, ref in zip(completions, answer):
-        nums = re.findall(r"-?\d+(?:\.\d+)?", comp[0]["content"].replace(",", ""))
-        out.append(1.0 if nums and abs(float(nums[-1]) - float(ref)) < 1e-6 else 0.0)
-    return out
+    rewards = []
+    for completion, reference in zip(completions, answer):
+        text = completion[0]["content"].replace(",", "")
+        numbers = re.findall(r"-?\d+(?:\.\d+)?", text)
+        is_correct = bool(numbers) and abs(float(numbers[-1]) - float(reference)) < 1e-6
+        rewards.append(1.0 if is_correct else 0.0)
+    return rewards
+
 
 args = TRLGRPOConfig(
     output_dir=str(repo_root() / "data" / "23_trl_grpo"),
-    loss_type="dr_grpo", scale_rewards="none", epsilon_high=0.28, beta=0.0, mask_truncated_completions=True,
-    num_generations=8, per_device_train_batch_size=8, gradient_accumulation_steps=4,
-    max_completion_length=384, temperature=1.0, learning_rate=1e-6, max_steps=50,
-    logging_steps=5, bf16=True, report_to="none", save_strategy="no",
+    loss_type="dr_grpo",
+    scale_rewards="none",
+    epsilon_high=0.28,
+    beta=0.0,
+    mask_truncated_completions=True,
+    num_generations=8,
+    per_device_train_batch_size=8,
+    gradient_accumulation_steps=4,
+    max_completion_length=384,
+    temperature=1.0,
+    learning_rate=1e-6,
+    max_steps=50,
+    logging_steps=5,
+    bf16=True,
+    report_to="none",
+    save_strategy="no",
 )
-trainer = GRPOTrainer(model="Qwen/Qwen2.5-0.5B-Instruct", reward_funcs=correctness_reward, args=args, train_dataset=gsm)
+trainer = GRPOTrainer(
+    model="Qwen/Qwen2.5-0.5B-Instruct",
+    reward_funcs=correctness_reward,
+    args=args,
+    train_dataset=gsm,
+)
 trainer.train()
-for rec in trainer.state.log_history:
-    if "reward" in rec:
-        print(f"step {rec['step']:4d}  reward {rec['reward']:.3f}  completion length {rec.get('completions/mean_length', float('nan')):.0f}")
+for record in trainer.state.log_history:
+    if "reward" in record:
+        mean_length = record.get("completions/mean_length", float("nan"))
+        print(
+            f"step {record['step']:4d}  reward {record['reward']:.3f}"
+            f"  completion length {mean_length:.0f}"
+        )
 
 %% md
 ### 🧑‍🔬 Bonus challenges

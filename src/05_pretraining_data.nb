@@ -28,6 +28,7 @@ A pretraining set is mostly web text. The raw web is mostly menus, shops, spam, 
 ## 0. Setup
 
 %% code
+import itertools
 import random
 import time
 from collections import Counter
@@ -59,19 +60,24 @@ Each crawl has a file `wet.paths.gz` that lists all its WET files. WET file numb
 
 %% code
 print("newest crawls:", dp.latest_crawls())
-wet_path, warc_path, wet_url, warc_url = dp.download_cc_sample(dp.CRAWL, index=0, warc_mib=40)
+wet_path, warc_path, wet_url, warc_url = dp.download_cc_sample(
+    dp.CRAWL, index=0, warc_mib=40
+)
 print("WET :", wet_url, f"({wet_path.stat().st_size / 1e6:.0f} MB)")
 print("WARC:", warc_url, f"(first {warc_path.stat().st_size / 2**20:.0f} MiB)")
 
 t0 = time.time()
 wet_docs = list(dp.iter_wet(wet_path))
-wet_by_id = {d["id"]: d for d in wet_docs}
-warc_pages = [p for p in dp.iter_warc_html(warc_path) if p["id"] in wet_by_id]
-print(f"{len(wet_docs)} WET documents, {len(warc_pages)} HTML pages in the WARC prefix that also have a WET record "
-      f"({time.time() - t0:.1f} s)")
-d = wet_docs[1]
-print("\nOne WET record:", d["url"], "| CC language tag:", d["cc_lang"])
-print(d["text"][:400])
+wet_by_id = {doc["id"]: doc for doc in wet_docs}
+# Keep only the HTML pages that also have a WET record, so that we can compare the two.
+warc_pages = [page for page in dp.iter_warc_html(warc_path) if page["id"] in wet_by_id]
+print(
+    f"{len(wet_docs)} WET documents, {len(warc_pages)} HTML pages in the WARC prefix that also have a WET record "
+    f"({time.time() - t0:.1f} s)"
+)
+example = wet_docs[1]
+print("\nOne WET record:", example["url"], "| CC language tag:", example["cc_lang"])
+print(example["text"][:400])
 
 %% md
 ### Language ID
@@ -83,15 +89,29 @@ GlotLID (Kargaran et al., 2023) has many more labels (its v4 model card lists 2 
 %% code
 lid = dp.load_lid()
 t0 = time.time()
-langs, lang_p = dp.lang_id(lid, [d["text"] for d in wet_docs])
+langs, lang_probs = dp.lang_id(lid, [doc["text"] for doc in wet_docs])
 print(f"language ID for {len(wet_docs)} documents: {time.time() - t0:.1f} s")
 print("top languages:", Counter(langs).most_common(8))
-is_en = (np.array(langs) == "en") & (lang_p >= 0.65)
-print(f"English with p >= 0.65: {is_en.sum()} documents ({is_en.mean():.0%}), "
-      f"{sum(len(d['text'].encode()) for d, e in zip(wet_docs, is_en) if e) / 1e6:.0f} MB of text")
+is_en = (np.array(langs) == "en") & (lang_probs >= 0.65)
+en_bytes = sum(
+    len(doc["text"].encode()) for doc, english in zip(wet_docs, is_en) if english
+)
+print(
+    f"English with p >= 0.65: {is_en.sum()} documents ({is_en.mean():.0%}), "
+    f"{en_bytes / 1e6:.0f} MB of text"
+)
 
-agree = [(l == "en") == ("eng" in (d["cc_lang"] or "").split(",")[:1]) for d, l in zip(wet_docs, langs)]
-print(f"agreement with the language tag of Common Crawl (first language = 'eng' or not): {np.mean(agree):.1%}")
+
+def cc_says_english(doc):
+    """True if the first language in the Common Crawl tag (for example "eng,fra") is English."""
+    cc_langs = (doc["cc_lang"] or "").split(",")
+    return cc_langs[0] == "eng"
+
+
+agree = [(lang == "en") == cc_says_english(doc) for doc, lang in zip(wet_docs, langs)]
+print(
+    f"agreement with the language tag of Common Crawl (first language = 'eng' or not): {np.mean(agree):.1%}"
+)
 
 %% md
 ### ✍️ Exercise 1 ⭐ — label a sample of web pages by hand
@@ -103,38 +123,46 @@ Read each page. Give it the label **1** if you want the text in a pretraining se
 The solution uses the labels that the author of this notebook gave (`dp.LABELS`). Your labels can differ. A real project uses several labelers and measures their agreement.
 
 %% code
-wet_index = {d["id"]: n for n, d in enumerate(wet_docs)}
-en_pages = [p for p in warc_pages if is_en[wet_index[p["id"]]]]
-sample = [p for p in en_pages if p["url"] in dp.LABELS]
-sample.sort(key=lambda p: list(dp.LABELS).index(p["url"]))
-sample_wet = [wet_by_id[p["id"]]["text"] for p in sample]
+wet_position = {doc["id"]: position for position, doc in enumerate(wet_docs)}
+en_pages = [page for page in warc_pages if is_en[wet_position[page["id"]]]]
+sample = [page for page in en_pages if page["url"] in dp.LABELS]
+label_order = list(dp.LABELS)
+sample.sort(key=lambda page: label_order.index(page["url"]))
+sample_wet = [wet_by_id[page["id"]]["text"] for page in sample]
 print(f"{len(sample)} pages to label\n")
-for i, (p, t) in enumerate(zip(sample, sample_wet)):
-    body = " | ".join(line for line in t.split("\n") if len(line.split()) >= 8)[:160]
-    print(f"[{i:2d}] {p['url'][:70]}\n     {body}")
+for i, (page, text) in enumerate(zip(sample, sample_wet)):
+    # Show only the lines with 8 or more words: these are usually the prose.
+    long_lines = [line for line in text.split("\n") if len(line.split()) >= 8]
+    body = " | ".join(long_lines)[:160]
+    print(f"[{i:2d}] {page['url'][:70]}\n     {body}")
 
 %% code
 # >>> EXERCISE 1: your labels
-# TODO: make `labels` a list of 50 ints (1 = keep, 0 = drop), in the order of the printout above.
-# TODO: example: labels = [1, 0, 1, ...]
+# TODO: make `labels` a list of 50 ints (1 = keep, 0 = drop), one for each page, in the
+#       order of the printout above (page [0] first).
 # ---
-labels = [dp.LABELS[p["url"]] for p in sample]
+labels = [dp.LABELS[page["url"]] for page in sample]
 # <<<
 labels = np.array(labels)
 
 %% hint
-Look at the lines with 8 or more words in the printout. A page with no such lines is almost always a 0: it is menus, prices, or a "please wait" page.
+Ask one question for each page: "Can a model learn language or facts from this text?" A pretraining set exists to teach a model, so a page that teaches nothing is a 0, even if it is not harmful. Do not think long about one page, because the filters later make many more errors than one borderline label.
 
 %% hint
-Spam that reads well (a casino guide, a page that sells drugs) is a 0 for most labelers. The goal of the set is text that teaches a model something.
+The printout shows only the lines with 8 or more words, because prose has long lines and menus have short lines. If a page has no such lines, then it is almost always a 0: menus, prices, or a "please wait" page.
+
+%% hint
+Spam that reads well (a casino guide, a page that sells drugs) is a 0 for most labelers. Its sentences are correct, but it teaches nothing. Label it 0, because Section 3 uses these pages to show what rules cannot see.
 
 %% code
 # ✅ Check Exercise 1
 assert len(labels) == len(sample) == 50, "give one label for each of the 50 pages"
 assert set(labels.tolist()) <= {0, 1}, "labels must be 0 or 1"
 assert 5 <= labels.sum() <= 45, "use both labels: some pages are good, most are not"
-ref = np.array([dp.LABELS[p["url"]] for p in sample])
-print(f"you kept {labels.sum()} of 50 pages. Agreement with the reference labels: {(labels == ref).mean():.0%}")
+_reference = np.array([dp.LABELS[page["url"]] for page in sample])
+print(
+    f"you kept {labels.sum()} of 50 pages. Agreement with the reference labels: {(labels == _reference).mean():.0%}"
+)
 passed(1)
 
 %% md
@@ -153,27 +181,43 @@ The module has three extractors:
 The cell measures three things for each extractor on the 50 labeled pages: the time, the mean length, and the fraction of lines that are shorter than 30 characters. Most menu items are short lines.
 
 %% code
-extractors = {"trafilatura": dp.extract_trafilatura, "resiliparse": dp.extract_resiliparse,
-              "simple (lxml)": dp.html_to_text_simple}
-texts = {"WET": sample_wet}
-print(f"{'source':15s} {'time (s)':>9s} {'mean chars':>11s} {'short-line fraction':>20s}")
-for name, fn in extractors.items():
+extractors = {
+    "trafilatura": dp.extract_trafilatura,
+    "resiliparse": dp.extract_resiliparse,
+    "simple (lxml)": dp.html_to_text_simple,
+}
+texts = {"WET": sample_wet}  # source name -> the 50 texts of the labeled pages
+extract_seconds = {}
+for name, extract in extractors.items():
     t0 = time.time()
-    texts[name] = [fn(p["html"]) for p in sample]
-    texts[name + "_time"] = time.time() - t0
+    texts[name] = [extract(page["html"]) for page in sample]
+    extract_seconds[name] = time.time() - t0
 
-def short_line_fraction(t):
-    lines = [l for l in t.split("\n") if l.strip()]
-    return np.mean([len(l) < 30 for l in lines]) if lines else 1.0
 
-for name in ["WET", *extractors]:
-    tt = f"{texts[name + '_time']:9.2f}" if name != "WET" else f"{'-':>9s}"
-    print(f"{name:15s} {tt} {np.mean([len(t) for t in texts[name]]):11.0f} "
-          f"{np.mean([short_line_fraction(t) for t in texts[name]]):20.2f}")
-i = 13
-print(f"\nPage [{i}] {sample[i]['url'][:60]} (label {labels[i]})")
-print("WET        :", sample_wet[i][:230].replace("\n", " | "))
-print("trafilatura:", texts["trafilatura"][i][:230].replace("\n", " | "))
+def short_line_fraction(text):
+    """The fraction of non-empty lines with fewer than 30 characters (1.0 for an empty text)."""
+    lines = [line for line in text.split("\n") if line.strip()]
+    if not lines:
+        return 1.0
+    return np.mean([len(line) < 30 for line in lines])
+
+
+print(
+    f"{'source':15s} {'time (s)':>9s} {'mean chars':>11s} {'short-line fraction':>20s}"
+)
+for name, source_texts in texts.items():
+    seconds = (
+        f"{extract_seconds[name]:9.2f}" if name in extract_seconds else f"{'-':>9s}"
+    )
+    mean_chars = np.mean([len(text) for text in source_texts])
+    mean_short = np.mean([short_line_fraction(text) for text in source_texts])
+    print(f"{name:15s} {seconds} {mean_chars:11.0f} {mean_short:20.2f}")
+page_index = 13
+print(
+    f"\nPage [{page_index}] {sample[page_index]['url'][:60]} (label {labels[page_index]})"
+)
+print("WET        :", sample_wet[page_index][:230].replace("\n", " | "))
+print("trafilatura:", texts["trafilatura"][page_index][:230].replace("\n", " | "))
 
 %% md
 **Result.** trafilatura cuts the mean length by about a third and the fraction of short lines from 0.66 to 0.37. resiliparse is between WET and trafilatura, and it is many times faster than trafilatura (read the time column. DCLM reports 8 times on its setup). The simple `lxml` extractor drops the `<nav>` tags but keeps the menus that are made of `<div>` and `<li>`, so its output is almost the same as WET. No extractor is perfect: on page 13 (a university menu page), trafilatura keeps the full menu.
@@ -217,46 +261,75 @@ Write `fineweb_rules(text)`. It returns the name of the first rule that fires, o
 
 %% code
 def fineweb_rules(text):
+    """Returns the name of the first FineWeb rule that fires, or None if text passes.
+
+    The names, in the order of the checks: "fineweb_empty" (no non-empty line),
+    "fineweb_line_punct" (rule 1), "fineweb_dup_line_chars" (rule 2),
+    "fineweb_short_lines" (rule 3).
+    """
     # >>> EXERCISE 2: the FineWeb rules
-    # TODO: lines = the non-empty lines. If there are none, return "fineweb_empty".
-    # TODO: rule 1: fraction of lines ending in dp.TERMINAL_PUNCT <= 0.12  -> "fineweb_line_punct"
-    # TODO: rule 2: chars in repeated lines / all line chars >= 0.1        -> "fineweb_dup_line_chars"
-    # TODO: rule 3: fraction of lines with len < 30 >= 0.67                 -> "fineweb_short_lines"
-    # TODO: return None if no rule fires
+    # TODO: apply the three FineWeb rules above to the non-empty lines of text, in order,
+    #       and return the name of the first rule that fires (or None).
     # ---
-    lines = [l for l in text.split("\n") if l.strip()]
+    lines = [line for line in text.split("\n") if line.strip()]
     if not lines:
         return "fineweb_empty"
-    if sum(l.rstrip().endswith(dp.TERMINAL_PUNCT) for l in lines) / len(lines) <= 0.12:
+
+    n_punct_lines = sum(line.rstrip().endswith(dp.TERMINAL_PUNCT) for line in lines)
+    if n_punct_lines / len(lines) <= 0.12:
         return "fineweb_line_punct"
-    seen, dup_chars = set(), 0
-    for l in lines:
-        if l in seen:
-            dup_chars += len(l)
-        seen.add(l)
-    if dup_chars / sum(len(l) for l in lines) >= 0.1:
+
+    seen = set()
+    dup_chars = 0  # characters in the copies after the first
+    for line in lines:
+        if line in seen:
+            dup_chars += len(line)
+        seen.add(line)
+    total_chars = sum(len(line) for line in lines)
+    if dup_chars / total_chars >= 0.1:
         return "fineweb_dup_line_chars"
-    if sum(len(l) < 30 for l in lines) / len(lines) >= 0.67:
+
+    n_short_lines = sum(len(line) < 30 for line in lines)
+    if n_short_lines / len(lines) >= 0.67:
         return "fineweb_short_lines"
     return None
     # <<<
 
 %% hint
-`str.endswith` accepts a tuple: `line.rstrip().endswith(dp.TERMINAL_PUNCT)`.
+All three rules are fractions over the same list of non-empty lines, so make this list once. Make it first, because an empty list must return `"fineweb_empty"` before any division by its length. The order of the checks matters too, because the function returns the name of the FIRST rule that fires, and the check compares this name with `dp.fineweb_filter`.
 
 %% hint
-For rule 2, keep a `set` of the lines that you saw. When a line is already in the set, add `len(line)` to a counter.
+Rule 1 asks "does a line end like a sentence?". Use `rstrip()` before the test, because many lines end with a space. `str.endswith` accepts a tuple of suffixes, so one call tests all of `dp.TERMINAL_PUNCT`. In Python, `True` counts as 1 in a `sum`.
+
+%% hint
+Rule 2 counts only the copies after the first one, because the first copy is real content. Thus you need to know, for each line, if you saw it before. A `set` answers this in constant time. A `Counter` of all lines gives a different number: it does not tell you which copy is the first.
 
 %% code
 # ✅ Check Exercise 2
 assert fineweb_rules("Home\nShop\nAbout us\nContact") == "fineweb_line_punct"
-assert fineweb_rules("A full sentence that ends here.\n" * 3) == "fineweb_dup_line_chars"
-_short = "\n".join(["Menu.", "Shop.", "Cart."] + ["This line is long enough to count as a real line of text."])
+assert (
+    fineweb_rules("A full sentence that ends here.\n" * 3) == "fineweb_dup_line_chars"
+)
+_short = "\n".join(
+    ["Menu.", "Shop.", "Cart."]
+    + ["This line is long enough to count as a real line of text."]
+)
 assert fineweb_rules(_short) == "fineweb_short_lines", fineweb_rules(_short)
-assert fineweb_rules("This is the first sentence of a short paragraph.\nThis is a second, different sentence.") is None
+assert (
+    fineweb_rules(
+        "This is the first sentence of a short paragraph.\nThis is a second, different sentence."
+    )
+    is None
+)
 assert fineweb_rules("\n\n") == "fineweb_empty"
-_mismatch = [t for t in sample_wet + labeled if fineweb_rules(t) != dp.fineweb_filter(t)]
-assert not _mismatch, f"{len(_mismatch)} documents give a different result than dp.fineweb_filter"
+_mismatch = [
+    _text
+    for _text in sample_wet + labeled
+    if fineweb_rules(_text) != dp.fineweb_filter(_text)
+]
+assert (
+    not _mismatch
+), f"{len(_mismatch)} documents give a different result than dp.fineweb_filter"
 passed(2)
 
 %% md
@@ -266,29 +339,53 @@ FineWeb chose each threshold from histograms of a "high-quality" and a "low-qual
 
 %% code
 bad_words = dp.load_bad_words()
+
+
+def c4_reason(text):
+    """The C4 rule that fires (or None). c4_filter also returns the kept text, which we skip."""
+    _, reason = dp.c4_filter(text, bad_words)
+    return reason
+
+
+def c4_bad_words_only(text):
+    return c4_reason(text) == "c4_bad_words"
+
+
+def gopher_and_fineweb(text):
+    return dp.gopher_quality(text) or dp.gopher_repetition(text) or fineweb_rules(text)
+
+
 rule_sets = {
     "Gopher quality": dp.gopher_quality,
     "Gopher repetition": dp.gopher_repetition,
-    "C4 (all rules)": lambda t: dp.c4_filter(t, bad_words)[1],
-    "  C4 bad words only": lambda t: dp.c4_filter(t, bad_words)[1] == "c4_bad_words" or None,
+    "C4 (all rules)": c4_reason,
+    "  C4 bad words only": c4_bad_words_only,
     "FineWeb (3 rules)": fineweb_rules,
 }
-good, bad = labels == 1, labels == 0
+good = labels == 1
+bad = labels == 0
 print(f"{good.sum()} good and {bad.sum()} bad pages\n")
-print(f"{'rule set':22s} | {'WET: FP rate':>12s} {'catch rate':>10s} | {'trafilatura: FP rate':>20s} {'catch rate':>10s}")
+print(
+    f"{'rule set':22s} | {'WET: FP rate':>12s} {'catch rate':>10s} | {'trafilatura: FP rate':>20s} {'catch rate':>10s}"
+)
 for name, rule in rule_sets.items():
-    row = []
-    for src in ("WET", "trafilatura"):
-        fired = np.array([bool(rule(t)) for t in texts[src]])
-        row += [fired[good].mean(), fired[bad].mean()]
-    print(f"{name:22s} | {row[0]:12.0%} {row[1]:10.0%} | {row[2]:20.0%} {row[3]:10.0%}")
+    rates = []  # FP rate and catch rate on WET, then on trafilatura
+    for source in ("WET", "trafilatura"):
+        fired = np.array([bool(rule(text)) for text in texts[source]])
+        rates += [fired[good].mean(), fired[bad].mean()]
+    print(
+        f"{name:22s} | {rates[0]:12.0%} {rates[1]:10.0%} | {rates[2]:20.0%} {rates[3]:10.0%}"
+    )
 
-all_rules = lambda t: dp.gopher_quality(t) or dp.gopher_repetition(t) or fineweb_rules(t)
-fired = np.array([bool(all_rules(t)) for t in labeled])
-print(f"\nGopher + FineWeb on trafilatura text: keeps {(~fired)[good].sum()}/{good.sum()} good pages, "
-      f"and {(~fired)[bad].sum()}/{bad.sum()} bad pages")
-print("good pages that the bad-word rule removes:",
-      [sample[i]["url"][:55] for i in np.where(good)[0] if dp.c4_filter(labeled[i], bad_words)[1] == "c4_bad_words"])
+kept = ~np.array([bool(gopher_and_fineweb(text)) for text in labeled])
+print(
+    f"\nGopher + FineWeb on trafilatura text: keeps {kept[good].sum()}/{good.sum()} good pages, "
+    f"and {kept[bad].sum()}/{bad.sum()} bad pages"
+)
+removed_good_urls = [
+    sample[i]["url"][:55] for i in np.where(good)[0] if c4_bad_words_only(labeled[i])
+]
+print("good pages that the bad-word rule removes:", removed_good_urls)
 
 %% md
 **Result.** Read your own table. With the reference labels:
@@ -319,14 +416,21 @@ The web has many copies: mirrors, templates, and pages that quote each other. Le
 Hash a normalized copy of each document (lowercase, no punctuation, single spaces). Two documents with the same hash are copies.
 
 %% code
-labeled_ids = {p["id"] for p in sample}
-en_texts = [d["text"] for d, e in zip(wet_docs, is_en) if e and d["id"] not in labeled_ids]
-hashes = Counter(dp.exact_hash(t) for t in en_texts)
-n_dup = sum(c - 1 for c in hashes.values())
-print(f"{len(en_texts)} English documents, {n_dup} exact copies ({n_dup / len(en_texts):.1%})")
-top = hashes.most_common(1)[0]
-print(f"the most common text occurs {top[1]} times:",
-      repr(next(t for t in en_texts if dp.exact_hash(t) == top[0])[:120]))
+labeled_ids = {page["id"] for page in sample}
+# The English WET documents without the labeled pages: the "pool" of the rest of the notebook.
+en_texts = [
+    doc["text"]
+    for doc, english in zip(wet_docs, is_en)
+    if english and doc["id"] not in labeled_ids
+]
+hash_counts = Counter(dp.exact_hash(text) for text in en_texts)
+n_dup = sum(count - 1 for count in hash_counts.values())  # all copies after the first
+print(
+    f"{len(en_texts)} English documents, {n_dup} exact copies ({n_dup / len(en_texts):.1%})"
+)
+top_hash, top_count = hash_counts.most_common(1)[0]
+top_text = next(text for text in en_texts if dp.exact_hash(text) == top_hash)
+print(f"the most common text occurs {top_count} times:", repr(top_text[:120]))
 
 %% md
 ### Near duplicates: Jaccard similarity and MinHash
@@ -350,56 +454,81 @@ Exact hashes miss copies with a changed date or a different ad. The standard mea
 
 ### ✍️ Exercise 3 ⭐⭐⭐ — MinHash signatures and LSH bands
 
-1. `minhash(h, a, c)`: `h` is a 1-D `uint64` array of shingle hashes (all below $p$). `a` and `c` are arrays of shape `(k,)`. Return the signature of shape `(k,)`: for each $j$, the minimum over $x$ of $(a_j x + c_j) \bmod p$. Use broadcasting, not a Python loop. All values are below $2^{31}$, so $a_j x < 2^{62}$ fits in `uint64`.
-2. `lsh_pairs(sigs, b, r)`: `sigs` has shape `(n, b*r)`. Return the set of pairs `(i, j)` with `i < j` that have the same `r` values in at least one band.
+1. `minhash(h, a, c)`: `h` is a 1-D `uint64` array of shingle hashes (all below $p$). `a` and `c` are arrays of shape `(k,)`. Return the signature $\operatorname{sig}(A)$ of shape `(k,)`. Do not use a Python loop. All values are below $2^{31}$, so $a_j x < 2^{62}$ fits in `uint64`.
+2. `lsh_pairs(sigs, b, r)`: `sigs` has shape `(n, b*r)`. Band number $t$ is the columns $t\,r \dots (t+1)\,r - 1$. Return the set of pairs `(i, j)` with `i < j` that have the same `r` values in at least one band. Do not compare all pairs of documents.
 
 %% code
 P = np.uint64(dp.PRIME)
 
+
 def minhash(h, a, c):
+    """h: (m,) uint64 shingle hashes. a, c: (k,) uint64. Returns sig, (k,) uint64."""
     # >>> EXERCISE 3a: MinHash signature
-    # TODO: compute (a[:, None] * h[None, :] + c[:, None]) % P, shape (k, len(h))
-    # TODO: return the minimum along axis 1
+    # TODO: return sig[j] = min over x in h of (a[j] * x + c[j]) mod P, for all j at once
+    #       (no Python loop).
     # ---
-    return ((a[:, None] * h[None, :] + c[:, None]) % P).min(axis=1)
+    all_hashes = (
+        a[:, None] * h[None, :] + c[:, None]
+    ) % P  # (k, m): h_j(x) for all j, x
+    return all_hashes.min(axis=1)
     # <<<
 
+
 def lsh_pairs(sigs, b, r):
+    """sigs: (n, b*r). Returns the set of candidate pairs (i, j) with i < j."""
     # >>> EXERCISE 3b: LSH candidate pairs
-    # TODO: for each band, make a dict: key = sigs[i, band*r:(band+1)*r].tobytes(), value = list of i
-    # TODO: every two documents in the same bucket form a pair (i, j) with i < j
+    # TODO: return the pairs (i, j), i < j, whose r values are equal in at least one of
+    #       the b bands. Find them through buckets, not with a loop over all pairs.
     # ---
     pairs = set()
     for band in range(b):
-        buckets = {}
-        for i in range(len(sigs)):
-            buckets.setdefault(sigs[i, band * r:(band + 1) * r].tobytes(), []).append(i)
-        for ids in buckets.values():
-            pairs.update((ids[x], ids[y]) for x in range(len(ids)) for y in range(x + 1, len(ids)))
+        band_rows = sigs[:, band * r : (band + 1) * r]  # (n, r)
+        buckets = {}  # the r values of the band -> the documents with these values
+        for doc, row in enumerate(band_rows):
+            buckets.setdefault(row.tobytes(), []).append(doc)
+        for docs in buckets.values():
+            # docs is in increasing order, so each pair has i < j.
+            pairs.update(itertools.combinations(docs, 2))
     return pairs
     # <<<
 
 %% hint
-`a[:, None] * h[None, :]` has the shape `(k, m)`. Add `c[:, None]`, take `% P`, then `.min(axis=1)`. Keep everything `np.uint64`.
+For 3a, you need the value $h_j(x)$ for every pair of a hash function $j$ and a shingle $x$: a `(k, m)` table. Then the signature is the minimum of each row. Broadcasting makes this table in one expression: give `a` and `c` a new last axis and `h` a new first axis (`a[:, None]` has shape `(k, 1)`). Keep all arrays `np.uint64`, because a mix with Python ints can change the dtype to `float64` and lose precision.
 
 %% hint
-Bytes are hashable, so `row.tobytes()` works as a dict key. Indices are added in increasing order, so `ids[x] < ids[y]` for `x < y`.
+For 3b, two documents are a candidate pair if their `r` values in one band are equal. Equal keys go to the same dict entry, so a dict from "the `r` values" to "the list of documents" finds all equal rows in one pass. This costs $O(n)$ for each band, and not $O(n^2)$. A numpy row is not hashable, but its bytes are: `row.tobytes()` is a good key.
+
+%% hint
+In each bucket, every two documents form a pair. If you add the document indices in increasing order, then each list is sorted, so each pair comes out as `(i, j)` with `i < j`. `itertools.combinations(docs, 2)` gives all pairs of a list. Use a `set` for the result, because two documents that match in several bands must give only one pair.
 
 %% code
 # ✅ Check Exercise 3
 _a, _c = dp.minhash_params(256, seed=1)
-_h = dp.shingle_hashes("the quick brown fox jumps over the lazy dog " * 3)
-assert minhash(_h, _a, _c).shape == (256,)
-assert np.array_equal(minhash(_h, _a, _c), dp.minhash_signature(_h, _a, _c)), "signature differs from the reference"
-_U = np.random.default_rng(2).choice(int(P), 400, replace=False).astype(np.uint64)
-_sa, _sb = minhash(_U[:300], _a, _c), minhash(_U[100:], _a, _c)   # 200 shared of 400: J = 0.5
-_est = (_sa == _sb).mean()
-assert abs(_est - 0.5) < 0.1, f"the fraction of equal MinHash values must be about J = 0.5, got {_est:.2f}"
-_sigs = np.array([[1, 2, 3, 4], [1, 2, 9, 9], [7, 7, 3, 4], [5, 5, 5, 5]], dtype=np.uint64)
+_hashes = dp.shingle_hashes("the quick brown fox jumps over the lazy dog " * 3)
+assert minhash(_hashes, _a, _c).shape == (256,)
+assert np.array_equal(
+    minhash(_hashes, _a, _c), dp.minhash_signature(_hashes, _a, _c)
+), "signature differs from the reference"
+# Two sets of 300 that share 200 of 400 distinct values: J = 200 / 400 = 0.5.
+_universe = (
+    np.random.default_rng(2).choice(int(P), 400, replace=False).astype(np.uint64)
+)
+_sig_a = minhash(_universe[:300], _a, _c)
+_sig_b = minhash(_universe[100:], _a, _c)
+_estimate = (_sig_a == _sig_b).mean()
+assert (
+    abs(_estimate - 0.5) < 0.1
+), f"the fraction of equal MinHash values must be about J = 0.5, got {_estimate:.2f}"
+# Band 0 is columns 0-1, band 1 is columns 2-3.
+_sigs = np.array(
+    [[1, 2, 3, 4], [1, 2, 9, 9], [7, 7, 3, 4], [5, 5, 5, 5]], dtype=np.uint64
+)
 assert lsh_pairs(_sigs, 2, 2) == {(0, 1), (0, 2)}, lsh_pairs(_sigs, 2, 2)
-_rs = np.random.default_rng(0).integers(0, 50, (60, 12)).astype(np.uint64)
-assert lsh_pairs(_rs, 6, 2) == dp.lsh_candidate_pairs(_rs, 6, 2), "pairs differ from the reference"
-print(f"estimated J = {_est:.3f} (true 0.5)")
+_random_sigs = np.random.default_rng(0).integers(0, 50, (60, 12)).astype(np.uint64)
+assert lsh_pairs(_random_sigs, 6, 2) == dp.lsh_candidate_pairs(
+    _random_sigs, 6, 2
+), "pairs differ from the reference"
+print(f"estimated J = {_estimate:.3f} (true 0.5)")
 passed(3)
 
 %% md
@@ -409,33 +538,47 @@ The cell runs exact dedup and then MinHash + LSH with the FineWeb setting on all
 
 %% code
 t0 = time.time()
-seen_hash, first = set(), []
-for i, t in enumerate(en_texts):
-    h = dp.exact_hash(t)
-    if h not in seen_hash:
-        seen_hash.add(h)
-        first.append(i)
+seen_hashes = set()
+unique_texts = []  # the first copy of each exact duplicate group, in order
+for text in en_texts:
+    text_hash = dp.exact_hash(text)
+    if text_hash not in seen_hashes:
+        seen_hashes.add(text_hash)
+        unique_texts.append(text)
 a, c = dp.minhash_params(112)
-sigs = np.stack([minhash(dp.shingle_hashes(en_texts[i]), a, c) for i in first])
+sigs = np.stack([minhash(dp.shingle_hashes(text), a, c) for text in unique_texts])
 pairs = lsh_pairs(sigs, 14, 8)
-roots = dp.clusters_from_pairs(len(first), pairs)
-n_mh = len(first) - len(set(roots))
-print(f"MinHash for {len(first)} documents: {time.time() - t0:.1f} s")
-print(f"exact dedup removes {len(en_texts) - len(first)}, MinHash removes {n_mh} more "
-      f"({(len(en_texts) - len(first) + n_mh) / len(en_texts):.1%} in total)")
+roots = dp.clusters_from_pairs(len(unique_texts), pairs)
+n_exact = len(en_texts) - len(unique_texts)
+n_minhash = len(unique_texts) - len(set(roots))  # each cluster keeps one document
+print(f"MinHash for {len(unique_texts)} documents: {time.time() - t0:.1f} s")
+print(
+    f"exact dedup removes {n_exact}, MinHash removes {n_minhash} more "
+    f"({(n_exact + n_minhash) / len(en_texts):.1%} in total)"
+)
 
-def jaccard(x, y):
-    sx, sy = set(dp.shingle_hashes(x).tolist()), set(dp.shingle_hashes(y).tolist())
-    return len(sx & sy) / len(sx | sy)
+
+def jaccard(text_a, text_b):
+    """The true Jaccard similarity of the shingle sets of two texts."""
+    shingles_a = set(dp.shingle_hashes(text_a).tolist())
+    shingles_b = set(dp.shingle_hashes(text_b).tolist())
+    return len(shingles_a & shingles_b) / len(shingles_a | shingles_b)
+
 
 pair_list = sorted(pairs)
-js = np.array([jaccard(en_texts[first[i]], en_texts[first[j]]) for i, j in pair_list])
-print(f"{len(pairs)} candidate pairs. True Jaccard: median {np.median(js):.2f}, "
-      f"{(js >= 0.75).mean():.0%} have J >= 0.75, {(js < 0.5).mean():.0%} have J < 0.5")
-i, j = pair_list[int(np.argmin(np.abs(js - 0.85)))]
-print(f"\nexample pair with J = {jaccard(en_texts[first[i]], en_texts[first[j]]):.2f}:")
-print("  A:", en_texts[first[i]][:150].replace("\n", " | "))
-print("  B:", en_texts[first[j]][:150].replace("\n", " | "))
+true_jaccards = np.array(
+    [jaccard(unique_texts[i], unique_texts[j]) for i, j in pair_list]
+)
+print(
+    f"{len(pairs)} candidate pairs. True Jaccard: median {np.median(true_jaccards):.2f}, "
+    f"{(true_jaccards >= 0.75).mean():.0%} have J >= 0.75, "
+    f"{(true_jaccards < 0.5).mean():.0%} have J < 0.5"
+)
+example_pair = int(np.argmin(np.abs(true_jaccards - 0.85)))  # the pair closest to 0.85
+i, j = pair_list[example_pair]
+print(f"\nexample pair with J = {true_jaccards[example_pair]:.2f}:")
+print("  A:", unique_texts[i][:150].replace("\n", " | "))
+print("  B:", unique_texts[j][:150].replace("\n", " | "))
 
 %% md
 **Result.** Exact dedup removes 3.5% of the English documents. The most common text, a "please wait" page of a bot-protection service, occurs 216 times. MinHash removes about 100 more documents. The median true $J$ of the candidate pairs is 0.75, the target of the setting. About 5% of the candidates have $J < 0.5$. This is the price of LSH: a pipeline can check the true $J$ of each candidate, but FineWeb does not. The example pair is two pages of one shop, with the same long menu and a different product.
@@ -457,42 +600,72 @@ This function of $s$ has the shape of an S. FineWeb gives the same derivation (A
 
 %% code
 def candidate_prob(s, b, r):
+    """P(candidate | s) for b bands of r rows. s: a float or a numpy array of any shape."""
     # >>> EXERCISE 4a: the S-curve
-    # TODO: return 1 - (1 - s**r)**b   (s can be a float or a numpy array)
+    # TODO: return P(candidate | s) from the formula above, with the same shape as s.
     # ---
-    return 1 - (1 - np.asarray(s, dtype=float) ** r) ** b
+    s = np.asarray(s, dtype=float)
+    p_band_match = s**r  # all r rows of one band are equal
+    p_no_band_match = (1 - p_band_match) ** b  # the b bands are independent
+    return 1 - p_no_band_match
     # <<<
+
 
 def choose_br(k, s_lo, s_hi):
+    """Returns the (b, r) with b * r == k that has the lowest cost."""
     # >>> EXERCISE 4b: the best (b, r) for k hashes
-    # TODO: try each r that divides k (b = k // r), compute the cost, return the (b, r) with the lowest cost
+    # TODO: return the (b, r) with b * r == k and the lowest cost (formula above). Check
+    #       every such pair.
     # ---
-    best = None
+    best_cost, best_br = float("inf"), None
     for r in range(1, k + 1):
-        if k % r:
+        if k % r != 0:
             continue
         b = k // r
-        cost = candidate_prob(s_lo, b, r) + 1 - candidate_prob(s_hi, b, r)
-        if best is None or cost < best[0]:
-            best = (cost, b, r)
-    return best[1], best[2]
+        false_candidate = candidate_prob(s_lo, b, r)
+        missed_copy = 1 - candidate_prob(s_hi, b, r)
+        cost = false_candidate + missed_copy
+        if cost < best_cost:
+            best_cost, best_br = cost, (b, r)
+    return best_br
     # <<<
 
 %% hint
-The probability that one band does not match is `1 - s**r`. All `b` bands are independent, so none matches with probability `(1 - s**r)**b`.
+For 4a, the formula is already in the text, so the work is to make it correct for an array. Convert `s` to a float array first (`np.asarray(s, dtype=float)`), because then the same code works for one float and for a whole curve, and integer powers do not overflow.
 
 %% hint
-Loop over `r in range(1, k + 1)` and skip each `r` with `k % r != 0`.
+For 4b, `b` and `r` are not independent: `b * r` must be `k`. Thus a choice of `r` fixes `b = k // r`, and you need only one loop, over the values of `r` that divide `k`. There are few of them (10 for 112), so you can check all and keep the best. The cost adds two errors with the same unit (a probability), so you can compare them directly.
+
+%% hint
+The check accepts several answers near the best one, because with `s_lo = 0.5` and `s_hi = 0.9` some pairs have almost the same cost. If your answer is `(112, 1)` or `(1, 112)`, then you return the first or the last pair that you tried, not the pair with the lowest cost.
 
 %% code
 # ✅ Check Exercise 4
 _s = np.linspace(0, 1, 11)
 assert np.allclose(candidate_prob(_s, 14, 8), dp.s_curve(_s, 14, 8))
 assert candidate_prob(0.0, 14, 8) == 0 and candidate_prob(1.0, 14, 8) == 1
-_mc = np.mean([np.any(np.all(np.random.default_rng(i).random((14, 8)) < 0.8, axis=1)) for i in range(4000)])
-assert abs(_mc - candidate_prob(0.8, 14, 8)) < 0.03, "the formula must match a simulation of random bands"
-assert choose_br(112, 0.5, 0.9) in [(b, 112 // b) for b in (7, 8, 14, 16, 28)], choose_br(112, 0.5, 0.9)
-print("simulated P(candidate | s=0.8) =", round(_mc, 3), "  formula:", round(float(candidate_prob(0.8, 14, 8)), 3))
+
+
+def _simulate_is_candidate(seed, s=0.8, b=14, r=8):
+    """One random pair: each of the b * r rows is equal with probability s."""
+    rows_equal = np.random.default_rng(seed).random((b, r)) < s
+    band_matches = rows_equal.all(axis=1)
+    return band_matches.any()
+
+
+_mc = np.mean([_simulate_is_candidate(seed) for seed in range(4000)])
+assert (
+    abs(_mc - candidate_prob(0.8, 14, 8)) < 0.03
+), "the formula must match a simulation of random bands"
+assert choose_br(112, 0.5, 0.9) in [
+    (b, 112 // b) for b in (7, 8, 14, 16, 28)
+], choose_br(112, 0.5, 0.9)
+print(
+    "simulated P(candidate | s=0.8) =",
+    round(_mc, 3),
+    "  formula:",
+    round(float(candidate_prob(0.8, 14, 8)), 3),
+)
 for lo, hi in [(0.5, 0.9), (0.6, 0.8), (0.3, 0.6)]:
     print(f"best (b, r) for k=112 between s={lo} and s={hi}: {choose_br(112, lo, hi)}")
 passed(4)
@@ -501,9 +674,16 @@ passed(4)
 s = np.linspace(0, 1, 201)
 plt.figure(figsize=(6, 3.2))
 for b, r in [(14, 8), (28, 4), (8, 14), (112, 1)]:
-    plt.plot(s, candidate_prob(s, b, r), label=f"b={b}, r={r}  (s*≈{(1 / b) ** (1 / r):.2f})")
-plt.plot(s, dp.s_curve(s, 450, 20), "k--", label="RefinedWeb: b=450, r=20 (9000 hashes)")
-plt.xlabel("Jaccard similarity s"); plt.ylabel("P(candidate pair)"); plt.legend(fontsize=7); plt.tight_layout(); plt.show()
+    threshold = (1 / b) ** (1 / r)  # s*, the steep part of the curve
+    plt.plot(s, candidate_prob(s, b, r), label=f"b={b}, r={r}  (s*≈{threshold:.2f})")
+plt.plot(
+    s, dp.s_curve(s, 450, 20), "k--", label="RefinedWeb: b=450, r=20 (9000 hashes)"
+)
+plt.xlabel("Jaccard similarity s")
+plt.ylabel("P(candidate pair)")
+plt.legend(fontsize=7)
+plt.tight_layout()
+plt.show()
 
 %% md
 A larger $r$ moves the curve to the right (stricter). A larger $b$ moves it to the left. With more hashes ($k = 9000$ in RefinedWeb), the curve becomes a sharp step. FineWeb Figure 13 compares its 112 hashes with the 9 000 hashes of RefinedWeb.
@@ -551,12 +731,23 @@ t0 = time.time()
 nll = dp.doc_nll(lm, lm_tok, labeled, max_tokens=256, device=device)
 spam = "Buy cheap shoes online. Best price shoes. " * 30
 print(f"NLL of 50 pages: {time.time() - t0:.1f} s")
-print(f"mean NLL (nats/token): good pages {nll[good].mean():.2f}, bad pages {nll[bad].mean():.2f}, "
-      f"repeated spam {dp.doc_nll(lm, lm_tok, [spam])[0]:.2f}")
-print(f"AUC of -NLL against your labels: {roc_auc_score(labels, -nll):.2f}   (0.5 = random)")
-terc = np.quantile(nll, [1 / 3, 2 / 3])
-for name, m in [("head", nll <= terc[0]), ("middle", (nll > terc[0]) & (nll <= terc[1])), ("tail", nll > terc[1])]:
-    print(f"  {name:6s}: {m.sum():2d} pages, {labels[m].mean():.0%} good")
+spam_nll = dp.doc_nll(lm, lm_tok, [spam])[0]
+print(
+    f"mean NLL (nats/token): good pages {nll[good].mean():.2f}, bad pages {nll[bad].mean():.2f}, "
+    f"repeated spam {spam_nll:.2f}"
+)
+print(
+    f"AUC of -NLL against your labels: {roc_auc_score(labels, -nll):.2f}   (0.5 = random)"
+)
+# The CCNet split: three equal parts by perplexity.
+low_cut, high_cut = np.quantile(nll, [1 / 3, 2 / 3])
+thirds = {
+    "head": nll <= low_cut,
+    "middle": (nll > low_cut) & (nll <= high_cut),
+    "tail": nll > high_cut,
+}
+for name, in_third in thirds.items():
+    print(f"  {name:6s}: {in_third.sum():2d} pages, {labels[in_third].mean():.0%} good")
 del lm
 
 %% md
@@ -570,30 +761,44 @@ DCLM trains a binary fastText classifier. The positive class is 200K examples fr
 
 Your version uses 1 000 + 1 000 positives (downloaded through the Hugging Face rows API) and 2 000 random English WET documents as negatives. The labeled pages are not in the training set.
 
-Write `train_quality_classifier(pos, neg)`. Use `dp.train_fasttext` (it writes the fastText training file and trains with `wordNgrams=2`). Then write `quality_score(model, texts)`, which returns P(positive) with `dp.fasttext_score`.
+Write `train_quality_classifier(pos, neg)`, which returns a trained fastText model, and `quality_score(model, texts)`, which returns P(positive) for each text.
+
+The module has two helpers. `dp.train_fasttext(pos, neg, path_stem)` writes a fastText training file under the name `path_stem`, and trains with word unigrams and bigrams (`wordNgrams=2`). It gives the label `hq` to the positives. `dp.fasttext_score(model, texts)` returns P(`hq`) for each text, as a numpy array.
 
 %% code
-oh = dp.fetch_hf_rows("teknium/OpenHermes-2.5", "default", "train", 1000, "openhermes")
+openhermes = dp.fetch_hf_rows(
+    "teknium/OpenHermes-2.5", "default", "train", 1000, "openhermes"
+)
 eli5_all = dp.fetch_hf_rows("sentence-transformers/eli5", "pair", "train", 1200, "eli5")
-eli5 = eli5_all[:1000]
-positives = [" ".join(m["value"] for m in r["conversations"]) for r in oh] + [r["question"] + " " + r["answer"] for r in eli5]
+eli5 = eli5_all[:1000]  # the last 200 are held out for the check
+openhermes_texts = [
+    " ".join(turn["value"] for turn in row["conversations"]) for row in openhermes
+]
+eli5_texts = [row["question"] + " " + row["answer"] for row in eli5]
+positives = openhermes_texts + eli5_texts
 negatives = random.Random(0).sample(en_texts, 2000)
 print(f"{len(positives)} positive and {len(negatives)} negative training documents")
 print("positive example:", positives[1500][:150])
 
+
 def train_quality_classifier(pos, neg):
+    """pos, neg: lists of texts. Returns a fastText model. Save its file as "dclm_student"."""
     # >>> EXERCISE 5a: train the classifier
-    # TODO: return dp.train_fasttext(pos, neg, "dclm_student")
+    # TODO: train and return a binary fastText classifier with pos as the "hq" class and
+    #       neg as the other class.
     # ---
     return dp.train_fasttext(pos, neg, "dclm_student")
     # <<<
 
+
 def quality_score(model, texts):
+    """Returns a numpy array of shape (len(texts),) with P(hq) of each text."""
     # >>> EXERCISE 5b: score documents
-    # TODO: return an array of P(hq) for each text (dp.fasttext_score does this)
+    # TODO: return the probability of the "hq" class for each text.
     # ---
     return dp.fasttext_score(model, texts)
     # <<<
+
 
 t0 = time.time()
 clf = train_quality_classifier(positives, negatives)
@@ -601,22 +806,30 @@ dclm_scores = quality_score(clf, labeled)
 print(f"train + score: {time.time() - t0:.1f} s")
 
 %% hint
-fastText needs one example per line, in the form `__label__x word word ...`. `dp.fasttext_line` builds this line. `dp.train_fasttext` does the full job.
+The point of this exercise is the choice of data, not the code: the positives define what "quality" means for the classifier. Thus the code is short, and the helpers in the markdown cell do the work. fastText learns from a text file with one example per line, `__label__hq word word ...`, so `dp.train_fasttext` writes this file for you (with `dp.fasttext_line`).
 
 %% hint
-`dp.fasttext_score(model, texts)` returns a numpy array of the probability of the label `hq`.
+Use the score of the `hq` class, not the predicted label. The rest of the notebook ranks documents and keeps the top part, and a ranking needs a number for each document. `dp.fasttext_score` returns this number. It calls the C++ predict directly, because the Python `predict` of some fasttext builds returns wrong probabilities.
 
 %% code
 # ✅ Check Exercise 5
-assert dclm_scores.shape == (50,) and ((0 <= dclm_scores) & (dclm_scores <= 1)).all()
-_held_pos = [r["question"] + " " + r["answer"] for r in eli5_all[1000:]]
+assert dclm_scores.shape == (50,)
+assert ((dclm_scores >= 0) & (dclm_scores <= 1)).all()
+_held_pos = [_row["question"] + " " + _row["answer"] for _row in eli5_all[1000:]]
 _neg_set = set(negatives)
-_held_neg = random.Random(1).sample([t for t in en_texts if t not in _neg_set], 200)
-_auc_held = roc_auc_score([1] * len(_held_pos) + [0] * 200, quality_score(clf, _held_pos + _held_neg))
-assert _auc_held > 0.9, f"the classifier must separate new ELI5 answers from web text (AUC {_auc_held:.2f})"
+_unused_web = [_text for _text in en_texts if _text not in _neg_set]
+_held_neg = random.Random(1).sample(_unused_web, 200)
+_auc_held = roc_auc_score(
+    [1] * len(_held_pos) + [0] * 200, quality_score(clf, _held_pos + _held_neg)
+)
+assert (
+    _auc_held > 0.9
+), f"the classifier must separate new ELI5 answers from web text (AUC {_auc_held:.2f})"
 auc_dclm = roc_auc_score(labels, dclm_scores)
 print(f"AUC on new ELI5 answers vs web text: {_auc_held:.3f}")
-print(f"AUC on your 50 labels: {auc_dclm:.2f}   (perplexity: {roc_auc_score(labels, -nll):.2f})")
+print(
+    f"AUC on your 50 labels: {auc_dclm:.2f}   (perplexity: {roc_auc_score(labels, -nll):.2f})"
+)
 passed(5)
 
 %% md
@@ -630,59 +843,97 @@ The Llama-3-70B labels are public (`HuggingFaceFW/fineweb-edu-llama3-annotations
 1. **The annotator.** A tiny annotator (SmolLM2-360M-Instruct) gets the same prompt. Instead of generation, the code forces the answer to start with `Educational score: ` and reads the probabilities of the digits 0 to 5 at the next position. The expected value $\sum_k k\,p(k)$ is the score.
 2. **The student.** A TF-IDF + ridge regression student (sklearn) learns the 70B labels, like the embedding regressor of FineWeb-Edu.
 
-Write `annotate(texts)`, which calls `dp.edu_score_llm` for each text.
+Write `annotate(texts, max_chars)`. It returns the score of the tiny annotator for each text, as a numpy array. The module function `dp.edu_score_llm(model, tok, text, max_chars)` scores one text: it builds the chat prompt with the first `max_chars` characters, runs one forward pass, and returns $\sum_k k\,p(k)$.
 
 %% code
-annotations = dp.fetch_hf_rows("HuggingFaceFW/fineweb-edu-llama3-annotations", "default", "train", 2000, "edu_annotations")
-ann_text, ann_y = [r["text"] for r in annotations], np.array([r["score"] for r in annotations])
-print("Llama-3-70B score counts in 2000 pages:", dict(sorted(Counter(ann_y.tolist()).items())))
+annotations = dp.fetch_hf_rows(
+    "HuggingFaceFW/fineweb-edu-llama3-annotations",
+    "default",
+    "train",
+    2000,
+    "edu_annotations",
+)
+ann_text = [row["text"] for row in annotations]
+ann_y = np.array([row["score"] for row in annotations])  # the Llama-3-70B scores
+print(
+    "Llama-3-70B score counts in 2000 pages:",
+    dict(sorted(Counter(ann_y.tolist()).items())),
+)
 
 annotator, ann_tok = load_small_lm("smollm2-360m-instruct", device=device)
 
+
 def annotate(texts, max_chars=600):
+    """Returns a numpy array of shape (len(texts),) with a score from 0 to 5 for each text."""
     # >>> EXERCISE 6: the tiny annotator
-    # TODO: return a numpy array with dp.edu_score_llm(annotator, ann_tok, t, max_chars) for each t
+    # TODO: score each text with the tiny annotator (`annotator`, `ann_tok`), with the
+    #       first max_chars characters of the text.
     # ---
-    return np.array([dp.edu_score_llm(annotator, ann_tok, t, max_chars) for t in texts])
+    scores = [dp.edu_score_llm(annotator, ann_tok, text, max_chars) for text in texts]
+    return np.array(scores)
     # <<<
 
+
+# The probe set: 6 random pages for each 70B score from 0 to 4.
 rng = random.Random(0)
-probe = [i for k in range(5) for i in rng.sample([j for j in range(2000) if ann_y[j] == k], 6)]   # 6 pages per 70B score
+probe = []
+for score in range(5):
+    pages_with_score = [i for i in range(2000) if ann_y[i] == score]
+    probe += rng.sample(pages_with_score, 6)
 t0 = time.time()
 tiny_scores = annotate([ann_text[i] for i in probe])
 print(f"tiny annotator on {len(probe)} pages: {time.time() - t0:.0f} s")
 
 %% hint
-`dp.edu_score_llm(model, tok, text, max_chars)` builds the chat prompt, runs one forward pass, and returns a float from 0 to 5.
+The annotator reads the digit probabilities instead of generating an answer, because one forward pass is much faster than 100 generated tokens, and an expected value is a smooth score that a rank correlation can use. `dp.edu_score_llm` does this for one text, so `annotate` only applies it to each text with the model and tokenizer that the cell loaded. Pass `max_chars` through, because the check compares your first score with a call with `max_chars=600`.
 
 %% code
 # ✅ Check Exercise 6
 from scipy.stats import spearmanr
 
-assert tiny_scores.shape == (30,) and ((0 <= tiny_scores) & (tiny_scores <= 5)).all()
-assert abs(tiny_scores[0] - dp.edu_score_llm(annotator, ann_tok, ann_text[probe[0]], 600)) < 1e-4
+assert tiny_scores.shape == (30,)
+assert ((tiny_scores >= 0) & (tiny_scores <= 5)).all()
+_first_score = dp.edu_score_llm(annotator, ann_tok, ann_text[probe[0]], 600)
+assert abs(tiny_scores[0] - _first_score) < 1e-4
 rho_tiny = spearmanr(ann_y[probe], tiny_scores).statistic
 print(f"Spearman correlation, 360M annotator vs Llama-3-70B labels: {rho_tiny:.2f}")
-print("mean tiny score for each 70B score:",
-      {k: round(float(tiny_scores[ann_y[probe] == k].mean()), 2) for k in range(5)})
+_probe_y = ann_y[probe]
+_mean_by_score = {
+    score: round(float(tiny_scores[_probe_y == score].mean()), 2) for score in range(5)
+}
+print("mean tiny score for each 70B score:", _mean_by_score)
 passed(6)
 
 %% code
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import Ridge
 
-tr = [i for i in range(1600) if i not in set(probe)]
-va = [i for i in range(1600, 2000) if i not in set(probe)]
-vec = TfidfVectorizer(max_features=30000, ngram_range=(1, 2), sublinear_tf=True, min_df=2)
-ridge = Ridge(alpha=1.0).fit(vec.fit_transform([ann_text[i] for i in tr]), ann_y[tr])
-rho_student = spearmanr(ann_y[va], ridge.predict(vec.transform([ann_text[i] for i in va]))).statistic
-rho_student_probe = spearmanr(ann_y[probe], ridge.predict(vec.transform([ann_text[i] for i in probe]))).statistic
-print(f"student trained on {len(tr)} Llama-3-70B labels: Spearman {rho_student:.2f} on {len(va)} held-out pages, "
-      f"{rho_student_probe:.2f} on the 30 probe pages (tiny annotator: {rho_tiny:.2f})")
-edu_scores = ridge.predict(vec.transform(labeled))
+probe_set = set(probe)  # the probe pages are not used to train the student
+train_ids = [i for i in range(1600) if i not in probe_set]
+val_ids = [i for i in range(1600, 2000) if i not in probe_set]
+vectorizer = TfidfVectorizer(
+    max_features=30000, ngram_range=(1, 2), sublinear_tf=True, min_df=2
+)
+train_features = vectorizer.fit_transform([ann_text[i] for i in train_ids])
+ridge = Ridge(alpha=1.0).fit(train_features, ann_y[train_ids])
+
+
+def student_score(texts):
+    return ridge.predict(vectorizer.transform(texts))
+
+
+val_pred = student_score([ann_text[i] for i in val_ids])
+rho_student = spearmanr(ann_y[val_ids], val_pred).statistic
+probe_pred = student_score([ann_text[i] for i in probe])
+rho_student_probe = spearmanr(ann_y[probe], probe_pred).statistic
+print(
+    f"student trained on {len(train_ids)} Llama-3-70B labels: Spearman {rho_student:.2f} on {len(val_ids)} held-out pages, "
+    f"{rho_student_probe:.2f} on the 30 probe pages (tiny annotator: {rho_tiny:.2f})"
+)
+edu_scores = student_score(labeled)
 auc_edu = roc_auc_score(labels, edu_scores)
 print(f"AUC of the edu student on your 50 labels: {auc_edu:.2f}")
-del annotator
+annotator = None  # free the memory (annotate() is not used after this cell)
 
 %% md
 **Result.** The 360M annotator gives almost the same score (2.5 to 2.7) to every page, whatever the 70B score is. Its Spearman correlation with the 70B labels is 0.21 on 30 pages, which is weak (with 30 pages, a correlation below about 0.36 is not significant at the 5% level). A model of this size cannot do the task with this prompt. A TF-IDF student that learns from about 1 600 labels of the 70B model reaches 0.64 on held-out pages. This is why FineWeb-Edu uses a large LLM for the labels and a small model only to copy them.
@@ -694,21 +945,36 @@ On a GPU, the next cell runs the large-annotator version: Qwen2.5-7B-Instruct wi
 %% code gpu
 # Needs: 1 NVIDIA GPU with >= 24 GB (an L40 is enough), vllm installed (pip install vllm).
 # Annotate 2000 pages with a 7B instruct model and compare with the Llama-3-70B labels.
-from vllm import LLM, SamplingParams
-from scipy.stats import spearmanr
 import re
 
-llm = LLM(model="Qwen/Qwen2.5-7B-Instruct", max_model_len=4096, gpu_memory_utilization=0.85)
+from scipy.stats import spearmanr
+from vllm import LLM, SamplingParams
+
+llm = LLM(
+    model="Qwen/Qwen2.5-7B-Instruct", max_model_len=4096, gpu_memory_utilization=0.85
+)
 tok7 = llm.get_tokenizer()
-prompts = [tok7.apply_chat_template([{"role": "user", "content": dp.edu_prompt(t, 2000)}],
-                                    tokenize=False, add_generation_prompt=True) for t in ann_text]
-outs = llm.generate(prompts, SamplingParams(temperature=0.0, max_tokens=256))
-def parse(o):
-    m = re.search(r"Educational score:\s*(\d)", o.outputs[0].text)
-    return int(m.group(1)) if m else np.nan
-pred7 = np.array([parse(o) for o in outs], dtype=float)
-ok = ~np.isnan(pred7)
-print(f"parsed {ok.mean():.0%} answers. Spearman vs Llama-3-70B: {spearmanr(ann_y[ok], pred7[ok]).statistic:.2f}")
+prompts = [
+    tok7.apply_chat_template(
+        [{"role": "user", "content": dp.edu_prompt(text, 2000)}],
+        tokenize=False,
+        add_generation_prompt=True,
+    )
+    for text in ann_text
+]
+outputs = llm.generate(prompts, SamplingParams(temperature=0.0, max_tokens=256))
+
+
+def parse_score(output):
+    """The digit after "Educational score:", or NaN if the answer has no score."""
+    match = re.search(r"Educational score:\s*(\d)", output.outputs[0].text)
+    return int(match.group(1)) if match else np.nan
+
+
+pred7 = np.array([parse_score(output) for output in outputs], dtype=float)
+parsed = ~np.isnan(pred7)
+rho7 = spearmanr(ann_y[parsed], pred7[parsed]).statistic
+print(f"parsed {parsed.mean():.0%} answers. Spearman vs Llama-3-70B: {rho7:.2f}")
 
 %% md
 ### 🧭 Why this design? Nemotron-CC ensembles classifiers to keep more data
@@ -729,16 +995,23 @@ For the low-quality buckets, Nemotron-CC rephrases the text with an LLM in "Wiki
 The cell computes 20 buckets for each of your three scores (DCLM, edu student, and the inverse perplexity) on the 50 labeled pages. Then it compares each classifier alone with the max ensemble at the same threshold.
 
 %% code
-buckets = {name: dp.score_buckets(s) for name, s in
-           [("DCLM fastText", dclm_scores), ("edu student", edu_scores), ("-perplexity", -nll)]}
-ens = np.maximum.reduce([buckets["DCLM fastText"], buckets["edu student"]])
-buckets["max(DCLM, edu)"] = ens
-thr = 15                                    # keep the "top 25%" of a single classifier (buckets 15-19)
-print(f"{'score':16s} {'kept':>5s} {'recall of good':>15s} {'precision':>10s} {'AUC':>6s}")
-for name, bk in buckets.items():
-    keep = bk >= thr
-    print(f"{name:16s} {keep.sum():5d} {keep[good].mean():15.0%} {labels[keep].mean():10.0%} "
-          f"{roc_auc_score(labels, bk):6.2f}")
+buckets = {
+    "DCLM fastText": dp.score_buckets(dclm_scores),
+    "edu student": dp.score_buckets(edu_scores),
+    "-perplexity": dp.score_buckets(-nll),
+}
+# The Nemotron-CC ensemble: the maximum bucket of the classifiers.
+buckets["max(DCLM, edu)"] = np.maximum(buckets["DCLM fastText"], buckets["edu student"])
+threshold = 15  # keep the "top 25%" of a single classifier (buckets 15-19)
+print(
+    f"{'score':16s} {'kept':>5s} {'recall of good':>15s} {'precision':>10s} {'AUC':>6s}"
+)
+for name, doc_buckets in buckets.items():
+    keep = doc_buckets >= threshold
+    print(
+        f"{name:16s} {keep.sum():5d} {keep[good].mean():15.0%} {labels[keep].mean():10.0%} "
+        f"{roc_auc_score(labels, doc_buckets):6.2f}"
+    )
 
 %% md
 **Result.** At the same bucket threshold, each classifier alone keeps 12 pages and finds 35% or 40% of the good pages. The max of DCLM and the edu student keeps 20 pages and finds 60% of the good pages, with about the same precision (60%). The two classifiers like different good pages, so the maximum adds recall at little cost. With 50 pages, each number moves by 5% for one page, so read the direction of the effect, not its size. Nemotron-CC measured the effect with 50B-token annealing runs on a 70%-trained 8B model (§2.2).
@@ -747,8 +1020,10 @@ The next cell shows synthetic rephrasing with SmolLM2-360M-Instruct on CPU, with
 
 %% code
 rewriter, rw_tok = load_small_lm("smollm2-360m-instruct", device=device)
-segment = ("Best cheap shoes online!! free shipping. shoes for men shoes for women, buy now best price shoes. "
-           "Our shoes are good quality and many colors and we ship fast to USA and Canada.")
+segment = (
+    "Best cheap shoes online!! free shipping. shoes for men shoes for women, buy now best price shoes. "
+    "Our shoes are good quality and many colors and we ship fast to USA and Canada."
+)
 t0 = time.time()
 print(dp.rephrase(rewriter, rw_tok, segment, max_new_tokens=90))
 print(f"({time.time() - t0:.1f} s)")
@@ -758,15 +1033,37 @@ del rewriter
 # Needs: 1 NVIDIA GPU with >= 24 GB, vllm. Rephrase the 200 lowest-scored WET documents (Nemotron-CC Prompt 5).
 from vllm import LLM, SamplingParams
 
-if "llm" not in globals():          # reuse the engine of the annotator cell: two engines do not fit in 48 GB
-    llm = LLM(model="Qwen/Qwen2.5-7B-Instruct", max_model_len=4096, gpu_memory_utilization=0.85)
+# Reuse the engine of the annotator cell: two engines do not fit in 48 GB.
+if "llm" not in globals():
+    llm = LLM(
+        model="Qwen/Qwen2.5-7B-Instruct",
+        max_model_len=4096,
+        gpu_memory_utilization=0.85,
+    )
 tok7 = llm.get_tokenizer()
-low = [en_texts[i][:1500] for i in np.argsort(quality_score(clf, en_texts))[:200]]
-prompts = [tok7.apply_chat_template([{"role": "user", "content": dp.REPHRASE_WIKI.replace("[DOCUMENT SEGMENT]", t)}],
-                                    tokenize=False, add_generation_prompt=True) for t in low]
-outs = [o.outputs[0].text for o in llm.generate(prompts, SamplingParams(temperature=0.7, max_tokens=512))]
-print(outs[0][:800])
-print("mean DCLM score before:", quality_score(clf, low).mean(), "after:", quality_score(clf, outs).mean())
+lowest_first = np.argsort(quality_score(clf, en_texts))
+low = [en_texts[i][:1500] for i in lowest_first[:200]]
+
+
+def rephrase_prompt(segment):
+    content = dp.REPHRASE_WIKI.replace("[DOCUMENT SEGMENT]", segment)
+    return tok7.apply_chat_template(
+        [{"role": "user", "content": content}],
+        tokenize=False,
+        add_generation_prompt=True,
+    )
+
+
+prompts = [rephrase_prompt(segment) for segment in low]
+generations = llm.generate(prompts, SamplingParams(temperature=0.7, max_tokens=512))
+rephrased = [generation.outputs[0].text for generation in generations]
+print(rephrased[0][:800])
+print(
+    "mean DCLM score before:",
+    quality_score(clf, low).mean(),
+    "after:",
+    quality_score(clf, rephrased).mean(),
+)
 
 %% md
 The 360M model repeats the instruction in its answer and keeps most of the spam. Rephrasing needs a model that follows instructions well. Nemotron-CC used the instruct version of Mistral NeMo 12B (Su et al., §2.3).
@@ -779,12 +1076,19 @@ FineWeb anonymizes "email addresses and public IP addresses using regex patterns
 
 %% code
 t0 = time.time()
-n_email = n_ip = 0
-for t in en_texts:
-    _, e, i = dp.redact_pii(t)
-    n_email += e; n_ip += i
-print(f"in {len(en_texts)} documents: {n_email} e-mail addresses and {n_ip} public IPv4 addresses ({time.time() - t0:.1f} s)")
-print(dp.redact_pii("Write to jane.doe@example.org or connect to 8.8.8.8 or 192.168.0.1.")[0])
+n_email = 0
+n_ip = 0
+for text in en_texts:
+    _, emails_in_text, ips_in_text = dp.redact_pii(text)
+    n_email += emails_in_text
+    n_ip += ips_in_text
+print(
+    f"in {len(en_texts)} documents: {n_email} e-mail addresses and {n_ip} public IPv4 addresses ({time.time() - t0:.1f} s)"
+)
+redacted, _, _ = dp.redact_pii(
+    "Write to jane.doe@example.org or connect to 8.8.8.8 or 192.168.0.1."
+)
+print(redacted)
 
 %% md
 There are about 3 800 e-mail matches in 8 000 pages. Most are contact addresses of shops and clubs. Some matches are wrong because WET text joins words: `admin@trinitybibledallas.orgPhone` includes the word "Phone". Regexes also miss names, phone numbers, and street addresses. Projects that need more use a named-entity model, for example Microsoft Presidio.
@@ -793,10 +1097,20 @@ There are about 3 800 e-mail matches in 8 000 pages. Most are contact addresses 
 RefinedWeb and FineWeb block URLs with a list of adult domains (the UT1 blocklist of the University of Toulouse, FineWeb §3.3) and with a list of words that can be in a URL. `dp.url_blocked` implements the domain and word checks. The cell uses a tiny example list, not UT1.
 
 %% code
-demo_domains, demo_words = {"casino-example.com"}, {"casino", "porn", "escort", "viagra", "kamagra"}
-blocked = [p["url"] for p in sample if dp.url_blocked(p["url"], demo_domains, demo_words)]
+demo_domains = {"casino-example.com"}
+demo_words = {"casino", "porn", "escort", "viagra", "kamagra"}
+
+
+def is_blocked(url):
+    return dp.url_blocked(url, demo_domains, demo_words)
+
+
+blocked = [page["url"] for page in sample if is_blocked(page["url"])]
 print("blocked labeled URLs:", blocked)
-print(f"blocked English WET documents: {sum(dp.url_blocked(d['url'], demo_domains, demo_words) for d, e in zip(wet_docs, is_en) if e)}")
+n_blocked = sum(
+    is_blocked(doc["url"]) for doc, english in zip(wet_docs, is_en) if english
+)
+print(f"blocked English WET documents: {n_blocked}")
 
 %% md
 The URL `centrepointphromphong.com/?p=online+kamagra+mumbai` is a hacked page with spam in its query, and the casino guide has "casino" in its URL. The escort page (`italian--charms.com`) has a clean URL, so the word list misses it. A URL list catches only spam that says what it is.
@@ -813,51 +1127,83 @@ This notebook does not give legal advice. A real project must ask its legal team
 If a benchmark question is in the training data, the benchmark score measures memory, not skill. GPT-3 searched for **13-gram** overlaps between the training data and all test sets. "For filtering purposes we define a gram as a lowercase, whitespace delimited word with no punctuation" (Brown et al., 2020, Appendix C). `dp.gpt3_ngrams` makes these n-grams.
 
 1. `build_index(bench)`: `bench` maps a task name to a list of test texts. Return a dict from each 13-gram to the set of task names that contain it.
-2. `contaminated(text, index)`: return the set of task names whose 13-grams occur in `text`.
+2. `contaminated(text, index)`: return the set of task names that share at least one 13-gram with `text`. The function must not loop over the benchmark texts, because a real pipeline calls it for billions of documents.
+
+`dp.gpt3_ngrams(text, n)` returns the set of the word n-grams of a text, as tuples of words.
 
 The benchmarks are the ARC-Easy, HellaSwag, and GSM8K test sets of notebook 04 (from the Hugging Face cache).
 
 %% code
 def build_index(bench, n=13):
+    """bench: {task name: list of test texts}. Returns {n-gram: set of task names}."""
     # >>> EXERCISE 7a: the n-gram index of the benchmarks
-    # TODO: for each task and each text, add the task name to index[g] for g in dp.gpt3_ngrams(text, n)
+    # TODO: return a dict that maps each GPT-3 n-gram of each test text to the set of the
+    #       tasks that contain it.
     # ---
     index = {}
     for task, test_texts in bench.items():
-        for t in test_texts:
-            for g in dp.gpt3_ngrams(t, n):
-                index.setdefault(g, set()).add(task)
+        for test_text in test_texts:
+            for gram in dp.gpt3_ngrams(test_text, n):
+                index.setdefault(gram, set()).add(task)
     return index
     # <<<
 
+
 def contaminated(text, index, n=13):
+    """Returns the set of task names that share at least one n-gram with text."""
     # >>> EXERCISE 7b: which tasks overlap with a document
-    # TODO: return the union of index[g] over the n-grams g of text that are in the index
+    # TODO: return the tasks that share an n-gram with text. Use only the index, not the
+    #       benchmark texts.
     # ---
-    out = set()
-    for g in dp.gpt3_ngrams(text, n):
-        out |= index.get(g, set())
-    return out
+    tasks = set()
+    for gram in dp.gpt3_ngrams(text, n):
+        tasks |= index.get(gram, set())
+    return tasks
     # <<<
 
 %% hint
-`index.setdefault(g, set()).add(task)` creates the set the first time that `g` appears.
+The index turns a slow question ("is this n-gram in any of 6 000 test texts?") into one dict lookup, because a dict finds a key in constant time. This is why you build it once and use it for every training document. The value is a set of tasks and not one task, because the same 13-gram can occur in two benchmarks.
+
+%% hint
+In 7a, the first time that an n-gram appears, its set does not exist yet. `dict.setdefault(key, set())` returns the set that is there, or puts a new empty set there and returns it, so one line handles both cases.
+
+%% hint
+In 7b, most n-grams of a web page are not in the index. Thus use `index.get(gram, set())`, which gives an empty set for a missing key, and not `index[gram]`, which raises a `KeyError`. The result is the union of the sets of all n-grams of the text.
 
 %% code
 # ✅ Check Exercise 7
 t0 = time.time()
 bench = dp.benchmark_texts()
 index = build_index(bench)
-print(f"{len(index)} distinct 13-grams in {sum(map(len, bench.values()))} test items ({time.time() - t0:.1f} s)")
-_q = bench["gsm8k"][0]
-_doc = "Here is a math problem that I found online. " + _q.upper() + " Please help!"
-assert contaminated(_doc, index) == {"gsm8k"}, "an upper-case copy with extra text must still match gsm8k"
-assert contaminated("Twelve words are not enough to make a single thirteen gram at all.", index) == set()
-assert contaminated(" ".join(_q.split()[:12]), index) == set(), "12 words cannot contain a 13-gram"
+print(
+    f"{len(index)} distinct 13-grams in {sum(map(len, bench.values()))} test items ({time.time() - t0:.1f} s)"
+)
+_question = bench["gsm8k"][0]
+_doc = (
+    "Here is a math problem that I found online. " + _question.upper() + " Please help!"
+)
+assert contaminated(_doc, index) == {
+    "gsm8k"
+}, "an upper-case copy with extra text must still match gsm8k"
+assert (
+    contaminated(
+        "Twelve words are not enough to make a single thirteen gram at all.", index
+    )
+    == set()
+)
+assert (
+    contaminated(" ".join(_question.split()[:12]), index) == set()
+), "12 words cannot contain a 13-gram"
 t0 = time.time()
-hits = [(d["url"], contaminated(d["text"], index)) for d in wet_docs]
-hits = [h for h in hits if h[1]]
-print(f"contaminated WET documents: {len(hits)} of {len(wet_docs)} ({time.time() - t0:.1f} s)", hits[:3])
+hits = []  # (url, tasks) of each contaminated document
+for _wet_doc in wet_docs:
+    _tasks = contaminated(_wet_doc["text"], index)
+    if _tasks:
+        hits.append((_wet_doc["url"], _tasks))
+print(
+    f"contaminated WET documents: {len(hits)} of {len(wet_docs)} ({time.time() - t0:.1f} s)",
+    hits[:3],
+)
 passed(7)
 
 %% md
@@ -882,36 +1228,74 @@ $E_i$ is the entropy of domain $i$ (the loss that no model can beat), $n$ is the
 
 %% code
 domains = ["web", "wiki", "code", "books"]
-E = np.array([2.0, 1.7, 0.8, 2.3])
+E = np.array([2.0, 1.7, 0.8, 2.3])  # the entropy of each domain
 A = np.array([3.0, 3.0, 4.0, 2.0])
-Tm = np.array([[1, .5, .05, .5], [.5, 1, .05, .4], [.1, .05, 1, .05], [.4, .3, .02, 1]])
+T_transfer = np.array(  # T_ij: how much a token of domain j helps domain i
+    [
+        [1, 0.5, 0.05, 0.5],
+        [0.5, 1, 0.05, 0.4],
+        [0.1, 0.05, 1, 0.05],
+        [0.4, 0.3, 0.02, 1],
+    ]
+)
 N_TOK = 4e4
 
-def domain_loss(w, n=N_TOK):
-    return E + A * (Tm @ (np.asarray(w) * n) + 1.0) ** -0.3
+
+def domain_loss(weights, n=N_TOK):
+    """L_i(alpha, n) for each domain i (the formula above)."""
+    tokens_per_domain = np.asarray(weights) * n
+    useful_tokens = T_transfer @ tokens_per_domain + 1.0  # + 1 avoids 0 ** -0.3
+    return E + A * useful_tokens**-0.3
+
 
 uniform = np.full(4, 0.25)
-ref_loss = domain_loss(uniform)
+ref_loss = domain_loss(uniform)  # the reference model trains with uniform weights
 steps = 300
-w_doremi = dp.doremi_weights(lambda hist: domain_loss(np.mean(hist, 0), N_TOK * len(hist) / steps) - ref_loss, 4, steps)
+
+
+def excess_loss(weight_history):
+    """The proxy loss minus the reference loss, after len(weight_history) of the steps."""
+    mean_weights = np.mean(weight_history, axis=0)
+    tokens_so_far = N_TOK * len(weight_history) / steps
+    return domain_loss(mean_weights, tokens_so_far) - ref_loss
+
+
+w_doremi = dp.doremi_weights(excess_loss, 4, steps)
 print("DoReMi weights:", dict(zip(domains, w_doremi.round(3))))
-for name, w in [("uniform", uniform), ("DoReMi", w_doremi)]:
-    L = domain_loss(w)
-    print(f"  {name:8s} loss per domain {L.round(3)}  worst excess over entropy {(L - E).max():.3f}")
+for name, weights in [("uniform", uniform), ("DoReMi", w_doremi)]:
+    losses = domain_loss(weights)
+    print(
+        f"  {name:8s} loss per domain {losses.round(3)}  worst excess over entropy {(losses - E).max():.3f}"
+    )
 
 rng = np.random.default_rng(0)
-W = rng.dirichlet(np.ones(4), 64)                                   # 64 "tiny training runs"
-y = np.array([domain_loss(w)[0] for w in W]) + rng.normal(0, 0.01, 64)   # target: web loss, with run noise
-feats = lambda W: np.hstack([W, W ** 2, W[:, [0]] * W[:, 1:]])
-reg = Ridge(alpha=1e-5).fit(feats(W), y)
-cand = rng.dirichlet(np.ones(4), 50000)
-pred = reg.predict(feats(cand))
-w_regmix = cand[np.argsort(pred)[:50]].mean(0)
-true_cand = np.array([domain_loss(c)[0] for c in cand])
+run_weights = rng.dirichlet(np.ones(4), 64)  # 64 "tiny training runs"
+# The target is the web loss, with some run noise.
+run_web_loss = np.array([domain_loss(weights)[0] for weights in run_weights])
+run_web_loss = run_web_loss + rng.normal(0, 0.01, 64)
+
+
+def mixture_features(weights):
+    """The weights, their squares, and the products of the web weight with the others."""
+    web = weights[:, [0]]
+    return np.hstack([weights, weights**2, web * weights[:, 1:]])
+
+
+regression = Ridge(alpha=1e-5).fit(mixture_features(run_weights), run_web_loss)
+candidates = rng.dirichlet(np.ones(4), 50000)
+pred = regression.predict(mixture_features(candidates))
+best_50 = np.argsort(pred)[:50]
+w_regmix = candidates[best_50].mean(axis=0)
+true_web_loss = np.array([domain_loss(weights)[0] for weights in candidates])
+best_run = run_weights[run_web_loss.argmin()]
 print("\nRegMix weights for the web loss:", dict(zip(domains, w_regmix.round(3))))
-print(f"  web loss: RegMix {domain_loss(w_regmix)[0]:.4f} | best of 50 000 mixtures {true_cand.min():.4f} | "
-      f"best of the 64 runs {domain_loss(W[y.argmin()])[0]:.4f} | uniform {domain_loss(uniform)[0]:.4f}")
-print(f"  rank correlation of predicted and true loss: {spearmanr(pred, true_cand).statistic:.2f}")
+print(
+    f"  web loss: RegMix {domain_loss(w_regmix)[0]:.4f} | best of 50 000 mixtures {true_web_loss.min():.4f} | "
+    f"best of the 64 runs {domain_loss(best_run)[0]:.4f} | uniform {domain_loss(uniform)[0]:.4f}"
+)
+print(
+    f"  rank correlation of predicted and true loss: {spearmanr(pred, true_web_loss).statistic:.2f}"
+)
 
 %% md
 **Result.**
@@ -936,19 +1320,29 @@ The real test of a data pipeline is a model trained on the data. FineWeb, DCLM, 
 | dedup | + exact and MinHash dedup |
 | classified | + top 50% by your DCLM classifier |
 
-Write `run_ablation(datasets, seeds, n_bytes, steps)`. For each dataset and each seed: shuffle the documents with `random.Random(seed)`, make a byte stream of `n_bytes` bytes with `dp.byte_stream`, train a byte-level model with `dp.train_byte_lm(stream, steps, seed=seed)`, and evaluate it. All models see the **same number of bytes**, so only the data differs.
+Write the body of the loop in `run_ablation(datasets, seeds, n_bytes, steps)`. Each run (one dataset, one seed) trains one model on the first `n_bytes` bytes of the dataset in a random document order, and gives one row: the mean bits per byte on `wiki` and on `held_web`. All models see the **same number of bytes**, so only the data differs. The seed must decide both the document order and the model, so that a run is reproducible.
 
-The evaluation uses `dp.eval_bpb`, which computes bits per byte with `llmlab.eval.bits_per_byte`. There are two evaluation sets: 60 Wikipedia articles (clean text that is not in any training set) and 60 held-out raw English WET documents (the web as it is).
+The module has three helpers:
+* `dp.byte_stream(docs, n_bytes)` joins the documents into a `uint8` array of `n_bytes` bytes.
+* `dp.train_byte_lm(stream, steps, seed=seed)` trains a byte-level model and returns it.
+* `dp.eval_bpb(model, texts, max_bytes=1500)` returns the bits per byte of each text, with `llmlab.eval.bits_per_byte`.
+
+There are two evaluation sets: 60 Wikipedia articles (`wiki`, clean text that is not in any training set) and 60 held-out raw English WET documents (`held_web`, the web as it is).
 
 %% code
 t0 = time.time()
 held_web = en_texts[-60:]
 pool = en_texts[:-60]
 datasets = dp.four_datasets(pool, lambda docs: quality_score(clf, docs), keep=0.5)
-wiki = [r["text"] for r in dp.fetch_hf_rows("wikimedia/wikipedia", "20231101.en", "train", 100, "wikipedia_en", offset=10000)][:60]
-for k, v in datasets.items():
-    print(f"{k:10s} {len(v):5d} documents  {sum(len(t.encode()) for t in v) / 1e6:5.1f} MB")
+wiki_rows = dp.fetch_hf_rows(
+    "wikimedia/wikipedia", "20231101.en", "train", 100, "wikipedia_en", offset=10000
+)
+wiki = [row["text"] for row in wiki_rows][:60]
+for name, docs in datasets.items():
+    n_megabytes = sum(len(text.encode()) for text in docs) / 1e6
+    print(f"{name:10s} {len(docs):5d} documents  {n_megabytes:5.1f} MB")
 print(f"({time.time() - t0:.0f} s)")
+
 
 def run_ablation(datasets, seeds, n_bytes, steps):
     """Returns {name: array of shape (len(seeds), 2)} with the bits per byte on (wiki, held_web)."""
@@ -957,24 +1351,32 @@ def run_ablation(datasets, seeds, n_bytes, steps):
         rows = []
         for seed in seeds:
             # >>> EXERCISE 8: one ablation run
-            # TODO: docs_s = a copy of docs, shuffled with random.Random(seed)
-            # TODO: stream = dp.byte_stream(docs_s, n_bytes); model = dp.train_byte_lm(stream, steps, seed=seed)
-            # TODO: rows.append([mean bpb on wiki, mean bpb on held_web]) with dp.eval_bpb(model, texts, max_bytes=1500)
+            # TODO: train one model on n_bytes of docs in a random order that depends only on
+            #       seed (do not change `docs`). Append [mean bpb on wiki, mean bpb on
+            #       held_web] to rows, with max_bytes=1500.
             # ---
-            docs_s = list(docs)
-            random.Random(seed).shuffle(docs_s)
-            model = dp.train_byte_lm(dp.byte_stream(docs_s, n_bytes), steps, seed=seed)
-            rows.append([dp.eval_bpb(model, wiki, max_bytes=1500).mean(),
-                         dp.eval_bpb(model, held_web, max_bytes=1500).mean()])
+            shuffled_docs = list(docs)  # a copy: the caller's list stays the same
+            random.Random(seed).shuffle(shuffled_docs)
+            stream = dp.byte_stream(shuffled_docs, n_bytes)
+            model = dp.train_byte_lm(stream, steps, seed=seed)
+            wiki_bpb = dp.eval_bpb(model, wiki, max_bytes=1500).mean()
+            web_bpb = dp.eval_bpb(model, held_web, max_bytes=1500).mean()
+            rows.append([wiki_bpb, web_bpb])
             # <<<
         results[name] = np.array(rows)
     return results
 
 %% hint
-`random.Random(seed).shuffle(lst)` shuffles a list in place. Copy it first with `list(docs)`.
+An ablation must change only one thing: the data. Thus every run gets the same number of bytes, the same number of steps, and the same evaluation. The seed decides the document order and the model initialization, so that two runs with the same seed and a different dataset are a fair pair. The last column of the check output uses these pairs.
 
 %% hint
-The model is small (2 layers, width 64, about 0.1M parameters). 900 steps of batch 24 and block 64 read about 1.4M bytes, so `n_bytes = 2_000_000` gives less than one pass over the data.
+The document order matters, because `dp.byte_stream` takes the documents from the start of the list until it has `n_bytes`. Without a shuffle, all seeds read the same first documents. Use a `random.Random(seed)` object and not the global `random` module, because then the order does not depend on the calls that other cells made before.
+
+%% hint
+`Random.shuffle` changes the list in place and returns `None`. If you shuffle `docs` itself, then you change the datasets of the caller, and the next seed starts from a shuffled list. Copy the list first with `list(docs)`.
+
+%% hint
+The model is small (2 layers, width 64, about 0.1M parameters). 900 steps of batch 24 and block 64 read about 1.4M bytes, so `n_bytes = 2_000_000` gives less than one pass over the data. Thus no run sees a document twice, even for the smallest dataset.
 
 %% code
 # ✅ Check Exercise 8
@@ -982,23 +1384,50 @@ t0 = time.time()
 SEEDS, N_BYTES, STEPS = [0, 1, 2], 2_000_000, 900
 res = run_ablation(datasets, SEEDS, N_BYTES, STEPS)
 assert set(res) == set(datasets) and all(v.shape == (3, 2) for v in res.values())
-assert all(3.0 < v.mean() < 8.0 for v in res.values()), "bits per byte must be between 3 and 8 for these tiny models"
-print(f"12 training runs: {time.time() - t0:.0f} s  ({STEPS} steps each, the same {N_BYTES / 1e6:.1f} MB budget)\n")
-print(f"{'dataset':11s} | {'Wikipedia bpb':>16s} | {'held-out web bpb':>18s} | difference to raw, same seed (wiki ; web)")
-for name, v in res.items():
-    dw, dr = v[:, 0] - res["raw"][:, 0], v[:, 1] - res["raw"][:, 1]
-    print(f"{name:11s} | {v[:, 0].mean():.3f} ± {v[:, 0].std(ddof=1):.3f}   | {v[:, 1].mean():.3f} ± {v[:, 1].std(ddof=1):.3f}     | "
-          f"{' '.join(f'{x:+.3f}' for x in dw)} ; {' '.join(f'{x:+.3f}' for x in dr)}")
+assert all(
+    3.0 < v.mean() < 8.0 for v in res.values()
+), "bits per byte must be between 3 and 8 for these tiny models"
+print(
+    f"12 training runs: {time.time() - t0:.0f} s  ({STEPS} steps each, the same {N_BYTES / 1e6:.1f} MB budget)\n"
+)
+print(
+    f"{'dataset':11s} | {'Wikipedia bpb':>16s} | {'held-out web bpb':>18s} | difference to raw, same seed (wiki ; web)"
+)
+
+
+def _signed(values):
+    return " ".join(f"{value:+.3f}" for value in values)
+
+
+for _name, _bpb in res.items():  # _bpb: (seeds, 2) with columns wiki, web
+    _wiki, _web = _bpb[:, 0], _bpb[:, 1]
+    _wiki_gain = _wiki - res["raw"][:, 0]  # the same seed, so part of the noise cancels
+    _web_gain = _web - res["raw"][:, 1]
+    print(
+        f"{_name:11s} | {_wiki.mean():.3f} ± {_wiki.std(ddof=1):.3f}   | {_web.mean():.3f} ± {_web.std(ddof=1):.3f}     | "
+        f"{_signed(_wiki_gain)} ; {_signed(_web_gain)}"
+    )
 passed(8)
 
 %% code
-fig, ax = plt.subplots(1, 2, figsize=(9, 3))
-for k, title in enumerate(["Wikipedia (clean text)", "held-out raw web"]):
-    for x, (name, v) in enumerate(res.items()):
-        ax[k].scatter([x] * len(v), v[:, k], color="C0", alpha=0.6)
-        ax[k].errorbar(x + 0.15, v[:, k].mean(), yerr=v[:, k].std(ddof=1), fmt="o", color="C3")
-    ax[k].set_xticks(range(4), list(res)); ax[k].set_title(title); ax[k].set_ylabel("bits per byte (lower is better)")
-plt.tight_layout(); plt.show()
+fig, axes = plt.subplots(1, 2, figsize=(9, 3))
+for column, title in enumerate(["Wikipedia (clean text)", "held-out raw web"]):
+    ax = axes[column]
+    for position, bpb in enumerate(res.values()):
+        seed_values = bpb[:, column]
+        ax.scatter([position] * len(seed_values), seed_values, color="C0", alpha=0.6)
+        ax.errorbar(
+            position + 0.15,
+            seed_values.mean(),
+            yerr=seed_values.std(ddof=1),
+            fmt="o",
+            color="C3",
+        )
+    ax.set_xticks(range(4), list(res))
+    ax.set_title(title)
+    ax.set_ylabel("bits per byte (lower is better)")
+plt.tight_layout()
+plt.show()
 
 %% md
 **Result.** Read each gap against the seed spread (± is the standard deviation over 3 seeds). The last column compares each run with the raw run of the same seed, which removes part of the seed noise.
@@ -1018,59 +1447,101 @@ These are 0.1M-parameter byte models that train for about 10 seconds each. They 
 # Evaluation: HellaSwag and ARC-Easy accuracy with llmlab.eval.loglik_choice.
 # At 50M tokens the accuracies are close to chance (25%), so compare the gaps with the seed spread.
 import tiktoken
-from llmlab.gpt import GPT, GPTConfig
-from llmlab.eval import make_gpt_scorer, loglik_choice
 from datasets import load_dataset
+
+from llmlab.eval import loglik_choice, make_gpt_scorer
+from llmlab.gpt import GPT, GPTConfig
 
 enc = tiktoken.get_encoding("gpt2")
 N_FILES, N_TOKENS, BS, T = 40, 50_000_000, 64, 512
-docs = []
-for i in range(N_FILES):
-    texts = [d["text"] for d in dp.iter_wet(dp.download_wet(dp.CRAWL, i))]
-    l, pr = dp.lang_id(lid, texts)
-    docs += [t for t, a, b in zip(texts, l, pr) if a == "en" and b >= 0.65]
-big = dp.four_datasets(docs, lambda d: quality_score(clf, d), keep=0.5)
-hs = load_dataset("Rowan/hellaswag", split="validation[:2000]")
+en_docs = []
+for file_index in range(N_FILES):
+    file_texts = [
+        doc["text"] for doc in dp.iter_wet(dp.download_wet(dp.CRAWL, file_index))
+    ]
+    file_langs, file_probs = dp.lang_id(lid, file_texts)
+    en_docs += [
+        text
+        for text, lang, prob in zip(file_texts, file_langs, file_probs)
+        if lang == "en" and prob >= 0.65
+    ]
+big = dp.four_datasets(en_docs, lambda docs: quality_score(clf, docs), keep=0.5)
+hellaswag = load_dataset("Rowan/hellaswag", split="validation[:2000]")
 arc = load_dataset("allenai/ai2_arc", "ARC-Easy", split="test")
 
+
 def tokens(texts, n):
+    """The first n GPT-2 tokens of the texts, with an end-of-text token after each text."""
     ids = []
-    for t in texts:
-        ids += enc.encode_ordinary(t) + [enc.eot_token]
+    for text in texts:
+        ids += enc.encode_ordinary(text) + [enc.eot_token]
         if len(ids) >= n:
             break
     print(f"  {len(ids) / 1e6:.0f}M tokens available (need {n / 1e6:.0f}M)")
     return torch.tensor(ids[:n])
 
+
 def train_gpt(data, seed, steps=N_TOKENS // (BS * T)):
     torch.manual_seed(seed)
-    m = GPT(GPTConfig(vocab_size=50304, block_size=T, n_layer=6, n_head=6, n_embd=384)).cuda()
-    opt = torch.optim.AdamW(m.parameters(), lr=1e-3, weight_decay=0.1, betas=(0.9, 0.95))
-    sch = torch.optim.lr_scheduler.OneCycleLR(opt, 1e-3, total_steps=steps, pct_start=0.05)
+    config = GPTConfig(vocab_size=50304, block_size=T, n_layer=6, n_head=6, n_embd=384)
+    model = GPT(config).cuda()
+    optimizer = torch.optim.AdamW(
+        model.parameters(), lr=1e-3, weight_decay=0.1, betas=(0.9, 0.95)
+    )
+    scheduler = torch.optim.lr_scheduler.OneCycleLR(
+        optimizer, 1e-3, total_steps=steps, pct_start=0.05
+    )
     for _ in range(steps):
-        ix = torch.randint(len(data) - T - 1, (BS,))
-        x = torch.stack([data[i:i + T] for i in ix]).cuda()
-        y = torch.stack([data[i + 1:i + 1 + T] for i in ix]).cuda()
+        starts = torch.randint(len(data) - T - 1, (BS,))
+        x = torch.stack([data[i : i + T] for i in starts]).cuda()
+        y = torch.stack([data[i + 1 : i + 1 + T] for i in starts]).cuda()
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            _, loss = m(x, y)
-        opt.zero_grad(); loss.backward(); torch.nn.utils.clip_grad_norm_(m.parameters(), 1.0); opt.step(); sch.step()
-    return m.eval()
+            _, loss = model(x, y)
+        optimizer.zero_grad()
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        optimizer.step()
+        scheduler.step()
+    return model.eval()
 
-def accuracy(m):
-    sc = make_gpt_scorer(m, "cuda")
-    h = [loglik_choice(sc, enc.encode(r["ctx"]), [enc.encode(" " + e) for e in r["endings"]], norm="token")
-         == int(r["label"]) for r in hs]
-    a = [loglik_choice(sc, enc.encode("Question: " + r["question"] + "\nAnswer:"),
-                       [enc.encode(" " + c) for c in r["choices"]["text"]], norm="token")
-         == list(r["choices"]["label"]).index(r["answerKey"]) for r in arc]
-    return np.mean(h), np.mean(a)
 
-for name, d in big.items():
-    print(name, len(d), "documents")
-    data = tokens(random.Random(0).sample(d, len(d)), N_TOKENS)
-    accs = np.array([accuracy(train_gpt(data, s)) for s in range(3)])
-    print(f"  HellaSwag {accs[:, 0].mean():.3f} ± {accs[:, 0].std(ddof=1):.3f} | "
-          f"ARC-Easy {accs[:, 1].mean():.3f} ± {accs[:, 1].std(ddof=1):.3f}")
+def hellaswag_correct(scorer, row):
+    choice = loglik_choice(
+        scorer,
+        enc.encode(row["ctx"]),
+        [enc.encode(" " + ending) for ending in row["endings"]],
+        norm="token",
+    )
+    return choice == int(row["label"])
+
+
+def arc_correct(scorer, row):
+    choice = loglik_choice(
+        scorer,
+        enc.encode("Question: " + row["question"] + "\nAnswer:"),
+        [enc.encode(" " + text) for text in row["choices"]["text"]],
+        norm="token",
+    )
+    return choice == list(row["choices"]["label"]).index(row["answerKey"])
+
+
+def accuracy(model):
+    """(HellaSwag accuracy, ARC-Easy accuracy) of a model."""
+    scorer = make_gpt_scorer(model, "cuda")
+    hellaswag_acc = np.mean([hellaswag_correct(scorer, row) for row in hellaswag])
+    arc_acc = np.mean([arc_correct(scorer, row) for row in arc])
+    return hellaswag_acc, arc_acc
+
+
+for name, docs in big.items():
+    print(name, len(docs), "documents")
+    shuffled_docs = random.Random(0).sample(docs, len(docs))
+    data = tokens(shuffled_docs, N_TOKENS)
+    accs = np.array([accuracy(train_gpt(data, seed)) for seed in range(3)])
+    print(
+        f"  HellaSwag {accs[:, 0].mean():.3f} ± {accs[:, 0].std(ddof=1):.3f} | "
+        f"ARC-Easy {accs[:, 1].mean():.3f} ± {accs[:, 1].std(ddof=1):.3f}"
+    )
 
 %% md
 ---

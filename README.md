@@ -53,9 +53,9 @@ The 🖥️ cells are written for an NVIDIA L40S (`g6e`) or a `trn2.48xlarge`. S
 
 ## Each notebook
 
-* ✍️ An **exercise cell** has `# TODO` comments and a `raise NotImplementedError` line. Replace the `raise` line with your code.
+* ✍️ An **exercise cell** has `# TODO` comments and a `raise NotImplementedError` line. The `# TODO` comments give the specification: what the code must do, the shapes, and the limits. They do not tell you how. Replace the `raise` line with your code.
 * ✅ The **check cell** after each exercise tests your code. Most checks compare your code with a library reference.
-* 💡 The **Hint** dropdowns help when you are stuck. The **Solution** dropdown is the last resort.
+* 💡 The **Hint** dropdowns help when you are stuck. Each hint explains why an approach works, from the general idea to a common mistake. The **Solution** dropdown is the last resort.
 * Each major idea has four parts: 📐 **Notation**, 🧭 **Why this design?** (with the paper and the section), 🧮 **Deep dive** (collapsed), and 🔬 **Test the claim** (an experiment with measured numbers).
 * 🖥️ A **GPU or Trainium cell** needs that hardware. Each important idea also has a version that runs on a CPU.
 * 🐧 A **Linux cell** needs Linux on a CPU, for the Triton interpreter or the NKI simulator.
@@ -96,7 +96,16 @@ For notebook 13 on a Trainium host, also install `requirements-neuron.txt` with 
 
 ## Build and test
 
-Do not edit the `.ipynb` files in `notebooks/` or `solutions/`. Edit `src/NN_name.nb`, then build again. The docstring of `scripts/build_notebooks.py` gives the source format.
+Do not edit the `.ipynb` files in `notebooks/` or `solutions/`. Edit `src/NN_name.nb`, then build again. The docstring of `scripts/build_notebooks.py` gives the source format. [`.agents/EXERCISE_STYLE.md`](.agents/EXERCISE_STYLE.md) gives the rules for exercises, hints, and code names.
+
+**Format and lint.** [black](https://black.readthedocs.io) formats all code (line length 88). [ruff](https://docs.astral.sh/ruff/) checks `llmlab/`, `scripts/`, and `solutions/*.ipynb`. The settings are in `pyproject.toml`.
+
+```bash
+scripts/lint.sh          # check the format and the lint. Exit 1 if there is a problem.
+scripts/lint.sh --fix    # format the code and the code cells of src/*.nb, build, and apply the safe ruff fixes
+```
+
+Run `scripts/lint.sh` before each commit.
 
 **On your computer:**
 

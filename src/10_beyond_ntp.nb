@@ -30,10 +30,9 @@ import time
 
 import matplotlib.pyplot as plt
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
 
-from llmlab import objectives as O
+from llmlab import objectives
 from llmlab.data import tiny_shakespeare
 from llmlab.env import passed, setup
 from llmlab.eval import bits_per_byte, bootstrap_ci
@@ -61,16 +60,25 @@ All five use the same small Transformer from `llmlab.objectives`. Only the atten
 
 The data is Tiny Shakespeare at the character level: 65 characters. Two extra ids come after the characters: `MASK` (for diffusion) and `PRED` (the predictor token of LLM-JEPA). Characters give a small vocabulary, so a small model trains in a few hundred steps on a CPU.
 
-`O.Transformer` is a pre-norm GPT with learned positions and a tied output head. Its `forward(idx, mask, pos, add_emb, return_hidden)` takes any attention mask: `"causal"`, `"full"`, or a boolean tensor where `True` means "this query can attend to this key".
+`objectives.Transformer` is a pre-norm GPT with learned positions and a tied output head. Its `forward(idx, mask, pos, add_emb, return_hidden)` takes any attention mask: `"causal"`, `"full"`, or a boolean tensor where `True` means "this query can attend to this key".
 
 %% code
 text = tiny_shakespeare()
-train_ids, val_ids, chars, MASK, PRED = O.char_data(text)
-V = len(chars) + 2           # 65 characters + MASK + PRED
+train_ids, val_ids, chars, MASK, PRED = objectives.char_data(text)
+V = len(chars) + 2  # 65 characters + MASK + PRED
+
+
+def decode_id(token_id):
+    """One id as one character. MASK prints as "_" and PRED as "^"."""
+    if token_id == MASK:
+        return "_"
+    if token_id == PRED:
+        return "^"
+    return chars[token_id]
 
 
 def decode(ids):
-    return "".join(chars[i] if i < len(chars) else ("_" if i == MASK else "^") for i in ids)
+    return "".join(decode_id(token_id) for token_id in ids)
 
 
 print(f"{len(chars)} characters | MASK id {MASK} | PRED id {PRED} | V = {V}")
@@ -102,52 +110,73 @@ The total loss is $\mathcal{L}_{\text{main}} + \frac{\lambda}{D}\sum_{k=1}^{D}\m
 
 ### ✍️ Exercise 1 ⭐⭐ — the forward pass of the MTP modules
 
-Each module `m` has `m.norm_h`, `m.norm_e`, `m.norm_out` (RMSNorm), `m.proj` (the matrix $M_k$, as `nn.Linear(2d, d)`), and `m.block` (a causal block). Write one depth of the loop. Depth $k$ has one row less than depth $k-1$: the last row of depth $k-1$ has no token $t_{i+k}$ inside the window.
+Write one depth of the loop: eq. 21, 22, and 23 above. Depth $k$ has one row less than depth $k-1$, because the last row of depth $k-1$ has no token $t_{i+k}$ inside the window.
+
+The API: each `module` in `modules` has `module.norm_h`, `module.norm_e`, `module.norm_out` (RMSNorm), `module.proj` (the matrix $M_k$, as `nn.Linear(2d, d)`), and `module.block` (a causal block). `embed` is $\mathrm{Emb}$ and `out_head` is $\mathrm{OutHead}$. The RMSNorm `module.norm_out` comes before `out_head`.
 
 %% code
 def my_mtp_logits(h_main, tokens, modules, embed, out_head):
     """h_main (B, T, d), tokens (B, T+1). Depth k returns (B, T-k, V). Row i predicts tokens[:, i+k+1]."""
     T = h_main.size(1)
-    out, h = [], h_main
-    for k, m in enumerate(modules, start=1):
+    depth_logits = []
+    h = h_main  # h^0: (B, T, d)
+    for k, module in enumerate(modules, start=1):
         # >>> EXERCISE 1: one MTP depth
-        # TODO: e = embed(...) of the tokens t_{i+k} for i = 0 ... T-k-1. Shape (B, T-k, d).
-        # TODO: h = m.proj(concatenation of m.norm_h(first T-k rows of h) and m.norm_e(e), on the last dim)
-        # TODO: h = m.block(h), then append out_head(m.norm_out(h)) to out
+        # TODO: compute h^k (B, T-k, d) from h^{k-1} and Emb(t_{i+k}) with eq. 21 and 22,
+        #       and append the depth-k logits P^k (B, T-k, V) of eq. 23 to depth_logits.
         # ---
-        e = embed(tokens[:, k:T])
-        h = m.proj(torch.cat([m.norm_h(h[:, : T - k]), m.norm_e(e)], dim=-1))
-        h = m.block(h)
-        out.append(out_head(m.norm_out(h)))
+        next_embeddings = embed(tokens[:, k:T])  # Emb(t_{i+k}): (B, T-k, d)
+        previous_h = h[:, : T - k]  # the last row has no t_{i+k}
+        combined = torch.cat(
+            [module.norm_h(previous_h), module.norm_e(next_embeddings)], dim=-1
+        )  # (B, T-k, 2d)
+        h = module.block(module.proj(combined))  # h^k: (B, T-k, d)
+        depth_logits.append(out_head(module.norm_out(h)))
         # <<<
-    return out
+    return depth_logits
 
 %% hint
-Row $i$ of depth $k$ needs $t_{i+k}$. For $i = 0 \dots T-k-1$ these are `tokens[:, k:T]`.
+Depth $k$ receives the true token $t_{i+k}$, so that it does not have to guess the tokens between $i$ and $i+k+1$. This is the "complete causal chain" of DeepSeek-V3. Thus row $i$ of depth $k$ needs two inputs at the same index $i$: the state $\mathbf{h}^{k-1}_i$ and the embedding of $t_{i+k}$. Find the slice of `tokens` that gives $t_{i+k}$ for $i = 0 \dots T-k-1$.
 
 %% hint
-`h` comes from depth $k-1$ and has $T-k+1$ rows. Keep the first $T-k$ rows: `h[:, : T - k]`. Then `torch.cat([..., ...], dim=-1)` gives the shape `(B, T-k, 2d)` that `m.proj` needs.
+The two inputs must have the same number of rows, because eq. 21 joins them row by row. `h` from depth $k-1$ has $T-k+1$ rows, one row too many. Drop its last row, because that row has no $t_{i+k}$ inside the window. Join the two normalized inputs on the feature dimension, so that `module.proj` receives the `2d` features that it expects.
+
+%% hint
+If you take the last $T-k$ rows of `h` instead of the first, the shapes are correct, but row $i$ then mixes $\mathbf{h}^{k-1}_{i+1}$ with $t_{i+k}$. The shape test passes, but the value test against `objectives.mtp_logits` fails.
 
 %% code
 # ✅ Check Exercise 1
 torch.manual_seed(0)
-_m = O.MTPModel(V, block_size=16, d=32, n_layer=1, n_head=2, depth=2)
-_tok = torch.randint(0, len(chars), (3, 17))
-_, _h = _m.trunk(_tok[:, :16], return_hidden=True)
-_mine = my_mtp_logits(_h, _tok, _m.mtp, _m.trunk.wte, _m.trunk.head)
-_ref = O.mtp_logits(_h, _tok, _m.mtp, _m.trunk.wte, _m.trunk.head)
+_model = objectives.MTPModel(V, block_size=16, d=32, n_layer=1, n_head=2, depth=2)
+_embed, _out_head = _model.trunk.wte, _model.trunk.head
+_tokens = torch.randint(0, len(chars), (3, 17))
+_, _h_main = _model.trunk(_tokens[:, :16], return_hidden=True)
+_mine = my_mtp_logits(_h_main, _tokens, _model.mtp, _embed, _out_head)
+_reference = objectives.mtp_logits(_h_main, _tokens, _model.mtp, _embed, _out_head)
 assert len(_mine) == 2, "one output for each depth"
-assert _mine[0].shape == (3, 15, V) and _mine[1].shape == (3, 14, V), f"wrong shapes {[o.shape for o in _mine]}"
-for _a, _b in zip(_mine, _ref):
-    assert torch.allclose(_a, _b, atol=1e-5), "values do not match llmlab.objectives.mtp_logits"
+_shapes = [tuple(_logits.shape) for _logits in _mine]
+assert _shapes == [(3, 15, V), (3, 14, V)], f"wrong shapes {_shapes}"
+for _logits, _logits_reference in zip(_mine, _reference):
+    assert torch.allclose(
+        _logits, _logits_reference, atol=1e-5
+    ), "values do not match llmlab.objectives.mtp_logits"
+
 # The causal chain: row i of depth k reads only tokens 0 ... i+k. Change token 10 and compare.
-_tok2 = _tok.clone()
-_tok2[:, 10] = (_tok2[:, 10] + 1) % len(chars)
-_, _h2 = _m.trunk(_tok2[:, :16], return_hidden=True)
-_mine2 = my_mtp_logits(_h2, _tok2, _m.mtp, _m.trunk.wte, _m.trunk.head)
-for _k, (_a, _b) in enumerate(zip(_mine, _mine2), start=1):
-    assert torch.allclose(_a[:, : 10 - _k], _b[:, : 10 - _k], atol=1e-5), f"depth {_k} looks at future tokens"
-    assert not torch.allclose(_a[:, 10 - _k], _b[:, 10 - _k]), f"depth {_k}, row {10 - _k} must read token 10"
+_changed = 10
+_tokens_changed = _tokens.clone()
+_tokens_changed[:, _changed] = (_tokens_changed[:, _changed] + 1) % len(chars)
+_, _h_changed = _model.trunk(_tokens_changed[:, :16], return_hidden=True)
+_mine_changed = my_mtp_logits(
+    _h_changed, _tokens_changed, _model.mtp, _embed, _out_head
+)
+for _k, (_before, _after) in enumerate(zip(_mine, _mine_changed), start=1):
+    _first_reader = _changed - _k  # the first row of depth k that reads token 10
+    assert torch.allclose(
+        _before[:, :_first_reader], _after[:, :_first_reader], atol=1e-5
+    ), f"depth {_k} looks at future tokens"
+    assert not torch.allclose(
+        _before[:, _first_reader], _after[:, _first_reader]
+    ), f"depth {_k}, row {_first_reader} must read token {_changed}"
 passed(1)
 
 %% md
@@ -163,7 +192,7 @@ passed(1)
 
 <details><summary>🧮 Deep dive: the index bookkeeping of eq. 24</summary>
 
-The paper counts tokens from 1. Its window is $t_1 \dots t_{T+1}$, and depth $k$ predicts $t_{2+k} \dots t_{T+1}$: that is $T - k$ targets. In the code, the window is `tokens[:, 0:T+1]`, the main head predicts `tokens[:, 1:T+1]` (T targets), and depth $k$ predicts `tokens[:, k+1:T+1]` (T−k targets). `O.mtp_total_loss` uses these slices.
+The paper counts tokens from 1. Its window is $t_1 \dots t_{T+1}$, and depth $k$ predicts $t_{2+k} \dots t_{T+1}$: that is $T - k$ targets. In the code, the window is `tokens[:, 0:T+1]`, the main head predicts `tokens[:, 1:T+1]` (T targets), and depth $k$ predicts `tokens[:, k+1:T+1]` (T−k targets). `objectives.mtp_total_loss` uses these slices.
 
 The cost: each depth adds one Transformer block and the projection $M_k$. Embedding and head are shared. For a trunk of $n$ layers with $D = 1$, the block compute grows by about $1/n$, plus the cost of a second softmax over the vocabulary. In the tiny model of Section 7, the measured time per step grows more than this, because on a CPU the many small operations of a tiny model cost more than the arithmetic.
 
@@ -191,9 +220,11 @@ $$\mathcal{L}(\theta) = \mathbb{E}_{t \sim U(0,1)}\ \mathbb{E}_{\mathbf{x}_t}\Bi
 
 LLaDA states that this loss "has been proven to be an upper bound on the negative log-likelihood of the model distribution" (§2.1, eq. 4). It is a **NELBO**: a negative evidence lower bound. Thus a diffusion LM reports "PPL ≤ 23.00", not "PPL = 23.00".
 
-**SUBS** (MDLM §3.2.3) adds two rules to the network output. "Zero masking probabilities": the model never predicts `MASK`, so its logit is $-\infty$. "Carry-over unmasking": a token that is not masked stays the same. `O.subs_logits` applies the first rule. The sampler applies the second.
+**SUBS** (MDLM §3.2.3) adds two rules to the network output. "Zero masking probabilities": the model never predicts `MASK`, so its logit is $-\infty$. "Carry-over unmasking": a token that is not masked stays the same. `objectives.subs_logits` applies the first rule. The sampler applies the second.
 
 ### ✍️ Exercise 2a ⭐ — the forward process
+
+Make $\mathbf{x}_t$ from $\mathbf{x}_0$: replace each token with `mask_id`, independently, with probability $t$. `t` is one noise level for each row `(B,)`, or one for each token `(B, L)`. The check uses the same random generator as the reference: draw exactly one uniform number for each token, with `generator`.
 
 ### ✍️ Exercise 2b ⭐⭐ — the NELBO for one batch
 
@@ -201,48 +232,87 @@ Return the Monte Carlo estimate of $\mathcal{L}$ divided by $L$ (a loss per toke
 
 %% code
 def my_mask_tokens(x, t, mask_id, generator=None):
-    """x (B, L) long, t (B,) or (B, L). Returns (x_t, is_masked)."""
+    """x (B, L) long, t (B,) or (B, L). Returns (x_t (B, L), is_masked (B, L) bool)."""
     # >>> EXERCISE 2a: mask each token with probability t
-    # TODO: if t has fewer dims than x, give it the shape (B, 1) so that it broadcasts over L
-    # TODO: is_masked = torch.rand(x.shape, generator=generator, device=x.device) < t
-    # TODO: return (x with mask_id where is_masked, is_masked)
+    # TODO: return x_t, with mask_id at each masked position and x elsewhere, and the
+    #       boolean is_masked. Each token is masked independently with probability t.
     # ---
-    t = t if t.dim() == x.dim() else t[:, None]
+    if t.dim() < x.dim():
+        t = t[:, None]  # (B, 1): one noise level for each row
     is_masked = torch.rand(x.shape, generator=generator, device=x.device) < t
-    return torch.where(is_masked, torch.full_like(x, mask_id), x), is_masked
+    x_t = torch.where(is_masked, torch.full_like(x, mask_id), x)
+    return x_t, is_masked
     # <<<
 
 
 def my_mdlm_loss(logits, x0, is_masked, t):
-    """logits (B, L, V) with the MASK logit at -inf, x0 (B, L), is_masked (B, L), t (B,). Returns a scalar."""
+    """logits (B, L, V) with the MASK logit at -inf, x0 (B, L), is_masked (B, L), t (B,).
+
+    Returns a scalar: the NELBO per token.
+    """
     # >>> EXERCISE 2b: the NELBO per token
-    # TODO: nll = the cross-entropy of each position, shape (B, L) (use reduction="none")
-    # TODO: keep only the masked positions, divide by t, sum over L, mean over B, divide by L
+    # TODO: return the loss of the formula above for this batch, divided by L. Only masked
+    #       positions count. No Python loop over the batch or the positions.
     # ---
-    nll = F.cross_entropy(logits.transpose(1, 2), x0, reduction="none")
-    return (nll * is_masked / t[:, None]).sum(1).mean() / x0.size(1)
+    # cross_entropy wants the classes in dim 1: (B, V, L).
+    nll = F.cross_entropy(logits.transpose(1, 2), x0, reduction="none")  # (B, L)
+    weighted_nll = nll * is_masked / t[:, None]  # 1/t of each row, 0 if not masked
+    nelbo_per_row = weighted_nll.sum(1)  # (B,)
+    return nelbo_per_row.mean() / x0.size(1)
     # <<<
 
 %% hint
-`t[:, None]` has the shape `(B, 1)`. `torch.where(is_masked, torch.full_like(x, mask_id), x)` puts `mask_id` at the masked positions and keeps `x` elsewhere.
+2a: "Masked with probability $t$" is the same as "a uniform number in $[0, 1)$ is less than $t$". Thus one `torch.rand` of the shape of `x`, compared with `t`, gives `is_masked`. If `t` has the shape `(B,)`, it must first get a dimension of size 1 at the end, so that it broadcasts over the $L$ positions of its own row, and not over the batch.
 
 %% hint
-`F.cross_entropy` wants the class dimension second: `F.cross_entropy(logits.transpose(1, 2), x0, reduction="none")` gives `(B, L)`. Multiply by the boolean `is_masked` to keep the masked positions only.
+2a: Select between two tensors with the boolean mask, because a selection keeps the shape and does not change `x` in place (`torch.where` does this). The check compares your `is_masked` with the reference, so call `torch.rand` once, with the `generator` argument. A different shape or a second call gives different random numbers.
+
+%% hint
+2b: The formula has two sums: over the masked positions inside a row, and over the batch (the expectation). Compute the NLL of every position first, with no reduction, because the weight $1/t$ is different for each row. Then set the positions that are not masked to zero (a multiplication by the boolean mask does this), and apply $1/t$ before you sum over $L$.
+
+%% hint
+2b: `F.cross_entropy` expects the class dimension in position 1, so a `(B, L, V)` input must become `(B, V, L)`. If you only `reshape` it, the shape is correct, but the values of different positions mix. The check against `objectives.mdlm_loss` then fails.
 
 %% code
 # ✅ Check Exercise 2
-_x = torch.randint(0, len(chars), (4, 1000))
+_x0 = torch.randint(0, len(chars), (4, 1000))
 _t = torch.tensor([0.1, 0.5, 0.9, 1.0])
-_xt, _mk = my_mask_tokens(_x, _t, MASK, generator=torch.Generator().manual_seed(3))
-_xr, _mr = O.mask_tokens(_x, _t, MASK, generator=torch.Generator().manual_seed(3))
-assert torch.equal(_xt, _xr) and torch.equal(_mk, _mr), "use torch.rand(x.shape, generator=generator, ...) < t"
-assert torch.equal(_xt[_mk], torch.full_like(_xt[_mk], MASK)) and torch.equal(_xt[~_mk], _x[~_mk]), "2a: wrong tokens"
-assert (_mk.float().mean(1) - _t).abs().max() < 0.06, "the masked fraction must be close to t"
-_logits = O.subs_logits(torch.randn(4, 1000, V), MASK)
-assert torch.allclose(my_mdlm_loss(_logits, _x, _mk, _t), O.mdlm_loss(_logits, _x, _mk, _t), atol=1e-5), "2b is wrong"
-_row = sum(-F.log_softmax(_logits[0, i], -1)[_x[0, i]] for i in range(1000) if _mk[0, i]) / 0.1
-_one = my_mdlm_loss(_logits[:1], _x[:1], _mk[:1], _t[:1])
-assert torch.allclose(_one, _row / 1000, atol=1e-4), "2b: the weight is 1/t and the sum is over masked tokens"
+_xt, _is_masked = my_mask_tokens(
+    _x0, _t, MASK, generator=torch.Generator().manual_seed(3)
+)
+_xt_reference, _is_masked_reference = objectives.mask_tokens(
+    _x0, _t, MASK, generator=torch.Generator().manual_seed(3)
+)
+assert torch.equal(_xt, _xt_reference) and torch.equal(
+    _is_masked, _is_masked_reference
+), "2a: use one torch.rand(x.shape, generator=generator, ...) and compare it with t"
+assert (_xt[_is_masked] == MASK).all(), "2a: a masked position must hold MASK"
+assert torch.equal(
+    _xt[~_is_masked], _x0[~_is_masked]
+), "2a: other tokens must not change"
+_masked_fraction = _is_masked.float().mean(1)
+assert (
+    _masked_fraction - _t
+).abs().max() < 0.06, "the masked fraction must be close to t"
+
+_logits = objectives.subs_logits(torch.randn(4, 1000, V), MASK)
+assert torch.allclose(
+    my_mdlm_loss(_logits, _x0, _is_masked, _t),
+    objectives.mdlm_loss(_logits, _x0, _is_masked, _t),
+    atol=1e-5,
+), "2b is wrong"
+# Row 0 (t = 0.1) with an explicit loop over the positions, as in the formula.
+_logprobs_row0 = F.log_softmax(_logits[0], -1)  # (L, V)
+_masked_nll_row0 = sum(
+    -_logprobs_row0[position, _x0[0, position]]
+    for position in range(1000)
+    if _is_masked[0, position]
+)
+_nelbo_row0 = _masked_nll_row0 / 0.1
+_mine_row0 = my_mdlm_loss(_logits[:1], _x0[:1], _is_masked[:1], _t[:1])
+assert torch.allclose(
+    _mine_row0, _nelbo_row0 / 1000, atol=1e-4
+), "2b: the weight is 1/t and the sum is over masked tokens"
 passed(2)
 
 %% md
@@ -268,69 +338,103 @@ MaskGIT (Chang et al., 2022) trains without the $1/t$. LLaDA notes that such a l
 from math import comb
 
 L_demo = 8
-ts = torch.linspace(1e-7, 1, 400_001, dtype=torch.float64)
+t_grid = torch.linspace(1e-7, 1, 400_001, dtype=torch.float64)
 print(" k   integral of (1/t) P(k masked | t)    1/k")
 for k in [1, 2, 3, 4, 8]:
-    f = comb(L_demo, k) * ts ** k * (1 - ts) ** (L_demo - k) / ts
-    print(f"{k:2d}   {torch.trapezoid(f, ts).item():.6f}                        {1 / k:.6f}")
+    prob_k_masked = comb(L_demo, k) * t_grid**k * (1 - t_grid) ** (L_demo - k)
+    integral = torch.trapezoid(prob_k_masked / t_grid, t_grid).item()
+    print(f"{k:2d}   {integral:.6f}                        {1 / k:.6f}")
 
 %% md
 ### Sampling: unmask a few tokens at each step
 
-Generation starts from $L$ masks. At each step, the model predicts all masked positions, samples one token for each, and **keeps** $n$ of them. The other positions stay masked. After `steps` steps, all $L$ tokens are revealed. `O.reveal_schedule(L, steps)` gives the $n$ of each step.
+Generation starts from $L$ masks. At each step, the model predicts all masked positions, samples one token for each, and **keeps** $n$ of them. The other positions stay masked. After `steps` steps, all $L$ tokens are revealed. `objectives.reveal_schedule(L, steps)` gives the $n$ of each step.
 
 Which $n$ positions to keep? The theory says: random positions, because the forward process masks random positions. LLaDA keeps the positions where the sampled token has the **highest probability**. The paper calls this "low-confidence remasking": the low-confidence predictions go back to `MASK` (§2.4, after MaskGIT).
 
 ### ✍️ Exercise 3 ⭐⭐ — one unmasking step
 
-Follow the steps in the TODO exactly. The check uses the same random generator as the reference and compares the results.
+One step does three things:
+1. Sample one token for each position from $p_\theta$, with the SUBS rule (`objectives.subs_logits`) and the temperature.
+2. Give each masked position a score: a uniform random number for `"random"`, or the probability of its sampled token for `"confidence"` (LLaDA).
+3. Reveal the `n_reveal` masked positions with the highest scores in each row. All other positions keep the value of `xt`.
+
+The check uses the same random generator as the reference and compares the results. Thus the random calls must come in the same order: first one `torch.multinomial` call for all `B × L` positions, then (for `"random"` only) one `torch.rand(B, L)`. Both calls use `generator`.
 
 %% code
-def my_unmask_step(xt, logits, n_reveal, mask_id, strategy="confidence", temperature=1.0, generator=None):
-    """xt (B, L), logits (B, L, V). Reveal n_reveal masked tokens in each row. Other tokens do not change."""
+def my_unmask_step(
+    xt,
+    logits,
+    n_reveal,
+    mask_id,
+    strategy="confidence",
+    temperature=1.0,
+    generator=None,
+):
+    """xt (B, L), logits (B, L, V). Returns the new xt (B, L).
+
+    Reveals n_reveal masked tokens in each row. The other tokens do not change.
+    """
     # >>> EXERCISE 3: one unmasking step
-    # TODO: probs = softmax of O.subs_logits(logits, mask_id) / temperature, on the last dim
-    # TODO: sampled = torch.multinomial(probs.reshape(-1, V), 1, generator=generator).view(B, L)
-    # TODO: score = torch.rand(B, L, generator=generator, device=xt.device) for "random",
-    # TODO:         or the probability of each sampled token for "confidence"
-    # TODO: set the score of unmasked positions to -1, take the top n_reveal positions of each row,
-    # TODO: and put the sampled tokens there. All other positions keep the value of xt.
+    # TODO: do the three steps of the list above, with no Python loop over rows or
+    #       positions. Keep the order of the random calls that the list gives.
     # ---
-    probs = F.softmax(O.subs_logits(logits, mask_id) / temperature, dim=-1)
-    B, L, V_ = probs.shape
-    sampled = torch.multinomial(probs.reshape(-1, V_), 1, generator=generator).view(B, L)
+    probs = F.softmax(objectives.subs_logits(logits, mask_id) / temperature, dim=-1)
+    B, L, vocab_size = probs.shape
+    # multinomial takes a 2-D input: one row of probabilities for each position.
+    flat_probs = probs.reshape(B * L, vocab_size)
+    sampled = torch.multinomial(flat_probs, 1, generator=generator).view(B, L)
     is_masked = xt == mask_id
     if strategy == "random":
         score = torch.rand(B, L, generator=generator, device=xt.device)
     else:
-        score = probs.gather(-1, sampled[..., None]).squeeze(-1)
+        score = probs.gather(-1, sampled[..., None]).squeeze(-1)  # p(sampled token)
+    # All scores are in [0, 1], so an unmasked position with -1 never wins.
     score = score.masked_fill(~is_masked, -1.0)
+    top_positions = score.topk(n_reveal, dim=1).indices  # (B, n_reveal)
     reveal = torch.zeros_like(is_masked)
-    reveal.scatter_(1, score.topk(n_reveal, dim=1).indices, True)
+    reveal.scatter_(1, top_positions, True)
+    # A row with fewer masks than n_reveal also picks unmasked positions: drop them.
     reveal &= is_masked
     return torch.where(reveal, sampled, xt)
     # <<<
 
 %% hint
-`probs.gather(-1, sampled[..., None]).squeeze(-1)` gives the probability of each sampled token, shape `(B, L)`. The masked positions have probabilities between 0 and 1, so a score of −1 never wins.
+Sample a token at every position, also at the positions that are not masked, because one vectorized call is simpler than a selection first. The carry-over rule discards these extra samples at the end. `torch.multinomial` accepts only a 1-D or 2-D input, so the `(B, L, V)` probabilities must first become `B × L` rows of `V` values.
 
 %% hint
-`score.topk(n, dim=1).indices` gives `(B, n)` positions. Make a boolean tensor `reveal` with `reveal.scatter_(1, indices, True)`, then return `torch.where(reveal, sampled, xt)`.
+For `"confidence"`, the score of a position is the probability of the token that you sampled there, so you must pick one value from the `V` probabilities of each position. `gather` on the last dimension does this, because it reads one index for each position. Then give each unmasked position a score that is lower than every real score, so that `topk` never selects it. All probabilities are in $[0, 1]$, so −1 is enough.
+
+%% hint
+`topk` gives indices, but `torch.where` needs a boolean tensor of shape `(B, L)`. `scatter_` writes `True` at given indices of each row. A trap: if a row has fewer masked positions than `n_reveal`, then `topk` also returns unmasked positions. Combine the result with `is_masked` before you use it, or the step changes tokens that are already revealed.
 
 %% code
 # ✅ Check Exercise 3
 torch.manual_seed(1)
 _x0 = torch.randint(0, len(chars), (5, 24))
-_xt, _ = O.mask_tokens(_x0, torch.full((5,), 0.7), MASK)
+_xt, _ = objectives.mask_tokens(_x0, torch.full((5,), 0.7), MASK)
 _logits = 3 * torch.randn(5, 24, V)
+_was_masked = _xt == MASK
 for _strategy in ["random", "confidence"]:
-    _mine = my_unmask_step(_xt, _logits, 3, MASK, _strategy, generator=torch.Generator().manual_seed(7))
-    _ref = O.unmask_step(_xt, _logits, 3, MASK, _strategy, generator=torch.Generator().manual_seed(7))
-    assert torch.equal(_mine, _ref), f"{_strategy}: does not match llmlab.objectives.unmask_step"
-    assert torch.equal(_mine[_xt != MASK], _xt[_xt != MASK]), "unmasked tokens must not change (carry-over)"
-    _new = ((_xt == MASK) & (_mine != MASK)).sum(1)
-    assert torch.equal(_new, torch.clamp((_xt == MASK).sum(1), max=3)), "reveal exactly n_reveal tokens in each row"
-    assert not (_mine == MASK).logical_and(_xt != MASK).any() and (_mine[_mine != _xt] != MASK).all()
+    _mine = my_unmask_step(
+        _xt, _logits, 3, MASK, _strategy, generator=torch.Generator().manual_seed(7)
+    )
+    _reference = objectives.unmask_step(
+        _xt, _logits, 3, MASK, _strategy, generator=torch.Generator().manual_seed(7)
+    )
+    assert torch.equal(
+        _mine, _reference
+    ), f"{_strategy}: does not match llmlab.objectives.unmask_step"
+    assert torch.equal(
+        _mine[~_was_masked], _xt[~_was_masked]
+    ), "unmasked tokens must not change (carry-over)"
+    _n_revealed = (_was_masked & (_mine != MASK)).sum(1)
+    _n_expected = torch.clamp(_was_masked.sum(1), max=3)
+    assert torch.equal(
+        _n_revealed, _n_expected
+    ), "reveal exactly n_reveal tokens in each row"
+    _changed = _mine != _xt
+    assert (_mine[_changed] != MASK).all(), "a changed position must hold a real token"
 passed(3)
 
 %% md
@@ -378,70 +482,103 @@ Both halves use the position ids $0 \dots L-1$, so noisy token $i$ and clean tok
 
 ### ✍️ Exercise 4 ⭐⭐⭐ — the BD3-LM training mask
 
-Return a boolean `(2n, 2n)` tensor. Index $q < n$ is noisy token $q$, and index $q \ge n$ is clean token $q - n$. Do it without a Python loop.
+Return a boolean `(2n, 2n)` tensor $M_{\text{full}}$. Row $q$ is a query and column $k$ is a key. Index $q < n$ is noisy token $q$, and index $q \ge n$ is clean token $q - n$. Token $i$ is in block $\lfloor i / L' \rfloor$. Do it without a Python loop.
 
 %% code
 def my_block_diffusion_mask(n, block_size, device=None):
+    """Bool (2n, 2n), True = attend. Rows and columns: x_t (n tokens), then x0 (n tokens)."""
     # >>> EXERCISE 4: the (2n, 2n) mask of x_t ⊕ x0
-    # TODO: i = torch.arange(2 * n). is_clean = i >= n. blk = (block of each index) = (i mod n) // block_size
-    # TODO: make (2n, 2n) tensors for the query (rows) and the key (columns) with [:, None] and [None, :]
-    # TODO: return M_BD | M_OBC | M_BC, each written with ==, >, >= on the blocks and the is_clean flags
+    # TODO: return M_full = M_BD | M_OBC | M_BC from the definitions above, with no Python
+    #       loop: build each part from per-index facts (block, clean or noisy).
     # ---
-    i = torch.arange(2 * n, device=device)
-    is_clean = i >= n
-    blk = torch.where(is_clean, i - n, i) // block_size
-    qc, kc = is_clean[:, None], is_clean[None, :]
-    qb, kb = blk[:, None], blk[None, :]
-    m_bd = (qb == kb) & ~qc & ~kc
-    m_obc = (qb > kb) & ~qc & kc
-    m_bc = (qb >= kb) & qc & kc
+    index = torch.arange(2 * n, device=device)
+    is_clean = index >= n
+    position = torch.where(is_clean, index - n, index)  # 0 ... n-1 in both halves
+    block = position // block_size
+    # Rows are queries and columns are keys: (2n, 1) against (1, 2n) gives (2n, 2n).
+    query_block = block[:, None]
+    key_block = block[None, :]
+    query_clean = is_clean[:, None]
+    key_clean = is_clean[None, :]
+    m_bd = (query_block == key_block) & ~query_clean & ~key_clean
+    m_obc = (query_block > key_block) & ~query_clean & key_clean
+    m_bc = (query_block >= key_block) & query_clean & key_clean
     return m_bd | m_obc | m_bc
     # <<<
 
 %% hint
-For a query row $q$ and a key column $k$: `qb == kb` is "same block", `qb > kb` is "the key block is before the query block", `qb >= kb` is "same block or before". Combine each one with the flags: `~qc & ~kc` (noisy to noisy), `~qc & kc` (noisy to clean), `qc & kc` (clean to clean).
+Each entry of the mask depends on only four facts: the block of the query, the block of the key, and whether each one is clean. Thus compute these facts once for each of the $2n$ indices (two 1-D tensors). Then broadcasting a column of query facts against a row of key facts gives a `(2n, 2n)` comparison in one operation, so that you need no loop. The block of index $q$ must use its position inside its own half, because both halves use the positions $0 \dots n-1$.
 
 %% hint
-The mask has no `qc & ~kc` part: a clean token never attends to a noisy token. Otherwise, the clean context contains the noise of the block that the model must predict.
+Each of the three parts is one comparison of the blocks ("same block", "key block before the query block", "same block or before"), AND one condition on the two clean flags (noisy to noisy, noisy to clean, clean to clean). The full mask is the OR of the three parts, because the parts cover different quadrants and never overlap.
+
+%% hint
+The mask has no "clean query to noisy key" part, so a clean token never attends to a noisy token. If you add it, the clean context of block $b$ contains the noise of block $b$ itself, and the check against the loop over blocks fails. The same failure comes from a wrong block index for the clean half: forget to subtract $n$, and the clean blocks get the numbers $n / L'$ and up.
 
 %% code
 # ✅ Check Exercise 4
-def _loop_mask(n, bs):           # the definitions of Suppl. B.6, one entry at a time
-    m = torch.zeros(2 * n, 2 * n, dtype=torch.bool)
-    for q in range(2 * n):
-        for k in range(2 * n):
-            bq, bk = (q % n) // bs, (k % n) // bs
-            if q < n and k < n:
-                m[q, k] = bq == bk          # M_BD
-            elif q < n:
-                m[q, k] = bk < bq           # M_OBC
-            elif k >= n:
-                m[q, k] = bk <= bq          # M_BC
-    return m
+def _loop_mask(n, block_size):
+    """The definitions of Suppl. B.6, one entry at a time."""
+    mask = torch.zeros(2 * n, 2 * n, dtype=torch.bool)
+    for query in range(2 * n):
+        for key in range(2 * n):
+            query_block = (query % n) // block_size
+            key_block = (key % n) // block_size
+            query_clean, key_clean = query >= n, key >= n
+            if not query_clean and not key_clean:
+                mask[query, key] = query_block == key_block  # M_BD
+            elif not query_clean:
+                mask[query, key] = key_block < query_block  # M_OBC
+            elif key_clean:
+                mask[query, key] = key_block <= query_block  # M_BC
+    return mask
 
-for _n, _bs in [(6, 2), (8, 4), (12, 3), (16, 16), (5, 1)]:
-    _mine = my_block_diffusion_mask(_n, _bs)
-    assert _mine.dtype == torch.bool and _mine.shape == (2 * _n, 2 * _n), "return a (2n, 2n) bool tensor"
-    assert torch.equal(_mine, _loop_mask(_n, _bs)), f"wrong mask for n={_n}, block_size={_bs}"
+
+for _n, _block_size in [(6, 2), (8, 4), (12, 3), (16, 16), (5, 1)]:
+    _mine = my_block_diffusion_mask(_n, _block_size)
+    assert _mine.dtype == torch.bool, "return a bool tensor"
+    assert _mine.shape == (2 * _n, 2 * _n), "return a (2n, 2n) tensor"
+    assert torch.equal(
+        _mine, _loop_mask(_n, _block_size)
+    ), f"wrong mask for n={_n}, block_size={_block_size}"
 
 # One vectorized pass must give the same logits as one pass for each block.
 torch.manual_seed(0)
-_bd = O.BlockDiffusionDenoiser(V, MASK, block_size=4, max_len=16, d=32, n_layer=2, n_head=2).eval()
-_x = torch.randint(0, len(chars), (2, 16))
-_xt, _, _ = _bd._noisy_and_t(_x)
+_denoiser = objectives.BlockDiffusionDenoiser(
+    V, MASK, block_size=4, max_len=16, d=32, n_layer=2, n_head=2
+).eval()
+_x0 = torch.randint(0, len(chars), (2, 16))
+_xt, _, _ = _denoiser._noisy_and_t(_x0)
 with torch.no_grad():
-    _vec = _bd.net(torch.cat([_xt, _x], 1), mask=my_block_diffusion_mask(16, 4), pos=torch.arange(16).repeat(2))[:, :16]
-    _loop = torch.cat([_bd.net(torch.cat([_x[:, : 4 * b], _xt[:, 4 * b : 4 * b + 4]], 1),
-                               mask=O.context_block_mask(4 * b, 4))[:, 4 * b :] for b in range(4)], 1)
-assert torch.allclose(_vec, _loop, atol=1e-4), "the vectorized pass does not equal the loop over blocks"
+    _vectorized_logits = _denoiser.net(
+        torch.cat([_xt, _x0], 1),
+        mask=my_block_diffusion_mask(16, 4),
+        pos=torch.arange(16).repeat(2),
+    )[:, :16]
+    _block_logits = []
+    for _block in range(4):
+        _start, _end = 4 * _block, 4 * _block + 4
+        _clean_context = _x0[:, :_start]
+        _noisy_block = _xt[:, _start:_end]
+        _logits = _denoiser.net(
+            torch.cat([_clean_context, _noisy_block], 1),
+            mask=objectives.context_block_mask(_start, 4),
+        )
+        _block_logits.append(_logits[:, _start:])
+    _looped_logits = torch.cat(_block_logits, 1)
+assert torch.allclose(
+    _vectorized_logits, _looped_logits, atol=1e-4
+), "the vectorized pass does not equal the loop over blocks"
 passed(4)
 
+_tick_labels = [f"x{i}t" for i in range(6)] + [f"x{i}" for i in range(6)]
 plt.figure(figsize=(3.2, 3.2))
 plt.imshow(my_block_diffusion_mask(6, 2), cmap="Blues")
-plt.xticks(range(12), [f"x{i}t" for i in range(6)] + [f"x{i}" for i in range(6)], rotation=90, fontsize=7)
-plt.yticks(range(12), [f"x{i}t" for i in range(6)] + [f"x{i}" for i in range(6)], fontsize=7)
+plt.xticks(range(12), _tick_labels, rotation=90, fontsize=7)
+plt.yticks(range(12), _tick_labels, fontsize=7)
 plt.title("BD3-LM mask, L=6, L'=2\n(compare with Figure 3 of the paper)", fontsize=8)
-plt.tight_layout(); plt.show()
+plt.tight_layout()
+plt.show()
 
 %% md
 ### 🔬 Test the claim: one vectorized pass is cheaper than a loop over the blocks
@@ -449,28 +586,53 @@ plt.tight_layout(); plt.show()
 **Claim.** The vectorized mask computes the loss of all $B$ blocks in one forward pass of length $2L$. The loop needs $B$ passes, and pass $b$ has length $(b+1)L'$. The cell measures both for $L = 64$ and $L' = 8$, with the same network.
 
 %% code
-_bd = O.BlockDiffusionDenoiser(V, MASK, block_size=8, max_len=64, d=128, n_layer=4, n_head=4).to(device).eval()
-_x = O.random_windows(train_ids, 64, 32).to(device)
-_xt, _, _ = _bd._noisy_and_t(_x)
+def vectorized_logits(denoiser, xt, x0):
+    """All blocks in one forward pass of length 2L, with the BD3-LM mask."""
+    return denoiser.forward_train(xt, x0)
 
 
-def _vectorized():
-    return _bd.forward_train(_xt, _x)
+def looped_logits(denoiser, xt, x0):
+    """One forward pass for each block: the clean blocks before it, then the noisy block."""
+    block_size = denoiser.block_size
+    n_blocks = x0.size(1) // block_size
+    logits = []
+    for block in range(n_blocks):
+        start, end = block * block_size, (block + 1) * block_size
+        logits.append(denoiser.block_logits(x0[:, :start], xt[:, start:end]))
+    return torch.cat(logits, 1)
 
 
-def _looped():
-    return torch.cat([_bd.block_logits(_x[:, : 8 * b], _xt[:, 8 * b : 8 * b + 8]) for b in range(8)], 1)
+def mean_milliseconds(fn, *args, repeats=5):
+    """The mean time of fn(*args) in milliseconds, after one warm-up call."""
+    fn(*args)
+    start = time.perf_counter()
+    for _ in range(repeats):
+        fn(*args)
+    return (time.perf_counter() - start) / repeats * 1000
 
 
+_denoiser = (
+    objectives.BlockDiffusionDenoiser(
+        V, MASK, block_size=8, max_len=64, d=128, n_layer=4, n_head=4
+    )
+    .to(device)
+    .eval()
+)
+_x0 = objectives.random_windows(train_ids, 64, 32).to(device)
+_xt, _, _ = _denoiser._noisy_and_t(_x0)
 with torch.no_grad():
-    assert torch.allclose(_vectorized(), _looped(), atol=1e-4)
-    for name, fn in [("vectorized (1 pass, 128 tokens)", _vectorized), ("loop (8 passes, 288 tokens)", _looped)]:
-        fn()
-        t0 = time.perf_counter()
-        for _ in range(5):
-            fn()
-        print(f"{name:32s} {(time.perf_counter() - t0) / 5 * 1000:6.1f} ms")
-del _bd
+    assert torch.allclose(
+        vectorized_logits(_denoiser, _xt, _x0),
+        looped_logits(_denoiser, _xt, _x0),
+        atol=1e-4,
+    )
+    for name, logits_fn in [
+        ("vectorized (1 pass, 128 tokens)", vectorized_logits),
+        ("loop (8 passes, 288 tokens)", looped_logits),
+    ]:
+        milliseconds = mean_milliseconds(logits_fn, _denoiser, _xt, _x0)
+        print(f"{name:32s} {milliseconds:6.1f} ms")
+del _denoiser
 
 %% md
 **Result.** The vectorized pass is faster, and it gives the same logits (the `assert`). The loop processes more tokens in total, because each pass repeats the clean context. With a KV cache at inference, the context is computed once.
@@ -483,7 +645,7 @@ del _bd
 
 **A surprise.** With $L' = 1$, the BD3-LM objective is "equivalent in expectation" to the AR loss (§4.2), but its PPL is ≤ 25.56 against 22.88 for AR (Table 1). The authors trace the gap to "high training variance": a random $t$ masks only half the tokens on average, so each batch gives gradients from fewer tokens. A schedule that always masks the single token closes the gap (22.88). Section 5 of the paper then uses "clipped" schedules $t \sim U[\beta, \omega]$ to reduce the variance for $L' > 1$. Our code keeps the plain $U(0,1)$ schedule.
 
-**Why notebook 19 needs this.** DFlash (arXiv 2602.06036) is a speculative-decoding drafter built on "a lightweight block diffusion model for parallel drafting". It conditions the drafter on context features from the target model. `O.BlockDiffusionDenoiser.block_logits(ctx, noisy, cond)` has a `cond` argument for this: it adds one vector to the input embedding of each noisy token. Notebook 19 imports this class.
+**Why notebook 19 needs this.** DFlash (arXiv 2602.06036) is a speculative-decoding drafter built on "a lightweight block diffusion model for parallel drafting". It conditions the drafter on context features from the target model. `objectives.BlockDiffusionDenoiser.block_logits(ctx, noisy, cond)` has a `cond` argument for this: it adds one vector to the input embedding of each noisy token. Notebook 19 imports this class.
 
 %% md
 ---
@@ -498,74 +660,104 @@ $$\mathcal{L}_{\text{LLM-JEPA}} = \underbrace{\sum_{\ell=2}^{L}\mathcal{L}_{\tex
 | Text, Code | "different views of the same underlying knowledge", for example a description of a regular expression and the regular expression | the first 32 characters of a window, and the 33 characters after them (the HellaSwag setup of §5.1: context and continuation) |
 | $\mathrm{Enc}(\cdot)$ | "the hidden_state of the last token from the last layer" | the final-norm hidden state of the last token |
 | $\mathrm{Pred}(\cdot)$ | the same LLM, with $k$ `[PRED]` tokens appended to Text. "When k = 0, the predictor is trivial" | `k_pred = 1` |
-| $d$ | "the cosine similarity", used as $1 - \cos$ | `O.jepa_loss` |
+| $d$ | "the cosine similarity", used as $1 - \cos$ | `objectives.jepa_loss` |
 | $\lambda$ | a weight, tuned with $k$ on a grid | `lam = 1.0` |
 
 To get both embeddings in **one** extra forward pass, the paper packs Text and Code into one sequence with a mask that is "causal per block, with number of blocks set to 2" (§3.2). Text and Code cannot see each other. Each view restarts its position ids at 0 in our code.
 
 ### ✍️ Exercise 5a ⭐ — the two-view mask
 
+Return a boolean `(n_text + n_code, n_text + n_code)` tensor, True = attend. Text comes first. Each view is causal inside itself, and no token attends to a token of the other view.
+
 ### ✍️ Exercise 5b ⭐ — the JEPA loss
+
+Return $d = 1 - \cos$ between each row of `pred` and the same row of `target`, averaged over the batch.
 
 %% code
 def my_two_view_mask(n_text, n_code, device=None):
-    """Bool (n, n), True = attend. Causal inside each view, no attention between the views."""
+    """Bool (n, n) with n = n_text + n_code, True = attend.
+
+    Causal inside each view, no attention between the views.
+    """
     # >>> EXERCISE 5a: two causal blocks on the diagonal
-    # TODO: start from an all-False (n, n) tensor, then fill the two diagonal blocks with lower triangles
+    # TODO: return the (n, n) two-view mask of the paper (§3.2) for Text, then Code.
     # ---
     n = n_text + n_code
-    m = torch.zeros(n, n, dtype=torch.bool, device=device)
-    m[:n_text, :n_text] = torch.ones(n_text, n_text, dtype=torch.bool, device=device).tril()
-    m[n_text:, n_text:] = torch.ones(n_code, n_code, dtype=torch.bool, device=device).tril()
-    return m
+    mask = torch.zeros(n, n, dtype=torch.bool, device=device)
+    text_causal = torch.ones(n_text, n_text, dtype=torch.bool, device=device).tril()
+    code_causal = torch.ones(n_code, n_code, dtype=torch.bool, device=device).tril()
+    mask[:n_text, :n_text] = text_causal
+    mask[n_text:, n_text:] = code_causal
+    return mask
     # <<<
 
 
 def my_jepa_loss(pred, target):
-    """pred, target (B, d). Returns the mean over the batch of 1 - cos(pred, target)."""
+    """pred, target (B, d). Returns a scalar: the mean over the batch of 1 - cos(pred, target)."""
     # >>> EXERCISE 5b: 1 - cosine similarity
-    # TODO: divide each row by its length, take the dot product of the rows, return mean(1 - cos)
+    # TODO: return the JEPA distance d of eq. 2, averaged over the batch.
     # ---
-    cos = (F.normalize(pred, dim=-1) * F.normalize(target, dim=-1)).sum(-1)
+    pred_unit = F.normalize(pred, dim=-1)  # each row has length 1
+    target_unit = F.normalize(target, dim=-1)
+    cos = (pred_unit * target_unit).sum(
+        -1
+    )  # (B,): the dot product of each pair of rows
     return (1 - cos).mean()
     # <<<
 
 %% hint
-`torch.ones(k, k, dtype=torch.bool).tril()` is a causal mask of size `k`. Assign it to `m[:n_text, :n_text]` and to `m[n_text:, n_text:]`.
+5a: The mask has four quadrants: Text to Text, Text to Code, Code to Text, and Code to Code. The two quadrants between the views must be all False, so that one packed pass gives the same embeddings as two separate passes. Thus start from an all-False tensor, and fill only the two quadrants on the diagonal. Each of them is a normal causal mask of its own size: a lower triangle (`tril`).
 
 %% hint
-`F.normalize(x, dim=-1)` divides each row by its length. Notebook 00, Exercise 1, did the same for a full matrix of cosines.
+5b: The cosine of two vectors is their dot product after each vector gets the length 1. Thus normalize each row first (`F.normalize` on the feature dimension), then multiply the rows element by element and sum over the features. A matrix product would compute the cosine of every pair in the batch, but the loss needs only row $i$ with row $i$. Notebook 00, Exercise 1, computed the full matrix of cosines.
 
 %% code
 # ✅ Check Exercise 5
-def _paper_mask(t_size, c_size):        # the code of LLM-JEPA §3.2, for one example with t_start = 0
+def _paper_mask(t_size, c_size):
+    """The code of LLM-JEPA §3.2, for one example with t_start = 0."""
+
     def additive_mask(k: int):
         mask = torch.zeros((k, k), dtype=torch.float32)
         mask[torch.triu(torch.ones(k, k), diagonal=1) == 1] = -torch.inf
         return mask
+
     mask = torch.full((t_size + c_size, t_size + c_size), -torch.inf)
     mask[0:t_size, 0:t_size] = additive_mask(t_size)
-    mask[t_size:t_size + c_size, t_size:t_size + c_size] = additive_mask(c_size)
+    mask[t_size : t_size + c_size, t_size : t_size + c_size] = additive_mask(c_size)
     return mask
 
-for _a, _b in [(5, 3), (1, 1), (7, 9)]:
-    assert torch.equal(my_two_view_mask(_a, _b), _paper_mask(_a, _b) == 0), f"5a: wrong mask for ({_a}, {_b})"
+
+for _n_text, _n_code in [(5, 3), (1, 1), (7, 9)]:
+    _paper = _paper_mask(_n_text, _n_code) == 0  # additive 0 = attend
+    assert torch.equal(
+        my_two_view_mask(_n_text, _n_code), _paper
+    ), f"5a: wrong mask for ({_n_text}, {_n_code})"
 
 # One packed pass must give the same embeddings as two separate passes.
 torch.manual_seed(0)
-_net = O.Transformer(V, block_size=16, d=32, n_layer=2, n_head=2).eval()
-_text, _code = torch.randint(0, 65, (3, 9)), torch.randint(0, 65, (3, 6))
+_net = objectives.Transformer(V, block_size=16, d=32, n_layer=2, n_head=2).eval()
+_text = torch.randint(0, 65, (3, 9))
+_code = torch.randint(0, 65, (3, 6))
 with torch.no_grad():
-    _, _hp = _net(torch.cat([_text, _code], 1), mask=my_two_view_mask(9, 6),
-                  pos=torch.cat([torch.arange(9), torch.arange(6)]), return_hidden=True)
-    _, _ht = _net(_text, return_hidden=True)
-    _, _hc = _net(_code, return_hidden=True)
-assert torch.allclose(_hp[:, 8], _ht[:, -1], atol=1e-5) and torch.allclose(_hp[:, -1], _hc[:, -1], atol=1e-5), \
-    "5a: the views must not see each other"
+    _, _h_packed = _net(
+        torch.cat([_text, _code], 1),
+        mask=my_two_view_mask(9, 6),
+        pos=torch.cat([torch.arange(9), torch.arange(6)]),
+        return_hidden=True,
+    )
+    _, _h_text = _net(_text, return_hidden=True)
+    _, _h_code = _net(_code, return_hidden=True)
+_text_matches = torch.allclose(_h_packed[:, 8], _h_text[:, -1], atol=1e-5)
+_code_matches = torch.allclose(_h_packed[:, -1], _h_code[:, -1], atol=1e-5)
+assert _text_matches and _code_matches, "5a: the views must not see each other"
 
-_p, _q = torch.randn(10, 16), torch.randn(10, 16)
-assert torch.allclose(my_jepa_loss(_p, _q), (1 - F.cosine_similarity(_p, _q, dim=-1)).mean(), atol=1e-6), "5b is wrong"
-assert my_jepa_loss(_p, 3 * _p).abs() < 1e-6 and torch.allclose(my_jepa_loss(_p, -_p), torch.tensor(2.0)), "5b: check cos"
+_pred, _target = torch.randn(10, 16), torch.randn(10, 16)
+_expected = (1 - F.cosine_similarity(_pred, _target, dim=-1)).mean()
+assert torch.allclose(my_jepa_loss(_pred, _target), _expected, atol=1e-6), "5b is wrong"
+assert my_jepa_loss(_pred, 3 * _pred).abs() < 1e-6, "5b: the same direction gives 0"
+assert torch.allclose(
+    my_jepa_loss(_pred, -_pred), torch.tensor(2.0)
+), "5b: the opposite direction gives 2"
 passed(5)
 
 %% md
@@ -600,42 +792,77 @@ The function below trains the five models with the same backbone size, the same 
 **A warning about the budget.** On a CPU, each model has 2 layers and $d = 64$, and trains for 1500 steps of 64 windows of 32 characters (about 3M characters, about 3 epochs). This is far less than the papers use. The results show the trends at a very small scale. They do not predict the results at scale. The 🖥️ cell after the comparison runs the same code with a bigger budget.
 
 %% code
-def train_all(steps=1500, batch=64, T=32, d=64, n_layer=2, n_head=4, lr=3e-3, block=8, log=True):
+def train_all(
+    steps=1500, batch=64, T=32, d=64, n_layer=2, n_head=4, lr=3e-3, block=8, log=True
+):
     """Train the five objectives. Returns {name: model} and {name: seconds per step}."""
-    g = torch.Generator()
+    data_generator = torch.Generator()
 
     def windows(length):
-        return O.random_windows(train_ids, length, batch, generator=g).to(device)
+        batch_windows = objectives.random_windows(
+            train_ids, length, batch, generator=data_generator
+        )
+        return batch_windows.to(device)
+
+    # Each recipe: (a function that makes the model, a function that gives one loss).
+    def make_transformer():
+        return objectives.Transformer(V, T, d, n_layer, n_head)
+
+    def make_mtp():
+        return objectives.MTPModel(V, T, d, n_layer, n_head, depth=1)
+
+    def make_block_diffusion():
+        return objectives.BlockDiffusionDenoiser(V, MASK, block, T, d, n_layer, n_head)
 
     def ntp_loss(model):
         x = windows(T + 1)
         logits = model(x[:, :-1])
         return F.cross_entropy(logits.reshape(-1, V), x[:, 1:].reshape(-1))
 
+    def mtp_loss(model):
+        total, _, _ = objectives.mtp_loss(model, windows(T + 1), lam=0.3)
+        return total
+
+    def jepa_loss(model):
+        total, _, _ = objectives.jepa_step_losses(
+            model, windows(T + 1), PRED, split=T // 2, lam=1.0, k_pred=1
+        )
+        return total
+
+    def mdlm_loss(model):
+        return objectives.mdlm_train_loss(model, windows(T), MASK)
+
+    def block_diffusion_loss(model):
+        return model.loss(windows(T))
+
     recipes = {
-        "AR": (lambda: O.Transformer(V, T, d, n_layer, n_head), ntp_loss),
-        "MTP": (lambda: O.MTPModel(V, T, d, n_layer, n_head, depth=1),
-                lambda m: O.mtp_loss(m, windows(T + 1), lam=0.3)[0]),
-        "LLM-JEPA": (lambda: O.Transformer(V, T, d, n_layer, n_head),
-                     lambda m: O.jepa_step_losses(m, windows(T + 1), PRED, split=T // 2, lam=1.0, k_pred=1)[0]),
-        "MDLM": (lambda: O.Transformer(V, T, d, n_layer, n_head),
-                 lambda m: O.mdlm_train_loss(m, windows(T), MASK)),
-        "BD3-LM": (lambda: O.BlockDiffusionDenoiser(V, MASK, block, T, d, n_layer, n_head),
-                   lambda m: m.loss(windows(T))),
+        "AR": (make_transformer, ntp_loss),
+        "MTP": (make_mtp, mtp_loss),
+        "LLM-JEPA": (make_transformer, jepa_loss),
+        "MDLM": (make_transformer, mdlm_loss),
+        "BD3-LM": (make_block_diffusion, block_diffusion_loss),
     }
-    models, sec = {}, {}
-    for name, (make, loss_fn) in recipes.items():
+    models, seconds_per_step = {}, {}
+    for name, (make_model, loss_fn) in recipes.items():
         torch.manual_seed(0)
-        g.manual_seed(1)                       # the same data stream for each model
-        model = make().to(device)
-        t0 = time.perf_counter()
-        losses = O.train_loop(lambda step: loss_fn(model), model.parameters(), steps, lr)
-        sec[name] = (time.perf_counter() - t0) / steps
+        data_generator.manual_seed(1)  # the same data stream for each model
+        model = make_model().to(device)
+        start = time.perf_counter()
+        losses = objectives.train_loop(
+            lambda step: loss_fn(model), model.parameters(), steps, lr
+        )
+        seconds_per_step[name] = (time.perf_counter() - start) / steps
         models[name] = model.eval()
         if log:
-            print(f"{name:9s} {O.num_params(model) / 1e6:5.2f}M params | {sec[name] * 1000:5.0f} ms/step | "
-                  f"train loss: first 20 steps {sum(losses[:20]) / 20:.2f}, last 20 steps {sum(losses[-20:]) / 20:.2f}")
-    return models, sec
+            million_params = objectives.num_params(model) / 1e6
+            ms_per_step = seconds_per_step[name] * 1000
+            first_loss = sum(losses[:20]) / 20
+            last_loss = sum(losses[-20:]) / 20
+            print(
+                f"{name:9s} {million_params:5.2f}M params | {ms_per_step:5.0f} ms/step | "
+                f"train loss: first 20 steps {first_loss:.2f}, last 20 steps {last_loss:.2f}"
+            )
+    return models, seconds_per_step
 
 
 models, sec_per_step = train_all()
@@ -649,39 +876,45 @@ The training losses are not comparable between the rows. MTP and LLM-JEPA add an
 ## 8. Compare the objectives with `llmlab.eval`
 
 **One scale for all models.** For each validation window of 32 characters, each model gives a number of nats:
-* AR, MTP, and LLM-JEPA: the exact $-\log p(\mathbf{x})$ with the causal model. The first character uses the unigram frequency, so that all models score all 32 characters (`O.ar_nll`).
-* MDLM and BD3-LM: the NELBO, an **upper bound** on $-\log p(\mathbf{x})$, with 16 stratified values of $t$ (`O.mdlm_nelbo`, `BlockDiffusionDenoiser.nelbo`).
+* AR, MTP, and LLM-JEPA: the exact $-\log p(\mathbf{x})$ with the causal model. The first character uses the unigram frequency, so that all models score all 32 characters (`objectives.ar_nll`).
+* MDLM and BD3-LM: the NELBO, an **upper bound** on $-\log p(\mathbf{x})$, with 16 stratified values of $t$ (`objectives.mdlm_nelbo`, `BlockDiffusionDenoiser.nelbo`).
 
 `llmlab.eval.bits_per_byte` turns the total into bits per character (the text is ASCII, so one character is one byte). `llmlab.eval.bootstrap_ci` gives a 95% interval over the 256 windows. The last column is the **paired** difference to AR on the same windows, which removes the variation between windows.
 
 %% code
 T_EVAL, N_EVAL = 32, 256
-val = O.val_windows(val_ids, T_EVAL, N_EVAL).to(device)
-uni = O.unigram_logp(train_ids, V).to(device)
+val = objectives.val_windows(val_ids, T_EVAL, N_EVAL).to(device)
+unigram = objectives.unigram_logp(train_ids, V).to(device)
 
 
 def nll_per_window(models):
     return {
-        "AR": O.ar_nll(models["AR"], val, uni),
-        "MTP": O.ar_nll(models["MTP"].trunk, val, uni),
-        "LLM-JEPA": O.ar_nll(models["LLM-JEPA"], val, uni),
-        "MDLM": O.mdlm_nelbo(models["MDLM"], val, MASK, n_t=16),
+        "AR": objectives.ar_nll(models["AR"], val, unigram),
+        "MTP": objectives.ar_nll(models["MTP"].trunk, val, unigram),
+        "LLM-JEPA": objectives.ar_nll(models["LLM-JEPA"], val, unigram),
+        "MDLM": objectives.mdlm_nelbo(models["MDLM"], val, MASK, n_t=16),
         "BD3-LM": models["BD3-LM"].nelbo(val, n_t=16),
     }
 
 
 def compare(nll):
-    bits = {k: (v / (T_EVAL * math.log(2))).cpu() for k, v in nll.items()}    # bits per char of each window
+    """Print bits/char, a 95% CI, and the paired difference to AR. Returns the bits of each window."""
+    bits = {}  # {name: (N_EVAL,) bits per character of each window}
+    for name, window_nll in nll.items():
+        bits[name] = (window_nll / (T_EVAL * math.log(2))).cpu()
     print(f"{'model':9s} {'bits/char':>10s} {'95% CI':>16s} {'paired diff to AR':>26s}")
-    for name, v in nll.items():
-        bpc = bits_per_byte(v.sum().item(), val.numel())
-        _, lo, hi = bootstrap_ci(bits[name].tolist())
-        diff = ""
+    for name, window_nll in nll.items():
+        bits_per_char = bits_per_byte(window_nll.sum().item(), val.numel())
+        _, low, high = bootstrap_ci(bits[name].tolist())
+        paired_diff = ""
         if name != "AR":
-            dm, dlo, dhi = bootstrap_ci((bits[name] - bits["AR"]).tolist())
-            diff = f"{dm:+.3f} [{dlo:+.3f}, {dhi:+.3f}]"
+            diff_to_ar = bits[name] - bits["AR"]
+            diff_mean, diff_low, diff_high = bootstrap_ci(diff_to_ar.tolist())
+            paired_diff = f"{diff_mean:+.3f} [{diff_low:+.3f}, {diff_high:+.3f}]"
         bound = "≤ " if name in ("MDLM", "BD3-LM") else "  "
-        print(f"{name:9s} {bound}{bpc:8.3f} [{lo:.3f}, {hi:.3f}] {diff:>26s}")
+        print(
+            f"{name:9s} {bound}{bits_per_char:8.3f} [{low:.3f}, {high:.3f}] {paired_diff:>26s}"
+        )
     return bits
 
 
@@ -691,10 +924,12 @@ bits = compare(nll)
 
 plt.figure(figsize=(5, 2.6))
 names = list(bits)
-plt.bar(names, [bits[n].mean() for n in names], color=["C0", "C1", "C2", "C3", "C4"])
+mean_bits = [bits[name].mean() for name in names]
+plt.bar(names, mean_bits, color=["C0", "C1", "C2", "C3", "C4"])
 plt.ylabel("bits per char (lower is better)")
 plt.title("1500 steps each, same data (diffusion bars are upper bounds)", fontsize=9)
-plt.tight_layout(); plt.show()
+plt.tight_layout()
+plt.show()
 
 %% md
 **Result.** See the table. After 1500 steps, the three causal models are within about 0.1 bits per character of each other. The two diffusion models are clearly worse, and BD3-LM with $L'=8$ is better than MDLM. This order agrees with Table 3 of BD3-LM: smaller blocks are closer to AR. The size of the gap is much larger here than in the papers, because our budget is tiny. The papers also show that the gap shrinks with more training: in MDLM Table 1, it is ≤ 27.04 against 22.32 after 33B tokens, and ≤ 23.00 against 20.86 after 327B tokens. Do not read the diffusion numbers as "diffusion is that much worse".
@@ -708,26 +943,33 @@ The deep dive in Section 4 proves that the NELBO equals the expected loss of a m
 %% code
 @torch.no_grad()
 def any_order_nll(model, x, n_orders=4, seed=0):
-    g = torch.Generator(device=x.device).manual_seed(seed)
+    """-log p(x) of each row (B,) when the model reveals the tokens in a random order."""
+    generator = torch.Generator(device=x.device).manual_seed(seed)
     B, L = x.shape
+    batch_index = torch.arange(B, device=x.device)
     total = torch.zeros(B, device=x.device)
     for _ in range(n_orders):
-        order = torch.argsort(torch.rand(B, L, generator=g, device=x.device), dim=1)
+        # A random permutation of the L positions for each row.
+        random_keys = torch.rand(B, L, generator=generator, device=x.device)
+        order = torch.argsort(random_keys, dim=1)
         xt = torch.full_like(x, MASK)
-        for j in range(L):
-            pos = order[:, j]
-            logp = F.log_softmax(O.subs_logits(model(xt, mask="full"), MASK), -1)
-            rows = torch.arange(B, device=x.device)
-            total -= logp[rows, pos, x[rows, pos]]
-            xt[rows, pos] = x[rows, pos]                 # reveal the true token
+        for step in range(L):
+            position = order[:, step]  # (B,): the position to reveal in each row
+            logits = objectives.subs_logits(model(xt, mask="full"), MASK)
+            logprobs = F.log_softmax(logits, -1)
+            true_token = x[batch_index, position]
+            total -= logprobs[batch_index, position, true_token]
+            xt[batch_index, position] = true_token  # reveal the true token
     return total / n_orders
 
 
-_sub = val[:64]
-_ao = any_order_nll(models["MDLM"], _sub)
-_ne = O.mdlm_nelbo(models["MDLM"], _sub, MASK, n_t=64, seed=1)
-print(f"any-order AR NLL : {bits_per_byte(_ao.sum().item(), _sub.numel()):.3f} bits/char")
-print(f"NELBO (64 t)     : {bits_per_byte(_ne.sum().item(), _sub.numel()):.3f} bits/char")
+_subset = val[:64]
+_any_order = any_order_nll(models["MDLM"], _subset)
+_nelbo = objectives.mdlm_nelbo(models["MDLM"], _subset, MASK, n_t=64, seed=1)
+_any_order_bits = bits_per_byte(_any_order.sum().item(), _subset.numel())
+_nelbo_bits = bits_per_byte(_nelbo.sum().item(), _subset.numel())
+print(f"any-order AR NLL : {_any_order_bits:.3f} bits/char")
+print(f"NELBO (64 t)     : {_nelbo_bits:.3f} bits/char")
 
 %% md
 **Result.** The two estimates agree to within about 1%. Thus the NELBO is the loss of a model that writes the tokens in a random order. The AR model trains on one order only: left to right. The diffusion model must learn all orders with the same parameters, and most orders are harder than left to right for text.
@@ -741,13 +983,17 @@ print(f"NELBO (64 t)     : {bits_per_byte(_ne.sum().item(), _sub.numel()):.3f} b
 
 %% code
 with torch.no_grad():
-    w = O.val_windows(val_ids, T_EVAL + 1, N_EVAL).to(device)
-    main_logits, (depth1,) = models["MTP"](w)
-    draft = depth1.argmax(-1)                    # row i: the guess of t_{i+2}
-    verify = main_logits[:, 1:].argmax(-1)       # row i+1 of the main model: its choice of t_{i+2}
-print(f"main model, top-1 accuracy of t_(i+1)   : {(main_logits.argmax(-1) == w[:, 1:]).float().mean():.1%}")
-print(f"MTP depth 1, top-1 accuracy of t_(i+2)  : {(draft == w[:, 2:]).float().mean():.1%}")
-print(f"agreement of depth 1 with the main model: {(draft == verify).float().mean():.1%}")
+    windows = objectives.val_windows(val_ids, T_EVAL + 1, N_EVAL).to(device)
+    main_logits, (depth1_logits,) = models["MTP"](windows)
+main_choice = main_logits.argmax(-1)  # row i: the choice of t_{i+1}
+draft = depth1_logits.argmax(-1)  # row i: the guess of t_{i+2}
+verify = main_choice[:, 1:]  # row i+1 of the main model: its choice of t_{i+2}
+main_accuracy = (main_choice == windows[:, 1:]).float().mean()
+draft_accuracy = (draft == windows[:, 2:]).float().mean()
+agreement = (draft == verify).float().mean()
+print(f"main model, top-1 accuracy of t_(i+1)   : {main_accuracy:.1%}")
+print(f"MTP depth 1, top-1 accuracy of t_(i+2)  : {draft_accuracy:.1%}")
+print(f"agreement of depth 1 with the main model: {agreement:.1%}")
 
 %% md
 **Result.** Depth 1 is more accurate than the main model, because it receives one more true token as input. The agreement is the acceptance rate of greedy self-speculation. It is lower than the 85–90% of DeepSeek-V3: our model is tiny, trained for 1500 steps, and works on characters. Notebook 19 explains why the speed-up depends on this rate.
@@ -761,28 +1007,45 @@ print(f"agreement of depth 1 with the main model: {(draft == verify).float().mea
 %% code
 @torch.no_grad()
 def ar_sample(model, n, T, seed=0):
-    g = torch.Generator(device=device).manual_seed(seed)
-    x = torch.multinomial(uni.exp()[None].expand(n, -1), 1, generator=g)
+    """n samples of T tokens. The first token comes from the unigram distribution."""
+    generator = torch.Generator(device=device).manual_seed(seed)
+    first_token_probs = unigram.exp()[None].expand(n, -1)  # (n, V)
+    x = torch.multinomial(first_token_probs, 1, generator=generator)
     for _ in range(T - 1):
-        x = torch.cat([x, torch.multinomial(F.softmax(model(x)[:, -1], -1), 1, generator=g)], 1)
+        next_probs = F.softmax(model(x)[:, -1], -1)  # (n, V)
+        next_token = torch.multinomial(next_probs, 1, generator=generator)
+        x = torch.cat([x, next_token], 1)
     return x
 
 
 @torch.no_grad()
 def judge(samples):
-    return bits_per_byte(O.ar_nll(models["AR"], samples, uni).sum().item(), samples.numel())
+    """Bits per character of the samples under the trained AR model."""
+    total_nll = objectives.ar_nll(models["AR"], samples, unigram).sum().item()
+    return bits_per_byte(total_nll, samples.numel())
 
 
-rows = [("AR (temperature 1)", T_EVAL, ar_sample(models["AR"], 64, T_EVAL))]
+N_SAMPLES = 64
+# Each row: (sampler name, forward passes, samples (N_SAMPLES, T_EVAL)).
+rows = [("AR (temperature 1)", T_EVAL, ar_sample(models["AR"], N_SAMPLES, T_EVAL))]
 for steps in [T_EVAL, T_EVAL // 4, T_EVAL // 16]:
     for strategy in ["random", "confidence"]:
-        rows.append((f"MDLM {strategy}", steps, O.mdlm_sample(models["MDLM"], 64, T_EVAL, steps, MASK, strategy)))
-empty = torch.zeros(64, 0, dtype=torch.long, device=device)
-for steps in [8, 2]:
-    rows.append((f"BD3-LM confidence", steps * T_EVAL // 8, models["BD3-LM"].sample(empty, T_EVAL // 8, steps)))
-print(f"{'sampler':20s} {'forward passes':>14s} {'judge bits/char':>16s}   first sample")
-for name, passes, s in rows:
-    print(f"{name:20s} {passes:14d} {judge(s):16.2f}   {decode(s[0].tolist())[:40]!r}")
+        samples = objectives.mdlm_sample(
+            models["MDLM"], N_SAMPLES, T_EVAL, steps, MASK, strategy
+        )
+        rows.append((f"MDLM {strategy}", steps, samples))
+BD3_BLOCK_SIZE = 8  # the block size of the BD3-LM model in train_all
+n_blocks = T_EVAL // BD3_BLOCK_SIZE
+empty_context = torch.zeros(N_SAMPLES, 0, dtype=torch.long, device=device)
+for steps_per_block in [8, 2]:
+    samples = models["BD3-LM"].sample(empty_context, n_blocks, steps_per_block)
+    rows.append(("BD3-LM confidence", steps_per_block * n_blocks, samples))
+print(
+    f"{'sampler':20s} {'forward passes':>14s} {'judge bits/char':>16s}   first sample"
+)
+for name, passes, samples in rows:
+    first_sample = decode(samples[0].tolist())[:40]
+    print(f"{name:20s} {passes:14d} {judge(samples):16.2f}   {first_sample!r}")
 
 %% md
 **Result.** For each sampler, compare the rows with many and with few forward passes. The judge gives more bits per character to the samples with fewer passes. For the same number of passes, low-confidence remasking gives text that the judge prefers.
@@ -801,31 +1064,54 @@ for name, passes, s in rows:
 %% code
 @torch.no_grad()
 def mdlm_fill(x, hole, temperature=0.1):
-    for k in O.reveal_schedule(int((x == MASK).sum(1).max()), int((x == MASK).sum(1).max())):
-        x = O.unmask_step(x, models["MDLM"](x, mask="full"), k, MASK, "confidence", temperature,
-                          generator=torch.Generator(device=device).manual_seed(0))
+    """Unmask all MASK tokens of x with MDLM, one token for each step. Returns x[:, hole]."""
+    n_masked = int((x == MASK).sum(1).max())
+    for n_reveal in objectives.reveal_schedule(n_masked, n_masked):
+        # A new generator with the same seed at each step.
+        step_generator = torch.Generator(device=device).manual_seed(0)
+        logits = models["MDLM"](x, mask="full")
+        x = objectives.unmask_step(
+            x, logits, n_reveal, MASK, "confidence", temperature, step_generator
+        )
     return x[:, hole]
 
 
-G0, G1 = 13, 19
-hole = slice(G0, G1)
+GAP_START, GAP_END = 13, 19
+hole = slice(GAP_START, GAP_END)
 target = val[:, hole]
 with torch.no_grad():
-    x = val[:, :G0]
-    for _ in range(G1 - G0):
-        x = torch.cat([x, models["AR"](x)[:, -1:].argmax(-1)], 1)
+    x = val[:, :GAP_START]
+    for _ in range(GAP_END - GAP_START):
+        greedy_next = models["AR"](x)[:, -1:].argmax(-1)
+        x = torch.cat([x, greedy_next], 1)
     ar_fill = x[:, hole]
-both = val.clone(); both[:, hole] = MASK
-left = val.clone(); left[:, G0:] = MASK
+both = val.clone()
+both[:, hole] = MASK  # MASK only in the gap: MDLM sees both sides
+left = val.clone()
+left[:, GAP_START:] = MASK  # MASK from the gap to the end: MDLM sees the left only
 left_fill = mdlm_fill(left, hole)
 both_fill = mdlm_fill(both, hole)
-for name, fill in [("AR, left context", ar_fill), ("MDLM, left context", left_fill), ("MDLM, both sides", both_fill)]:
-    print(f"{name:20s} {(fill == target).float().mean():6.1%} of the gap characters are correct")
-i = 3
-print("\ntrue   :", repr(decode(val[i].tolist())))
-print("masked :", repr(decode(both[i].tolist())))
-print("MDLM   :", repr(decode(val[i, :G0].tolist()) + decode(both_fill[i].tolist()) + decode(val[i, G1:].tolist())))
-print("AR     :", repr(decode(val[i, :G0].tolist()) + decode(ar_fill[i].tolist()) + decode(val[i, G1:].tolist())))
+for name, fill in [
+    ("AR, left context", ar_fill),
+    ("MDLM, left context", left_fill),
+    ("MDLM, both sides", both_fill),
+]:
+    fraction_correct = (fill == target).float().mean()
+    print(f"{name:20s} {fraction_correct:6.1%} of the gap characters are correct")
+
+
+def with_gap_filled(row, fill):
+    """The text of val[row] with the gap replaced by fill[row]."""
+    before_gap = decode(val[row, :GAP_START].tolist())
+    after_gap = decode(val[row, GAP_END:].tolist())
+    return before_gap + decode(fill[row].tolist()) + after_gap
+
+
+example = 3
+print("\ntrue   :", repr(decode(val[example].tolist())))
+print("masked :", repr(decode(both[example].tolist())))
+print("MDLM   :", repr(with_gap_filled(example, both_fill)))
+print("AR     :", repr(with_gap_filled(example, ar_fill)))
 
 %% md
 **Result.** For MDLM, the text after the gap helps: it fills more of the gap correctly with both sides than with the left context only. The right side often contains the end of the word that the gap cut.
@@ -842,19 +1128,35 @@ But the AR model with the left context only is still the best of the three. Our 
 %% code
 @torch.no_grad()
 def jepa_diagnostics(model):
-    w = O.val_windows(val_ids, T_EVAL + 1, N_EVAL).to(device)
-    p, c = O.jepa_embeddings(model, w[:, : T_EVAL // 2], w[:, T_EVAL // 2 :], PRED, k_pred=1)
-    cn = F.normalize(c, dim=-1)
-    pairwise = ((cn @ cn.T).sum() - N_EVAL) / (N_EVAL * (N_EVAL - 1))
-    pz, cz = F.normalize(p - p.mean(0), dim=-1), F.normalize(c - c.mean(0), dim=-1)
-    retrieval = ((pz @ cz.T).argmax(1) == torch.arange(N_EVAL, device=device)).float().mean()
-    return O.jepa_loss(p, c).item(), pairwise.item(), retrieval.item()
+    """Returns (JEPA loss, mean cosine between different windows, retrieval top-1)."""
+    windows = objectives.val_windows(val_ids, T_EVAL + 1, N_EVAL).to(device)
+    split = T_EVAL // 2
+    text, code = windows[:, :split], windows[:, split:]
+    pred, target = objectives.jepa_embeddings(model, text, code, PRED, k_pred=1)
+
+    # The mean cosine over all pairs of different windows: drop the N_EVAL 1s on the diagonal.
+    target_unit = F.normalize(target, dim=-1)
+    cosines = target_unit @ target_unit.T  # (N_EVAL, N_EVAL)
+    n_pairs = N_EVAL * (N_EVAL - 1)
+    mean_pairwise_cos = (cosines.sum() - N_EVAL) / n_pairs
+
+    # Retrieval: subtract the mean first, so that a shared direction does not dominate.
+    pred_centered = F.normalize(pred - pred.mean(0), dim=-1)
+    target_centered = F.normalize(target - target.mean(0), dim=-1)
+    nearest = (pred_centered @ target_centered.T).argmax(1)  # (N_EVAL,)
+    own_window = torch.arange(N_EVAL, device=device)
+    retrieval = (nearest == own_window).float().mean()
+
+    jepa = objectives.jepa_loss(pred, target)
+    return jepa.item(), mean_pairwise_cos.item(), retrieval.item()
 
 
-print(f"{'model':9s} {'JEPA loss':>10s} {'cos between windows':>21s} {'retrieval top-1':>16s}")
+print(
+    f"{'model':9s} {'JEPA loss':>10s} {'cos between windows':>21s} {'retrieval top-1':>16s}"
+)
 for name in ["AR", "LLM-JEPA"]:
-    jl, pw, rt = jepa_diagnostics(models[name])
-    print(f"{name:9s} {jl:10.4f} {pw:21.3f} {rt:16.1%}")
+    jepa, mean_pairwise_cos, retrieval = jepa_diagnostics(models[name])
+    print(f"{name:9s} {jepa:10.4f} {mean_pairwise_cos:21.3f} {retrieval:16.1%}")
 
 %% md
 **Result.** The LLM-JEPA model drives its JEPA loss almost to 0. But the Code embeddings of different windows have a cosine near 1: the model maps every window to almost the same direction. The retrieval stays at chance level. The JEPA term was solved by **collapse**, not by prediction. The next-token loss did not prevent the collapse. A possible reason: all embeddings share one large direction, and the output head can still use the small differences that are left.
@@ -864,9 +1166,11 @@ This is a small model trained from scratch, with views (two halves of a random w
 %% code gpu
 # Needs 1 NVIDIA GPU (an L40 with 48 GB is more than enough). About 15 to 30 minutes.
 # The same code as the CPU run, with a bigger model, longer windows, and 20x more steps.
-gpu_models, gpu_sec = train_all(steps=6000, batch=64, T=256, d=384, n_layer=6, n_head=6, lr=1e-3, block=16)
+gpu_models, gpu_sec = train_all(
+    steps=6000, batch=64, T=256, d=384, n_layer=6, n_head=6, lr=1e-3, block=16
+)
 T_EVAL, N_EVAL = 256, 256
-val = O.val_windows(val_ids, T_EVAL, N_EVAL).to(device)
+val = objectives.val_windows(val_ids, T_EVAL, N_EVAL).to(device)
 with torch.no_grad():
     gpu_bits = compare(nll_per_window(gpu_models))
 print({k: f"{v * 1000:.0f} ms/step" for k, v in gpu_sec.items()})
@@ -900,7 +1204,7 @@ for name in ["AR", "LLM-JEPA"]:
 | LLM-JEPA | Next-token loss + $\lambda(1-\cos)$ between Pred(Enc(view 1)) and Enc(view 2). Needs real views. Watch for collapse. |
 | One ruler | Bits per character from `llmlab.eval`, with paired bootstrap intervals. A NELBO is an upper bound, an AR NLL is exact. |
 
-**Next:** notebook 11 starts Part C (hardware). Notebook 19 uses the MTP draft idea and builds DFlash on `O.BlockDiffusionDenoiser`.
+**Next:** notebook 11 starts Part C (hardware). Notebook 19 uses the MTP draft idea and builds DFlash on `objectives.BlockDiffusionDenoiser`.
 
 ### Sources
 * DeepSeek-AI, 2024, "DeepSeek-V3 Technical Report", arXiv 2412.19437. §2.2 (MTP, eq. 21–25), §4.2 (D = 1, λ), §4.5.1 and Table 4 (ablation), §5.4.3 (acceptance rate).

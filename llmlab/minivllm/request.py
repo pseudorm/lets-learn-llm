@@ -7,6 +7,7 @@ scheduler gives a request ``num_tokens - num_computed_tokens`` new tokens or
 fewer. A prompt chunk, a full prompt, and one decode token are all the same
 operation for the scheduler.
 """
+
 from __future__ import annotations
 
 import enum
@@ -19,7 +20,9 @@ from dataclasses import dataclass, field
 NONE_HASH = hashlib.sha256(b"minivllm-none-hash").digest()
 
 
-def hash_block_tokens(parent_hash: bytes | None, block_token_ids, extra_keys=None) -> bytes:
+def hash_block_tokens(
+    parent_hash: bytes | None, block_token_ids, extra_keys=None
+) -> bytes:
     """The hash of one full block: sha256 of (parent hash, the block's token ids, extra keys).
 
     The parent hash makes the hash depend on ALL earlier tokens, not only on the
@@ -27,16 +30,22 @@ def hash_block_tokens(parent_hash: bytes | None, block_token_ids, extra_keys=Non
     pickle + sha256 when ``--prefix-caching-hash-algo sha256`` (the default).
     """
     parent = parent_hash or NONE_HASH
-    return hashlib.sha256(pickle.dumps((parent, tuple(block_token_ids), extra_keys),
-                                       protocol=pickle.HIGHEST_PROTOCOL)).digest()
+    key = (parent, tuple(block_token_ids), extra_keys)
+    return hashlib.sha256(pickle.dumps(key, protocol=pickle.HIGHEST_PROTOCOL)).digest()
 
 
-def hash_request_blocks(token_ids, block_size: int = 16, extra_keys=None) -> list[bytes]:
+def hash_request_blocks(
+    token_ids, block_size: int = 16, extra_keys=None
+) -> list[bytes]:
     """Chained hashes of all FULL blocks of a token list. A partial last block has no hash."""
-    hashes, parent = [], None
-    for start in range(0, len(token_ids) - block_size + 1, block_size):
-        parent = hash_block_tokens(parent, token_ids[start:start + block_size], extra_keys)
-        hashes.append(parent)
+    hashes = []
+    parent_hash = None
+    num_full_blocks = len(token_ids) // block_size
+    for block_index in range(num_full_blocks):
+        start = block_index * block_size
+        block_tokens = token_ids[start : start + block_size]
+        parent_hash = hash_block_tokens(parent_hash, block_tokens, extra_keys)
+        hashes.append(parent_hash)
     return hashes
 
 
@@ -44,7 +53,7 @@ class RequestStatus(enum.IntEnum):
     WAITING = enum.auto()
     RUNNING = enum.auto()
     PREEMPTED = enum.auto()
-    FINISHED_STOPPED = enum.auto()        # an EOS or stop token
+    FINISHED_STOPPED = enum.auto()  # an EOS or stop token
     FINISHED_LENGTH_CAPPED = enum.auto()  # max_tokens
 
     @property
@@ -58,8 +67,8 @@ class SamplingParams:
 
     max_tokens: int = 16
     temperature: float = 0.0
-    top_k: int = 0                 # 0 = off
-    top_p: float = 1.0             # 1 = off
+    top_k: int = 0  # 0 = off
+    top_p: float = 1.0  # 1 = off
     seed: int | None = None
     ignore_eos: bool = False
     stop_token_ids: tuple[int, ...] = ()
@@ -72,14 +81,15 @@ class Request:
     sampling_params: SamplingParams = field(default_factory=SamplingParams)
     eos_token_id: int | None = None
     block_size: int = 16
-    cache_salt: str | None = None       # goes into the hash of the first block only (vLLM: cache_salt)
+    # goes into the hash of the first block only (vLLM: cache_salt)
+    cache_salt: str | None = None
     arrival_time: float = field(default_factory=time.perf_counter)
 
     def __post_init__(self):
         self.prompt_token_ids = list(self.prompt_token_ids)
         self.output_token_ids: list[int] = []
         self.num_computed_tokens = 0
-        self.num_cached_tokens = 0          # prompt tokens that came from the prefix cache
+        self.num_cached_tokens = 0  # prompt tokens that came from the prefix cache
         self.status = RequestStatus.WAITING
         self.num_preemptions = 0
         self.first_token_time: float | None = None
@@ -114,19 +124,29 @@ class Request:
 
     def check_stop(self) -> bool:
         """Set a finished status if the last token stops the request. Return True if it does."""
-        sp = self.sampling_params
-        last = self.output_token_ids[-1] if self.output_token_ids else None
-        if last is not None and not sp.ignore_eos and (last == self.eos_token_id or last in sp.stop_token_ids):
+        params = self.sampling_params
+        last_token = self.output_token_ids[-1] if self.output_token_ids else None
+        is_stop_token = last_token is not None and (
+            last_token == self.eos_token_id or last_token in params.stop_token_ids
+        )
+        if is_stop_token and not params.ignore_eos:
             self.status = RequestStatus.FINISHED_STOPPED
-        elif len(self.output_token_ids) >= sp.max_tokens:
+        elif len(self.output_token_ids) >= params.max_tokens:
             self.status = RequestStatus.FINISHED_LENGTH_CAPPED
         return self.is_finished
 
     def _update_block_hashes(self) -> None:
         """Hash each block that became full. vLLM does this in ``Request.block_hasher``."""
-        toks, bs = self.all_token_ids, self.block_size
-        while (len(self.block_hashes) + 1) * bs <= len(toks):
-            i = len(self.block_hashes)
-            parent = self.block_hashes[-1] if self.block_hashes else None
-            extra = (self.cache_salt,) if (i == 0 and self.cache_salt) else None
-            self.block_hashes.append(hash_block_tokens(parent, toks[i * bs:(i + 1) * bs], extra))
+        token_ids = self.all_token_ids
+        num_full_blocks = len(token_ids) // self.block_size
+        while len(self.block_hashes) < num_full_blocks:
+            block_index = len(self.block_hashes)
+            start = block_index * self.block_size
+            block_tokens = token_ids[start : start + self.block_size]
+            parent_hash = self.block_hashes[-1] if self.block_hashes else None
+            # The salt goes into the first hash only. The chain carries it to the others.
+            use_salt = block_index == 0 and self.cache_salt
+            extra_keys = (self.cache_salt,) if use_salt else None
+            self.block_hashes.append(
+                hash_block_tokens(parent_hash, block_tokens, extra_keys)
+            )

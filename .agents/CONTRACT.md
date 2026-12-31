@@ -22,6 +22,7 @@ Each agent writes ONE notebook. Many agents work at the same time. Obey these ru
 - If your notebook needs code from an earlier notebook that is not in these modules (for example the mini-vLLM of notebook 16 for notebook 18), write the small part that you need in your own module, and note in your report that it duplicates the other notebook.
 
 ## Format and quality (copy notebook 00 and 01)
+- Obey `.agents/EXERCISE_STYLE.md`: TODO lines are a specification, hints explain why, names are full words, and the code passes `scripts/lint.sh`.
 - Read `scripts/build_notebooks.py` (the `.nb` format), `src/00_math_primer.nb`, and `src/01_transformer.nb` BEFORE you write. Copy their structure and depth: setup cell with `from llmlab.env import passed, setup; device = setup(seed=0)`, exercise → check → hints, 📐 Notation, 🧭 Why this design? (paper + section), 🧮 Deep dive in `<details>`, 🔬 Test the claim with real measured numbers.
 - 4 to 8 exercises. Each check cell must really test the learner's code (compare with a library reference where one exists) and call `passed(...)`. Exercise ids like `1`, `2a`, `2b` are fine.
 - Exercise stubs must be valid Python. The build script checks this.

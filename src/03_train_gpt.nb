@@ -38,9 +38,8 @@ import matplotlib.pyplot as plt
 import numpy as np
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
-from llmlab import train as ref                       # the reference implementations
+from llmlab import train as ref  # the reference implementations
 from llmlab.data import tiny_shakespeare
 from llmlab.env import passed, repo_root, setup
 from llmlab.eval import bits_per_byte, perplexity
@@ -63,20 +62,25 @@ n_split = int(0.9 * len(text))
 train_text, val_text = text[:n_split], text[n_split:]
 
 VOCAB = 1024
-tok = BPETokenizer("gpt4").train(train_text, VOCAB)       # trained on the training split only
-train_ids = tok.encode_ordinary(train_text)
-val_ids = tok.encode_ordinary(val_text)
+# Train the tokenizer on the training split only.
+tokenizer = BPETokenizer("gpt4").train(train_text, VOCAB)
+train_ids = tokenizer.encode_ordinary(train_text)
+val_ids = tokenizer.encode_ordinary(val_text)
 
 shard_dir = repo_root() / "data" / "shards03"
 shutil.rmtree(shard_dir, ignore_errors=True)
 train_shards = ref.write_shards(train_ids, shard_dir, "train", shard_size=100_000)
 val_shards = ref.write_shards(val_ids, shard_dir, "val", shard_size=1_000_000)
 
-print(f"{len(train_text):,} training characters -> {len(train_ids):,} tokens ({len(train_text) / len(train_ids):.2f} characters per token)")
+chars_per_token = len(train_text) / len(train_ids)
+print(
+    f"{len(train_text):,} training characters -> {len(train_ids):,} tokens "
+    f"({chars_per_token:.2f} characters per token)"
+)
 print(f"{len(val_ids):,} validation tokens")
-print("shards:", [p.name for p in train_shards + val_shards])
+print("shards:", [path.name for path in train_shards + val_shards])
 print(f"bytes per token on disk: {train_shards[0].stat().st_size / 100_000:.2f}")
-print("first tokens:", [tok.decode([i]) for i in train_ids[:12]])
+print("first tokens:", [tokenizer.decode([token_id]) for token_id in train_ids[:12]])
 
 %% md
 ### 📐 Notation
@@ -99,49 +103,71 @@ class ShardLoader:
     """Reads token shards in order. Each call to next_batch returns (x, y) with the shape (B, T)."""
 
     def __init__(self, paths, B, T):
-        self.paths, self.B, self.T = [Path(p) for p in paths], B, T
-        self.shard, self.pos, self.epoch = 0, 0, 0
+        self.paths = [Path(path) for path in paths]
+        self.B = B
+        self.T = T
+        self.shard = 0  # index of the current shard
+        self.pos = 0  # index of the next unread token in self.tokens
+        self.epoch = 0
         self.tokens = self.load(0)
 
-    def load(self, k):
-        return torch.from_numpy(np.load(self.paths[k]).astype(np.int64))
+    def load(self, shard_index):
+        """Returns the tokens of one shard as a 1-D int64 tensor."""
+        return torch.from_numpy(np.load(self.paths[shard_index]).astype(np.int64))
 
     def next_batch(self):
+        """Returns (x, y), both (B, T), and moves self.pos forward by B*T."""
         B, T = self.B, self.T
         # >>> EXERCISE 1: the next (x, y) batch
-        # TODO 1: if self.pos + B*T + 1 > len(self.tokens): go to the next shard (self.shard += 1).
-        #         After the last shard, set self.shard = 0 and add 1 to self.epoch.
-        #         Then load the new shard into self.tokens and set self.pos = 0.
-        # TODO 2: buf = the B*T + 1 tokens that start at self.pos
-        # TODO 3: x = buf[:-1] and y = buf[1:], both with the shape (B, T). Then add B*T to self.pos.
+        # TODO: return the next batch of the stream, as the Notation table defines it.
+        #       Update self.shard, self.pos, self.epoch, and self.tokens as the text
+        #       above says. A batch never takes tokens from two shards.
         # ---
-        if self.pos + B * T + 1 > len(self.tokens):
+        window = B * T + 1  # one extra token, so that the last input has a target
+        if self.pos + window > len(self.tokens):
             self.shard += 1
             if self.shard == len(self.paths):
-                self.shard, self.epoch = 0, self.epoch + 1
-            self.tokens, self.pos = self.load(self.shard), 0
-        buf = self.tokens[self.pos : self.pos + B * T + 1]
-        self.pos += B * T
-        return buf[:-1].view(B, T), buf[1:].view(B, T)
+                self.shard = 0
+                self.epoch += 1
+            self.tokens = self.load(self.shard)
+            self.pos = 0
+        tokens = self.tokens[self.pos : self.pos + window]
+        self.pos += B * T  # not B*T + 1: the last target is the next first input
+        x = tokens[:-1].view(B, T)
+        y = tokens[1:].view(B, T)
+        return x, y
         # <<<
 
 %% hint
-Make the shard change first. Then the slice `self.tokens[self.pos : self.pos + B * T + 1]` always has $BT + 1$ tokens.
+Do the shard change before you read the tokens. If you read first, then the slice can be shorter than $BT + 1$ at the end of a shard, and the reshape to `(B, T)` fails. If you change the shard first, then the slice always has enough tokens.
 
 %% hint
-`buf[:-1].view(B, T)` cuts the flat stream into $B$ rows of $T$ tokens. Row $b$ of $y$ is row $b$ of $x$ moved by one token.
+Take one flat slice of $BT + 1$ tokens, then cut it two times: without its last token for $x$, and without its first token for $y$. Each of the two has $BT$ tokens, so a reshape to `(B, T)` makes $B$ rows of $T$ tokens. Row $b$ of $y$ is then row $b$ of $x$ moved by one token, because the two come from the same stream.
+
+%% hint
+Move `pos` by $BT$, not by the length of the slice. If you move by $BT + 1$, then the token at the end of each batch is never an input, and the check finds a `pos` that differs from the reference.
 
 %% code
 # ✅ Check Exercise 1: small shards of 0, 1, 2, ... make each mistake easy to see
 _dir = Path(tempfile.mkdtemp())
-_paths = ref.write_shards(np.arange(1000), _dir, "t", shard_size=300)       # shards of 300, 300, 300, 100 tokens
-_mine, _ref = ShardLoader(_paths, 4, 16), ref.ShardedLoader(_paths, 4, 16)
+# shards of 300, 300, 300, and 100 tokens
+_paths = ref.write_shards(np.arange(1000), _dir, "t", shard_size=300)
+_mine = ShardLoader(_paths, 4, 16)
+_reference = ref.ShardedLoader(_paths, 4, 16)
 for _ in range(25):
-    (_x, _y), (_rx, _ry) = _mine.next_batch(), _ref.next_batch()
-    assert _x.shape == (4, 16) and _y.shape == (4, 16), "x and y must have the shape (B, T)"
-    assert torch.equal(_y, _x + 1), "y must be x moved by one token (the shard holds 0, 1, 2, ...)"
-    assert torch.equal(_x, _rx) and torch.equal(_y, _ry), "your batches differ from llmlab.train.ShardedLoader"
-    assert (_mine.shard, _mine.pos, _mine.epoch) == (_ref.shard, _ref.pos, _ref.epoch), "your shard, pos, or epoch is wrong"
+    _x, _y = _mine.next_batch()
+    _ref_x, _ref_y = _reference.next_batch()
+    assert _x.shape == (4, 16), "x must have the shape (B, T)"
+    assert _y.shape == (4, 16), "y must have the shape (B, T)"
+    assert torch.equal(
+        _y, _x + 1
+    ), "y must be x moved by one token (the shard holds 0, 1, 2, ...)"
+    assert torch.equal(_x, _ref_x) and torch.equal(
+        _y, _ref_y
+    ), "your batches differ from llmlab.train.ShardedLoader"
+    _my_state = (_mine.shard, _mine.pos, _mine.epoch)
+    _ref_state = (_reference.shard, _reference.pos, _reference.epoch)
+    assert _my_state == _ref_state, "your shard, pos, or epoch is wrong"
 assert _mine.epoch >= 1, "after the last shard the loader must start again at shard 0"
 shutil.rmtree(_dir)
 passed(1)
@@ -153,30 +179,44 @@ Many tutorials take random windows instead (for example `get_batch` in `llmlab.g
 
 %% code
 B, T = 16, 64
-N = len(train_ids)
-# Shards that hold the POSITION of each token (0, 1, 2, ...) instead of its id. Then y tells which tokens are targets.
-pos_dir = Path(tempfile.mkdtemp())
-pos_shards = ref.write_shards(np.arange(N), pos_dir, "pos", shard_size=100_000, dtype=np.int32)
-seq = ShardLoader(pos_shards, B, T)
-hits = torch.zeros(N, dtype=torch.int32)
-n_batches = 0
-while True:                                   # one epoch: stop when the loader starts again at shard 0
-    _, y = seq.next_batch()
-    if seq.epoch > 0:
+num_tokens = len(train_ids)
+# Shards that hold the POSITION of each token (0, 1, 2, ...) instead of its id.
+# Then y tells which tokens are targets.
+position_dir = Path(tempfile.mkdtemp())
+position_shards = ref.write_shards(
+    np.arange(num_tokens), position_dir, "pos", shard_size=100_000, dtype=np.int32
+)
+sequential_loader = ShardLoader(position_shards, B, T)
+target_counts = torch.zeros(num_tokens, dtype=torch.int32)
+num_batches = 0
+while True:  # one epoch: stop when the loader starts again at shard 0
+    _, y = sequential_loader.next_batch()
+    if sequential_loader.epoch > 0:
         break
-    hits[y.flatten()] += 1
-    n_batches += 1
-print(f"sequential, one epoch = {n_batches} batches: {(hits > 0).float().mean():.1%} of the tokens are targets, "
-      f"the largest count of one token is {hits.max().item()}")
-shutil.rmtree(pos_dir)
+    target_counts[y.flatten()] += 1
+    num_batches += 1
+fraction_used = (target_counts > 0).float().mean()
+print(
+    f"sequential, one epoch = {num_batches} batches: "
+    f"{fraction_used:.1%} of the tokens are targets, "
+    f"the largest count of one token is {target_counts.max().item()}"
+)
+shutil.rmtree(position_dir)
 
-g = torch.Generator().manual_seed(0)
-hits = torch.zeros(N, dtype=torch.int32)
-starts = torch.randint(0, N - T - 1, (n_batches * B,), generator=g)
-for s in starts.tolist():
-    hits[s + 1 : s + 1 + T] += 1
-print(f"random windows: {(hits > 0).float().mean():.1%} of the tokens are targets at least once, "
-      f"{(hits > 1).float().mean():.1%} of them more than once (theory for the first number: 1 - 1/e = {1 - math.exp(-1):.1%})")
+generator = torch.Generator().manual_seed(0)
+target_counts = torch.zeros(num_tokens, dtype=torch.int32)
+window_starts = torch.randint(
+    0, num_tokens - T - 1, (num_batches * B,), generator=generator
+)
+for start in window_starts.tolist():
+    target_counts[start + 1 : start + 1 + T] += 1  # the targets of one window
+fraction_used = (target_counts > 0).float().mean()
+fraction_repeated = (target_counts > 1).float().mean()
+print(
+    f"random windows: {fraction_used:.1%} of the tokens are targets at least once, "
+    f"{fraction_repeated:.1%} of them more than once "
+    f"(theory for the first number: 1 - 1/e = {1 - math.exp(-1):.1%})"
+)
 
 %% md
 **Result.** The sequential loader uses about 99% of the tokens as targets in one epoch, each one once. It loses only the short tails of the shards. Random windows use only about 63% of the tokens in the same number of steps, and they repeat others. This is the result for random draws with replacement: the probability that a position is never drawn is $(1 - 1/N)^N \approx 1/e$. At the scale of real pretraining, the data is read about once, so each lost token is lost information. Real loaders also shuffle the order of the documents before they write the shards.
@@ -216,48 +256,61 @@ The bias is large at the start. With $\beta_1 = 0.9$ and $\beta_2 = 0.999$, the 
 
 ### ✍️ Exercise 2 ⭐⭐ — one AdamW step
 
-Change `p`, `m`, and `v` in place (use `mul_`, `add_`, and so on). Use the equations in the order of the notation table.
+Implement the two equations above for one tensor. `p` is $\theta$, `g` is $g_t$, `wd` is $\lambda$, and `betas` is $(\beta_1, \beta_2)$. Change `p`, `m`, and `v` in place, because the caller keeps them between the steps.
 
 %% code
 @torch.no_grad()
 def adamw_step(p, g, m, v, t, lr, betas=(0.9, 0.999), eps=1e-8, wd=0.0):
-    """One AdamW step, in place on p, m, v. t is the step number, starting at 1."""
-    b1, b2 = betas
+    """One AdamW step for one tensor.
+
+    p, g, m, v: tensors of the same shape (the weight, its gradient, and the two moments).
+    t: the step number, starting at 1. Changes p, m, and v in place. Returns None.
+    """
+    beta1, beta2 = betas
     # >>> EXERCISE 2: one AdamW step
-    # TODO 1: decoupled weight decay: p = p * (1 - lr * wd)
-    # TODO 2: m = b1 * m + (1 - b1) * g      and      v = b2 * v + (1 - b2) * g * g
-    # TODO 3: m_hat = m / (1 - b1**t)        and      v_hat = v / (1 - b2**t)
-    # TODO 4: p = p - lr * m_hat / (sqrt(v_hat) + eps)
+    # TODO: apply the AdamW update of the equations above to p, m, and v, in place.
+    #       Do not allocate new tensors for m and v: the caller keeps the same objects.
     # ---
-    p.mul_(1 - lr * wd)
-    m.mul_(b1).add_(g, alpha=1 - b1)
-    v.mul_(b2).addcmul_(g, g, value=1 - b2)
-    m_hat = m / (1 - b1 ** t)
-    v_hat = v / (1 - b2 ** t)
+    p.mul_(1 - lr * wd)  # decoupled weight decay, before the Adam step
+    m.mul_(beta1).add_(g, alpha=1 - beta1)
+    v.mul_(beta2).addcmul_(g, g, value=1 - beta2)
+    m_hat = m / (1 - beta1**t)
+    v_hat = v / (1 - beta2**t)
     p.addcdiv_(m_hat, v_hat.sqrt() + eps, value=-lr)
     # <<<
 
 %% hint
-`m.mul_(b1).add_(g, alpha=1 - b1)` computes $\beta_1 m + (1-\beta_1)g$ in place. `v.addcmul_(g, g, value=c)` adds $c\,g^2$.
+The caller holds `m` and `v` between the steps. If you write `m = beta1 * m + ...`, then you make a new local tensor, and the caller sees the old moments at the next step. Thus use the in-place methods (the ones with a trailing `_`, such as `mul_` and `add_`) for `p`, `m`, and `v`. The bias-corrected moments $\hat m_t$ and $\hat v_t$ are temporary values, so they can be new tensors.
 
 %% hint
-PyTorch multiplies the weight decay by the learning rate: the factor is `1 - lr * wd`, not `1 - wd`. Do the decay before the Adam step.
+Do the decay first, on the weights of step $t-1$. Its factor is `1 - lr * wd`, not `1 - wd`, because PyTorch multiplies the decay by the full learning rate (the 🧭 cell after the check explains this convention). If you use `1 - wd`, then the check against `torch.optim.AdamW` fails at step 1.
+
+%% hint
+Some methods do two operations in one call, so that no temporary tensor is necessary. `a.addcmul_(b, c, value=k)` adds $k\,b\,c$ to `a`. `a.addcdiv_(b, c, value=k)` adds $k\,b/c$ to `a`. `a.add_(b, alpha=k)` adds $k\,b$.
 
 %% code
 # ✅ Check Exercise 2: compare 30 steps with torch.optim.AdamW
 torch.manual_seed(0)
 _p_ref = nn.Parameter(torch.randn(5, 7))
 _p = _p_ref.detach().clone()
-_m, _v = torch.zeros_like(_p), torch.zeros_like(_p)
-_opt = torch.optim.AdamW([_p_ref], lr=1e-2, betas=(0.9, 0.95), eps=1e-8, weight_decay=0.1)
+_m = torch.zeros_like(_p)
+_v = torch.zeros_like(_p)
+_optimizer = torch.optim.AdamW(
+    [_p_ref], lr=1e-2, betas=(0.9, 0.95), eps=1e-8, weight_decay=0.1
+)
 for _t in range(1, 31):
-    _g = torch.randn(5, 7) * (0.1 + _t % 3)            # gradients of changing size
+    _g = torch.randn(5, 7) * (0.1 + _t % 3)  # gradients of changing size
     _p_ref.grad = _g.clone()
-    _opt.step()
+    _optimizer.step()
     adamw_step(_p, _g, _m, _v, _t, lr=1e-2, betas=(0.9, 0.95), eps=1e-8, wd=0.1)
-    assert torch.allclose(_p, _p_ref, atol=1e-6), f"step {_t}: your weights differ from torch.optim.AdamW"
-_q = torch.ones(3); adamw_step(_q, torch.zeros(3), torch.zeros(3), torch.zeros(3), 1, lr=0.5, wd=0.2)
-assert torch.allclose(_q, torch.full((3,), 0.9)), "with a zero gradient, only the decay p * (1 - lr * wd) must act"
+    assert torch.allclose(
+        _p, _p_ref, atol=1e-6
+    ), f"step {_t}: your weights differ from torch.optim.AdamW"
+_weights = torch.ones(3)
+adamw_step(_weights, torch.zeros(3), torch.zeros(3), torch.zeros(3), 1, lr=0.5, wd=0.2)
+assert torch.allclose(
+    _weights, torch.full((3,), 0.9)
+), "with a zero gradient, only the decay p * (1 - lr * wd) must act"
 passed(2)
 
 %% md
@@ -274,23 +327,32 @@ passed(2)
 The cell has four groups of 1,000 weights, all equal to 1. Each step gives each group a random gradient with zero mean, so the loss does not prefer any value. The gradient scales of the groups are 0.01, 0.1, 1, and 10. The cell runs 500 steps of your `adamw_step` with $\eta = 10^{-2}$ in two ways: with decoupled decay ($\lambda = 0.1$), and with the L2 gradient $\lambda\theta$ added to $g$.
 
 %% code
-scales = torch.tensor([0.01, 0.1, 1.0, 10.0])[:, None]
-lr, lam, steps = 1e-2, 0.1, 500
-results = {}
+grad_scales = torch.tensor([0.01, 0.1, 1.0, 10.0])[:, None]  # one row for each group
+lr = 1e-2
+weight_decay = 0.1  # lambda
+num_steps = 500
+mean_weights = {}
 for mode in ("decoupled (AdamW)", "L2 in the gradient (Adam + L2)"):
-    th, m, v = torch.ones(4, 1000), torch.zeros(4, 1000), torch.zeros(4, 1000)
-    g = torch.Generator().manual_seed(1)
-    for t in range(1, steps + 1):
-        grad = scales * torch.randn(4, 1000, generator=g)
+    theta = torch.ones(4, 1000)
+    m = torch.zeros(4, 1000)
+    v = torch.zeros(4, 1000)
+    generator = torch.Generator().manual_seed(1)
+    for t in range(1, num_steps + 1):
+        grad = grad_scales * torch.randn(4, 1000, generator=generator)
         if mode.startswith("decoupled"):
-            adamw_step(th, grad, m, v, t, lr, wd=lam)
+            adamw_step(theta, grad, m, v, t, lr, wd=weight_decay)
         else:
-            adamw_step(th, grad + lam * th, m, v, t, lr, wd=0.0)
-    results[mode] = th.mean(1)
-print("mean weight after 500 steps, for the gradient scales", scales.flatten().tolist())
-for mode, r in results.items():
-    print(f"  {mode:32s}", [f"{x:.3f}" for x in r.tolist()])
-print(f"  pure decay (1 - lr*lambda)^500 = {(1 - lr * lam) ** steps:.3f}")
+            l2_grad = grad + weight_decay * theta  # the gradient of the L2 penalty
+            adamw_step(theta, l2_grad, m, v, t, lr, wd=0.0)
+    mean_weights[mode] = theta.mean(dim=1)
+print(
+    "mean weight after 500 steps, for the gradient scales",
+    grad_scales.flatten().tolist(),
+)
+for mode, group_means in mean_weights.items():
+    print(f"  {mode:32s}", [f"{value:.3f}" for value in group_means.tolist()])
+pure_decay = (1 - lr * weight_decay) ** num_steps
+print(f"  pure decay (1 - lr*lambda)^500 = {pure_decay:.3f}")
 
 %% md
 **Result.** With AdamW, all four groups shrink to about 0.61, the value of the pure decay. With L2, the weights with small gradients go to zero, and the weights with the largest gradients keep almost all their value. The regularization then depends on an accident: the scale of the gradient. This is the effect that Proposition 2 describes.
@@ -315,73 +377,116 @@ $$\eta(s) = \begin{cases}\eta_{\max}\,\dfrac{s+1}{W} & s < W \\[4pt] \eta_{\min}
 
 ### ✍️ Exercise 3 ⭐ — write both schedules
 
-The functions return the learning rate at step $s$. After the last step ($s \ge S$), return $\eta_{\min}$.
+The functions return the learning rate at step $s$. The arguments are $s$ (`step`), $\eta_{\max}$ (`max_lr`), $W$ (`warmup`), $S$ (`total`), $\eta_{\min}$ (`min_lr`), and $f_d$ (`decay_frac`). After the last step ($s \ge S$), return $\eta_{\min}$.
 
 %% code
 def cosine_lr(step, max_lr, warmup, total, min_lr=0.0):
+    """The learning rate at the 0-based step: linear warmup, then cosine decay to min_lr."""
     # >>> EXERCISE 3: warmup + cosine and WSD
-    # TODO: if step < warmup: return max_lr * (step + 1) / warmup.  If step >= total: return min_lr.
-    # TODO: else p = (step - warmup) / (total - warmup) and return the cosine formula
+    # TODO: return eta(step) of the warmup + cosine formula above.
+    #       For step >= total, return min_lr.
     # ---
     if step < warmup:
         return max_lr * (step + 1) / warmup
     if step >= total:
         return min_lr
-    p = (step - warmup) / max(1, total - warmup)
-    return min_lr + 0.5 * (max_lr - min_lr) * (1 + math.cos(math.pi * p))
+    progress = (step - warmup) / max(1, total - warmup)  # p, from 0 to 1
+    return min_lr + 0.5 * (max_lr - min_lr) * (1 + math.cos(math.pi * progress))
     # <<<
 
 
 def wsd_lr(step, max_lr, warmup, total, decay_frac=0.2, min_lr=0.0, shape="linear"):
+    """The learning rate at the 0-based step: warmup, constant max_lr, then a decay.
+
+    shape: "linear" for the factor 1 - p, or "sqrt" for the factor 1 - sqrt(p).
+    """
     # >>> EXERCISE 3b: warmup, stable, decay
-    # TODO: the same warmup. Then max_lr until decay_start = total - round(decay_frac * total).
-    # TODO: in the decay, p = (step - decay_start) / (total - decay_start), and the factor is
-    #       1 - p for shape "linear" and 1 - sqrt(p) for shape "sqrt". If step >= total: return min_lr.
+    # TODO: return eta(step) of the WSD schedule above, with the first decay step D.
+    #       For step >= total, return min_lr.
     # ---
     if step < warmup:
         return max_lr * (step + 1) / warmup
-    decay_start = total - round(decay_frac * total)
+    decay_start = total - round(decay_frac * total)  # D
     if step < decay_start:
         return max_lr
     if step >= total:
         return min_lr
-    p = (step - decay_start) / max(1, total - decay_start)
-    f = 1 - p if shape == "linear" else 1 - math.sqrt(p)
-    return min_lr + (max_lr - min_lr) * f
+    progress = (step - decay_start) / max(1, total - decay_start)  # p, from 0 to 1
+    remaining = 1 - progress if shape == "linear" else 1 - math.sqrt(progress)
+    return min_lr + (max_lr - min_lr) * remaining
     # <<<
 
 %% hint
-The warmup ends at $\eta_{\max}$ at step $W-1$: $(W-1+1)/W = 1$. The cosine starts at $p = 0$, where $\tfrac12(1+\cos 0) = 1$, so the two parts meet.
+A schedule is a function of $s$ in parts, so write one `if` for each part, in the order of the steps. Each part returns at once. Then the code of a later part does not need to test the conditions of an earlier part again.
 
 %% hint
-For WSD, compute `decay_start` first. Before it (and after the warmup) the value is `max_lr`.
+The two parts of each schedule must meet, so that the learning rate does not jump. The warmup gives $\eta_{\max}$ at its last step $s = W-1$, because $(W-1+1)/W = 1$. The cosine starts at $p = 0$, where $\tfrac12(1+\cos 0) = 1$, so it also gives $\eta_{\max}$. If your warmup uses $s/W$, then the warmup ends below $\eta_{\max}$, and the check finds a difference at step $W-1$.
+
+%% hint
+For WSD, compute $D$ before the stable part, because both the stable part and the decay part use it. The step $s = D$ is the first decay step, with $p = 0$, so it still gives $\eta_{\max}$. The check tests this at step 80 of a run of 100 steps.
 
 %% code
 # ✅ Check Exercise 3: compare cosine with PyTorch's LinearLR + CosineAnnealingLR, and WSD with llmlab
 import warnings
-_W, _S, _min = 10, 100, 0.1
-_p = nn.Parameter(torch.zeros(1)); _o = torch.optim.SGD([_p], lr=1.0)
-_sched = torch.optim.lr_scheduler.SequentialLR(_o, [
-    torch.optim.lr_scheduler.LinearLR(_o, start_factor=1 / _W, end_factor=1.0, total_iters=_W - 1),
-    torch.optim.lr_scheduler.CosineAnnealingLR(_o, T_max=_S - _W, eta_min=_min)], milestones=[_W])
+
+_W, _S, _min_lr = 10, 100, 0.1
+_p = nn.Parameter(torch.zeros(1))
+_optimizer = torch.optim.SGD([_p], lr=1.0)
+_warmup_sched = torch.optim.lr_scheduler.LinearLR(
+    _optimizer, start_factor=1 / _W, end_factor=1.0, total_iters=_W - 1
+)
+_cosine_sched = torch.optim.lr_scheduler.CosineAnnealingLR(
+    _optimizer, T_max=_S - _W, eta_min=_min_lr
+)
+_sched = torch.optim.lr_scheduler.SequentialLR(
+    _optimizer, [_warmup_sched, _cosine_sched], milestones=[_W]
+)
 with warnings.catch_warnings():
     warnings.simplefilter("ignore")
-    for _s in range(_S):
-        assert abs(cosine_lr(_s, 1.0, _W, _S, _min) - _o.param_groups[0]["lr"]) < 1e-9, f"cosine differs from PyTorch at step {_s}"
-        _o.step(); _sched.step()
-assert cosine_lr(_S, 1.0, _W, _S, _min) == _min, "after the last step, return min_lr"
+    for _step in range(_S):
+        _torch_lr = _optimizer.param_groups[0]["lr"]
+        assert (
+            abs(cosine_lr(_step, 1.0, _W, _S, _min_lr) - _torch_lr) < 1e-9
+        ), f"cosine differs from PyTorch at step {_step}"
+        _optimizer.step()
+        _sched.step()
+assert (
+    cosine_lr(_S, 1.0, _W, _S, _min_lr) == _min_lr
+), "after the last step, return min_lr"
 for _shape in ("linear", "sqrt"):
-    for _s in range(_S + 2):
-        assert abs(wsd_lr(_s, 3.0, _W, _S, 0.2, 0.3, _shape) - ref.wsd_lr(_s, 3.0, _W, _S, 0.2, 0.3, _shape)) < 1e-12, f"WSD ({_shape}) is wrong at step {_s}"
-assert wsd_lr(50, 1.0, _W, _S) == 1.0 and wsd_lr(79, 1.0, _W, _S) == 1.0 and wsd_lr(80, 1.0, _W, _S) == 1.0, "the stable phase must hold max_lr"
+    for _step in range(_S + 2):
+        _mine = wsd_lr(_step, 3.0, _W, _S, 0.2, 0.3, _shape)
+        _expected = ref.wsd_lr(_step, 3.0, _W, _S, 0.2, 0.3, _shape)
+        assert (
+            abs(_mine - _expected) < 1e-12
+        ), f"WSD ({_shape}) is wrong at step {_step}"
+for _step in (50, 79, 80):
+    assert wsd_lr(_step, 1.0, _W, _S) == 1.0, "the stable phase must hold max_lr"
 passed(3)
 
 _steps = np.arange(200)
 plt.figure(figsize=(7, 2.8))
-plt.plot(_steps, [cosine_lr(s, 1, 20, 200, 0.1) for s in _steps], label="warmup + cosine")
-plt.plot(_steps, [wsd_lr(s, 1, 20, 200, 0.2, 0.1) for s in _steps], label="WSD, linear decay")
-plt.plot(_steps, [wsd_lr(s, 1, 20, 200, 0.2, 0.1, "sqrt") for s in _steps], "--", label="WSD, 1 - sqrt decay")
-plt.xlabel("step"); plt.ylabel("lr / max lr"); plt.legend(); plt.tight_layout(); plt.show()
+plt.plot(
+    _steps,
+    [cosine_lr(step, 1, 20, 200, 0.1) for step in _steps],
+    label="warmup + cosine",
+)
+plt.plot(
+    _steps,
+    [wsd_lr(step, 1, 20, 200, 0.2, 0.1) for step in _steps],
+    label="WSD, linear decay",
+)
+plt.plot(
+    _steps,
+    [wsd_lr(step, 1, 20, 200, 0.2, 0.1, "sqrt") for step in _steps],
+    "--",
+    label="WSD, 1 - sqrt decay",
+)
+plt.xlabel("step")
+plt.ylabel("lr / max lr")
+plt.legend()
+plt.tight_layout()
+plt.show()
 
 %% md
 ### 🧭 Why this design? Warmup, then decay
@@ -402,27 +507,36 @@ The cell trains the same model three times for 150 steps. Only the schedule chan
 CFG = GPTConfig(vocab_size=VOCAB, block_size=64, n_layer=4, n_head=4, n_embd=128)
 
 
-def run(steps=150, seed=0, model_fn=None, B=16, T=64, verbose=False, **kw):
-    """Train a fresh GPT with llmlab.train.train. Returns (model, history)."""
+def run(steps=150, seed=0, model_fn=None, B=16, T=64, verbose=False, **overrides):
+    """Train a fresh GPT with llmlab.train.train. Returns (model, history).
+
+    overrides: TrainConfig fields that replace the defaults of this notebook.
+    """
     torch.manual_seed(seed)
-    model = (model_fn or (lambda: GPT(CFG)))()
-    kw = {"lr": 1e-2, "matrix_lr": 3e-4, "warmup": 20, **kw}
-    cfg = ref.TrainConfig(steps=steps, eval_every=steps, eval_iters=10, **kw)
-    loader, val_loader = ref.ShardedLoader(train_shards, B, T), ref.ShardedLoader(val_shards, B, T)
-    hist = ref.train(model, loader, cfg, val_loader, verbose=verbose)
-    return model, hist
+    model = model_fn() if model_fn is not None else GPT(CFG)
+    settings = {"lr": 1e-2, "matrix_lr": 3e-4, "warmup": 20, **overrides}
+    cfg = ref.TrainConfig(steps=steps, eval_every=steps, eval_iters=10, **settings)
+    loader = ref.ShardedLoader(train_shards, B, T)
+    val_loader = ref.ShardedLoader(val_shards, B, T)
+    history = ref.train(model, loader, cfg, val_loader, verbose=verbose)
+    return model, history
 
 
-print(f"model: {sum(p.numel() for p in GPT(CFG).parameters()):,} parameters")
-t0 = time.time()
-sched_runs = {
+def num_parameters(model):
+    """The number of parameters. model.parameters() gives a shared (tied) one once."""
+    return sum(p.numel() for p in model.parameters())
+
+
+print(f"model: {num_parameters(GPT(CFG)):,} parameters")
+start_time = time.time()
+schedule_histories = {
     "constant (after warmup)": run(schedule="constant")[1],
     "warmup + cosine": run(schedule="cosine")[1],
     "WSD, linear decay (20%)": run(schedule="wsd")[1],
 }
-for name, h in sched_runs.items():
-    print(f"{name:26s} final validation loss {h['val_loss'][-1]:.3f}")
-print(f"({time.time() - t0:.0f} s)")
+for name, history in schedule_histories.items():
+    print(f"{name:26s} final validation loss {history['val_loss'][-1]:.3f}")
+print(f"({time.time() - start_time:.0f} s)")
 
 %% md
 **Result.** The constant learning rate gives the highest validation loss. Both schedules with a decay are better. Cosine is better than WSD in this run. In a run of 150 steps, cosine decays during 130 steps, and WSD decays only during the last 30 steps. The papers compare the schedules at more than 10,000 steps, where a short cooldown is enough. The full run in Section 9 shows the effect of the WSD decay on the loss curve.
@@ -432,13 +546,21 @@ print(f"({time.time() - t0:.0f} s)")
 At a high learning rate ($\eta = 3\cdot10^{-2}$ for all parameters), the cell trains four versions for 100 steps: with and without a 30-step warmup, and with and without gradient clipping at a norm of 1 (Section 4). A loss above $\ln V = \ln 1024 = 6.93$ means that the model is worse than a uniform guess.
 
 %% code
-t0 = time.time()
-print(f"{'warmup':>7s} {'clip':>5s} {'max loss, steps 1-40':>21s} {'final val loss':>15s}")
+start_time = time.time()
+print(
+    f"{'warmup':>7s} {'clip':>5s} {'max loss, steps 1-40':>21s} {'final val loss':>15s}"
+)
 for warmup in (0, 30):
-    for clip in (1.0, 0.0):
-        h = run(steps=100, lr=3e-2, matrix_lr=None, warmup=warmup, grad_clip=clip)[1]
-        print(f"{warmup:7d} {clip:5.1f} {max(h['loss'][:40]):21.2f} {h['val_loss'][-1]:15.3f}")
-print(f"(ln V = {math.log(VOCAB):.2f}, {time.time() - t0:.0f} s)")
+    for grad_clip in (1.0, 0.0):  # 0 = no clipping
+        _, history = run(
+            steps=100, lr=3e-2, matrix_lr=None, warmup=warmup, grad_clip=grad_clip
+        )
+        early_max_loss = max(history["loss"][:40])
+        final_val_loss = history["val_loss"][-1]
+        print(
+            f"{warmup:7d} {grad_clip:5.1f} {early_max_loss:21.2f} {final_val_loss:15.3f}"
+        )
+print(f"(ln V = {math.log(VOCAB):.2f}, {time.time() - start_time:.0f} s)")
 
 %% md
 **Result.** Without a warmup and without clipping, the loss jumps far above $\ln V$ in the first steps. Clipping makes the jump much smaller. The warmup alone does not prevent it at this learning rate. Only the version with both guards never goes above its initial loss of 6.94. The final losses are all poor, because $3\cdot10^{-2}$ is too high for this model. At this small scale, the spike does not ruin the run. In large runs, loss spikes can make the training diverge, so the recipes keep both guards.
@@ -459,39 +581,51 @@ Return the norm **before** the clip. Trainers log this value. A sudden increase 
 %% code
 @torch.no_grad()
 def clip_grad_norm(params, max_norm):
-    """Scale all gradients in place so that their global L2 norm is at most max_norm. Returns the norm before the clip."""
+    """Scale all gradients in place so that their global L2 norm is at most max_norm.
+
+    params: the parameters (a parameter without .grad is not used).
+    Returns the global norm before the clip, as a 0-d tensor.
+    """
     grads = [p.grad for p in params if p.grad is not None]
     # >>> EXERCISE 4: global gradient-norm clipping
-    # TODO 1: total = sqrt(sum of the squared L2 norms of all gradients)
-    # TODO 2: coef = min(1, max_norm / (total + 1e-6)). Multiply each gradient by coef in place.
+    # TODO: compute the global norm ||g|| of the formula above, and scale each tensor
+    #       in grads in place by the clip factor. Keep the global norm in total_norm.
     # ---
-    total = torch.sqrt(sum(g.pow(2).sum() for g in grads))
-    coef = torch.clamp(max_norm / (total + 1e-6), max=1.0)
-    for g in grads:
-        g.mul_(coef)
+    squared_norms = [grad.pow(2).sum() for grad in grads]
+    total_norm = torch.sqrt(sum(squared_norms))
+    scale = torch.clamp(max_norm / (total_norm + 1e-6), max=1.0)  # min(1, ...)
+    for grad in grads:
+        grad.mul_(scale)
     # <<<
-    return total
+    return total_norm
 
 %% hint
-`torch.linalg.vector_norm(g)` gives the L2 norm of one tensor. The global norm is the norm of the vector of these norms.
+All tensors must get the **same** factor, because clipping must keep the direction of the full update. If you clip each tensor by its own norm, then a small tensor gets a different factor from a large one, and the direction changes. Thus the global norm must include all the gradients: it is the square root of the sum of all squared entries.
 
 %% hint
-Use `torch.clamp(x, max=1.0)` for the minimum with 1. If the norm is already small, the gradients must not change.
+The factor is $\min(1, c / \lVert g\rVert)$, so that a small gradient does not change. If you use $c / \lVert g\rVert$ without the minimum, then the function also makes small gradients larger, and the check with the scale 0.01 fails. `torch.clamp(x, max=1.0)` gives the minimum with 1 and keeps `x` a tensor.
+
+%% hint
+Keep the norm before you scale the gradients. If you compute the norm again after the scale, then you return $c$ and not the original norm, and the log of the trainer does not show a spike.
 
 %% code
 # ✅ Check Exercise 4: compare with torch.nn.utils.clip_grad_norm_
-for _scale, _max in [(10.0, 1.0), (0.01, 1.0), (3.0, 0.5)]:
+for _grad_scale, _max_norm in [(10.0, 1.0), (0.01, 1.0), (3.0, 0.5)]:
     torch.manual_seed(0)
-    _a = [nn.Parameter(torch.randn(s)) for s in [(4, 5), (7,), (3, 3)]]
-    _b = [nn.Parameter(p.detach().clone()) for p in _a]
-    for _pa, _pb in zip(_a, _b):
-        _pa.grad = torch.randn_like(_pa) * _scale
-        _pb.grad = _pa.grad.clone()
-    _n_mine = clip_grad_norm(_a, _max)
-    _n_ref = torch.nn.utils.clip_grad_norm_(_b, _max)
-    assert torch.allclose(torch.as_tensor(_n_mine), _n_ref), "the returned norm must be the norm before the clip"
-    for _pa, _pb in zip(_a, _b):
-        assert torch.allclose(_pa.grad, _pb.grad, atol=1e-6), f"clipped gradients differ from PyTorch (scale {_scale})"
+    _mine = [nn.Parameter(torch.randn(shape)) for shape in [(4, 5), (7,), (3, 3)]]
+    _reference = [nn.Parameter(p.detach().clone()) for p in _mine]
+    for _p_mine, _p_ref in zip(_mine, _reference):
+        _p_mine.grad = torch.randn_like(_p_mine) * _grad_scale
+        _p_ref.grad = _p_mine.grad.clone()
+    _norm_mine = clip_grad_norm(_mine, _max_norm)
+    _norm_ref = torch.nn.utils.clip_grad_norm_(_reference, _max_norm)
+    assert torch.allclose(
+        torch.as_tensor(_norm_mine), _norm_ref
+    ), "the returned norm must be the norm before the clip"
+    for _p_mine, _p_ref in zip(_mine, _reference):
+        assert torch.allclose(
+            _p_mine.grad, _p_ref.grad, atol=1e-6
+        ), f"clipped gradients differ from PyTorch (scale {_grad_scale})"
 passed(4)
 
 %% md
@@ -506,42 +640,55 @@ Thus each micro-batch must call `backward` on $\mathcal{L}_i / k$, not on $\math
 
 ### ✍️ Exercise 5 ⭐⭐ — accumulate gradients over micro-batches
 
+`model(x, y)` returns `(logits, loss)`, and `loss` is the mean over the tokens of `(x, y)`. The batch size $B$ is a multiple of `n_micro`.
+
 %% code
 def accumulate_grads(model, x, y, n_micro):
-    """Set .grad of the model to the gradient of the mean loss over the batch (x, y),
-    with n_micro forward/backward passes. Returns the mean loss as a float."""
+    """Set .grad of the model to the gradient of the mean loss over the batch (x, y).
+
+    x, y: (B, T) token ids. Uses n_micro forward and backward passes, each on B / n_micro
+    sequences. Returns the mean loss of the batch as a Python float.
+    """
     model.zero_grad(set_to_none=True)
     # >>> EXERCISE 5: gradient accumulation
-    # TODO: split x and y along dimension 0 into n_micro equal parts (x.chunk(n_micro)).
-    # TODO: for each part: loss = model(xi, yi)[1], then (loss / n_micro).backward().
-    # TODO: return the mean of the n_micro losses, as a Python float.
+    # TODO: make .grad equal to the gradient of the full-batch loss, from n_micro equal
+    #       micro-batches along dimension 0. Return the mean loss of the batch.
     # ---
-    total = 0.0
-    for xi, yi in zip(x.chunk(n_micro), y.chunk(n_micro)):
-        loss = model(xi, yi)[1]
-        (loss / n_micro).backward()
-        total += loss.item() / n_micro
-    return total
+    mean_loss = 0.0
+    for x_micro, y_micro in zip(x.chunk(n_micro), y.chunk(n_micro)):
+        _, loss = model(x_micro, y_micro)
+        (loss / n_micro).backward()  # L_i / k, see the formula above
+        mean_loss += loss.item() / n_micro
+    return mean_loss
     # <<<
 
 %% hint
-`backward` adds to `.grad`. It does not replace it. This is why the gradients of the micro-batches add up without extra code.
+`backward` adds to `.grad`. It does not replace it. Thus if you call `backward` once for each micro-batch, then the gradients add up without extra code. The function only has to make the sum equal to the gradient of the mean, and the formula above says how.
 
 %% hint
-The model returns `(logits, loss)`, and `loss` is already the mean over the tokens of the micro-batch.
+`x.chunk(n)` cuts a tensor into `n` equal parts along dimension 0, and gives them as a tuple. Cut `x` and `y` in the same way, so that micro-batch $i$ of `x` goes with micro-batch $i$ of `y`.
+
+%% hint
+The returned loss is for the log, so it must not keep the graph. If you add the loss tensors, then each sum keeps a reference to the graph of its micro-batch. Use `loss.item()` to get a Python float. The check compares the value with the loss of the full batch.
 
 %% code
 # ✅ Check Exercise 5: the gradient of 4 micro-batches equals the gradient of the full batch
 torch.manual_seed(0)
 _model = GPT(CFG)
 _x, _y = ref.ShardedLoader(train_shards, 16, 64).next_batch()
-_model.zero_grad(); _l_full = _model(_x, _y)[1]; _l_full.backward()
-_g_full = {n: p.grad.clone() for n, p in _model.named_parameters()}
-for _k in (1, 4):
-    _l = accumulate_grads(_model, _x, _y, _k)
-    assert abs(_l - _l_full.item()) < 1e-5, f"n_micro={_k}: the returned loss must be the mean loss of the batch"
-    for _n, _pp in _model.named_parameters():
-        assert torch.allclose(_pp.grad, _g_full[_n], rtol=1e-4, atol=1e-7), f"n_micro={_k}: the gradient of {_n} differs (do you divide by n_micro?)"
+_model.zero_grad()
+_, _full_loss = _model(_x, _y)
+_full_loss.backward()
+_full_grads = {name: p.grad.clone() for name, p in _model.named_parameters()}
+for _n_micro in (1, 4):
+    _loss = accumulate_grads(_model, _x, _y, _n_micro)
+    assert (
+        abs(_loss - _full_loss.item()) < 1e-5
+    ), f"n_micro={_n_micro}: the returned loss must be the mean loss of the batch"
+    for _name, _param in _model.named_parameters():
+        assert torch.allclose(
+            _param.grad, _full_grads[_name], rtol=1e-4, atol=1e-7
+        ), f"n_micro={_n_micro}: the gradient of {_name} differs (do you divide by n_micro?)"
 passed(5)
 
 %% md
@@ -555,25 +702,41 @@ The cell trains three copies of the same model for 10 steps on the same batches:
 It does this once with plain SGD and once with AdamW (without clipping). Then it gives the largest difference of a weight from version A.
 
 %% code
-def ten_steps(opt_name, n_micro, divide=True):
+def ten_steps(optimizer_name, n_micro, divide=True):
+    """Train a fresh GPT for 10 steps. Returns all its weights as one flat vector."""
     torch.manual_seed(0)
     model = GPT(CFG)
-    opt = (torch.optim.SGD(model.parameters(), lr=0.5) if opt_name == "SGD"
-           else torch.optim.AdamW(model.parameters(), lr=1e-3, betas=(0.9, 0.95), weight_decay=0.1))
+    if optimizer_name == "SGD":
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.5)
+    else:
+        optimizer = torch.optim.AdamW(
+            model.parameters(), lr=1e-3, betas=(0.9, 0.95), weight_decay=0.1
+        )
     loader = ref.ShardedLoader(train_shards, 16, 64)
     for _ in range(10):
         x, y = loader.next_batch()
         accumulate_grads(model, x, y, n_micro)
         if not divide:
+            # the result of backward() on L_i instead of L_i / k
             for p in model.parameters():
-                p.grad.mul_(n_micro)                     # the result of backward() on L_i instead of L_i / k
-        opt.step()
+                p.grad.mul_(n_micro)
+        optimizer.step()
     return torch.cat([p.detach().flatten() for p in model.parameters()])
 
-for opt_name in ("SGD", "AdamW"):
-    a = ten_steps(opt_name, 1)
-    print(f"{opt_name:5s}  B (accumulated, correct):  max |w - w_A| = {(ten_steps(opt_name, 4) - a).abs().max():.1e}   "
-          f"C (no division):  {(ten_steps(opt_name, 4, divide=False) - a).abs().max():.1e}")
+
+def max_difference(weights, reference_weights):
+    return (weights - reference_weights).abs().max()
+
+
+for optimizer_name in ("SGD", "AdamW"):
+    weights_a = ten_steps(optimizer_name, 1)
+    weights_b = ten_steps(optimizer_name, 4)
+    weights_c = ten_steps(optimizer_name, 4, divide=False)
+    print(
+        f"{optimizer_name:5s}  B (accumulated, correct):  "
+        f"max |w - w_A| = {max_difference(weights_b, weights_a):.1e}   "
+        f"C (no division):  {max_difference(weights_c, weights_a):.1e}"
+    )
 
 %% md
 **Result.** The correct accumulation gives the same weights as the full batch, up to float32 rounding. Adam makes the rounding differences a little larger, because it divides by $\sqrt{\hat v}$. With SGD, the missing division multiplies the learning rate by 4, and the run diverges. With AdamW, the same bug changes the weights very little: Adam divides the gradient by its own size, so a constant factor almost cancels. Only $\epsilon$ sees the difference. Thus a loss curve does not show this bug in an AdamW run. The bug comes back when the trainer clips the gradient norm, or logs it, or uses an optimizer that is not scale-invariant.
@@ -597,24 +760,30 @@ GPT-2 (Radford et al., 2019, §2.3) describes this: "We scale the weights of res
 ### 🔬 Test the claim: the scaled initialization keeps the residual stream constant over depth
 
 %% code
-x_ids = torch.randint(0, VOCAB, (8, 64), generator=torch.Generator().manual_seed(0))
-print(f"{'L':>3s} {'std of x(0)':>12s} {'std of x(L), scaled init':>25s} {'std of x(L), plain 0.02':>24s}")
+input_ids = torch.randint(0, VOCAB, (8, 64), generator=torch.Generator().manual_seed(0))
+print(
+    f"{'L':>3s} {'std of x(0)':>12s} {'std of x(L), scaled init':>25s} "
+    f"{'std of x(L), plain 0.02':>24s}"
+)
 for L in (4, 16, 64):
-    stds = []
+    output_stds = []
     for scaled in (True, False):
         torch.manual_seed(0)
-        model = GPT(GPTConfig(vocab_size=VOCAB, block_size=64, n_layer=L, n_head=4, n_embd=128))
+        model = GPT(
+            GPTConfig(vocab_size=VOCAB, block_size=64, n_layer=L, n_head=4, n_embd=128)
+        )
         if not scaled:
+            # undo the 1/sqrt(2L) factor of attn.proj and mlp.proj
             for name, p in model.named_parameters():
                 if name.endswith("proj.weight"):
                     nn.init.normal_(p, 0.0, 0.02)
         with torch.no_grad():
-            h = model.wte(x_ids) + model.wpe(torch.arange(64))
-            s0 = h.std().item()
-            for blk in model.blocks:
-                h = blk(h)
-        stds.append(h.std().item())
-    print(f"{L:3d} {s0:12.4f} {stds[0]:25.4f} {stds[1]:24.4f}")
+            stream = model.wte(input_ids) + model.wpe(torch.arange(64))  # x(0)
+            input_std = stream.std().item()
+            for block in model.blocks:
+                stream = block(stream)
+        output_stds.append(stream.std().item())
+    print(f"{L:3d} {input_std:12.4f} {output_stds[0]:25.4f} {output_stds[1]:24.4f}")
 
 %% md
 **Result.** With the scaled initialization, the standard deviation of the output stream is the same at 4, 16, and 64 blocks. With the plain $\sigma = 0.02$, it grows with the depth: from 4 to 64 blocks ($\times16$), it grows by about $\times 4.4$, close to $\sqrt{16} = 4$. In a pre-norm model, each block sees its input through a LayerNorm, so the size of the stream does not break the forward pass. But the contribution of each new block to a larger stream is relatively smaller, so the deep layers of a plain-initialized model start with little effect.
@@ -629,16 +798,21 @@ The saving is large for small models with large vocabularies. Qwen3-0.6B has $V 
 
 %% code
 def untied_gpt():
+    """A GPT with a separate output matrix instead of the tied one."""
     model = GPT(CFG)
-    model.lm_head.weight = nn.Parameter(torch.randn_like(model.wte.weight) * 0.02)   # a separate output matrix
+    output_matrix = torch.randn_like(model.wte.weight) * 0.02
+    model.lm_head.weight = nn.Parameter(output_matrix)
     return model
 
-t0 = time.time()
-for name, fn in (("tied", None), ("untied", untied_gpt)):
-    model, h = run(model_fn=fn)
-    n = sum(p.numel() for p in model.parameters())                  # a shared Parameter is counted once
-    print(f"{name:7s} {n:>9,} parameters   final validation loss {h['val_loss'][-1]:.3f}")
-print(f"({time.time() - t0:.0f} s)")
+
+start_time = time.time()
+for name, model_fn in (("tied", None), ("untied", untied_gpt)):
+    model, history = run(model_fn=model_fn)
+    print(
+        f"{name:7s} {num_parameters(model):>9,} parameters   "
+        f"final validation loss {history['val_loss'][-1]:.3f}"
+    )
+print(f"({time.time() - start_time:.0f} s)")
 
 %% md
 **Result.** Tying removes 131,072 parameters, 12% of this model. In this short run, the untied model has a lower validation loss, by about 0.2. Thus this cell does not show the gain that Press and Wolf report for word-level language models. The cell has one seed, 150 steps, and a vocabulary of only 1,024 tokens, and it cannot tell which of these conditions causes the difference. The saving of parameters is exact. Its value increases with $V$, and for Qwen3-0.6B it is about a quarter of the model.
@@ -657,12 +831,23 @@ print(f"({time.time() - t0:.0f} s)")
 bfloat16 keeps the exponent of float32 and cuts the mantissa. Thus it has the range of float32 and a low precision. float16 has more precision but a small range, so small gradients become zero (underflow) and large values become `inf`. Training in float16 needs **loss scaling** (Micikevicius et al., 2018). Training in bfloat16 does not need it. The cell measures these properties.
 
 %% code
-for dt in (torch.float32, torch.float16, torch.bfloat16):
-    fi = torch.finfo(dt)
-    print(f"{str(dt):15s} max {fi.max:9.3g}   eps {fi.eps:.2e}   smallest normal {fi.tiny:.2e}")
-print("70000 in float16:", torch.tensor(70000.0).half().item(), "  in bfloat16:", torch.tensor(70000.0).bfloat16().item())
-print("1 + 0.001 in bfloat16:", (torch.tensor(1.0, dtype=torch.bfloat16) + 0.001).item(),
-      "  -> a small update to a bfloat16 weight is lost")
+for dtype in (torch.float32, torch.float16, torch.bfloat16):
+    info = torch.finfo(dtype)
+    print(
+        f"{str(dtype):15s} max {info.max:9.3g}   eps {info.eps:.2e}   "
+        f"smallest normal {info.tiny:.2e}"
+    )
+print(
+    "70000 in float16:",
+    torch.tensor(70000.0).half().item(),
+    "  in bfloat16:",
+    torch.tensor(70000.0).bfloat16().item(),
+)
+print(
+    "1 + 0.001 in bfloat16:",
+    (torch.tensor(1.0, dtype=torch.bfloat16) + 0.001).item(),
+    "  -> a small update to a bfloat16 weight is lost",
+)
 
 %% md
 The last line is the reason that **mixed** precision keeps the weights, the optimizer state, and the update in float32. `torch.autocast` runs only some operations in bfloat16: the matrix multiplications, where most of the time goes. It keeps the operations that need precision in float32: LayerNorm, softmax, and the loss. The cell records the output type of each module in one forward pass under autocast on the CPU.
@@ -671,23 +856,36 @@ The last line is the reason that **mixed** precision keeps the weights, the opti
 torch.manual_seed(0)
 model = GPT(CFG)
 x, y = ref.ShardedLoader(train_shards, 16, 64).next_batch()
-out_dtypes = {}
+output_dtypes = {}  # module class name -> dtype of its first output
 
 
-def record_dtype(mod, inputs, out):                # a forward hook that returns None does not change the output
-    out_dtypes.setdefault(type(mod).__name__, (out[0] if isinstance(out, tuple) else out).dtype)
+def record_dtype(module, inputs, output):
+    """A forward hook. It returns None, so it does not change the output."""
+    first_output = output[0] if isinstance(output, tuple) else output
+    output_dtypes.setdefault(type(module).__name__, first_output.dtype)
 
 
-hooks = [mod.register_forward_hook(record_dtype) for name, mod in model.named_modules() if name]
+hooks = []
+for name, module in model.named_modules():
+    if name:  # skip the model itself (its name is "")
+        hooks.append(module.register_forward_hook(record_dtype))
 with torch.no_grad():
-    loss32 = model(x, y)[1]
-    out_dtypes.clear()
+    _, loss_fp32 = model(x, y)
+    output_dtypes.clear()
     with torch.autocast("cpu", dtype=torch.bfloat16):
-        logits16, loss16 = model(x, y)
-for h in hooks:
-    h.remove()
-print("output type of each module under autocast:", {k: str(v).replace("torch.", "") for k, v in out_dtypes.items()})
-print(f"loss: float32 {loss32.item():.5f}   autocast bf16 {loss16.item():.5f} ({loss16.dtype})   weights stay {model.wte.weight.dtype}")
+        _, loss_bf16 = model(x, y)
+for hook in hooks:
+    hook.remove()
+dtype_names = {
+    module_name: str(dtype).replace("torch.", "")
+    for module_name, dtype in output_dtypes.items()
+}
+print("output type of each module under autocast:", dtype_names)
+print(
+    f"loss: float32 {loss_fp32.item():.5f}   "
+    f"autocast bf16 {loss_bf16.item():.5f} ({loss_bf16.dtype})   "
+    f"weights stay {model.wte.weight.dtype}"
+)
 
 %% md
 **Result.** Under autocast, the `Linear` layers give bfloat16, the `LayerNorm` gives float32, and the loss is float32. The weights stay float32. The loss differs from the float32 loss only in the fourth or fifth digit.
@@ -699,19 +897,27 @@ On the CPU, bfloat16 is usually not faster. On a GPU with Tensor Cores (the L40)
 In eager mode, PyTorch runs each operation as soon as Python calls it. `torch.compile` first records the operations into a graph (TorchDynamo). Then a backend (by default TorchInductor) fuses the small element-wise operations into fewer kernels. Thus the GPU reads and writes the activations fewer times. A **graph break** happens when Dynamo cannot follow the Python code, for example a branch on the value of a tensor. Then the model runs as several graphs with Python between them. The cell asks Dynamo for its graphs without compiling them. This works on a CPU.
 
 %% code
-explained = torch._dynamo.explain(model)(x, y)
-print(f"GPT: {explained.graph_count} graph(s), {explained.graph_break_count} graph break(s), "
-      f"{len(explained.ops_per_graph[0])} operations in the first graph")
+gpt_report = torch._dynamo.explain(model)(x, y)
+print(
+    f"GPT: {gpt_report.graph_count} graph(s), "
+    f"{gpt_report.graph_break_count} graph break(s), "
+    f"{len(gpt_report.ops_per_graph[0])} operations in the first graph"
+)
 
 
-def with_branch(t):
-    h = torch.sin(t) * 2
-    if h.sum() > 0:                  # a Python branch on the VALUE of a tensor
-        h = h + 1
-    return h.cos()
+def with_branch(values):
+    hidden = torch.sin(values) * 2
+    if hidden.sum() > 0:  # a Python branch on the VALUE of a tensor
+        hidden = hidden + 1
+    return hidden.cos()
 
-e2 = torch._dynamo.explain(with_branch)(torch.randn(8))
-print(f"with_branch: {e2.graph_count} graphs, {e2.graph_break_count} graph break(s), reason: {str(e2.break_reasons[0].reason)[:40]}")
+
+branch_report = torch._dynamo.explain(with_branch)(torch.randn(8))
+break_reason = str(branch_report.break_reasons[0].reason)[:40]
+print(
+    f"with_branch: {branch_report.graph_count} graphs, "
+    f"{branch_report.graph_break_count} graph break(s), reason: {break_reason}"
+)
 torch._dynamo.reset()
 
 %% md
@@ -756,56 +962,77 @@ With $X = USV^{\top}$, $XX^{\top}X = US^3V^{\top}$. Thus each step maps each sin
 
 ### ✍️ Exercise 6 ⭐⭐⭐ — Newton–Schulz orthogonalization
 
+Implement the iteration above. Start from $X_0 = G/\lVert G\rVert_F$, and apply the quintic step `steps` times with the coefficients $(a, b, c)$. Work on the wide orientation (rows ≤ columns), as the 🧮 deep dive explains. The result has the shape of $G$.
+
 %% code
 NS_COEFFS = (3.4445, -4.7750, 2.0315)
 
 
 def newton_schulz(G, steps=5, coeffs=NS_COEFFS, eps=1e-7):
-    """Approximate U V^T of G = U S V^T with the quintic Newton-Schulz iteration (float32)."""
+    """Approximate U V^T of G = U S V^T with the quintic Newton-Schulz iteration.
+
+    G: (A, B) matrix. Returns an (A, B) matrix in the dtype of G. Computes in float32.
+    eps: the smallest permitted value of ||G||_F, so that a zero G does not divide by 0.
+    """
     a, b, c = coeffs
     X = G.float()
     # >>> EXERCISE 6: Newton-Schulz
-    # TODO 1: if X has more rows than columns, work on X.T (remember to transpose back at the end)
-    # TODO 2: divide X by its Frobenius norm (X.norm()), clamped below at eps
-    # TODO 3: repeat `steps` times: A = X @ X.T, then X = a*X + (b*A + c*A@A) @ X
+    # TODO: replace X with the result of `steps` quintic Newton-Schulz steps from
+    #       X0 = X / max(||X||_F, eps). Each X X^T must be a (min(A,B), min(A,B)) matrix.
+    #       Only matrix multiplications: no SVD.
     # ---
-    tall = X.size(0) > X.size(1)
-    if tall:
-        X = X.T
-    X = X / X.norm().clamp_min(eps)
+    is_tall = X.size(0) > X.size(1)
+    if is_tall:
+        X = X.T  # work on the wide orientation, so that X @ X.T is small
+    X = X / X.norm().clamp_min(eps)  # all singular values in (0, 1]
     for _ in range(steps):
-        A = X @ X.T
-        X = a * X + (b * A + c * A @ A) @ X
-    if tall:
-        X = X.T
+        gram = X @ X.T  # X X^T
+        polynomial = b * gram + c * gram @ gram  # b (X X^T) + c (X X^T)^2
+        X = a * X + polynomial @ X
+    if is_tall:
+        X = X.T  # back to the shape of G
     # <<<
     return X.to(G.dtype)
 
 %% hint
-$(XX^{\top})X = A X$ and $(XX^{\top})^2X = A(AX) = (A A)X$. Group the terms as `(b * A + c * A @ A) @ X`: then you multiply by `X` once.
+The iteration only works if all singular values of $X_0$ are in $(0, 1]$, because the polynomial $\varphi$ grows fast for $s > \sqrt3$. The Frobenius norm is a safe divisor: $s_1^2 \le \sum_i s_i^2 = \lVert X\rVert_F^2$, so the largest singular value is at most 1 after the division. The limit `eps` (use `clamp_min`) prevents a division by zero for a zero gradient.
 
 %% hint
-After the Frobenius normalization, the largest singular value is at most 1, because $s_1^2 \le \sum_i s_i^2 = \lVert X\rVert_F^2$.
+For a tall matrix, $XX^{\top}$ is large: a `(512, 128)` matrix gives a `(512, 512)` product. If you work on the transpose, then the product is only `(128, 128)`, and the result is the same, because $(UV^{\top})^{\top} = VU^{\top}$. Remember the orientation before the iteration, so that you can transpose back at the end.
+
+%% hint
+Write $A = XX^{\top}$. Then $(XX^{\top})X = AX$ and $(XX^{\top})^2X = (AA)X$. If you first compute the small matrix $bA + cAA$, then each step has only one multiplication by the large $X$. If you compute $AX$ and then $A(AX)$, then the result is the same, but the step costs more.
 
 %% code
 # ✅ Check Exercise 6: the result must be U diag(phi^5(s / ||G||_F)) V^T, computed with an exact SVD
 def _phi_n(s, n=5, coeffs=NS_COEFFS):
+    """Apply n steps of phi(s) = a s + b s^3 + c s^5 to the singular values s."""
     a, b, c = coeffs
     for _ in range(n):
-        s = a * s + b * s ** 3 + c * s ** 5
+        s = a * s + b * s**3 + c * s**5
     return s
+
 
 torch.manual_seed(0)
 for _shape in [(32, 64), (96, 48), (40, 40)]:
-    _G = torch.randn(_shape, dtype=torch.float64) * torch.logspace(-2, 0, _shape[1], dtype=torch.float64)   # a wide range of singular values
+    # columns of very different sizes give a wide range of singular values
+    _column_scales = torch.logspace(-2, 0, _shape[1], dtype=torch.float64)
+    _G = torch.randn(_shape, dtype=torch.float64) * _column_scales
     _U, _S, _Vh = torch.linalg.svd(_G, full_matrices=False)
     _expected = _U @ torch.diag(_phi_n(_S / _G.norm())) @ _Vh
-    _O = newton_schulz(_G.float())
-    assert _O.shape == _shape, "the output must have the shape of G"
-    assert torch.allclose(_O.double(), _expected, atol=2e-4), f"shape {_shape}: the result differs from U phi(S) V^T"
-from torch.optim._muon import _zeropower_via_newtonschulz      # PyTorch's version (private API, bfloat16)
+    _result = newton_schulz(_G.float())
+    assert _result.shape == _shape, "the output must have the shape of G"
+    assert torch.allclose(
+        _result.double(), _expected, atol=2e-4
+    ), f"shape {_shape}: the result differs from U phi(S) V^T"
+# PyTorch's version (a private API, bfloat16 inside)
+from torch.optim._muon import _zeropower_via_newtonschulz
+
 _G = torch.randn(48, 96)
-assert torch.allclose(newton_schulz(_G), _zeropower_via_newtonschulz(_G, NS_COEFFS, 5, 1e-7).float(), atol=0.03), "differs from torch.optim.Muon"
+_torch_result = _zeropower_via_newtonschulz(_G, NS_COEFFS, 5, 1e-7).float()
+assert torch.allclose(
+    newton_schulz(_G), _torch_result, atol=0.03
+), "differs from torch.optim.Muon"
 passed(6)
 
 %% md
@@ -814,62 +1041,96 @@ passed(6)
 The cell applies 5 steps of $\varphi$ to singular values from $10^{-3}$ to 1, with the quintic and with the cubic $(\tfrac32, -\tfrac12, 0)$.
 
 %% code
-s = torch.logspace(-3, 0, 1000, dtype=torch.float64)
-for name, coeffs in (("quintic (3.4445, -4.7750, 2.0315)", NS_COEFFS), ("cubic (1.5, -0.5, 0)", (1.5, -0.5, 0.0))):
-    out = _phi_n(s, 5, coeffs)
-    print(f"{name:34s} after 5 steps: s=0.001 -> {out[0]:.3f}, s=0.01 -> {out[333]:.3f}, s=1 -> {out[-1]:.3f}, "
-          f"range over [0.001, 1]: [{out.min():.2f}, {out.max():.2f}]")
+CUBIC_COEFFS = (1.5, -0.5, 0.0)
+s = torch.logspace(-3, 0, 1000, dtype=torch.float64)  # singular values of X0
+for name, coeffs in (
+    ("quintic (3.4445, -4.7750, 2.0315)", NS_COEFFS),
+    ("cubic (1.5, -0.5, 0)", CUBIC_COEFFS),
+):
+    s_after = _phi_n(s, 5, coeffs)
+    print(
+        f"{name:34s} after 5 steps: s=0.001 -> {s_after[0]:.3f}, "
+        f"s=0.01 -> {s_after[333]:.3f}, s=1 -> {s_after[-1]:.3f}, "
+        f"range over [0.001, 1]: [{s_after.min():.2f}, {s_after.max():.2f}]"
+    )
 plt.figure(figsize=(6, 2.8))
 plt.semilogx(s, _phi_n(s, 5, NS_COEFFS), label="quintic, 5 steps")
-plt.semilogx(s, _phi_n(s, 5, (1.5, -0.5, 0.0)), label="cubic, 5 steps")
-plt.axhline(1, c="gray", ls=":"); plt.xlabel("singular value of X0"); plt.ylabel("after 5 steps"); plt.legend(); plt.tight_layout(); plt.show()
+plt.semilogx(s, _phi_n(s, 5, CUBIC_COEFFS), label="cubic, 5 steps")
+plt.axhline(1, c="gray", ls=":")
+plt.xlabel("singular value of X0")
+plt.ylabel("after 5 steps")
+plt.legend()
+plt.tight_layout()
+plt.show()
 
 %% md
 **Result.** After 5 steps, the quintic maps each singular value in $[10^{-3}, 1]$ into a band of about $[0.47, 1.20]$. The cubic leaves the small values almost unchanged: $10^{-3}$ becomes $0.008$. The quintic thus trades exactness for speed: it does not give $UV^{\top}$ exactly, but it lifts all directions in 5 steps. Its band is a little wider than the target $[0.7, 1.3]$ of the post at the smallest values. Jordan reports that this imprecision does not hurt the loss.
 
 ### ✍️ Exercise 7 ⭐⭐ — one Muon step
 
-Use your `newton_schulz`. The order of the operations is the same as in `torch.optim.Muon`.
+Implement the Muon update of Section 8 for one matrix, with your `newton_schulz` for $\mathrm{orth}$. `buf` is $M$, `momentum` is $\mu$, and `wd` is $\lambda$. If `nesterov` is false, the update uses $M_t$ in place of $U_t$. The order of the operations is the same as in `torch.optim.Muon`.
 
 %% code
 @torch.no_grad()
 def muon_step(p, grad, buf, lr, momentum=0.95, wd=0.0, nesterov=True):
-    """One Muon step for a 2-D weight p, in place on p and on the momentum buffer buf."""
+    """One Muon step for one 2-D weight.
+
+    p, grad, buf: (A, B) tensors (the weight, its gradient, and the momentum buffer).
+    Changes p and buf in place. Returns None.
+    """
     # >>> EXERCISE 7: the Muon update
-    # TODO 1: buf = momentum * buf + (1 - momentum) * grad        (in place: buf.lerp_(grad, 1 - momentum))
-    # TODO 2: u = (1 - momentum) * grad + momentum * buf if nesterov, else u = buf
-    # TODO 3: O = newton_schulz(u)
-    # TODO 4: p = p * (1 - lr * wd) - lr * 0.2 * sqrt(max(A, B)) * O, with (A, B) = p.shape
+    # TODO: apply the Muon update of Section 8 to p and buf, in place. Do not allocate
+    #       a new buf: the caller keeps it for the next step.
     # ---
-    buf.lerp_(grad, 1 - momentum)
-    u = grad.lerp(buf, momentum) if nesterov else buf
-    O = newton_schulz(u)
+    buf.lerp_(grad, 1 - momentum)  # M = mu M + (1 - mu) G
+    update = grad.lerp(buf, momentum) if nesterov else buf  # (1 - mu) G + mu M
+    orthogonal = newton_schulz(update)  # O
+    scale = 0.2 * math.sqrt(max(p.shape))  # update RMS of about 0.2, as AdamW
     p.mul_(1 - lr * wd)
-    p.add_(O, alpha=-lr * 0.2 * math.sqrt(max(p.shape)))
+    p.add_(orthogonal, alpha=-lr * scale)
     # <<<
 
 %% hint
-`a.lerp(b, w)` computes $a + w(b - a) = (1-w)a + wb$. Thus `grad.lerp(buf, momentum)` is $(1-\mu)G + \mu M$.
+Muon is momentum SGD with one change: the update is orthogonalized before the step. Thus the step has three parts in this order: update the buffer, make the matrix to orthogonalize (with or without Nesterov), and apply it. Newton–Schulz normalizes its input, so the size of `update` does not matter. Only its direction does, and the scale $0.2\sqrt{\max(A,B)}$ sets the size.
 
 %% hint
-The weight decay is decoupled, as in AdamW: first shrink `p`, then add the scaled orthogonal update.
+Both moving averages have the form $(1-w)\,a + w\,b$, and `torch.lerp` computes exactly this form: `a.lerp(b, w)` is $a + w(b - a)$. The buffer update needs the in-place version `lerp_`, because the caller keeps `buf`. The Nesterov matrix is temporary, so it uses the version that makes a new tensor.
+
+%% hint
+The weight decay is decoupled, as in AdamW: first shrink `p`, then add the scaled orthogonal update. If you decay after the update, then the decay also shrinks the new step, and the check against `llmlab.train.Muon` fails after a few steps.
 
 %% code
 # ✅ Check Exercise 7: compare 10 steps with llmlab.train.Muon (float32) and with torch.optim.Muon (bfloat16 inside)
 torch.manual_seed(0)
-_w0 = torch.randn(64, 32) * 0.1
-_p, _buf = _w0.clone(), torch.zeros(64, 32)
-_pa, _pb = nn.Parameter(_w0.clone()), nn.Parameter(_w0.clone())
-_oa = ref.Muon([_pa], lr=0.02, momentum=0.95, weight_decay=0.1)
-_ob = torch.optim.Muon([_pb], lr=0.02, momentum=0.95, weight_decay=0.1, adjust_lr_fn="match_rms_adamw")
+_initial_weight = torch.randn(64, 32) * 0.1
+_p = _initial_weight.clone()
+_buf = torch.zeros(64, 32)
+_p_llmlab = nn.Parameter(_initial_weight.clone())
+_p_torch = nn.Parameter(_initial_weight.clone())
+_muon_llmlab = ref.Muon([_p_llmlab], lr=0.02, momentum=0.95, weight_decay=0.1)
+_muon_torch = torch.optim.Muon(
+    [_p_torch],
+    lr=0.02,
+    momentum=0.95,
+    weight_decay=0.1,
+    adjust_lr_fn="match_rms_adamw",
+)
 for _ in range(10):
     _g = torch.randn(64, 32)
-    _pa.grad, _pb.grad = _g.clone(), _g.clone()
-    _oa.step(); _ob.step()
+    _p_llmlab.grad = _g.clone()
+    _p_torch.grad = _g.clone()
+    _muon_llmlab.step()
+    _muon_torch.step()
     muon_step(_p, _g, _buf, lr=0.02, momentum=0.95, wd=0.1)
-assert torch.allclose(_p, _pa, atol=1e-5), "your Muon step differs from llmlab.train.Muon"
-assert torch.allclose(_p, _pb, atol=5e-3), "your Muon step differs from torch.optim.Muon"
-assert torch.allclose(_buf, _oa.state[_pa]["momentum_buffer"], atol=1e-6), "the momentum buffer is wrong"
+assert torch.allclose(
+    _p, _p_llmlab, atol=1e-5
+), "your Muon step differs from llmlab.train.Muon"
+assert torch.allclose(
+    _p, _p_torch, atol=5e-3
+), "your Muon step differs from torch.optim.Muon"
+assert torch.allclose(
+    _buf, _muon_llmlab.state[_p_llmlab]["momentum_buffer"], atol=1e-6
+), "the momentum buffer is wrong"
 passed(7)
 
 %% md
@@ -880,37 +1141,80 @@ The cell trains the GPT for 60 steps with Muon. Then it takes the momentum buffe
 %% code
 torch.manual_seed(0)
 model = GPT(CFG)
-cfg = ref.TrainConfig(steps=60, lr=1e-2, matrix_lr=1e-2, optimizer="muon", warmup=10, eval_every=0)
-opts = ref.make_optimizers(model, cfg)
-ref.train(model, ref.ShardedLoader(train_shards, 16, 64), cfg, optimizers=opts, verbose=False)
+cfg = ref.TrainConfig(
+    steps=60, lr=1e-2, matrix_lr=1e-2, optimizer="muon", warmup=10, eval_every=0
+)
+optimizers = ref.make_optimizers(model, cfg)
+ref.train(
+    model,
+    ref.ShardedLoader(train_shards, 16, 64),
+    cfg,
+    optimizers=optimizers,
+    verbose=False,
+)
+muon_optimizer = optimizers[0]  # make_optimizers puts the matrix optimizer first
 
 
-def stable_rank(M):
-    s = torch.linalg.svdvals(M.float())
-    return (s.pow(2).sum() / s[0] ** 2).item()
+def stable_rank(matrix):
+    """sum_i s_i^2 / s_1^2: 1 for a rank-1 matrix, r if all r singular values are equal."""
+    singular_values = torch.linalg.svdvals(matrix.float())  # in decreasing order
+    return (singular_values.pow(2).sum() / singular_values[0] ** 2).item()
+
+
+def rms(tensor):
+    """The root-mean-square of the entries."""
+    return tensor.pow(2).mean().sqrt()
+
 
 params = dict(model.named_parameters())
-print(f"{'matrix':26s} {'shape':>11s} {'stable rank: momentum':>22s} {'after Newton-Schulz':>20s} {'max (min(A,B))':>15s}")
-for name in ("blocks.1.attn.qkv.weight", "blocks.1.mlp.fc.weight", "blocks.2.attn.proj.weight"):
-    buf = opts[0].state[params[name]]["momentum_buffer"]
-    print(f"{name:26s} {str(tuple(buf.shape)):>11s} {stable_rank(buf):22.1f} {stable_rank(newton_schulz(buf)):20.1f} {min(buf.shape):15d}")
+print(
+    f"{'matrix':26s} {'shape':>11s} {'stable rank: momentum':>22s} "
+    f"{'after Newton-Schulz':>20s} {'max (min(A,B))':>15s}"
+)
+for name in (
+    "blocks.1.attn.qkv.weight",
+    "blocks.1.mlp.fc.weight",
+    "blocks.2.attn.proj.weight",
+):
+    momentum_buffer = muon_optimizer.state[params[name]]["momentum_buffer"]
+    shape = str(tuple(momentum_buffer.shape))
+    rank_before = stable_rank(momentum_buffer)
+    rank_after = stable_rank(newton_schulz(momentum_buffer))
+    print(
+        f"{name:26s} {shape:>11s} {rank_before:22.1f} {rank_after:20.1f} "
+        f"{min(momentum_buffer.shape):15d}"
+    )
 
 # The RMS of one update divided by the learning rate
 W = params["blocks.1.mlp.fc.weight"]
-O = newton_schulz(opts[0].state[W]["momentum_buffer"])
-print(f"\nMuon update RMS / lr for {tuple(W.shape)}: {(0.2 * math.sqrt(max(W.shape)) * O).pow(2).mean().sqrt():.3f} (0.2 for an exact U V^T)")
+orthogonal = newton_schulz(muon_optimizer.state[W]["momentum_buffer"])
+muon_update = 0.2 * math.sqrt(max(W.shape)) * orthogonal  # the step, divided by lr
+print(
+    f"\nMuon update RMS / lr for {tuple(W.shape)}: {rms(muon_update):.3f} "
+    "(0.2 for an exact U V^T)"
+)
 torch.manual_seed(0)
-model_a = GPT(CFG)
-opt_a = ref.AdamW(model_a.parameters(), lr=1e-3, betas=(0.9, 0.95), weight_decay=0.0)
+adamw_model = GPT(CFG)
+adamw_lr = 1e-3
+adamw_optimizer = ref.AdamW(
+    adamw_model.parameters(), lr=adamw_lr, betas=(0.9, 0.95), weight_decay=0.0
+)
 loader = ref.ShardedLoader(train_shards, 16, 64)
-Wa, rms = model_a.blocks[1].mlp.fc.weight, []
-for step in range(100):
+adamw_W = adamw_model.blocks[1].mlp.fc.weight
+update_rms = []  # RMS of each update, divided by the learning rate
+for _ in range(100):
     x, y = loader.next_batch()
-    model_a(x, y)[1].backward()
-    before = Wa.detach().clone()
-    opt_a.step(); opt_a.zero_grad()
-    rms.append(((Wa.detach() - before).pow(2).mean().sqrt() / 1e-3).item())
-print(f"AdamW update RMS / lr for the same matrix: step 1 {rms[0]:.2f}, mean of steps 51-100 {np.mean(rms[50:]):.2f}")
+    _, loss = adamw_model(x, y)
+    loss.backward()
+    weight_before = adamw_W.detach().clone()
+    adamw_optimizer.step()
+    adamw_optimizer.zero_grad()
+    update = adamw_W.detach() - weight_before
+    update_rms.append((rms(update) / adamw_lr).item())
+print(
+    f"AdamW update RMS / lr for the same matrix: step 1 {update_rms[0]:.2f}, "
+    f"mean of steps 51-100 {np.mean(update_rms[50:]):.2f}"
+)
 
 %% md
 **Result.** The momentum buffers have a stable rank of less than 6, out of a maximum of 128: a few directions dominate. After Newton–Schulz, the stable rank is more than 60: the step is spread over many directions. This agrees with the observation of Jordan.
@@ -922,25 +1226,59 @@ The RMS of the Muon update is close to $0.2\,\eta$, a little less, because the s
 A fair comparison tunes the learning rate of each optimizer. The cell trains for 150 steps with three learning rates for the hidden matrices for each optimizer. All other parameters (embeddings, LayerNorm) use AdamW at $10^{-2}$ in all runs. Then it repeats the best setting of each optimizer with two more seeds.
 
 %% code
-t0 = time.time()
-sweep = {}
-for opt_name, lrs in (("adamw", (1e-4, 3e-4, 1e-3)), ("muon", (3e-3, 1e-2, 3e-2))):
-    for mlr in lrs:
-        _, h = run(optimizer=opt_name, matrix_lr=mlr)
-        sweep[(opt_name, mlr)] = h
-        print(f"{opt_name:6s} matrix lr {mlr:.0e}: final validation loss {h['val_loss'][-1]:.3f}   ({h['time'][-1] / 150 * 1000:.0f} ms per step)")
-best = {o: min((k for k in sweep if k[0] == o), key=lambda k: sweep[k]["val_loss"][-1]) for o in ("adamw", "muon")}
+def moving_average(values, window=10):
+    """The mean of each `window` consecutive values (len(values) - window + 1 values)."""
+    return np.convolve(values, np.ones(window) / window, "valid")
+
+
+start_time = time.time()
+sweep = {}  # (optimizer name, matrix lr) -> history
+matrix_lrs = {"adamw": (1e-4, 3e-4, 1e-3), "muon": (3e-3, 1e-2, 3e-2)}
+for optimizer_name, lrs in matrix_lrs.items():
+    for matrix_lr in lrs:
+        _, history = run(optimizer=optimizer_name, matrix_lr=matrix_lr)
+        sweep[(optimizer_name, matrix_lr)] = history
+        ms_per_step = history["time"][-1] / 150 * 1000
+        print(
+            f"{optimizer_name:6s} matrix lr {matrix_lr:.0e}: "
+            f"final validation loss {history['val_loss'][-1]:.3f}   "
+            f"({ms_per_step:.0f} ms per step)"
+        )
+
+
+def final_val_loss(key):
+    return sweep[key]["val_loss"][-1]
+
+
+best = {}  # optimizer name -> the (optimizer name, matrix lr) key of its best run
+for optimizer_name in ("adamw", "muon"):
+    keys = [key for key in sweep if key[0] == optimizer_name]
+    best[optimizer_name] = min(keys, key=final_val_loss)
+
 print("\nbest settings, 3 seeds:")
-for o, (_, mlr) in best.items():
-    vals = [sweep[(o, mlr)]["val_loss"][-1]] + [run(optimizer=o, matrix_lr=mlr, seed=s)[1]["val_loss"][-1] for s in (1, 2)]
-    print(f"  {o:6s} matrix lr {mlr:.0e}: {', '.join(f'{v:.3f}' for v in vals)}   mean {np.mean(vals):.3f}")
-print(f"({time.time() - t0:.0f} s)")
+for optimizer_name, (_, matrix_lr) in best.items():
+    val_losses = [final_val_loss((optimizer_name, matrix_lr))]  # seed 0
+    for seed in (1, 2):
+        _, history = run(optimizer=optimizer_name, matrix_lr=matrix_lr, seed=seed)
+        val_losses.append(history["val_loss"][-1])
+    losses_text = ", ".join(f"{loss:.3f}" for loss in val_losses)
+    print(
+        f"  {optimizer_name:6s} matrix lr {matrix_lr:.0e}: {losses_text}   "
+        f"mean {np.mean(val_losses):.3f}"
+    )
+print(f"({time.time() - start_time:.0f} s)")
 
 plt.figure(figsize=(7, 3))
-for o, k in best.items():
-    l = np.array(sweep[k]["loss"])
-    plt.plot(np.convolve(l, np.ones(10) / 10, "valid"), label=f"{o}, matrix lr {k[1]:.0e}")
-plt.xlabel("step"); plt.ylabel("training loss (mean of 10 steps)"); plt.legend(); plt.tight_layout(); plt.show()
+for optimizer_name, key in best.items():
+    train_losses = np.array(sweep[key]["loss"])
+    plt.plot(
+        moving_average(train_losses), label=f"{optimizer_name}, matrix lr {key[1]:.0e}"
+    )
+plt.xlabel("step")
+plt.ylabel("training loss (mean of 10 steps)")
+plt.legend()
+plt.tight_layout()
+plt.show()
 
 %% md
 **Result.** At its best learning rate, Muon reaches a lower validation loss than AdamW at its best learning rate, and the gap is larger than the spread over the seeds. Muon is also less sensitive to its learning rate in this sweep: over a factor of 10, its loss changes by less than 0.05, and the loss of AdamW changes by about 0.15. The step times in the output are not reliable, because other programs share the CPU. Jordan estimates the FLOP overhead of Muon at "below 1%" for real model sizes.
@@ -966,67 +1304,114 @@ Write the file to a temporary name, then rename it. A rename is atomic on POSIX 
 
 ### ✍️ Exercise 8 ⭐⭐ — save and load a checkpoint
 
-Use `ref.rng_state()` and `ref.set_rng_state(state)` for the RNG states. Each optimizer and the loader have `state_dict()` and `load_state_dict()`.
+The API that you need:
+* `ref.rng_state()` returns the states of all random number generators, and `ref.set_rng_state(state)` restores them.
+* The model, each optimizer, and the loader have `state_dict()` and `load_state_dict(state)`.
+* `torch.save(obj, path)` writes a Python object to a file, and `torch.load(path, weights_only=False)` reads it back.
+* `Path.replace(target)` renames a file and replaces `target` if it exists.
+
+The temporary file is `path` with `.tmp` added at the end of the name (the check looks for this name).
 
 %% code
 def save_checkpoint(path, model, optimizers, step, loader):
+    """Save the state of the table above to path. Returns None.
+
+    optimizers: a list of optimizers. step: the step to continue from.
+    """
     # >>> EXERCISE 8: checkpoints
-    # TODO 1: make a dict with "model", "optimizers" (a list of state dicts), "step", "loader", and "rng"
-    # TODO 2: torch.save it to path + ".tmp", then rename the temporary file to path (Path.replace)
+    # TODO: save the five parts of the table above to path, atomically (through the
+    #       temporary file). load_checkpoint must be able to restore each part.
     # ---
-    ckpt = {"model": model.state_dict(), "optimizers": [o.state_dict() for o in optimizers],
-            "step": step, "loader": loader.state_dict(), "rng": ref.rng_state()}
-    tmp = Path(str(path) + ".tmp")
-    torch.save(ckpt, tmp)
-    tmp.replace(path)
+    checkpoint = {
+        "model": model.state_dict(),
+        "optimizers": [optimizer.state_dict() for optimizer in optimizers],
+        "step": step,
+        "loader": loader.state_dict(),
+        "rng": ref.rng_state(),
+    }
+    tmp_path = Path(str(path) + ".tmp")
+    torch.save(checkpoint, tmp_path)
+    tmp_path.replace(path)  # atomic: path is always the old or the new file
     # <<<
 
 
 def load_checkpoint(path, model, optimizers, loader):
     """Restore the state that save_checkpoint stored. Returns the step to continue from."""
     # >>> EXERCISE 8b: load a checkpoint
-    # TODO: torch.load(path, weights_only=False). Restore the model, each optimizer, the loader, and the RNG states.
-    # TODO: return the step
+    # TODO: restore the model, each optimizer, the loader, and the RNG states from path,
+    #       into the objects that the caller gives. Return the saved step.
     # ---
-    ckpt = torch.load(path, weights_only=False)
-    model.load_state_dict(ckpt["model"])
-    for o, s in zip(optimizers, ckpt["optimizers"]):
-        o.load_state_dict(s)
-    loader.load_state_dict(ckpt["loader"])
-    ref.set_rng_state(ckpt["rng"])
-    return ckpt["step"]
+    checkpoint = torch.load(path, weights_only=False)
+    model.load_state_dict(checkpoint["model"])
+    for optimizer, optimizer_state in zip(optimizers, checkpoint["optimizers"]):
+        optimizer.load_state_dict(optimizer_state)
+    loader.load_state_dict(checkpoint["loader"])
+    ref.set_rng_state(checkpoint["rng"])  # last: nothing after it uses the RNG
+    return checkpoint["step"]
     # <<<
 
 %% hint
-`weights_only=False` is necessary because the file contains Python objects (the numpy and Python RNG states), not only tensors. Load only files that you made yourself.
+A checkpoint is a dict of state dicts, not of the objects. A state dict holds only the values (tensors, numbers), so it can be loaded into a new object of the same type. Thus `load_checkpoint` fills the objects that the caller gives, and does not return new ones. The check gives it a model with a different initialization, so it finds a model that you did not restore.
 
 %% hint
-Restore the RNG states **last**. Other operations in the load function must not consume random numbers after the restore.
+Save the optimizer states as a list, in the order of `optimizers`. Then the load can match each saved state with its optimizer by position, for example with `zip`. The trainer of this notebook has two optimizers when it uses Muon.
+
+%% hint
+Restore the RNG states **last**. If an operation after the restore uses the random number generator, then the resumed run gets different random numbers from the original run. `weights_only=False` is necessary, because the file contains Python objects (the numpy and Python RNG states), not only tensors. Load only files that you made yourself.
 
 %% code
 # ✅ Check Exercise 8: train 30 steps without a stop, and 15 + 15 steps with a save and a load in a NEW model
-DROP_CFG = GPTConfig(vocab_size=VOCAB, block_size=64, n_layer=2, n_head=4, n_embd=64, dropout=0.1)   # dropout uses the RNG
-_cfg = ref.TrainConfig(steps=30, lr=1e-2, matrix_lr=1e-2, optimizer="muon", warmup=5, eval_every=0)
+# dropout uses the RNG, so the RNG state matters
+DROP_CFG = GPTConfig(
+    vocab_size=VOCAB, block_size=64, n_layer=2, n_head=4, n_embd=64, dropout=0.1
+)
+_cfg = ref.TrainConfig(
+    steps=30, lr=1e-2, matrix_lr=1e-2, optimizer="muon", warmup=5, eval_every=0
+)
 
-def _fresh(seed):
+
+def _fresh_run(seed):
+    """A new (model, optimizers, loader), with the initialization of this seed."""
     torch.manual_seed(seed)
-    m = GPT(DROP_CFG)
-    return m, ref.make_optimizers(m, _cfg), ref.ShardedLoader(train_shards, 8, 64)
+    model = GPT(DROP_CFG)
+    optimizers = ref.make_optimizers(model, _cfg)
+    loader = ref.ShardedLoader(train_shards, 8, 64)
+    return model, optimizers, loader
 
-_mA, _oA, _lA = _fresh(0)
-ref.train(_mA, _lA, _cfg, optimizers=_oA, verbose=False)                          # run A: 30 steps
-_mB, _oB, _lB = _fresh(0)
-ref.train(_mB, _lB, _cfg, optimizers=_oB, stop_step=15, verbose=False)            # run B: 15 steps, then save
+
+# run A: 30 steps without a stop
+_model_a, _optimizers_a, _loader_a = _fresh_run(0)
+ref.train(_model_a, _loader_a, _cfg, optimizers=_optimizers_a, verbose=False)
+# run B: the same 15 first steps, then save
+_model_b, _optimizers_b, _loader_b = _fresh_run(0)
+ref.train(
+    _model_b, _loader_b, _cfg, optimizers=_optimizers_b, stop_step=15, verbose=False
+)
 _path = Path(tempfile.mkdtemp()) / "ckpt.pt"
-save_checkpoint(_path, _mB, _oB, 15, _lB)
-assert _path.exists() and not Path(str(_path) + ".tmp").exists(), "write to a .tmp file, then rename it"
-torch.manual_seed(123); torch.randn(1000)                                         # disturb the RNG
-_mC, _oC, _lC = _fresh(7)                                                          # a different init
-_start = load_checkpoint(_path, _mC, _oC, _lC)
+save_checkpoint(_path, _model_b, _optimizers_b, 15, _loader_b)
+assert (
+    _path.exists() and not Path(str(_path) + ".tmp").exists()
+), "write to a .tmp file, then rename it"
+torch.manual_seed(123)
+torch.randn(1000)  # disturb the RNG
+# run C: a different initialization, then load the checkpoint of run B
+_model_c, _optimizers_c, _loader_c = _fresh_run(7)
+_start = load_checkpoint(_path, _model_c, _optimizers_c, _loader_c)
 assert _start == 15, "load_checkpoint must return the saved step"
-ref.train(_mC, _lC, _cfg, optimizers=_oC, start_step=_start, verbose=False)       # 15 more steps
-for (_n, _a), _c in zip(_mA.named_parameters(), _mC.parameters()):
-    assert torch.equal(_a, _c), f"{_n} differs after the resume: the resume is not exact"
+ref.train(
+    _model_c,
+    _loader_c,
+    _cfg,
+    optimizers=_optimizers_c,
+    start_step=_start,
+    verbose=False,
+)  # 15 more steps
+for (_name, _param_a), _param_c in zip(
+    _model_a.named_parameters(), _model_c.parameters()
+):
+    assert torch.equal(
+        _param_a, _param_c
+    ), f"{_name} differs after the resume: the resume is not exact"
 passed(8)
 
 %% md
@@ -1036,19 +1421,36 @@ The cell repeats the resume of the check, but each time it leaves out one part o
 
 %% code
 def resume_test(drop):
-    m, o, l = _fresh(0)
-    ref.train(m, l, _cfg, optimizers=o, stop_step=15, verbose=False)
-    save_checkpoint(_path, m, o, 15, l)
-    m2, o2, l2 = _fresh(7)
-    start = load_checkpoint(_path, m2, o2, l2)
+    """Resume after 15 steps without the part `drop`. Returns max |w - w_A|."""
+    model, optimizers, loader = _fresh_run(0)
+    ref.train(model, loader, _cfg, optimizers=optimizers, stop_step=15, verbose=False)
+    save_checkpoint(_path, model, optimizers, 15, loader)
+
+    resumed_model, resumed_optimizers, resumed_loader = _fresh_run(7)
+    start = load_checkpoint(_path, resumed_model, resumed_optimizers, resumed_loader)
+    # Replace the restored part with a fresh one.
     if drop == "optimizer state":
-        o2 = ref.make_optimizers(m2, _cfg)
+        resumed_optimizers = ref.make_optimizers(resumed_model, _cfg)
     elif drop == "loader position":
-        l2 = ref.ShardedLoader(train_shards, 8, 64)
+        resumed_loader = ref.ShardedLoader(train_shards, 8, 64)
     elif drop == "RNG state":
         torch.manual_seed(999)
-    ref.train(m2, l2, _cfg, optimizers=o2, start_step=start, verbose=False)
-    return max((a - b).abs().max().item() for a, b in zip(_mA.parameters(), m2.parameters()))
+    ref.train(
+        resumed_model,
+        resumed_loader,
+        _cfg,
+        optimizers=resumed_optimizers,
+        start_step=start,
+        verbose=False,
+    )
+    differences = [
+        (param_a - param_resumed).abs().max().item()
+        for param_a, param_resumed in zip(
+            _model_a.parameters(), resumed_model.parameters()
+        )
+    ]
+    return max(differences)
+
 
 for drop in ("nothing", "optimizer state", "loader position", "RNG state"):
     print(f"without {drop:16s} max |w - w_A| = {resume_test(drop):.2e}")
@@ -1061,24 +1463,51 @@ for drop in ("nothing", "optimizer state", "loader position", "RNG state"):
 The last CPU run uses the best setting of Section 8: Muon at its best matrix learning rate, with the WSD schedule, for 400 steps. It saves a checkpoint every 100 steps and evaluates every 100 steps.
 
 %% code
-t0 = time.time()
+start_time = time.time()
 ckpt_path = repo_root() / "data" / "03_gpt_ckpt.pt"
 torch.manual_seed(0)
 final_model = GPT(CFG)
-final_cfg = ref.TrainConfig(steps=400, lr=1e-2, matrix_lr=best["muon"][1], optimizer="muon", schedule="wsd",
-                            warmup=20, eval_every=100, eval_iters=10)
-final_hist = ref.train(final_model, ref.ShardedLoader(train_shards, 16, 64), final_cfg,
-                       ref.ShardedLoader(val_shards, 16, 64), ckpt_path=ckpt_path, ckpt_every=100)
-print(f"({time.time() - t0:.0f} s, checkpoint: {ckpt_path.name}, {ckpt_path.stat().st_size / 1e6:.1f} MB)")
+final_cfg = ref.TrainConfig(
+    steps=400,
+    lr=1e-2,
+    matrix_lr=best["muon"][1],
+    optimizer="muon",
+    schedule="wsd",
+    warmup=20,
+    eval_every=100,
+    eval_iters=10,
+)
+final_hist = ref.train(
+    final_model,
+    ref.ShardedLoader(train_shards, 16, 64),
+    final_cfg,
+    ref.ShardedLoader(val_shards, 16, 64),
+    ckpt_path=ckpt_path,
+    ckpt_every=100,
+)
+ckpt_megabytes = ckpt_path.stat().st_size / 1e6
+print(
+    f"({time.time() - start_time:.0f} s, checkpoint: {ckpt_path.name}, "
+    f"{ckpt_megabytes:.1f} MB)"
+)
 
-fig, ax = plt.subplots(1, 2, figsize=(10, 3))
-l = np.array(final_hist["loss"])
-ax[0].plot(l, alpha=0.3, label="training loss")
-ax[0].plot(np.arange(9, len(l)), np.convolve(l, np.ones(10) / 10, "valid"), label="training, mean of 10")
-ax[0].plot(final_hist["val_step"], final_hist["val_loss"], "o-", label="validation")
-ax[0].set_xlabel("step"); ax[0].set_ylabel("loss (nats per token)"); ax[0].legend()
-ax[1].plot(final_hist["lr"]); ax[1].set_xlabel("step"); ax[1].set_ylabel("lr of the embeddings (WSD)")
-plt.tight_layout(); plt.show()
+fig, (loss_axis, lr_axis) = plt.subplots(1, 2, figsize=(10, 3))
+train_losses = np.array(final_hist["loss"])
+loss_axis.plot(train_losses, alpha=0.3, label="training loss")
+loss_axis.plot(
+    np.arange(9, len(train_losses)),  # the mean of 10 starts at step 9
+    moving_average(train_losses),
+    label="training, mean of 10",
+)
+loss_axis.plot(final_hist["val_step"], final_hist["val_loss"], "o-", label="validation")
+loss_axis.set_xlabel("step")
+loss_axis.set_ylabel("loss (nats per token)")
+loss_axis.legend()
+lr_axis.plot(final_hist["lr"])
+lr_axis.set_xlabel("step")
+lr_axis.set_ylabel("lr of the embeddings (WSD)")
+plt.tight_layout()
+plt.show()
 
 %% md
 ### 📐 Perplexity and bits per byte
@@ -1093,18 +1522,33 @@ The cell evaluates the final model on the full validation split, and compares it
 
 %% code
 val_tokens = torch.tensor(val_ids)
-nll, n_tok = ref.eval_nll(final_model, val_tokens, T=64)     # non-overlapping windows of 64 + 1 tokens
-pred_ids = val_ids[1 : n_tok + 1]                              # the tokens that the windows predict
-n_bytes = len(tok.decode_bytes(pred_ids))                      # their UTF-8 bytes
+# non-overlapping windows of 64 + 1 tokens
+gpt_nll, num_predicted = ref.eval_nll(final_model, val_tokens, T=64)
+predicted_ids = val_ids[1 : num_predicted + 1]  # the tokens that the windows predict
+num_bytes = len(tokenizer.decode_bytes(predicted_ids))  # their UTF-8 bytes
 
-counts = np.bincount(np.array(train_ids), minlength=VOCAB) + 1                  # add-one smoothing
-logp = np.log(counts / counts.sum())
-uni_nll = -logp[np.array(pred_ids)].sum()
-print(f"{'model':22s} {'loss (nats/token)':>18s} {'perplexity':>11s} {'bits per byte':>14s}")
-for name, total in (("uniform over 1,024", len(pred_ids) * math.log(VOCAB)), ("unigram (train counts)", uni_nll), ("trained GPT (Muon)", nll)):
-    print(f"{name:22s} {total / len(pred_ids):18.3f} {perplexity(total, len(pred_ids)):11.1f} {bits_per_byte(total, n_bytes):14.3f}")
+token_counts = (
+    np.bincount(np.array(train_ids), minlength=VOCAB) + 1
+)  # add-one smoothing
+unigram_logprobs = np.log(token_counts / token_counts.sum())
+unigram_nll = -unigram_logprobs[np.array(predicted_ids)].sum()
+uniform_nll = len(predicted_ids) * math.log(VOCAB)
+print(
+    f"{'model':22s} {'loss (nats/token)':>18s} {'perplexity':>11s} {'bits per byte':>14s}"
+)
+for name, total_nll in (
+    ("uniform over 1,024", uniform_nll),
+    ("unigram (train counts)", unigram_nll),
+    ("trained GPT (Muon)", gpt_nll),
+):
+    mean_loss = total_nll / len(predicted_ids)
+    model_perplexity = perplexity(total_nll, len(predicted_ids))
+    model_bpb = bits_per_byte(total_nll, num_bytes)
+    print(f"{name:22s} {mean_loss:18.3f} {model_perplexity:11.1f} {model_bpb:14.3f}")
 
-print("\nsample:", repr(tok.decode(final_model.generate(torch.tensor([tok.encode_ordinary("ROMEO:")]), 60, temperature=0.8, top_k=50)[0].tolist())))
+prompt = torch.tensor([tokenizer.encode_ordinary("ROMEO:")])
+sample_ids = final_model.generate(prompt, 60, temperature=0.8, top_k=50)[0]
+print("\nsample:", repr(tokenizer.decode(sample_ids.tolist())))
 
 %% md
 **Result.** The loss curve shows the WSD effect. During the stable phase (steps 20 to 320), the validation loss decreases slowly. Between step 300 and step 400, which contain the decay phase, it drops by more than 0.5. After 400 steps (about 0.4M tokens, a little more than one epoch), the GPT has a much lower perplexity than both baselines. It has learned more than the token frequencies. The sample has the form of a play (speaker names, line breaks, common words), but little meaning. This is the expected quality for a 0.9M-parameter model after one epoch. Notebook 04 evaluates models with tasks, and notebook 24 looks inside this kind of model.
@@ -1127,17 +1571,24 @@ import tiktoken
 from datasets import load_dataset
 
 gpt2 = tiktoken.get_encoding("gpt2")
-EOT = gpt2.eot_token                                                         # 50256
+EOT = gpt2.eot_token  # 50256
 fw_dir = repo_root() / "data" / "fineweb_edu_gpt2"
-stream = load_dataset("HuggingFaceFW/fineweb-edu", name="sample-10BT", split="train", streaming=True)
-buf, n_written, SHARD, N_TOKENS = [], 0, 1_000_000, 20_000_000
+stream = load_dataset(
+    "HuggingFaceFW/fineweb-edu", name="sample-10BT", split="train", streaming=True
+)
+SHARD = 1_000_000  # tokens per shard
+N_TOKENS = 20_000_000  # tokens in all shards
+pending = []  # tokens that are not in a shard yet
+n_written = 0
 for doc in stream:
-    buf.append(EOT)
-    buf.extend(gpt2.encode_ordinary(doc["text"]))
-    while len(buf) >= SHARD:
-        k = n_written // SHARD
-        ref.write_shards(buf[:SHARD], fw_dir, "val" if k == 0 else f"train{k:03d}", shard_size=SHARD)
-        buf, n_written = buf[SHARD:], n_written + SHARD
+    pending.append(EOT)  # each document starts with <|endoftext|>
+    pending.extend(gpt2.encode_ordinary(doc["text"]))
+    while len(pending) >= SHARD:
+        shard_index = n_written // SHARD
+        prefix = "val" if shard_index == 0 else f"train{shard_index:03d}"
+        ref.write_shards(pending[:SHARD], fw_dir, prefix, shard_size=SHARD)
+        pending = pending[SHARD:]
+        n_written += SHARD
     if n_written >= N_TOKENS:
         break
 fw_train = sorted(fw_dir.glob("train*.npy"))
@@ -1161,24 +1612,33 @@ def bench(name, tf32=False, bf16=False, compile=False, B=8, steps=20):
     torch.backends.cudnn.allow_tf32 = tf32
     torch.manual_seed(0)
     model = GPT(BIG).to(gpu)
-    opt = torch.optim.AdamW(model.parameters(), lr=3e-4, fused=True)
-    fwd = torch.compile(model) if compile else model
+    optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4, fused=True)
+    forward_model = torch.compile(model) if compile else model
     x = torch.randint(0, BIG.vocab_size, (B, BIG.block_size), device=gpu)
-    for i in range(steps + 5):                                 # 5 steps of warmup (and compilation)
-        if i == 5:
-            torch.cuda.synchronize(); t0 = time.time()
+    warmup_steps = 5  # not timed: the first steps include the compilation
+    for step in range(steps + warmup_steps):
+        if step == warmup_steps:
+            torch.cuda.synchronize()
+            start_time = time.time()
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=bf16):
-            _, loss = fwd(x, x)
+            _, loss = forward_model(x, x)
         loss.backward()
-        opt.step(); opt.zero_grad(set_to_none=True)
+        optimizer.step()
+        optimizer.zero_grad(set_to_none=True)
     torch.cuda.synchronize()
-    dt = (time.time() - t0) / steps
-    print(f"{name:30s} {dt * 1000:7.1f} ms/step {B * BIG.block_size / dt:10,.0f} tokens/s "
-          f"peak memory {torch.cuda.max_memory_allocated() / 2**30:5.1f} GiB")
-    del model, opt, fwd
-    torch.cuda.empty_cache(); torch.cuda.reset_peak_memory_stats()
+    seconds_per_step = (time.time() - start_time) / steps
+    tokens_per_second = B * BIG.block_size / seconds_per_step
+    peak_gib = torch.cuda.max_memory_allocated() / 2**30
+    print(
+        f"{name:30s} {seconds_per_step * 1000:7.1f} ms/step "
+        f"{tokens_per_second:10,.0f} tokens/s peak memory {peak_gib:5.1f} GiB"
+    )
+    del model, optimizer, forward_model
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats()
 
-print(f"{sum(p.numel() for p in GPT(BIG).parameters()) / 1e6:.0f}M parameters")
+
+print(f"{num_parameters(GPT(BIG)) / 1e6:.0f}M parameters")
 bench("float32")
 bench("TF32 matmul", tf32=True)
 bench("TF32 + bf16 autocast", tf32=True, bf16=True)
@@ -1193,27 +1653,60 @@ The cell trains a 124M-parameter GPT for 600 steps of 64 × 1,024 tokens (39M to
 %% code gpu
 # Needs: 1 NVIDIA GPU (L40, 48 GB), the shards of the FineWeb-Edu cell. About 15 minutes for the two runs.
 torch.backends.cuda.matmul.allow_tf32 = True
-have_fw = (repo_root() / "data" / "fineweb_edu_gpt2").exists()
-tr_sh = sorted((repo_root() / "data" / "fineweb_edu_gpt2").glob("train*.npy")) if have_fw else train_shards
-va_sh = sorted((repo_root() / "data" / "fineweb_edu_gpt2").glob("val*.npy")) if have_fw else val_shards
-gcfg = GPTConfig(vocab_size=50304 if have_fw else VOCAB, block_size=1024, n_layer=12, n_head=12, n_embd=768)
+fineweb_dir = repo_root() / "data" / "fineweb_edu_gpt2"
+have_fineweb = fineweb_dir.exists()
+if have_fineweb:
+    gpu_train_shards = sorted(fineweb_dir.glob("train*.npy"))
+    gpu_val_shards = sorted(fineweb_dir.glob("val*.npy"))
+else:
+    gpu_train_shards = train_shards
+    gpu_val_shards = val_shards
+gpu_model_cfg = GPTConfig(
+    vocab_size=50304 if have_fineweb else VOCAB,
+    block_size=1024,
+    n_layer=12,
+    n_head=12,
+    n_embd=768,
+)
 gpu_hist = {}
-for opt_name, lr, matrix_lr in (("adamw", 6e-4, None), ("muon", 6e-4, 0.02)):
+for optimizer_name, lr, matrix_lr in (("adamw", 6e-4, None), ("muon", 6e-4, 0.02)):
     torch.manual_seed(0)
-    model = GPT(gcfg).to(gpu)
-    tcfg = ref.TrainConfig(steps=600, lr=lr, matrix_lr=matrix_lr, optimizer=opt_name, schedule="wsd", warmup=50,
-                           accum=4, autocast_dtype=torch.bfloat16, eval_every=100, eval_iters=20)
-    opts = ref.make_optimizers(model, tcfg)                    # build the optimizers before the compile
-    if opt_name == "muon":
-        for g in opts[0].param_groups:
-            g["adjust"] = "original"                          # sqrt(max(1, A/B)), the scale of Keller Jordan's code
-    gpu_hist[opt_name] = ref.train(torch.compile(model), ref.ShardedLoader(tr_sh, 16, 1024, device=gpu), tcfg,
-                                   ref.ShardedLoader(va_sh, 16, 1024, device=gpu), optimizers=opts)
-    del model, opts; torch.cuda.empty_cache()
+    model = GPT(gpu_model_cfg).to(gpu)
+    gpu_train_cfg = ref.TrainConfig(
+        steps=600,
+        lr=lr,
+        matrix_lr=matrix_lr,
+        optimizer=optimizer_name,
+        schedule="wsd",
+        warmup=50,
+        accum=4,
+        autocast_dtype=torch.bfloat16,
+        eval_every=100,
+        eval_iters=20,
+    )
+    # build the optimizers before the compile
+    optimizers = ref.make_optimizers(model, gpu_train_cfg)
+    if optimizer_name == "muon":
+        for group in optimizers[0].param_groups:
+            # sqrt(max(1, A/B)), the scale of Keller Jordan's code
+            group["adjust"] = "original"
+    gpu_hist[optimizer_name] = ref.train(
+        torch.compile(model),
+        ref.ShardedLoader(gpu_train_shards, 16, 1024, device=gpu),
+        gpu_train_cfg,
+        ref.ShardedLoader(gpu_val_shards, 16, 1024, device=gpu),
+        optimizers=optimizers,
+    )
+    del model, optimizers
+    torch.cuda.empty_cache()
 plt.figure(figsize=(6, 3))
-for k, h in gpu_hist.items():
-    plt.plot(h["val_step"], h["val_loss"], "o-", label=k)
-plt.xlabel("step"); plt.ylabel("validation loss"); plt.legend(); plt.tight_layout(); plt.show()
+for optimizer_name, history in gpu_hist.items():
+    plt.plot(history["val_step"], history["val_loss"], "o-", label=optimizer_name)
+plt.xlabel("step")
+plt.ylabel("validation loss")
+plt.legend()
+plt.tight_layout()
+plt.show()
 
 %% md
 ---

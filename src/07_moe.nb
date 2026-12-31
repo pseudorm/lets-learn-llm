@@ -92,10 +92,12 @@ The cell counts the FLOPs of one forward pass with `torch.utils.flop_counter.Flo
 
 %% code
 x = torch.randn(4096, 64)
-layers = {"dense, d_e = 128": Expert(64, 128),
-          "MoE, 8 x 128, k = 1": MoELayer(64, 8, 1, 128),
-          "MoE, 8 x 128, k = 2": MoELayer(64, 8, 2, 128),
-          "dense, d_e = 1024": Expert(64, 1024)}
+layers = {
+    "dense, d_e = 128": Expert(64, 128),
+    "MoE, 8 x 128, k = 1": MoELayer(64, 8, 1, 128),
+    "MoE, 8 x 128, k = 2": MoELayer(64, 8, 2, 128),
+    "dense, d_e = 1024": Expert(64, 1024),
+}
 print(f"{'layer':22s} {'parameters':>11s} {'FLOPs per token':>16s}")
 for name, layer in layers.items():
     with torch.no_grad(), FlopCounterMode(display=False) as fc:
@@ -122,44 +124,71 @@ Write `route_topk`. It takes the logits `(N, E)` and returns the gates `(N, k)`,
 
 %% code
 def route_topk(logits, k, normalize=False, bias=None, score="softmax"):
-    # logits: (N, E) -> gates (N, k), idx (N, k), scores (N, E)
+    """logits: (N, E). Returns gates (N, k), idx (N, k), scores (N, E)."""
     # >>> EXERCISE 1: top-k routing
-    # TODO: scores = softmax over the last dim, or sigmoid (score == "sigmoid")
-    # TODO: select = scores, plus bias if bias is not None
-    # TODO: idx = the indices of the k largest values of select (torch.topk)
-    # TODO: gates = the values of scores (not select) at idx (torch.gather)
-    # TODO: if normalize, divide the gates of each row by their sum
+    # TODO: compute the scores s, select the k experts with the highest s + bias, and
+    #       return their gates g. The bias changes only the selection, never g.
+    #       No Python loop over tokens.
     # ---
-    scores = logits.softmax(-1) if score == "softmax" else logits.sigmoid()
-    select = scores if bias is None else scores + bias
-    idx = select.topk(k, dim=-1).indices
-    gates = scores.gather(-1, idx)
+    scores = logits.softmax(dim=-1) if score == "softmax" else logits.sigmoid()
+    selection_scores = scores if bias is None else scores + bias
+    idx = selection_scores.topk(k, dim=-1).indices  # (N, k)
+    gates = scores.gather(dim=-1, index=idx)  # the unbiased score of each choice
     if normalize:
-        gates = gates / gates.sum(-1, keepdim=True)
+        gates = gates / gates.sum(dim=-1, keepdim=True)
     return gates, idx, scores
     # <<<
 
 %% hint
-`select.topk(k, dim=-1)` returns a pair `(values, indices)`. You need only the indices. Then `scores.gather(-1, idx)` takes the score of each selected expert.
+The router needs two different numbers for each expert: one number to rank the experts, and one number to weight the output. Usually they are the same score. The bias of Section 5 must change only the ranking, because a bias in the gate value changes the output of the model. Thus keep two tensors: the scores, and the scores used for the selection.
 
 %% hint
-The bias goes into `select`, not into `scores`. Thus an expert with a large bias is selected more often, but its gate value does not change.
+`torch.topk` finds the $k$ largest values along one dimension, for all rows in one call. It returns the values and the indices. The values come from the selection scores, so you cannot use them as gates if a bias is present. Take the gates from the unbiased scores at the selected indices. `torch.gather` reads one entry for each index along a dimension.
+
+%% hint
+If you divide the gates by their sum, keep the dimension (`keepdim=True`), so that the `(N, 1)` sum broadcasts over the $k$ columns. Without it, the `(N,)` sum broadcasts against the wrong dimension, or it raises a shape error.
 
 %% code
 # ✅ Check Exercise 1
-_z = torch.randn(50, 8)
-for kw in [dict(k=1), dict(k=2), dict(k=2, normalize=True), dict(k=3, score="sigmoid", normalize=True),
-           dict(k=2, bias=torch.randn(8))]:
-    _g, _i, _s = route_topk(_z, **kw)
-    _rg, _ri, _rs = ref.route_topk(_z, kw["k"], kw.get("normalize", False), kw.get("bias"), kw.get("score", "softmax"))
-    assert _g.shape == (50, kw["k"]) and _i.shape == (50, kw["k"]), f"wrong shapes for {kw}"
-    assert torch.equal(_i, _ri), f"wrong experts selected for {kw}"
-    assert torch.allclose(_g, _rg, atol=1e-6) and torch.allclose(_s, _rs, atol=1e-6), f"wrong gates for {kw}"
-_g, _i, _s = route_topk(_z, 1)
-assert torch.equal(_i[:, 0], _z.argmax(-1)), "with k = 1 the router must select the argmax"
-_g, _i, _s = route_topk(_z, 2, bias=torch.tensor([10.0] + [0.0] * 7))
-assert (_i == 0).any(-1).all(), "a large bias on expert 0 must make every token select expert 0"
-assert torch.allclose(_g, _s.gather(-1, _i)), "the gates must not include the bias"
+_logits = torch.randn(50, 8)
+for _options in [
+    dict(k=1),
+    dict(k=2),
+    dict(k=2, normalize=True),
+    dict(k=3, score="sigmoid", normalize=True),
+    dict(k=2, bias=torch.randn(8)),
+]:
+    _k = _options["k"]
+    _gates, _idx, _scores = route_topk(_logits, **_options)
+    _ref_gates, _ref_idx, _ref_scores = ref.route_topk(
+        _logits,
+        _k,
+        _options.get("normalize", False),
+        _options.get("bias"),
+        _options.get("score", "softmax"),
+    )
+    assert _gates.shape == (50, _k), f"wrong gates shape for {_options}"
+    assert _idx.shape == (50, _k), f"wrong idx shape for {_options}"
+    assert torch.equal(_idx, _ref_idx), f"wrong experts selected for {_options}"
+    assert torch.allclose(_gates, _ref_gates, atol=1e-6), f"wrong gates for {_options}"
+    assert torch.allclose(
+        _scores, _ref_scores, atol=1e-6
+    ), f"wrong scores for {_options}"
+
+_gates, _idx, _scores = route_topk(_logits, 1)
+assert torch.equal(
+    _idx[:, 0], _logits.argmax(-1)
+), "with k = 1 the router must select the argmax"
+
+_big_bias_on_expert_0 = torch.tensor([10.0] + [0.0] * 7)
+_gates, _idx, _scores = route_topk(_logits, 2, bias=_big_bias_on_expert_0)
+_selects_expert_0 = (_idx == 0).any(-1)
+assert (
+    _selects_expert_0.all()
+), "a large bias on expert 0 must make every token select expert 0"
+assert torch.allclose(
+    _gates, _scores.gather(-1, _idx)
+), "the gates must not include the bias"
 passed(1)
 
 %% md
@@ -183,26 +212,36 @@ The optional mask `keep` `(N, k)` marks the assignments that are processed. Sect
 
 %% code
 def moe_combine(x, idx, gates, experts, keep=None):
-    # x: (N, d), idx and gates: (N, k), experts: a list of E modules, keep: (N, k) bool or None
+    """y_t = sum over the kept slots j of gates[t, j] * experts[idx[t, j]](x[t]).
+
+    x: (N, d). idx, gates: (N, k). experts: a list of E modules.
+    keep: (N, k) bool, or None to keep all assignments. Returns y: (N, d).
+    """
     y = torch.zeros_like(x)
-    for e, expert in enumerate(experts):
+    for expert_id, expert in enumerate(experts):
         # >>> EXERCISE 2: run each expert on its tokens only
-        # TODO: mask = (idx == e), and also keep if keep is not None
-        # TODO: tok, slot = mask.nonzero(as_tuple=True)
-        # TODO: if there are tokens: y.index_add_(0, tok, gates[tok, slot, None] * expert(x[tok]))
+        # TODO: add the gated output of this expert to y, for each kept (token, slot)
+        #       pair that selected it. Run the expert only on these tokens, in ONE call.
         # ---
-        mask = idx == e if keep is None else (idx == e) & keep
-        tok, slot = mask.nonzero(as_tuple=True)
-        if tok.numel():
-            y.index_add_(0, tok, gates[tok, slot, None] * expert(x[tok]))
+        selected = idx == expert_id  # (N, k)
+        if keep is not None:
+            selected = selected & keep
+        token_ids, slot_ids = selected.nonzero(as_tuple=True)
+        if token_ids.numel() > 0:
+            expert_out = expert(x[token_ids])  # (n_selected, d)
+            token_gates = gates[token_ids, slot_ids].unsqueeze(1)  # (n_selected, 1)
+            y.index_add_(0, token_ids, token_gates * expert_out)
         # <<<
     return y
 
 %% hint
-`mask.nonzero(as_tuple=True)` gives two vectors: the token number and the slot number of each `True` entry. A token appears at most once for each expert, because the top-k indices of one row are different.
+The goal is sparse compute: each expert must see only its own tokens, so that the cost grows with $k$ and not with $E$. Thus first find, for this expert, the (token, slot) pairs where `idx` equals the expert number and `keep` is true. A boolean mask of shape `(N, k)` describes these pairs.
 
 %% hint
-`y.index_add_(0, tok, values)` adds row `j` of `values` into row `tok[j]` of `y`. A plain `y[tok] += values` also works here, but `index_add_` is the safe form when an index repeats.
+You need the token numbers to read the rows of `x`, and the slot numbers to read the correct gate. `nonzero(as_tuple=True)` converts the mask into these two index vectors. Then one call of the expert on the selected rows processes all its tokens at once.
+
+%% hint
+Write the result back with `index_add_` along dimension 0, because it adds each output row into the row of its token. An assignment `y[token_ids] = ...` overwrites the contribution of an earlier expert, so a token with $k = 2$ keeps only one expert. Inside one expert, a token appears at most once, because the $k$ indices of one row are different.
 
 %% code
 # ✅ Check Exercise 2: compare with a brute-force version that runs every expert on every token
@@ -210,16 +249,22 @@ torch.manual_seed(0)
 _E, _k = 6, 2
 _experts = nn.ModuleList([Expert(16, 32) for _ in range(_E)])
 _x = torch.randn(40, 16)
-_g, _i, _ = route_topk(torch.randn(40, _E), _k, normalize=True)
+_gates, _idx, _ = route_topk(torch.randn(40, _E), _k, normalize=True)
 _keep = torch.rand(40, _k) > 0.3
 with torch.no_grad():
-    _all = torch.stack([e(_x) for e in _experts], 1)                          # (N, E, d)
-    _sel = _all[torch.arange(40)[:, None], _i]                                 # (N, k, d)
-    _brute = (_g[..., None] * _sel).sum(1)
-    _brute_keep = (_g[..., None] * _keep[..., None] * _sel).sum(1)
-    assert torch.allclose(moe_combine(_x, _i, _g, _experts), _brute, atol=1e-5), "wrong output without keep"
-    assert torch.allclose(moe_combine(_x, _i, _g, _experts, _keep), _brute_keep, atol=1e-5), "wrong output with keep"
-    assert torch.allclose(moe_combine(_x, _i, _g, _experts, _keep), ref.moe_combine(_x, _i, _g, _experts, _keep), atol=1e-6)
+    _all_outputs = torch.stack([expert(_x) for expert in _experts], dim=1)  # (N, E, d)
+    _token_rows = torch.arange(40).unsqueeze(1)  # (N, 1)
+    _chosen_outputs = _all_outputs[_token_rows, _idx]  # (N, k, d)
+    _weights = _gates.unsqueeze(-1)  # (N, k, 1)
+    _brute = (_weights * _chosen_outputs).sum(1)
+    _brute_keep = (_weights * _keep.unsqueeze(-1) * _chosen_outputs).sum(1)
+
+    _y = moe_combine(_x, _idx, _gates, _experts)
+    assert torch.allclose(_y, _brute, atol=1e-5), "wrong output without keep"
+    _y_keep = moe_combine(_x, _idx, _gates, _experts, _keep)
+    assert torch.allclose(_y_keep, _brute_keep, atol=1e-5), "wrong output with keep"
+    _ref_keep = ref.moe_combine(_x, _idx, _gates, _experts, _keep)
+    assert torch.allclose(_y_keep, _ref_keep, atol=1e-6), "does not match the reference"
 passed(2)
 
 %% md
@@ -251,45 +296,58 @@ Write `expert_positions(idx, n_experts)` without a Python loop. It returns `pos`
 def capacity(n_tokens, n_experts, k, capacity_factor):
     return math.ceil(k * n_tokens / n_experts * capacity_factor)
 
+
 def expert_positions(idx, n_experts):
-    # idx: (N, k) -> pos: (N, k)
+    """idx: (N, k). Returns pos: (N, k), the row of each assignment in its expert buffer.
+
+    The order is slot-major: slot 0 of all tokens (in token order), then slot 1, and more.
+    """
     N, k = idx.shape
     # >>> EXERCISE 3: positions in the expert buffers
-    # TODO: flat = idx.T.reshape(-1): slot-major order, shape (k*N,)
-    # TODO: onehot = F.one_hot(flat, n_experts): shape (k*N, E)
-    # TODO: the running count of each expert is onehot.cumsum(0) - 1
-    # TODO: pos[j] = running count of expert flat[j] at row j (gather), then reshape to (k, N) and transpose
+    # TODO: pos[t, j] = the number of assignments to the expert idx[t, j] that come
+    #       before (t, j) in slot-major order. No Python loop.
     # ---
-    flat = idx.T.reshape(-1)
-    onehot = F.one_hot(flat, n_experts)
-    pos = (onehot.cumsum(0) - 1).gather(1, flat[:, None]).squeeze(1)
-    return pos.view(k, N).T
+    slot_major = idx.T.reshape(-1)  # (k*N,): all slot-0 choices, then all slot-1
+    onehot = F.one_hot(slot_major, n_experts)  # (k*N, E)
+    count_so_far = onehot.cumsum(dim=0) - 1  # (k*N, E), entry j counts row j too
+    own_column = slot_major.unsqueeze(1)  # (k*N, 1)
+    positions = count_so_far.gather(dim=1, index=own_column).squeeze(1)  # (k*N,)
+    return positions.view(k, N).T
     # <<<
 
 %% hint
-Column `e` of `onehot.cumsum(0)` counts the assignments to expert `e` so far. At row `j`, the entry in column `flat[j]` is the number of earlier assignments to the same expert, plus one.
+The position is a running count: "how many earlier assignments went to the same expert". A running count without a loop is a cumulative sum. Thus first put the assignments in a list in the priority order (slot-major). `idx` is token-major, so its transpose, flattened, has the correct order.
 
 %% hint
-`.gather(1, flat[:, None])` takes one entry from each row: the entry in the column of the expert of that row.
+One cumulative sum must count all experts at once, so give each expert its own column: a one-hot matrix `(k*N, E)`. After the cumulative sum down the rows, column $e$ at row $j$ is the number of assignments to expert $e$ in rows $0 \dots j$. Each row needs only the entry of its own expert, and `gather` along dimension 1 reads exactly this entry.
+
+%% hint
+The count at row $j$ includes row $j$ itself, so subtract 1 to start the positions at 0. At the end, undo the transpose: reshape to `(k, N)` first, then transpose to `(N, k)`. If you reshape directly to `(N, k)`, the shape is correct but the slots of different tokens mix.
 
 %% code
 # ✅ Check Exercise 3: compare with a loop in the order of GShard Algorithm 1
-def _positions_loop(idx, E):
+def _positions_loop(idx, n_experts):
     N, k = idx.shape
-    count, pos = [0] * E, torch.zeros(N, k, dtype=torch.long)
-    for j in range(k):                  # slot 0 for all tokens first, then slot 1
-        for t in range(N):
-            e = idx[t, j].item()
-            pos[t, j] = count[e]
-            count[e] += 1
-    return pos
+    count = [0] * n_experts
+    positions = torch.zeros(N, k, dtype=torch.long)
+    for slot in range(k):  # slot 0 for all tokens first, then slot 1
+        for token in range(N):
+            expert_id = idx[token, slot].item()
+            positions[token, slot] = count[expert_id]
+            count[expert_id] += 1
+    return positions
+
 
 _idx = torch.tensor([[0, 1], [0, 2], [0, 1], [3, 0]])
-assert torch.equal(expert_positions(_idx, 4), torch.tensor([[0, 0], [1, 0], [2, 1], [0, 3]])), \
-    "token 3 has expert 0 as its SECOND choice, so it comes after all first choices of expert 0"
+_expected = torch.tensor([[0, 0], [1, 0], [2, 1], [0, 3]])
+assert torch.equal(
+    expert_positions(_idx, 4), _expected
+), "token 3 has expert 0 as its SECOND choice, so it comes after all first choices of expert 0"
 for _ in range(5):
-    _, _i, _ = route_topk(torch.randn(200, 8), 2)
-    assert torch.equal(expert_positions(_i, 8), _positions_loop(_i, 8)), "positions do not match the loop"
+    _, _idx, _ = route_topk(torch.randn(200, 8), 2)
+    assert torch.equal(
+        expert_positions(_idx, 8), _positions_loop(_idx, 8)
+    ), "positions do not match the loop"
 assert capacity(4096, 8, 2, 1.25) == 1280
 passed(3)
 
@@ -312,27 +370,41 @@ At $\text{CF} = 1$, $a = 0$ and the rate is $\sigma\varphi(0)/\mu = 0.399\,\sigm
 
 %% code
 def predicted_drop(N, E, cf):
-    mu, sigma = N / E, math.sqrt(N / E * (1 - 1 / E))
+    """The drop rate of uniform top-1 routing, from the normal approximation."""
+    mu = N / E
+    sigma = math.sqrt(N / E * (1 - 1 / E))
     a = (capacity(N, E, 1, cf) - mu) / sigma
-    phi, Phi = math.exp(-a * a / 2) / math.sqrt(2 * math.pi), 0.5 * (1 + math.erf(a / math.sqrt(2)))
-    return sigma * (phi - a * (1 - Phi)) / mu
+    normal_pdf = math.exp(-a * a / 2) / math.sqrt(2 * math.pi)  # phi(a)
+    normal_cdf = 0.5 * (1 + math.erf(a / math.sqrt(2)))  # Phi(a)
+    return sigma * (normal_pdf - a * (1 - normal_cdf)) / mu
+
+
+def drop_fraction(idx, n_experts, cf):
+    """The fraction of the assignments in idx (N, k) whose position is >= the capacity."""
+    N, k = idx.shape
+    keep = expert_positions(idx, n_experts) < capacity(N, n_experts, k, cf)
+    return 1 - keep.float().mean().item()
+
 
 E = 8
-g = torch.Generator().manual_seed(0)
+gen = torch.Generator().manual_seed(0)
 print(f"{'tokens N':>8s} {'CF':>5s} {'measured drop':>14s} {'predicted':>10s}")
 for N in [256, 4096]:
     for cf in [1.0, 1.25, 1.5, 2.0]:
         drops = []
         for _ in range(50):
-            _, idx, _ = route_topk(torch.randn(N, E, generator=g), 1)
-            drops.append(1 - (expert_positions(idx, E) < capacity(N, E, 1, cf)).float().mean().item())
-        print(f"{N:8d} {cf:5.2f} {sum(drops) / len(drops):14.2%} {predicted_drop(N, E, cf):10.2%}")
+            _, idx, _ = route_topk(torch.randn(N, E, generator=gen), 1)
+            drops.append(drop_fraction(idx, E, cf))
+        mean_drop = sum(drops) / len(drops)
+        print(f"{N:8d} {cf:5.2f} {mean_drop:14.2%} {predicted_drop(N, E, cf):10.2%}")
 
-skew = torch.randn(4096, E) + torch.linspace(0, 1.5, E)          # a router that prefers the last experts
-_, idx, _ = route_topk(skew, 1)
-print("\nskewed router, load of each expert:", torch.bincount(idx.view(-1), minlength=E).tolist())
+preference = torch.linspace(0, 1.5, E)  # a router that prefers the last experts
+skewed_logits = torch.randn(4096, E) + preference
+_, idx, _ = route_topk(skewed_logits, 1)
+load = torch.bincount(idx.view(-1), minlength=E)
+print("\nskewed router, load of each expert:", load.tolist())
 for cf in [1.0, 1.25, 2.0]:
-    print(f"  CF {cf:4.2f}: dropped {1 - (expert_positions(idx, E) < capacity(4096, E, 1, cf)).float().mean().item():.1%}")
+    print(f"  CF {cf:4.2f}: dropped {drop_fraction(idx, E, cf):.1%}")
 
 %% md
 **Result.** The measured drop rates agree with the prediction. With 4096 tokens, a capacity factor of 1.0 drops less than 2% and 1.25 drops nothing. With 256 tokens, the same factors drop more. Random routing is the best case. The skewed router drops 32% at $\text{CF} = 1$ and still 6% at $\text{CF} = 2$, because its busiest expert gets 2.5 times its share.
@@ -371,53 +443,74 @@ With perfectly uniform routing, $f_i = P_i = 1/E$ and $\mathcal{L}_{\text{bal}} 
 
 ### ✍️ Exercise 4 ⭐⭐ — the two auxiliary losses
 
-* 4a: `load_balancing_loss(probs, idx, n_experts)`. `probs` `(N, E)` are softmax scores (rows sum to 1). `idx` `(N, k)` are the selected experts. Count $f$ with `torch.bincount`.
-* 4b: `router_z_loss(logits)`. Compute the log-sum-exp in float32.
+* 4a: `load_balancing_loss(probs, idx, n_experts)`. `probs` `(N, E)` are softmax scores (rows sum to 1). `idx` `(N, k)` are the selected experts. The loss is $\mathcal{L}_{\text{bal}}$ of the table. $f$ counts all $kN$ assignments.
+* 4b: `router_z_loss(logits)`. The loss is $\mathcal{L}_z$ of the table, computed in float32 for each input dtype.
 
 %% code
 def load_balancing_loss(probs, idx, n_experts):
+    """probs: (N, E), rows sum to 1. idx: (N, k). Returns the scalar E * sum_i f_i P_i."""
     # >>> EXERCISE 4a: load-balancing loss
-    # TODO: f = bincount of idx (all slots) with minlength=n_experts, divided by N*k (a float tensor)
-    # TODO: P = mean of probs over the tokens
-    # TODO: return n_experts * sum(f * P)
+    # TODO: compute L_bal from the Notation table. f has no gradient, P has a gradient.
+    #       Experts with no assignments count as f_i = 0.
     # ---
     N, k = idx.shape
-    f = torch.bincount(idx.reshape(-1), minlength=n_experts).to(probs.dtype) / (N * k)
-    P = probs.mean(0)
+    assignments_per_expert = torch.bincount(idx.reshape(-1), minlength=n_experts)
+    f = assignments_per_expert.to(probs.dtype) / (N * k)  # (E,)
+    P = probs.mean(dim=0)  # (E,)
     return n_experts * (f * P).sum()
     # <<<
 
+
 def router_z_loss(logits):
+    """logits: (N, E), any float dtype. Returns the float32 scalar mean_t (LSE(z_t))^2."""
     # >>> EXERCISE 4b: router z-loss
-    # TODO: the mean over tokens of logsumexp(logits)^2, computed in float32
+    # TODO: compute L_z from the Notation table, in float32, without overflow for large logits.
     # ---
-    return torch.logsumexp(logits.float(), dim=-1).pow(2).mean()
+    log_sum_exp = torch.logsumexp(logits.float(), dim=-1)  # (N,)
+    return log_sum_exp.pow(2).mean()
     # <<<
 
 %% hint
-`torch.bincount` has no gradient, so $f$ is a constant for the optimizer. The gradient reaches the router only through $P$.
+For 4a, the loss multiplies a count by a probability. The count $f_i$ comes from the hard top-$k$ choice, so it has no gradient. Thus the gradient reaches the router only through $P_i$, and that is the design: a large $f_i$ makes the optimizer push $P_i$ down. Count the assignments with `torch.bincount` over all $kN$ entries of `idx`. Give it `minlength`, because an expert with zero tokens must still have an entry.
 
 %% hint
-`torch.logsumexp(x, dim=-1)` is the stable form of `x.exp().sum(-1).log()` (notebook 00, Exercise 3).
+For 4a, $f$ is a fraction of the $kN$ assignments, not of the $N$ tokens. If you divide by $N$, the values of $f$ sum to $k$, and uniform routing with $k = 2$ gives 2 instead of 1. The check against the reference uses $k = 2$, so it finds this error. `bincount` returns integers, so convert the counts to the dtype of `probs`, so that $f \cdot P$ has one dtype.
+
+%% hint
+For 4b, `logits.exp()` overflows to `inf` for large logits, and this is the case that the z-loss must handle. `torch.logsumexp` subtracts the maximum first, so it is stable (notebook 00, Exercise 3). Convert to float32 before the log-sum-exp, because bfloat16 rounding is the problem that the z-loss fights.
 
 %% code
 # ✅ Check Exercise 4
 _E = 8
-_uni_probs = torch.full((64, _E), 1 / _E)
-_uni_idx = torch.arange(64).remainder(_E)[:, None]
-assert torch.isclose(load_balancing_loss(_uni_probs, _uni_idx, _E), torch.tensor(1.0)), "uniform routing must give 1"
-_one = torch.zeros(64, _E); _one[:, 3] = 1
-assert torch.isclose(load_balancing_loss(_one, torch.full((64, 1), 3), _E), torch.tensor(float(_E))), \
-    "all tokens on one expert must give E"
-_z = torch.randn(100, _E, requires_grad=True)
-_g, _i, _s = route_topk(_z, 2)
-_l = load_balancing_loss(_s, _i, _E)
-assert torch.allclose(_l, ref.load_balancing_loss(_s, _i, _E)), "4a does not match the reference"
-_l.backward()
-assert _z.grad is not None and _z.grad.abs().sum() > 0, "the loss must have a gradient through P"
-_zz = torch.randn(100, _E) * 10
-assert torch.allclose(router_z_loss(_zz), torch.logsumexp(_zz, -1).pow(2).mean()), "4b is wrong"
-assert router_z_loss(_zz.half()).dtype == torch.float32, "compute the z-loss in float32"
+_uniform_probs = torch.full((64, _E), 1 / _E)
+_uniform_idx = (
+    torch.arange(64).remainder(_E).unsqueeze(1)
+)  # (64, 1), each expert 8 times
+_loss = load_balancing_loss(_uniform_probs, _uniform_idx, _E)
+assert torch.isclose(_loss, torch.tensor(1.0)), "uniform routing must give 1"
+
+_collapsed_probs = torch.zeros(64, _E)
+_collapsed_probs[:, 3] = 1
+_collapsed_idx = torch.full((64, 1), 3)
+_loss = load_balancing_loss(_collapsed_probs, _collapsed_idx, _E)
+assert torch.isclose(
+    _loss, torch.tensor(float(_E))
+), "all tokens on one expert must give E"
+
+_logits = torch.randn(100, _E, requires_grad=True)
+_gates, _idx, _scores = route_topk(_logits, 2)
+_loss = load_balancing_loss(_scores, _idx, _E)
+_ref_loss = ref.load_balancing_loss(_scores, _idx, _E)
+assert torch.allclose(_loss, _ref_loss), "4a does not match the reference"
+_loss.backward()
+assert _logits.grad is not None, "the loss must have a gradient through P"
+assert _logits.grad.abs().sum() > 0, "the loss must have a gradient through P"
+
+_large_logits = torch.randn(100, _E) * 10
+_expected_z = torch.logsumexp(_large_logits, -1).pow(2).mean()
+assert torch.allclose(router_z_loss(_large_logits), _expected_z), "4b is wrong"
+_half_z = router_z_loss(_large_logits.half())
+assert _half_z.dtype == torch.float32, "compute the z-loss in float32"
 passed(4)
 
 %% md
@@ -446,19 +539,38 @@ passed(4)
 The cell first reproduces footnote 7 of ST-MoE. Then it scales random router logits and measures the largest gate error in bfloat16 and the fraction of tokens whose top-1 expert changes.
 
 %% code
-z = torch.tensor([128.0] * 10 + [128.5])
-print(f"footnote 7: softmax of the largest logit in float32 = {z.softmax(-1)[-1]:.3f}, "
-      f"in bfloat16 = {z.bfloat16().float().softmax(-1)[-1]:.3f} (128.5 becomes {z.bfloat16()[-1].item()})")
+def round_to_bf16(tensor):
+    """Round to bfloat16 and convert back to float32, so that the softmax runs in float32."""
+    return tensor.bfloat16().float()
+
+
+footnote_logits = torch.tensor([128.0] * 10 + [128.5])
+p_float32 = footnote_logits.softmax(-1)[-1]
+p_bfloat16 = round_to_bf16(footnote_logits).softmax(-1)[-1]
+rounded = round_to_bf16(footnote_logits)[-1].item()
+print(
+    f"footnote 7: softmax of the largest logit in float32 = {p_float32:.3f}, "
+    f"in bfloat16 = {p_bfloat16:.3f} (128.5 becomes {rounded})"
+)
 
 torch.manual_seed(0)
-z = torch.randn(4096, 8)
-print(f"\n{'logit scale':>11s} {'max |logit|':>12s} {'z-loss':>10s} {'max gate error':>15s} {'top-1 changes':>14s}")
-for s in [1, 4, 16, 64, 256]:
-    l = z * s
-    p32, p16 = l.softmax(-1), l.bfloat16().float().softmax(-1)
-    err = (p32.max(-1).values - p16.max(-1).values).abs().max().item()
-    flips = (l.argmax(-1) != l.bfloat16().float().argmax(-1)).float().mean().item()
-    print(f"{s:11d} {l.abs().max().item():12.1f} {router_z_loss(l).item():10.1f} {err:15.4f} {flips:14.2%}")
+base_logits = torch.randn(4096, 8)
+header = f"{'logit scale':>11s} {'max |logit|':>12s} {'z-loss':>10s}"
+header += f" {'max gate error':>15s} {'top-1 changes':>14s}"
+print("\n" + header)
+for scale in [1, 4, 16, 64, 256]:
+    logits = base_logits * scale
+    logits_bf16 = round_to_bf16(logits)
+    top_gate_fp32 = logits.softmax(-1).max(-1).values
+    top_gate_bf16 = logits_bf16.softmax(-1).max(-1).values
+    gate_error = (top_gate_fp32 - top_gate_bf16).abs().max().item()
+    top1_changed = logits.argmax(-1) != logits_bf16.argmax(-1)
+    flip_rate = top1_changed.float().mean().item()
+    max_logit = logits.abs().max().item()
+    z_loss = router_z_loss(logits).item()
+    print(
+        f"{scale:11d} {max_logit:12.1f} {z_loss:10.1f} {gate_error:15.4f} {flip_rate:14.2%}"
+    )
 
 %% md
 **Result.** The footnote is correct: bfloat16 rounds 128.5 to 128, and the probability changes from 0.142 to 0.091. With random logits, the gate error grows with the logit scale, from 0.3% to more than 20%. The top-1 expert almost never changes (0.17% of the tokens, the near-ties, at every scale). The z-loss grows with the square of the scale. Thus a small z-loss keeps the logits in the range where bfloat16 is accurate.
@@ -475,59 +587,99 @@ The cell records **MaxVio** $= \max_i \text{load}_i / \overline{\text{load}} - 1
 
 %% code
 text = tiny_shakespeare()
-tok = CharTokenizer(text)
-data = torch.tensor(tok.encode(text), dtype=torch.long)
+tokenizer = CharTokenizer(text)
+data = torch.tensor(tokenizer.encode(text), dtype=torch.long)
 n_split = int(0.9 * len(data))
 train_data, val_data = data[:n_split], data[n_split:]
 
+
 @torch.no_grad()
 def val_loss(model, iters=10):
+    """The mean loss on `iters` fixed validation batches of 64 sequences."""
     model.eval()
-    g = torch.Generator().manual_seed(1)
-    out = sum(model(*get_batch(val_data, model.cfg.block_size, 64, generator=g))[1].item() for _ in range(iters)) / iters
+    gen = torch.Generator().manual_seed(1)  # the same batches for each model
+    total = 0.0
+    for _ in range(iters):
+        inputs, targets = get_batch(val_data, model.cfg.block_size, 64, generator=gen)
+        _, loss = model(inputs, targets)
+        total += loss.item()
     model.train()
-    return out
+    return total / iters
+
+
+def mean_max_violation(model):
+    """MaxVio of the last batch, averaged over the MoE layers."""
+    layers = model.moe_layers()
+    return sum(max_violation(layer.load) for layer in layers) / len(layers)
+
 
 def train_moe(cfg, steps, alpha=0.0, cz=0.0, lr=3e-3, seed=0, eval_every=None):
     """Train a MoEGPT. Returns the model, the MaxVio of each step, and the validation losses."""
     torch.manual_seed(seed)
     model = MoEGPT(cfg)
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.0)
-    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=lr, total_steps=steps, pct_start=0.1)
-    g = torch.Generator().manual_seed(seed)                  # the same batches for each version
-    maxvio, vals = [], []
+    sched = torch.optim.lr_scheduler.OneCycleLR(
+        opt, max_lr=lr, total_steps=steps, pct_start=0.1
+    )
+    gen = torch.Generator().manual_seed(seed)  # the same batches for each version
+    has_moe = len(model.moe_layers()) > 0
+    maxvio_per_step, val_losses = [], []
     for step in range(1, steps + 1):
-        x, y = get_batch(train_data, cfg.block_size, 32, generator=g)
-        _, loss = model(x, y)
-        if model.moe_layers():
+        inputs, targets = get_batch(train_data, cfg.block_size, 32, generator=gen)
+        _, loss = model(inputs, targets)
+        if has_moe:
             loss = loss + alpha * model.aux_loss() + cz * model.z_loss()
-        opt.zero_grad(); loss.backward(); opt.step(); sched.step()
-        model.update_bias()                                  # does nothing unless balance == "bias"
-        if model.moe_layers():
-            maxvio.append(sum(max_violation(m.load) for m in model.moe_layers()) / len(model.moe_layers()))
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+        sched.step()
+        model.update_bias()  # does nothing unless balance == "bias"
+        if has_moe:
+            maxvio_per_step.append(mean_max_violation(model))
         if eval_every and step % eval_every == 0:
-            vals.append(val_loss(model))
-    return model, maxvio, vals
+            val_losses.append(val_loss(model))
+    return model, maxvio_per_step, val_losses
+
 
 t0 = time.time()
 moe8 = dict(n_experts=8, k=1, d_ff=128)
-runs = {"no balancing": (MoEGPTConfig(**moe8, balance="none"), 0.0, 0.0),
-        "balance loss": (MoEGPTConfig(**moe8, balance="aux"), 1e-2, 0.0),
-        "balance loss + z-loss": (MoEGPTConfig(**moe8, balance="aux"), 1e-2, 1e-3),
-        "bias (loss-free)": (MoEGPTConfig(**moe8, balance="bias", bias_gamma=3e-3), 0.0, 0.0)}
+runs = {  # name: (config, alpha, c_z)
+    "no balancing": (MoEGPTConfig(**moe8, balance="none"), 0.0, 0.0),
+    "balance loss": (MoEGPTConfig(**moe8, balance="aux"), 1e-2, 0.0),
+    "balance loss + z-loss": (MoEGPTConfig(**moe8, balance="aux"), 1e-2, 1e-3),
+    "bias (loss-free)": (
+        MoEGPTConfig(**moe8, balance="bias", bias_gamma=3e-3),
+        0.0,
+        0.0,
+    ),
+}
 results = {}
-print(f"{'version':22s} {'val loss':>8s} {'MaxVio, last 50 steps':>22s} {'router z-loss':>14s}  load of each expert (layer 0, last batch)")
+header = f"{'version':22s} {'val loss':>8s} {'MaxVio, last 50 steps':>22s}"
+header += f" {'router z-loss':>14s}  load of each expert (layer 0, last batch)"
+print(header)
 for name, (cfg, alpha, cz) in runs.items():
-    model, mv, _ = train_moe(cfg, 300, alpha, cz)
-    results[name] = (model, mv)
-    z_end = (model.z_loss() / len(model.moe_layers())).item()
-    print(f"{name:22s} {val_loss(model):8.3f} {sum(mv[-50:]) / 50:22.2f} {z_end:14.2f}  {model.moe_layers()[0].load.tolist()}")
+    model, maxvio, _ = train_moe(cfg, 300, alpha, cz)
+    results[name] = (model, maxvio)
+    z_loss_per_layer = (model.z_loss() / len(model.moe_layers())).item()
+    late_maxvio = sum(maxvio[-50:]) / 50
+    final_val_loss = val_loss(model)
+    load_layer0 = model.moe_layers()[0].load.tolist()  # from the last validation batch
+    print(
+        f"{name:22s} {final_val_loss:8.3f} {late_maxvio:22.2f}"
+        f" {z_loss_per_layer:14.2f}  {load_layer0}"
+    )
 print(f"({time.time() - t0:.0f} s)")
 
 plt.figure(figsize=(7, 3))
-for name, (_, mv) in results.items():
-    plt.plot(torch.tensor(mv).unfold(0, 10, 1).mean(1), label=name)
-plt.yscale("log"); plt.xlabel("step"); plt.ylabel("MaxVio (mean of the 2 layers)"); plt.legend(); plt.tight_layout(); plt.show()
+for name, (_, maxvio) in results.items():
+    moving_mean = torch.tensor(maxvio).unfold(0, 10, 1).mean(1)  # window of 10 steps
+    plt.plot(moving_mean, label=name)
+plt.yscale("log")
+plt.xlabel("step")
+plt.ylabel("MaxVio (mean of the 2 layers)")
+plt.legend()
+plt.tight_layout()
+plt.show()
 
 %% md
 **Result.** Without balancing, the router collapses: some experts get almost no tokens, and MaxVio stays high. Both balancing methods bring MaxVio far down. The z-loss makes the router z-loss several times smaller. The bias method balances without any loss term.
@@ -563,25 +715,27 @@ $$b_i \leftarrow b_i + \gamma\,\operatorname{sign}(\bar{c} - c_i).$$
 
 %% code
 def update_bias(bias, load, gamma):
-    # bias: (E,) float, load: (E,) counts -> the new bias (E,)
+    """bias: (E,) float. load: (E,) integer counts c_i. Returns the new bias (E,)."""
     # >>> EXERCISE 5: auxiliary-loss-free bias update
-    # TODO: return bias + gamma * sign(mean load - load). Convert load to the dtype of bias first.
+    # TODO: apply the update rule above to all experts at once. Do not change `bias` in place.
     # ---
     load = load.to(bias.dtype)
-    return bias + gamma * torch.sign(load.mean() - load)
+    underload = load.mean() - load  # > 0 for an expert with less than the mean load
+    return bias + gamma * torch.sign(underload)
     # <<<
 
 %% hint
-`torch.sign` gives −1, 0, or +1. An expert with more than the mean load gets −γ, so the router selects it less often in the next step.
+The rule uses only the sign of $\bar{c} - c_i$, not its size, so each expert moves by exactly $\gamma$ in each step. An expert with more than the mean load gets $-\gamma$, so the router selects it less often in the next step. `load` holds integer counts, and `mean()` is not defined for integer tensors. Thus convert `load` to the dtype of `bias` first.
 
 %% code
 # ✅ Check Exercise 5
-_b = torch.zeros(4)
-_b = update_bias(_b, torch.tensor([10, 0, 5, 5]), 0.1)
-assert torch.allclose(_b, torch.tensor([-0.1, 0.1, 0.0, 0.0])), f"got {_b}"
+_bias = update_bias(torch.zeros(4), torch.tensor([10, 0, 5, 5]), 0.1)
+assert torch.allclose(_bias, torch.tensor([-0.1, 0.1, 0.0, 0.0])), f"got {_bias}"
 _load = torch.randint(0, 100, (16,))
-_b0 = torch.randn(16)
-assert torch.allclose(update_bias(_b0, _load, 1e-3), ref.update_bias(_b0, _load, 1e-3)), "does not match the reference"
+_start_bias = torch.randn(16)
+_new_bias = update_bias(_start_bias, _load, 1e-3)
+_ref_bias = ref.update_bias(_start_bias, _load, 1e-3)
+assert torch.allclose(_new_bias, _ref_bias), "does not match the reference"
 passed(5)
 
 %% md
@@ -595,16 +749,26 @@ N, E, k = 4096, 8, 2
 logits = torch.randn(N, E) + torch.linspace(0, 2, E)
 bias = torch.zeros(E)
 _, idx_start, _ = route_topk(logits, k)
-print(f"{'step':>4s} {'MaxVio':>7s}  load of each expert                           tokens with a changed expert set")
+expert_set_start = idx_start.sort(
+    -1
+).values  # sorted, so that the order of slots is ignored
+print(
+    f"{'step':>4s} {'MaxVio':>7s}  load of each expert"
+    f"                           tokens with a changed expert set"
+)
 for step in range(301):
     gates, idx, scores = route_topk(logits, k, bias=bias)
     load = torch.bincount(idx.view(-1), minlength=E)
     if step % 50 == 0:
-        moved = 1 - (idx.sort(-1).values == idx_start.sort(-1).values).all(-1).float().mean().item()
-        print(f"{step:4d} {max_violation(load):7.3f}  {str(load.tolist()):45s} {moved:.1%}")
+        same_set = (idx.sort(-1).values == expert_set_start).all(-1)
+        moved = 1 - same_set.float().mean().item()
+        load_text = str(load.tolist())
+        print(f"{step:4d} {max_violation(load):7.3f}  {load_text:45s} {moved:.1%}")
     bias = update_bias(bias, load, 1e-3)
-assert torch.allclose(gates, scores.gather(-1, idx)), "the gates must not contain the bias"
-print("final bias:", [round(b, 3) for b in bias.tolist()])
+assert torch.allclose(
+    gates, scores.gather(-1, idx)
+), "the gates must not contain the bias"
+print("final bias:", [round(value, 3) for value in bias.tolist()])
 print("the gates are the unbiased scores of the selected experts: True")
 
 %% md
@@ -631,7 +795,11 @@ DeepSeek-V3 uses both. Each MoE layer has 1 shared expert and 256 routed experts
 
 %% code
 print(f"C(16, 2) = {math.comb(16, 2):,d}   C(64, 8) = {math.comb(64, 8):,d}")
-print(f"DeepSeek-V3: C(256, 8) = {math.comb(256, 8):.3e} combinations of routed experts for each token")
+n_combinations = math.comb(256, 8)
+print(
+    f"DeepSeek-V3: C(256, 8) = {n_combinations:.3e}"
+    " combinations of routed experts for each token"
+)
 
 %% md
 ### 🔬 Test the claim: finer experts learn more at the same parameters and FLOPs
@@ -649,43 +817,75 @@ The cell trains each version for 500 steps with 2 seeds and the bias method. The
 %% code
 d, n_cls, n_pairs = 32, 128, 4096
 gen = torch.Generator().manual_seed(0)
-X_mem = F.normalize(torch.randn(n_pairs, d, generator=gen), dim=-1) * d ** 0.5
+X_mem = F.normalize(torch.randn(n_pairs, d, generator=gen), dim=-1) * d**0.5
 Y_mem = torch.randint(0, n_cls, (n_pairs,), generator=gen)
 
+
 class MemNet(nn.Module):
+    """An MoE layer with a residual connection, a LayerNorm, and a linear head."""
+
     def __init__(self, ffn):
         super().__init__()
-        self.ffn, self.ln, self.head = ffn, nn.LayerNorm(d), nn.Linear(d, n_cls)
+        self.ffn = ffn
+        self.ln = nn.LayerNorm(d)
+        self.head = nn.Linear(d, n_cls)
 
     def forward(self, x):
         return self.head(self.ln(x + self.ffn(x)))
 
+
 def train_mem(make_ffn, steps=500, seed=0):
+    """Train a MemNet on the random pairs. Returns the final training loss and the MoE layer."""
     torch.manual_seed(seed)
     net = MemNet(make_ffn())
     opt = torch.optim.Adam(net.parameters(), lr=3e-3)
-    g = torch.Generator().manual_seed(seed)
+    gen = torch.Generator().manual_seed(seed)
     for _ in range(steps):
-        i = torch.randint(0, n_pairs, (512,), generator=g)
-        loss = F.cross_entropy(net(X_mem[i]), Y_mem[i])
-        opt.zero_grad(); loss.backward(); opt.step()
+        batch = torch.randint(0, n_pairs, (512,), generator=gen)
+        loss = F.cross_entropy(net(X_mem[batch]), Y_mem[batch])
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
         net.ffn.update_bias()
     with torch.no_grad():
-        return F.cross_entropy(net(X_mem), Y_mem).item(), net.ffn
+        final_loss = F.cross_entropy(net(X_mem), Y_mem).item()
+    return final_loss, net.ffn
 
-versions = {"coarse 16 x 64, top-1": lambda: MoELayer(d, 16, 1, 64, balance="bias", bias_gamma=1e-2),
-            "fine 64 x 16, top-4": lambda: MoELayer(d, 64, 4, 16, balance="bias", bias_gamma=1e-2),
-            "1 shared + 63 x 16, top-3": lambda: MoELayer(d, 63, 3, 16, n_shared=1, balance="bias", bias_gamma=1e-2)}
+
+versions = {
+    "coarse 16 x 64, top-1": lambda: MoELayer(
+        d, 16, 1, 64, balance="bias", bias_gamma=1e-2
+    ),
+    "fine 64 x 16, top-4": lambda: MoELayer(
+        d, 64, 4, 16, balance="bias", bias_gamma=1e-2
+    ),
+    "1 shared + 63 x 16, top-3": lambda: MoELayer(
+        d, 63, 3, 16, n_shared=1, balance="bias", bias_gamma=1e-2
+    ),
+}
 t0 = time.time()
-print(f"{'version':26s} {'expert params':>13s} {'active expert':>13s} {'router':>7s}   final loss (seed 0, seed 1)")
+
+
+def count_params(module):
+    return sum(p.numel() for p in module.parameters())
+
+
+header = f"{'version':26s} {'expert params':>13s} {'active expert':>13s}"
+header += f" {'router':>7s}   final loss (seed 0, seed 1)"
+print(header)
 for name, make in versions.items():
     losses = []
     for seed in (0, 1):
         loss, ffn = train_mem(make, seed=seed)
         losses.append(loss)
-    n_exp = sum(p.numel() for p in [*ffn.experts.parameters(), *ffn.shared.parameters()])
-    n_act = ffn.k * ffn.expert_params() + sum(p.numel() for p in ffn.shared.parameters())
-    print(f"{name:26s} {n_exp:13,d} {n_act:13,d} {ffn.router.weight.numel():7,d}   {losses[0]:.3f}, {losses[1]:.3f}")
+    shared_params = count_params(ffn.shared)
+    expert_params = count_params(ffn.experts) + shared_params
+    active_params = ffn.k * ffn.expert_params() + shared_params
+    router_params = ffn.router.weight.numel()
+    print(
+        f"{name:26s} {expert_params:13,d} {active_params:13,d} {router_params:7,d}"
+        f"   {losses[0]:.3f}, {losses[1]:.3f}"
+    )
 print(f"(uniform guess: loss {math.log(n_cls):.2f}; {time.time() - t0:.0f} s)")
 
 %% md
@@ -712,17 +912,27 @@ All three see the same batches. The cell prints the validation loss 4 times duri
 
 %% code
 t0 = time.time()
-cmp = {"dense-small": MoEGPTConfig(ffn="dense", d_ff=128),
-       "MoE 8 x 128, top-1": MoEGPTConfig(n_experts=8, k=1, d_ff=128, balance="bias", bias_gamma=1e-2),
-       "dense-large": MoEGPTConfig(ffn="dense", d_ff=1024)}
+configs = {
+    "dense-small": MoEGPTConfig(ffn="dense", d_ff=128),
+    "MoE 8 x 128, top-1": MoEGPTConfig(
+        n_experts=8, k=1, d_ff=128, balance="bias", bias_gamma=1e-2
+    ),
+    "dense-large": MoEGPTConfig(ffn="dense", d_ff=1024),
+}
 curves = {}
-print(f"{'model':20s} {'total':>8s} {'active':>8s}   validation loss at steps 375, 750, 1125, 1500   time")
-for name, cfg in cmp.items():
-    t1 = time.time()
-    model, _, vals = train_moe(cfg, 1500, eval_every=375)
-    curves[name] = vals
-    print(f"{name:20s} {model.total_params():8,d} {model.active_params():8,d}   "
-          f"{', '.join(f'{v:.3f}' for v in vals):38s}   {time.time() - t1:.0f} s")
+print(
+    f"{'model':20s} {'total':>8s} {'active':>8s}"
+    "   validation loss at steps 375, 750, 1125, 1500   time"
+)
+for name, cfg in configs.items():
+    t_model = time.time()
+    model, _, val_losses = train_moe(cfg, 1500, eval_every=375)
+    curves[name] = val_losses
+    loss_text = ", ".join(f"{value:.3f}" for value in val_losses)
+    print(
+        f"{name:20s} {model.total_params():8,d} {model.active_params():8,d}   "
+        f"{loss_text:38s}   {time.time() - t_model:.0f} s"
+    )
 print(f"({time.time() - t0:.0f} s)")
 
 %% md
@@ -733,30 +943,63 @@ print(f"({time.time() - t0:.0f} s)")
 %% code gpu
 # Needs: 1 CUDA GPU (an L40 is enough). Not timed. Each MoE run is slower than its FLOPs, because of the loop over experts.
 # The same comparison as the CPU cell, with a wider model, 3 seeds, and 5000 steps.
-cfgs = {"dense-small": MoEGPTConfig(block_size=128, n_layer=4, n_embd=256, n_head=8, ffn="dense", d_ff=512),
-        "MoE 16 x 256, top-2": MoEGPTConfig(block_size=128, n_layer=4, n_embd=256, n_head=8, n_experts=16, k=2,
-                                             d_ff=256, balance="bias", bias_gamma=1e-3, normalize=True),
-        "dense-large": MoEGPTConfig(block_size=128, n_layer=4, n_embd=256, n_head=8, ffn="dense", d_ff=4096)}
+gpu_configs = {
+    "dense-small": MoEGPTConfig(
+        block_size=128, n_layer=4, n_embd=256, n_head=8, ffn="dense", d_ff=512
+    ),
+    "MoE 16 x 256, top-2": MoEGPTConfig(
+        block_size=128,
+        n_layer=4,
+        n_embd=256,
+        n_head=8,
+        n_experts=16,
+        k=2,
+        d_ff=256,
+        balance="bias",
+        bias_gamma=1e-3,
+        normalize=True,
+    ),
+    "dense-large": MoEGPTConfig(
+        block_size=128, n_layer=4, n_embd=256, n_head=8, ffn="dense", d_ff=4096
+    ),
+}
 dev = torch.device("cuda")
 gpu_train, gpu_val = train_data.to(dev), val_data.to(dev)
-for name, cfg in cfgs.items():
-    finals = []
+for name, cfg in gpu_configs.items():
+    final_val_losses = []
     for seed in range(3):
         torch.manual_seed(seed)
-        m = MoEGPT(cfg).to(dev)
-        opt = torch.optim.AdamW(m.parameters(), lr=1e-3, weight_decay=0.1)
-        sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=1e-3, total_steps=5000, pct_start=0.05)
-        g = torch.Generator().manual_seed(seed)
+        model = MoEGPT(cfg).to(dev)
+        opt = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=0.1)
+        sched = torch.optim.lr_scheduler.OneCycleLR(
+            opt, max_lr=1e-3, total_steps=5000, pct_start=0.05
+        )
+        train_gen = torch.Generator().manual_seed(seed)
         for _ in range(5000):
-            xb, yb = get_batch(gpu_train, cfg.block_size, 64, device=dev, generator=g)
-            _, loss = m(xb, yb)
-            opt.zero_grad(); loss.backward(); opt.step(); sched.step(); m.update_bias()
-        m.eval(); gv = torch.Generator().manual_seed(1)
+            inputs, targets = get_batch(
+                gpu_train, cfg.block_size, 64, device=dev, generator=train_gen
+            )
+            _, loss = model(inputs, targets)
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+            sched.step()
+            model.update_bias()
+        model.eval()
+        val_gen = torch.Generator().manual_seed(1)
+        total = 0.0
         with torch.no_grad():
-            finals.append(sum(m(*get_batch(gpu_val, cfg.block_size, 64, device=dev, generator=gv))[1].item()
-                              for _ in range(20)) / 20)
-    print(f"{name:22s} total {m.total_params():10,d} active {m.active_params():10,d} val loss {finals}")
-    del m
+            for _ in range(20):
+                inputs, targets = get_batch(
+                    gpu_val, cfg.block_size, 64, device=dev, generator=val_gen
+                )
+                total += model(inputs, targets)[1].item()
+        final_val_losses.append(total / 20)
+    print(
+        f"{name:22s} total {model.total_params():10,d}"
+        f" active {model.active_params():10,d} val loss {final_val_losses}"
+    )
+    del model
 
 %% md
 ---
@@ -795,48 +1038,70 @@ The check runs your two functions inside `ref.ep_forward_sim`, which does the fi
 
 %% code
 def dispatch_plan(expert_idx, experts_per_rank, world_size):
+    """expert_idx: (A,) the expert of each assignment.
+
+    Returns order (A,), a permutation such that expert_idx[order] is grouped by the
+    destination rank (rank 0 first), and send_counts (W,), the assignments for each rank.
+    """
     # >>> EXERCISE 6a: the dispatch plan
-    # TODO: dest = the rank of each assignment (integer division)
-    # TODO: order = torch.sort(dest, stable=True).indices
-    # TODO: send_counts = torch.bincount(dest, minlength=world_size)
+    # TODO: compute order and send_counts. Inside each destination, keep the original
+    #       order of the assignments. Ranks with no assignments have a count of 0.
     # ---
-    dest = expert_idx // experts_per_rank
-    order = torch.sort(dest, stable=True).indices
-    send_counts = torch.bincount(dest, minlength=world_size)
+    dest_rank = expert_idx // experts_per_rank  # (A,)
+    order = torch.sort(dest_rank, stable=True).indices
+    send_counts = torch.bincount(dest_rank, minlength=world_size)  # (W,)
     return order, send_counts
     # <<<
 
+
 def all_to_all_lists(send):
-    # send[src][dst] -> recv[dst][src]
+    """send[src][dst] is what rank src sends to rank dst. Returns recv with recv[dst][src]."""
     # >>> EXERCISE 6b: a simulated all-to-all
-    # TODO: return a list with one entry for each dst: the list of send[src][dst] for each src
+    # TODO: return recv, a list of W lists. Do not change the objects in send.
     # ---
     W = len(send)
-    return [[send[src][dst] for src in range(W)] for dst in range(W)]
+    recv = []
+    for dst in range(W):
+        recv.append([send[src][dst] for src in range(W)])
+    return recv
     # <<<
 
 %% hint
-For 6a, `expert_idx[order]` must be sorted by rank. After the sort, `x[tok[order]].split(send_counts.tolist())` gives the piece for each destination.
+For 6a, the caller sends one contiguous block of rows to each rank, so the assignments must be grouped by their destination. The destination of an assignment is the rank that owns its expert, and the experts are split into equal, consecutive groups. Thus a sort of the destination ranks gives the grouping, and the indices of the sort give `order`.
 
 %% hint
-For 6b, the outer index of the result is the receiver. With `W = 2`: `recv = [[send[0][0], send[1][0]], [send[0][1], send[1][1]]]`.
+For 6a, the sort must be stable (`torch.sort(..., stable=True)`). If it is not stable, the order of the rows inside one destination is not defined. The output is still correct, because the combine step uses the same `order`. But a defined order makes the plan reproducible, and the check compares it with a fixed order. The caller cuts the sorted rows with `split(send_counts.tolist())`, so `send_counts` needs one entry for each rank, also for ranks with zero rows (`minlength`).
+
+%% hint
+For 6b, an all-to-all is a transpose of a $W \times W$ table. Entry `[src][dst]` of the input moves to entry `[dst][src]` of the output. Thus the outer loop of your result goes over the receivers, and the inner loop goes over the senders. If you swap the two loops, you return `send` unchanged, and the check with `["a", "b"], ["c", "d"]` finds it.
 
 %% code
 # ✅ Check Exercise 6
-_e = torch.tensor([5, 0, 3, 1, 4, 2, 0, 7])
-_o, _c = dispatch_plan(_e, 2, 4)
-assert torch.equal(_c, torch.tensor([3, 2, 2, 1])), f"wrong send_counts {_c}"
-assert torch.equal(_e[_o], torch.tensor([0, 1, 0, 3, 2, 5, 4, 7])), "the order must be a STABLE sort by rank"
-assert all_to_all_lists([["a", "b"], ["c", "d"]]) == [["a", "c"], ["b", "d"]], "recv[dst][src] = send[src][dst]"
+_expert_idx = torch.tensor([5, 0, 3, 1, 4, 2, 0, 7])
+_order, _send_counts = dispatch_plan(_expert_idx, 2, 4)
+_expected_counts = torch.tensor([3, 2, 2, 1])
+assert torch.equal(_send_counts, _expected_counts), f"wrong send_counts {_send_counts}"
+_expected_sorted = torch.tensor([0, 1, 0, 3, 2, 5, 4, 7])
+assert torch.equal(
+    _expert_idx[_order], _expected_sorted
+), "the order must be a STABLE sort by rank"
+_recv = all_to_all_lists([["a", "b"], ["c", "d"]])
+assert _recv == [["a", "c"], ["b", "d"]], "recv[dst][src] = send[src][dst]"
 
 torch.manual_seed(0)
 layer = MoELayer(16, 8, 2, 32, n_shared=1, balance="none")
-xs = [torch.randn(n, 16) for n in (20, 13, 7, 30)]          # 4 ranks, each with its own tokens
+xs = [torch.randn(n, 16) for n in (20, 13, 7, 30)]  # 4 ranks, each with its own tokens
 with torch.no_grad():
     expected = [layer(x) for x in xs]
-ys, traffic = ref.ep_forward_sim(layer, xs, 4, plan_fn=dispatch_plan, a2a_fn=all_to_all_lists)
-assert all(torch.allclose(a, b, atol=1e-5) for a, b in zip(ys, expected)), "the expert-parallel output differs"
-assert traffic.sum(1).tolist() == [2 * len(x) for x in xs], "each token must send k = 2 rows"
+ys, traffic = ref.ep_forward_sim(
+    layer, xs, 4, plan_fn=dispatch_plan, a2a_fn=all_to_all_lists
+)
+for _rank, (_y, _expected_y) in enumerate(zip(ys, expected)):
+    assert torch.allclose(
+        _y, _expected_y, atol=1e-5
+    ), f"the expert-parallel output of rank {_rank} differs"
+_rows_sent = traffic.sum(1).tolist()
+assert _rows_sent == [2 * len(x) for x in xs], "each token must send k = 2 rows"
 passed(6)
 print("traffic[src, dst] (rows):\n", traffic)
 
@@ -848,11 +1113,22 @@ print("traffic[src, dst] (rows):\n", traffic)
 %% code
 t0 = time.time()
 ys_gloo, traffic_gloo = ref.run_ep_gloo(layer, xs, 4)
-err = max((a - b).abs().max().item() for a, b in zip(ys_gloo, expected))
-print(f"4 gloo processes: max difference from the plain layer = {err:.1e}, "
-      f"same traffic as the simulation: {torch.equal(traffic_gloo, traffic)} ({time.time() - t0:.1f} s)")
-off_rank = (traffic.sum() - traffic.diagonal().sum()).item() / traffic.sum().item()
-print(f"rows that leave their rank: {off_rank:.0%} (uniform routing over 4 ranks predicts {3 / 4:.0%})")
+elapsed = time.time() - t0
+max_error = max(
+    (y_gloo - y_plain).abs().max().item() for y_gloo, y_plain in zip(ys_gloo, expected)
+)
+same_traffic = torch.equal(traffic_gloo, traffic)
+print(
+    f"4 gloo processes: max difference from the plain layer = {max_error:.1e}, "
+    f"same traffic as the simulation: {same_traffic} ({elapsed:.1f} s)"
+)
+rows_total = traffic.sum().item()
+rows_kept_local = traffic.diagonal().sum().item()  # traffic[r, r] stays on rank r
+off_rank = (rows_total - rows_kept_local) / rows_total
+print(
+    f"rows that leave their rank: {off_rank:.0%}"
+    f" (uniform routing over 4 ranks predicts {3 / 4:.0%})"
+)
 
 %% md
 **Result.** The 4 processes give the same output as the plain layer, up to float rounding, and the same traffic matrix as the simulation. Most rows leave their rank. With uniform routing over $W$ ranks, a fraction $(W-1)/W$ of the rows goes to another rank. Thus each MoE layer moves about $k$ rows of $d$ numbers for each token in each direction.

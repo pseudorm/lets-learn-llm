@@ -37,7 +37,6 @@ import time
 
 import matplotlib.pyplot as plt
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
 
 import llmlab.preference as P
@@ -91,31 +90,47 @@ In an LLM, $r_\phi$ is a language model with its output layer replaced by a line
 
 ### ✍️ Exercise 1 ⭐ — the Bradley-Terry loss
 
-Write the batch mean of $-\log\sigma(r_w - r_l)$. Use `F.logsigmoid`, not `torch.log(torch.sigmoid(...))`.
+Write $\mathcal{L}_R$: the batch mean of $-\log\sigma(r_w - r_l)$. The loss must stay finite for reward differences of any size, also $r_w - r_l = -1000$.
 
 %% code
 def bt_loss(r_chosen, r_rejected):
-    # r_chosen, r_rejected: (B,) rewards of the preferred and the dispreferred completion -> scalar
+    """r_chosen, r_rejected: (B,) rewards of the preferred and the dispreferred completion.
+
+    Returns the Bradley-Terry loss L_R, a scalar.
+    """
     # >>> EXERCISE 1: Bradley-Terry loss
-    # TODO: the mean over the batch of -log sigmoid(r_chosen - r_rejected)
+    # TODO: return L_R, the batch mean. It must be finite for any reward difference.
     # ---
-    return -F.logsigmoid(r_chosen - r_rejected).mean()
+    margin = r_chosen - r_rejected  # (B,)
+    return -F.logsigmoid(margin).mean()
     # <<<
 
 %% hint
-The loss is a binary cross-entropy with the label 1 and the logit $r_w - r_l$. `F.binary_cross_entropy_with_logits(z, torch.ones_like(z))` gives the same value.
+The BT loss is a logistic regression: the label is always 1 ("chosen wins"), and the logit is the reward difference $r_w - r_l$. Thus the loss is a binary cross-entropy, and only the difference of the two rewards goes into it.
 
 %% hint
-`torch.log(torch.sigmoid(z))` is `-inf` for $z < -104$ in float32, because `sigmoid` gives 0. `F.logsigmoid(z)` computes $-\log(1 + e^{-z})$ in a stable form.
+Do not compute $\sigma$ first and then the log. If $r_w - r_l < -104$, then `torch.sigmoid` gives exactly 0 in float32, and the log of 0 is `-inf`. `F.logsigmoid` computes $\log\sigma(z) = -\log(1 + e^{-z})$ directly in a stable form, so that the loss stays finite.
 
 %% code
 # ✅ Check Exercise 1
-_rw, _rl = torch.randn(64) * 3, torch.randn(64) * 3
-_z = _rw - _rl
-assert torch.allclose(bt_loss(_rw, _rl), F.binary_cross_entropy_with_logits(_z, torch.ones_like(_z)), atol=1e-6), "does not match the binary cross-entropy"
-assert torch.isfinite(bt_loss(torch.tensor([-500.0]), torch.tensor([500.0]))), "use F.logsigmoid: the loss overflows"
-assert torch.allclose(bt_loss(_rw + 7.0, _rl + 7.0), bt_loss(_rw, _rl)), "the loss must depend only on the difference"
-assert abs(bt_loss(torch.zeros(3), torch.zeros(3)).item() - math.log(2)) < 1e-6, "equal rewards must give log 2"
+_reward_chosen = torch.randn(64) * 3
+_reward_rejected = torch.randn(64) * 3
+_margin = _reward_chosen - _reward_rejected
+assert torch.allclose(
+    bt_loss(_reward_chosen, _reward_rejected),
+    F.binary_cross_entropy_with_logits(_margin, torch.ones_like(_margin)),
+    atol=1e-6,
+), "does not match the binary cross-entropy"
+assert torch.isfinite(
+    bt_loss(torch.tensor([-500.0]), torch.tensor([500.0]))
+), "use F.logsigmoid: the loss overflows"
+assert torch.allclose(
+    bt_loss(_reward_chosen + 7.0, _reward_rejected + 7.0),
+    bt_loss(_reward_chosen, _reward_rejected),
+), "the loss must depend only on the difference"
+assert (
+    abs(bt_loss(torch.zeros(3), torch.zeros(3)).item() - math.log(2)) < 1e-6
+), "equal rewards must give log 2"
 passed(1)
 
 %% md
@@ -138,14 +153,16 @@ The third assertion shows an important property. If you add the same constant to
 %% code
 t0 = time.time()
 pairs = P.load_preference_pairs(400, min_gap=3.0, max_chars=700)
-N_TRAIN = 240                                  # pairs 0-239 train, pairs 240-399 test
+N_TRAIN = 240  # pairs 0-239 train, pairs 240-399 test
 train_pairs, test_pairs = pairs[:N_TRAIN], pairs[N_TRAIN:]
-print(f"{len(pairs)} pairs streamed in {time.time() - t0:.0f} s: {len(train_pairs)} train, {len(test_pairs)} test")
-ex = pairs[3]
-print("\nPROMPT  :", ex["prompt"][:300])
-print("CHOSEN  :", ex["chosen"][:300])
-print("REJECTED:", ex["rejected"][:300])
-print("score gap:", ex["gap"])
+print(
+    f"{len(pairs)} pairs streamed in {time.time() - t0:.0f} s: {len(train_pairs)} train, {len(test_pairs)} test"
+)
+example = pairs[3]
+print("\nPROMPT  :", example["prompt"][:300])
+print("CHOSEN  :", example["chosen"][:300])
+print("REJECTED:", example["rejected"][:300])
+print("score gap:", example["gap"])
 
 %% md
 ### A tiny reward model: a frozen SmolLM2 and a linear head
@@ -162,32 +179,51 @@ The next cell runs the frozen model once over all chosen and rejected completion
 %% code
 from llmlab.hf import load_small_lm
 
-MAX_LEN = 128                                   # prompt + completion tokens, to fit the CPU budget
-model, tok = load_small_lm("smollm2-135m-instruct", device=device)
-print(f"SmolLM2-135M-Instruct: {sum(p.numel() for p in model.parameters()) / 1e6:.0f}M parameters, "
-      f"{model.config.num_hidden_layers} layers, d = {model.config.hidden_size}")
+MAX_LEN = 128  # prompt + completion tokens, to fit the CPU budget
+model, tokenizer = load_small_lm("smollm2-135m-instruct", device=device)
+num_params = sum(param.numel() for param in model.parameters())
+print(
+    f"SmolLM2-135M-Instruct: {num_params / 1e6:.0f}M parameters, "
+    f"{model.config.num_hidden_layers} layers, d = {model.config.hidden_size}"
+)
 t0 = time.time()
-base = P.score_pairs(model, tok, pairs, max_len=MAX_LEN, hidden=True)
+base = P.score_pairs(model, tokenizer, pairs, max_len=MAX_LEN, hidden=True)
 print(f"one pass over {2 * len(pairs)} completions: {time.time() - t0:.0f} s")
-ref_c, ref_r = base["chosen"]["sum"], base["rejected"]["sum"]          # log pi_ref(y | x), shape (400,)
+# log pi_ref(y | x) of each completion, shape (400,)
+ref_logps_chosen = base["chosen"]["sum"]
+ref_logps_rejected = base["rejected"]["sum"]
 
 %% code
 torch.manual_seed(0)
-H_c, H_r = base["chosen"]["hidden"], base["rejected"]["hidden"]
-rm_head = P.RewardHead(H_c.size(1))
-opt = torch.optim.AdamW(rm_head.parameters(), lr=1e-3)
+hidden_chosen = base["chosen"]["hidden"]  # (400, d)
+hidden_rejected = base["rejected"]["hidden"]
+rm_head = P.RewardHead(hidden_chosen.size(1))
+optimizer = torch.optim.AdamW(rm_head.parameters(), lr=1e-3)
 rm_losses = []
-for epoch in range(200):                         # full-batch training on the 240 train pairs
-    loss = bt_loss(rm_head(H_c[:N_TRAIN]), rm_head(H_r[:N_TRAIN]))
-    opt.zero_grad(); loss.backward(); opt.step(); rm_losses.append(loss.item())
+for _epoch in range(200):  # full-batch training on the 240 train pairs
+    reward_chosen = rm_head(hidden_chosen[:N_TRAIN])
+    reward_rejected = rm_head(hidden_rejected[:N_TRAIN])
+    loss = bt_loss(reward_chosen, reward_rejected)
+    optimizer.zero_grad()
+    loss.backward()
+    optimizer.step()
+    rm_losses.append(loss.item())
 
 with torch.no_grad():
-    rm_train = (rm_head(H_c[:N_TRAIN]) > rm_head(H_r[:N_TRAIN])).float()
-    rm_test = (rm_head(H_c[N_TRAIN:]) > rm_head(H_r[N_TRAIN:])).float()
-print(f"BT loss: {rm_losses[0]:.3f} -> {rm_losses[-1]:.3f}   (log 2 = {math.log(2):.3f})")
-print(f"train pair accuracy: {rm_train.mean():.1%}")
-m, lo, hi = bootstrap_ci(rm_test.tolist())
-print(f"test pair accuracy:  {m:.1%}  (95% CI {lo:.1%} - {hi:.1%}, {len(test_pairs)} pairs)")
+    rewards_chosen = rm_head(hidden_chosen)  # (400,)
+    rewards_rejected = rm_head(hidden_rejected)
+rm_correct = (rewards_chosen > rewards_rejected).float()  # 1 if the head is right
+rm_train_correct = rm_correct[:N_TRAIN]
+rm_test_correct = rm_correct[N_TRAIN:]
+print(
+    f"BT loss: {rm_losses[0]:.3f} -> {rm_losses[-1]:.3f}   (log 2 = {math.log(2):.3f})"
+)
+print(f"train pair accuracy: {rm_train_correct.mean():.1%}")
+accuracy, ci_low, ci_high = bootstrap_ci(rm_test_correct.tolist())
+print(
+    f"test pair accuracy:  {accuracy:.1%}  "
+    f"(95% CI {ci_low:.1%} - {ci_high:.1%}, {len(test_pairs)} pairs)"
+)
 
 %% md
 ### 🔬 Test the claim: the reward model learns a signal, and it is weak
@@ -200,24 +236,32 @@ The cell compares the reward head with three rules that need no training. Each r
 * **Mean log-probability** per token under the frozen model.
 
 %% code
-def pair_acc(a, b):
-    """Accuracy and 95% CI of the rule 'pick chosen when a > b' on the test pairs."""
-    return bootstrap_ci((a[N_TRAIN:] > b[N_TRAIN:]).float().tolist())
+def pair_accuracy(score_chosen, score_rejected):
+    """Accuracy and 95% CI of the rule 'pick chosen when its score is larger' on the test pairs."""
+    correct = score_chosen[N_TRAIN:] > score_rejected[N_TRAIN:]
+    return bootstrap_ci(correct.float().tolist())
+
 
 rules = {
     "longer answer": (base["chosen"]["n_tokens"], base["rejected"]["n_tokens"]),
-    "higher sum log p": (ref_c, ref_r),
+    "higher sum log p": (ref_logps_chosen, ref_logps_rejected),
     "higher mean log p": (base["chosen"]["mean"], base["rejected"]["mean"]),
 }
 print(f"{'rule':22s} {'test accuracy':>14s}   95% CI")
-for name, (a, b) in rules.items():
-    m, lo, hi = pair_acc(a, b)
-    print(f"{name:22s} {m:14.1%}   {lo:.1%} - {hi:.1%}")
-m, lo, hi = bootstrap_ci(rm_test.tolist())
-print(f"{'reward head (trained)':22s} {m:14.1%}   {lo:.1%} - {hi:.1%}")
+for rule_name, (score_chosen, score_rejected) in rules.items():
+    accuracy, ci_low, ci_high = pair_accuracy(score_chosen, score_rejected)
+    print(f"{rule_name:22s} {accuracy:14.1%}   {ci_low:.1%} - {ci_high:.1%}")
+accuracy, ci_low, ci_high = bootstrap_ci(rm_test_correct.tolist())
+print(f"{'reward head (trained)':22s} {accuracy:14.1%}   {ci_low:.1%} - {ci_high:.1%}")
 
-plt.figure(figsize=(5, 3)); plt.plot(rm_losses); plt.axhline(math.log(2), ls="--", c="gray", label="log 2")
-plt.xlabel("full-batch step"); plt.ylabel("BT loss (train)"); plt.legend(); plt.tight_layout(); plt.show()
+plt.figure(figsize=(5, 3))
+plt.plot(rm_losses)
+plt.axhline(math.log(2), ls="--", c="gray", label="log 2")
+plt.xlabel("full-batch step")
+plt.ylabel("BT loss (train)")
+plt.legend()
+plt.tight_layout()
+plt.show()
 
 %% md
 **Result.** Read the intervals, not only the means. The reward head is the only predictor whose interval does not include 50%, but its lower bound is close to 50%. The train accuracy is much higher than the test accuracy: with 240 pairs and 1,729 head weights (a LayerNorm and a linear layer), the head memorizes. Length alone does not predict the preference on this sample.
@@ -253,37 +297,56 @@ The same algebra gives the "soft" Bellman form of RL with an entropy bonus. DPO 
 
 ### ✍️ Exercise 3 ⭐⭐ — the optimal policy of a bandit
 
-`ref_probs` has shape `(..., K)` and holds $\pi_{\text{ref}}$ over $K$ answers. `reward` has shape `(K,)` or `(..., K)`. Return $\pi^*$ along the last dimension. Compute it in log space: $\log\pi^* = \log\pi_{\text{ref}} + r/\beta - \log Z$.
+`ref_probs` has shape `(..., K)` and holds $\pi_{\text{ref}}$ over $K$ answers. `reward` has shape `(K,)` or `(..., K)`. Return $\pi^*$ of DPO Eq. 4 along the last dimension. The result must stay finite for a very small $\beta$ (for example $10^{-4}$), where $e^{r/\beta}$ is larger than the largest float32.
 
 %% code
 def optimal_policy(ref_probs, reward, beta):
+    """ref_probs: (..., K) pi_ref. reward: (K,) or (..., K). beta: a float > 0.
+
+    Returns pi* of DPO Eq. 4, shape (..., K). Each row sums to 1.
+    """
     # >>> EXERCISE 3: pi* = pi_ref * exp(r / beta) / Z
-    # TODO: one softmax over the last dim of (log pi_ref + reward / beta)
+    # TODO: return pi* along the last dim. It must be finite also for beta = 1e-4.
     # ---
-    return torch.softmax(torch.log(ref_probs) + reward / beta, dim=-1)
+    log_unnormalized = torch.log(ref_probs) + reward / beta  # log(pi_ref * e^(r/beta))
+    return torch.softmax(log_unnormalized, dim=-1)  # divides by Z
     # <<<
 
 %% hint
-$\operatorname{softmax}(\mathbf{z})_y = e^{z_y}/\sum_{y'} e^{z_{y'}}$. With $z_y = \log\pi_{\text{ref}}(y) + r(y)/\beta$, the numerator is $\pi_{\text{ref}}(y)e^{r(y)/\beta}$ and the denominator is $Z$.
+$\pi^*$ is "a positive weight for each answer, divided by the sum of all weights". A softmax has exactly this form: $\operatorname{softmax}(\mathbf{z})_y = e^{z_y}/\sum_{y'} e^{z_{y'}}$. Find the $z_y$ for which $e^{z_y} = \pi_{\text{ref}}(y)\,e^{r(y)/\beta}$. Then the denominator of the softmax is $Z$.
 
 %% hint
-Do not compute `ref_probs * torch.exp(reward / beta)` directly. For a small $\beta$, the exponential overflows. The softmax subtracts the max (notebook 00, Exercise 3).
+If you multiply `ref_probs` by $e^{r/\beta}$ directly, then the exponential overflows to `inf` for a small $\beta$, and `inf / inf` gives `nan`. In log space, the product becomes a sum, and `torch.softmax` subtracts the maximum before it calls `exp` (notebook 00, Exercise 3). Thus no value overflows.
 
 %% code
 # ✅ Check Exercise 3: pi* must beat every other policy on the objective
 _ref = torch.softmax(torch.tensor([1.0, 0.5, 0.2, 0.0, -0.5, -1.0]), 0)
 _r = torch.tensor([0.0, 1.0, -0.5, 2.0, 0.5, -1.0])
 _beta = 0.5
-_ps = optimal_policy(_ref, _r, _beta)
-assert torch.allclose(_ps, P.optimal_policy(_ref, _r, _beta), atol=1e-6), "does not match llmlab.preference.optimal_policy"
-assert torch.allclose(_ps.sum(), torch.tensor(1.0)), "pi* must sum to 1"
-_best = P.kl_regularized_objective(_ps, _ref, _r, _beta)
-_rand = torch.softmax(torch.randn(20000, 6, generator=torch.Generator().manual_seed(0)) * 2, -1)
-assert (P.kl_regularized_objective(_rand, _ref, _r, _beta) <= _best + 1e-6).all(), "a random policy beats pi*"
-assert torch.allclose(_best, _beta * torch.logsumexp(_ref.log() + _r / _beta, 0), atol=1e-5), "the optimal value must be beta * log Z"
-assert torch.allclose(optimal_policy(_ref, _r, 1e4), _ref, atol=1e-4), "a very large beta must give pi_ref"
-assert optimal_policy(_ref, _r, 1e-3).argmax() == _r.argmax(), "a very small beta must pick the best answer"
-assert torch.isfinite(optimal_policy(_ref, _r, 1e-4)).all(), "compute in log space: exp(r / beta) overflows"
+_pi_star = optimal_policy(_ref, _r, _beta)
+assert torch.allclose(
+    _pi_star, P.optimal_policy(_ref, _r, _beta), atol=1e-6
+), "does not match llmlab.preference.optimal_policy"
+assert torch.allclose(_pi_star.sum(), torch.tensor(1.0)), "pi* must sum to 1"
+_best = P.kl_regularized_objective(_pi_star, _ref, _r, _beta)
+_random_logits = torch.randn(20000, 6, generator=torch.Generator().manual_seed(0))
+_random_policies = torch.softmax(_random_logits * 2, -1)
+assert (
+    P.kl_regularized_objective(_random_policies, _ref, _r, _beta) <= _best + 1e-6
+).all(), "a random policy beats pi*"
+_log_Z = torch.logsumexp(_ref.log() + _r / _beta, 0)
+assert torch.allclose(
+    _best, _beta * _log_Z, atol=1e-5
+), "the optimal value must be beta * log Z"
+assert torch.allclose(
+    optimal_policy(_ref, _r, 1e4), _ref, atol=1e-4
+), "a very large beta must give pi_ref"
+assert (
+    optimal_policy(_ref, _r, 1e-3).argmax() == _r.argmax()
+), "a very small beta must pick the best answer"
+assert torch.isfinite(
+    optimal_policy(_ref, _r, 1e-4)
+).all(), "compute in log space: exp(r / beta) overflows"
 passed(3)
 
 %% md
@@ -293,13 +356,21 @@ passed(3)
 
 %% code
 def kl_div(p, q):
+    """KL(p || q) along the last dim. xlogy gives 0 * log 0 = 0, so zero probabilities are safe."""
     return (torch.xlogy(p, p) - torch.xlogy(p, q)).sum(-1)
 
+
 print(f"{'beta':>6s} {'E[r] under pi*':>15s} {'KL(pi* || ref)':>15s}   pi*")
-for b in [10.0, 2.0, 1.0, 0.5, 0.2, 0.05]:
-    ps = optimal_policy(_ref, _r, b)
-    print(f"{b:6.2f} {(ps * _r).sum():15.3f} {kl_div(ps, _ref):15.3f}   {[round(v, 2) for v in ps.tolist()]}")
-print(f"\nreference: E[r] = {(_ref * _r).sum():.3f}, best single answer: r = {_r.max():.1f}")
+for beta in [10.0, 2.0, 1.0, 0.5, 0.2, 0.05]:
+    pi_star = optimal_policy(_ref, _r, beta)
+    expected_reward = (pi_star * _r).sum()
+    rounded_probs = [round(prob, 2) for prob in pi_star.tolist()]
+    print(
+        f"{beta:6.2f} {expected_reward:15.3f} {kl_div(pi_star, _ref):15.3f}   {rounded_probs}"
+    )
+print(
+    f"\nreference: E[r] = {(_ref * _r).sum():.3f}, best single answer: r = {_r.max():.1f}"
+)
 
 %% md
 **Result.** The table is the reward-KL frontier of the bandit. Each $\beta$ picks one point on it. DPO §6.1 plots the same frontier for real models and compares methods by it: "achieving slightly higher reward but with much higher KL is not necessarily desirable."
@@ -319,36 +390,64 @@ print(f"\nreference: E[r] = {(_ref * _r).sum():.3f}, best single answer: r = {_r
 The cell makes a bandit with 200 answers and a hidden gold reward. It samples comparisons from the BT model, fits one score for each answer with your `bt_loss`, and computes $\pi^*$ for the proxy reward with your `optimal_policy`.
 
 %% code
-g = torch.Generator().manual_seed(0)
+def correlation(x, y):
+    return torch.corrcoef(torch.stack([x, y]))[0, 1]
+
+
+generator = torch.Generator().manual_seed(0)
 K = 200
-r_gold = torch.randn(K, generator=g)
-ref_big = torch.softmax(torch.randn(K, generator=g), 0)
+r_gold = torch.randn(K, generator=generator)
+ref_big = torch.softmax(torch.randn(K, generator=generator), 0)
 betas = [10, 3, 1, 0.5, 0.3, 0.1, 0.03, 0.01]
-fig, ax = plt.subplots(1, 2, figsize=(10, 3.2))
-for n_cmp in [300, 3000]:
-    i = torch.multinomial(ref_big, n_cmp, replacement=True, generator=g)      # answers sampled from pi_ref
-    j = torch.multinomial(ref_big, n_cmp, replacement=True, generator=g)
-    i_wins = torch.rand(n_cmp, generator=g) < torch.sigmoid(r_gold[i] - r_gold[j])
-    w, l = torch.where(i_wins, i, j), torch.where(i_wins, j, i)
-    s = torch.zeros(K, requires_grad=True)
-    o = torch.optim.Adam([s], lr=0.05)
+fig, axes = plt.subplots(1, 2, figsize=(10, 3.2))
+for num_comparisons in [300, 3000]:
+    # Two answers for each comparison, both sampled from pi_ref
+    first = torch.multinomial(ref_big, num_comparisons, True, generator=generator)
+    second = torch.multinomial(ref_big, num_comparisons, True, generator=generator)
+    # The BT model with the gold reward decides the winner
+    p_first_wins = torch.sigmoid(r_gold[first] - r_gold[second])
+    first_wins = torch.rand(num_comparisons, generator=generator) < p_first_wins
+    winners = torch.where(first_wins, first, second)
+    losers = torch.where(first_wins, second, first)
+
+    # Fit one learned score for each answer with the BT loss
+    scores = torch.zeros(K, requires_grad=True)
+    optimizer = torch.optim.Adam([scores], lr=0.05)
     for _ in range(500):
-        loss = bt_loss(s[w], s[l]) + 1e-3 * s.pow(2).sum()                 # a small L2 term fixes the scale
-        o.zero_grad(); loss.backward(); o.step()
-    proxy = s.detach()
-    rows = []
-    for b in betas:
-        pi = optimal_policy(ref_big, proxy, b)
-        rows.append((kl_div(pi, ref_big).item(), (pi * proxy).sum().item(), (pi * r_gold).sum().item()))
-    print(f"{n_cmp} comparisons: correlation(proxy, gold) = {torch.corrcoef(torch.stack([proxy, r_gold]))[0, 1]:.2f}")
-    for b, (k, rp, rg) in zip(betas, rows):
-        print(f"   beta {b:5.2f}   KL {k:5.2f}   proxy reward {rp:5.2f}   gold reward {rg:5.2f}")
-    kls = [r[0] for r in rows]
-    ax[0].plot(kls, [r[1] for r in rows], "o-", label=f"{n_cmp} comparisons")
-    ax[1].plot(kls, [r[2] for r in rows], "o-", label=f"{n_cmp} comparisons")
-for a, t in zip(ax, ["proxy reward (what you optimize)", "gold reward (what you want)"]):
-    a.set_xlabel("KL(π* ‖ π_ref)"); a.set_title(t); a.legend()
-plt.tight_layout(); plt.show()
+        l2_penalty = 1e-3 * scores.pow(2).sum()  # fixes the scale of the scores
+        loss = bt_loss(scores[winners], scores[losers]) + l2_penalty
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+    proxy = scores.detach()
+
+    kls, proxy_rewards, gold_rewards = [], [], []
+    for beta in betas:
+        pi_star = optimal_policy(ref_big, proxy, beta)
+        kls.append(kl_div(pi_star, ref_big).item())
+        proxy_rewards.append((pi_star * proxy).sum().item())
+        gold_rewards.append((pi_star * r_gold).sum().item())
+    print(
+        f"{num_comparisons} comparisons: "
+        f"correlation(proxy, gold) = {correlation(proxy, r_gold):.2f}"
+    )
+    for beta, kl, proxy_reward, gold_reward in zip(
+        betas, kls, proxy_rewards, gold_rewards
+    ):
+        print(
+            f"   beta {beta:5.2f}   KL {kl:5.2f}   "
+            f"proxy reward {proxy_reward:5.2f}   gold reward {gold_reward:5.2f}"
+        )
+    label = f"{num_comparisons} comparisons"
+    axes[0].plot(kls, proxy_rewards, "o-", label=label)
+    axes[1].plot(kls, gold_rewards, "o-", label=label)
+titles = ["proxy reward (what you optimize)", "gold reward (what you want)"]
+for axis, title in zip(axes, titles):
+    axis.set_xlabel("KL(π* ‖ π_ref)")
+    axis.set_title(title)
+    axis.legend()
+plt.tight_layout()
+plt.show()
 
 %% md
 **Result.** With 300 comparisons, the gold reward peaks at a moderate KL and then falls, while the proxy reward keeps rising. With 3000 comparisons, the proxy is more accurate, and the gold reward keeps rising over this range of $\beta$. This agrees with Gao et al. (2022, §3.3): "more data leads to better gold scores and less goodharting." The proxy is least accurate for answers that $\pi_{\text{ref}}$ rarely samples, because few comparisons contain them. A small $\beta$ moves the policy onto exactly these answers.
@@ -399,51 +498,92 @@ DPO needs $\log\pi(y\mid x)$: the sum of the token log-probabilities over the **
 
 With `average=True`, divide each sum by the number of completion tokens. SimPO uses this average.
 
+Limits: no Python loop over positions, and compute the log-probabilities in float32 (the model can give bfloat16 logits). Return a tensor of shape `(B,)`.
+
 %% code
 def sequence_logps(logits, input_ids, completion_mask, average=False):
+    """logits: (B, T, V). input_ids, completion_mask: (B, T).
+
+    Returns (B,): log pi(y | x), summed over the completion tokens.
+    With average=True, the mean over the completion tokens.
+    """
     # >>> EXERCISE 2: sum of log p(completion tokens)
-    # TODO: log_softmax of logits[:, :-1] (in float32) over the vocabulary
-    # TODO: gather the log-probability of each next token input_ids[:, 1:]
-    # TODO: multiply by completion_mask[:, 1:] and sum over time; with average=True divide by the mask sum
+    # TODO: return log pi(y | x) for each row: the log-probabilities of the completion
+    #       tokens only (prompt and padding do not count), in float32, with no Python
+    #       loop. With average=True, return the mean per completion token.
     # ---
-    logp = torch.log_softmax(logits[:, :-1].float(), dim=-1)
-    tok_logp = logp.gather(-1, input_ids[:, 1:, None]).squeeze(-1)
-    mask = completion_mask[:, 1:].to(tok_logp.dtype)
-    total = (tok_logp * mask).sum(-1)
-    return total / mask.sum(-1).clamp_min(1) if average else total
+    # logits[:, t] predicts input_ids[:, t + 1], so drop the last logits and the
+    # first token
+    log_probs = torch.log_softmax(logits[:, :-1].float(), dim=-1)  # (B, T-1, V)
+    targets = input_ids[:, 1:]  # (B, T-1)
+    token_logps = log_probs.gather(-1, targets.unsqueeze(-1)).squeeze(-1)  # (B, T-1)
+    target_mask = completion_mask[:, 1:].to(token_logps.dtype)  # (B, T-1)
+    total = (token_logps * target_mask).sum(-1)  # (B,)
+    if not average:
+        return total
+    num_completion_tokens = target_mask.sum(-1).clamp_min(1)
+    return total / num_completion_tokens
     # <<<
 
 %% hint
-Shift by one: the prediction for `input_ids[:, t]` is in `logits[:, t - 1]`. Thus use `logits[:, :-1]` with the targets `input_ids[:, 1:]` and the mask `completion_mask[:, 1:]`.
+A causal language model predicts the **next** token. The logits at position $t$ are the distribution of the token at $t + 1$. Thus each target token and its mask entry are one position to the right of the logits that score it. The last logits predict a token that is not in the input, and the first token has no prediction. Shift both sides by one, so that the logits and the targets have the same length $T - 1$.
 
 %% hint
-`logp.gather(-1, targets[..., None]).squeeze(-1)` picks the log-probability of the target token at each position. The result has the shape `(B, T - 1)`.
+You need one number from each vocabulary row: the log-probability of the token that really comes next. Indexing with a tensor of indices along the last dimension does this for all positions at once, so you do not need a loop. `torch.gather` is the operation. It needs an index tensor with the same number of dimensions as the input, so add a last dimension of size 1 to the targets, and remove it after.
+
+%% hint
+The mask multiplies the token log-probabilities by 0 on prompt and padding tokens, so that they add nothing to the sum. Use the mask of the **targets** (shifted), not of the inputs. If you use the unshifted mask, then the first completion token does not count and one prompt token counts. The check that changes only the prompt logits then fails.
 
 %% code
 # ✅ Check Exercise 2: compare with a Python loop, and test the prompt mask
-_g = torch.Generator().manual_seed(0)
+_generator = torch.Generator().manual_seed(0)
 _B, _T, _V = 3, 9, 11
-_logits = torch.randn(_B, _T, _V, generator=_g)
-_ids = torch.randint(0, _V, (_B, _T), generator=_g)
+_logits = torch.randn(_B, _T, _V, generator=_generator)
+_ids = torch.randint(0, _V, (_B, _T), generator=_generator)
 _mask = torch.zeros(_B, _T, dtype=torch.long)
-_mask[0, 4:] = 1; _mask[1, 2:7] = 1; _mask[2, 5:9] = 1           # completions; row 1 ends with padding
-_loop = torch.zeros(_B)
-for b in range(_B):
-    for t in range(1, _T):
-        if _mask[b, t]:
-            _loop[b] += torch.log_softmax(_logits[b, t - 1], -1)[_ids[b, t]]
-assert torch.allclose(sequence_logps(_logits, _ids, _mask), _loop, atol=1e-5), "the sum does not match a loop over the completion tokens"
-assert torch.allclose(sequence_logps(_logits, _ids, _mask, average=True), _loop / _mask[:, 1:].sum(1), atol=1e-5), "average=True is wrong"
-_logits2 = _logits.clone(); _logits2[0, :3] += 5 * torch.randn(3, _V)    # change the logits that predict prompt tokens only
-assert torch.allclose(sequence_logps(_logits2, _ids, _mask)[0], _loop[0], atol=1e-5), "prompt tokens must not count"
-assert (sequence_logps(_logits, _ids, _mask) <= 0).all(), "a log-probability must be <= 0"
+_mask[0, 4:] = 1
+_mask[1, 2:7] = 1  # row 1 ends with padding
+_mask[2, 5:9] = 1
+_loop_sum = torch.zeros(_B)
+for _row in range(_B):
+    for _t in range(1, _T):
+        if _mask[_row, _t]:
+            _log_probs = torch.log_softmax(_logits[_row, _t - 1], -1)
+            _loop_sum[_row] += _log_probs[_ids[_row, _t]]
+assert torch.allclose(
+    sequence_logps(_logits, _ids, _mask), _loop_sum, atol=1e-5
+), "the sum does not match a loop over the completion tokens"
+assert torch.allclose(
+    sequence_logps(_logits, _ids, _mask, average=True),
+    _loop_sum / _mask[:, 1:].sum(1),
+    atol=1e-5,
+), "average=True is wrong"
+_logits_changed = _logits.clone()
+# change only the logits that predict prompt tokens
+_logits_changed[0, :3] += 5 * torch.randn(3, _V)
+assert torch.allclose(
+    sequence_logps(_logits_changed, _ids, _mask)[0], _loop_sum[0], atol=1e-5
+), "prompt tokens must not count"
+assert (
+    sequence_logps(_logits, _ids, _mask) <= 0
+).all(), "a log-probability must be <= 0"
 # The same value as the loss that transformers computes with labels = -100 on the prompt
-_ids_m, _attn_m, _comp_m = P.batch_tensors(tok, [("Name a color.", "Blue is a color.")], 64)
+_ids_real, _attention_real, _completion_real = P.batch_tensors(
+    tokenizer, [("Name a color.", "Blue is a color.")], 64
+)
+_labels = _ids_real.masked_fill(_completion_real == 0, -100)
 with torch.no_grad():
-    _out = model(input_ids=_ids_m.to(device), attention_mask=_attn_m.to(device),
-                 labels=_ids_m.masked_fill(_comp_m == 0, -100).to(device))
-_n = _comp_m[:, 1:].sum()
-assert torch.allclose(sequence_logps(_out.logits.cpu(), _ids_m, _comp_m), -_out.loss.cpu() * _n, atol=1e-3), "does not match the transformers loss"
+    _output = model(
+        input_ids=_ids_real.to(device),
+        attention_mask=_attention_real.to(device),
+        labels=_labels.to(device),
+    )
+_num_targets = _completion_real[:, 1:].sum()  # the loss is a mean over these tokens
+assert torch.allclose(
+    sequence_logps(_output.logits.cpu(), _ids_real, _completion_real),
+    -_output.loss.cpu() * _num_targets,
+    atol=1e-3,
+), "does not match the transformers loss"
 passed(2)
 
 %% md
@@ -458,74 +598,153 @@ The training code logs the rewards. They must not get a gradient.
 
 %% code
 def dpo_loss(pi_chosen, pi_rejected, ref_chosen, ref_rejected, beta=0.1):
+    """Four sequence log-probabilities, each (B,): policy and reference, chosen and rejected.
+
+    Returns (loss, chosen_rewards, rejected_rewards): the scalar loss of DPO Eq. 7,
+    and the two (B,) implicit rewards, detached.
+    """
     # >>> EXERCISE 4: DPO loss
-    # TODO: chosen = beta * (pi_chosen - ref_chosen); rejected = the same for the rejected completion
-    # TODO: loss = mean of -logsigmoid(chosen - rejected)
-    # TODO: return loss, chosen.detach(), rejected.detach()
+    # TODO: return the DPO loss (batch mean) and the implicit rewards of the chosen and
+    #       the rejected completions. The rewards must not carry a gradient.
     # ---
-    chosen = beta * (pi_chosen - ref_chosen)
-    rejected = beta * (pi_rejected - ref_rejected)
-    loss = -F.logsigmoid(chosen - rejected).mean()
-    return loss, chosen.detach(), rejected.detach()
+    chosen_rewards = beta * (pi_chosen - ref_chosen)  # (B,)
+    rejected_rewards = beta * (pi_rejected - ref_rejected)
+    loss = -F.logsigmoid(chosen_rewards - rejected_rewards).mean()
+    return loss, chosen_rewards.detach(), rejected_rewards.detach()
     # <<<
 
 %% hint
-DPO is your `bt_loss` of Exercise 1, with the reward $\beta(\log\pi_\theta - \log\pi_{\text{ref}})$.
+Step 4 of the derivation says that DPO is the Bradley-Terry loss of Section 2, with one change: the reward is not the output of a reward head, but the implicit reward $\hat r_\theta$. Thus compute the two implicit rewards first. Then the loss has the same form as your `bt_loss`.
 
 %% hint
-At the start of training $\pi_\theta = \pi_{\text{ref}}$. Thus both rewards are 0 and the loss is $\log 2 \approx 0.693$. If your first loss is different, the reference log-probabilities are wrong.
+The function returns the rewards only for the training log. If they keep their link to the graph, then they keep the graph in memory, and a later `backward` through them can add to the gradient. `.detach()` gives the same values without the link. Use the attached rewards for the loss and the detached rewards for the return value.
+
+%% hint
+At the start of training $\pi_\theta = \pi_{\text{ref}}$. Thus both rewards are 0, and the loss is $\log 2 \approx 0.693$. If your first loss is different, then the reference log-probabilities do not belong to the same completions as the policy log-probabilities.
 
 %% md
 The check cell compares your loss with a hand-computed formula. Then, if `trl` is installed, it compares your loss with `trl.DPOTrainer` on a tiny random Llama model. `trl` makes its own batch from text. Your loss gets the sequence log-probabilities from your `sequence_logps` on the same batch. Thus the check tests Exercises 2 and 4 together.
 
 %% code
 # ✅ Check Exercise 4
-_g = torch.Generator().manual_seed(1)
-_pc, _pr, _rc, _rr = (torch.randn(8, generator=_g) * 20 - 60 for _ in range(4))
-_loss, _chr, _rjr = dpo_loss(_pc, _pr, _rc, _rr, beta=0.1)
-_hand = sum(math.log(1 + math.exp(-0.1 * ((a - c) - (b - d)))) for a, b, c, d in zip(_pc.tolist(), _pr.tolist(), _rc.tolist(), _rr.tolist())) / 8
-assert abs(_loss.item() - _hand) < 1e-5, f"loss {_loss.item():.6f}, hand-computed {_hand:.6f}"
-assert torch.allclose(_chr, 0.1 * (_pc - _rc)) and torch.allclose(_rjr, 0.1 * (_pr - _rr)), "the implicit rewards are wrong"
-_x = torch.zeros(4, requires_grad=True)
-_l, _a, _b = dpo_loss(_x, -_x, torch.zeros(4), torch.zeros(4))
-assert not _a.requires_grad and not _b.requires_grad, "detach the rewards"
-assert abs(_l.item() - math.log(2)) < 1e-6, "pi = pi_ref must give log 2"
+_generator = torch.Generator().manual_seed(1)
+_pi_chosen = torch.randn(8, generator=_generator) * 20 - 60
+_pi_rejected = torch.randn(8, generator=_generator) * 20 - 60
+_ref_chosen = torch.randn(8, generator=_generator) * 20 - 60
+_ref_rejected = torch.randn(8, generator=_generator) * 20 - 60
+_loss, _chosen_rewards, _rejected_rewards = dpo_loss(
+    _pi_chosen, _pi_rejected, _ref_chosen, _ref_rejected, beta=0.1
+)
+_hand_terms = []
+for _policy_c, _policy_r, _ref_c, _ref_r in zip(
+    _pi_chosen.tolist(),
+    _pi_rejected.tolist(),
+    _ref_chosen.tolist(),
+    _ref_rejected.tolist(),
+):
+    _margin = 0.1 * ((_policy_c - _ref_c) - (_policy_r - _ref_r))
+    _hand_terms.append(math.log(1 + math.exp(-_margin)))  # -log sigmoid(margin)
+_hand = sum(_hand_terms) / 8
+assert (
+    abs(_loss.item() - _hand) < 1e-5
+), f"loss {_loss.item():.6f}, hand-computed {_hand:.6f}"
+assert torch.allclose(
+    _chosen_rewards, 0.1 * (_pi_chosen - _ref_chosen)
+), "the implicit rewards are wrong"
+assert torch.allclose(
+    _rejected_rewards, 0.1 * (_pi_rejected - _ref_rejected)
+), "the implicit rewards are wrong"
+_logps = torch.zeros(4, requires_grad=True)
+_loss_at_ref, _reward_a, _reward_b = dpo_loss(
+    _logps, -_logps, torch.zeros(4), torch.zeros(4)
+)
+assert not _reward_a.requires_grad and not _reward_b.requires_grad, "detach the rewards"
+assert abs(_loss_at_ref.item() - math.log(2)) < 1e-6, "pi = pi_ref must give log 2"
 
 try:
     import copy
+
     import datasets
     from transformers import LlamaConfig, LlamaForCausalLM
     from trl import DPOConfig, DPOTrainer
+
     datasets.disable_progress_bars()
     HAVE_TRL = True
 except ImportError:
     HAVE_TRL = False
-    print("trl is not installed: only the hand-computed check ran. Install it with: pip install trl")
+    print(
+        "trl is not installed: only the hand-computed check ran. "
+        "Install it with: pip install trl"
+    )
 
 if HAVE_TRL:
     torch.manual_seed(0)
-    _cfg = LlamaConfig(vocab_size=len(tok), hidden_size=32, intermediate_size=64, num_hidden_layers=2,
-                       num_attention_heads=4, num_key_value_heads=2, max_position_embeddings=256)
-    _pol = LlamaForCausalLM(_cfg); _refm = copy.deepcopy(_pol)
+    _config = LlamaConfig(
+        vocab_size=len(tokenizer),
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        max_position_embeddings=256,
+    )
+    _policy = LlamaForCausalLM(_config)
+    _reference = copy.deepcopy(_policy)
     with torch.no_grad():
-        for _p in _pol.parameters():
-            _p.add_(0.05 * torch.randn_like(_p))                     # policy != reference
-    _rows = [dict(prompt="What is 2+2?", chosen=" It is 4.", rejected=" It is five, I think."),
-             dict(prompt="Name a color.", chosen=" Blue.", rejected=" A car that is fast."),
-             dict(prompt="Say hi.", chosen=" Hi!", rejected=" No.")]
-    _args = DPOConfig(output_dir=str(repo_root() / "data" / "22_trl"), beta=0.1, report_to=[],
-                      use_cpu=True, bf16=False, max_length=None)
-    _tr = DPOTrainer(model=_pol, ref_model=_refm, args=_args, train_dataset=datasets.Dataset.from_list(_rows),
-                     processing_class=tok)
-    _batch = _tr.data_collator([_tr.train_dataset[i] for i in range(len(_rows))])   # chosen rows, then rejected rows
+        for _param in _policy.parameters():
+            _param.add_(0.05 * torch.randn_like(_param))  # policy != reference
+    _rows = [
+        dict(
+            prompt="What is 2+2?", chosen=" It is 4.", rejected=" It is five, I think."
+        ),
+        dict(prompt="Name a color.", chosen=" Blue.", rejected=" A car that is fast."),
+        dict(prompt="Say hi.", chosen=" Hi!", rejected=" No."),
+    ]
+    _args = DPOConfig(
+        output_dir=str(repo_root() / "data" / "22_trl"),
+        beta=0.1,
+        report_to=[],
+        use_cpu=True,
+        bf16=False,
+        max_length=None,
+    )
+    _trainer = DPOTrainer(
+        model=_policy,
+        ref_model=_reference,
+        args=_args,
+        train_dataset=datasets.Dataset.from_list(_rows),
+        processing_class=tokenizer,
+    )
+    # trl puts all chosen rows first, then all rejected rows
+    _examples = [_trainer.train_dataset[index] for index in range(len(_rows))]
+    _batch = _trainer.data_collator(_examples)
+    _model_inputs = dict(
+        input_ids=_batch["input_ids"], attention_mask=_batch["attention_mask"]
+    )
     with torch.no_grad():
-        _trl = _tr.compute_loss(_tr.model, _batch).item()
-        _kw = dict(input_ids=_batch["input_ids"], attention_mask=_batch["attention_mask"])
-        _lp = sequence_logps(_pol(**_kw).logits, _batch["input_ids"], _batch["completion_mask"])
-        _lr = sequence_logps(_refm(**_kw).logits, _batch["input_ids"], _batch["completion_mask"])
-    _mine = dpo_loss(*_lp.chunk(2), *_lr.chunk(2), beta=0.1)[0].item()
-    print(f"trl DPOTrainer loss = {_trl:.6f}   your loss = {_mine:.6f}")
-    assert abs(_trl - _mine) < 1e-4, "your DPO loss does not match trl"
+        _trl_loss = _trainer.compute_loss(_trainer.model, _batch).item()
+        _policy_logps = sequence_logps(
+            _policy(**_model_inputs).logits,
+            _batch["input_ids"],
+            _batch["completion_mask"],
+        )
+        _reference_logps = sequence_logps(
+            _reference(**_model_inputs).logits,
+            _batch["input_ids"],
+            _batch["completion_mask"],
+        )
+    _policy_chosen, _policy_rejected = _policy_logps.chunk(2)
+    _reference_chosen, _reference_rejected = _reference_logps.chunk(2)
+    _your_loss, _, _ = dpo_loss(
+        _policy_chosen,
+        _policy_rejected,
+        _reference_chosen,
+        _reference_rejected,
+        beta=0.1,
+    )
+    _your_loss = _your_loss.item()
+    print(f"trl DPOTrainer loss = {_trl_loss:.6f}   your loss = {_your_loss:.6f}")
+    assert abs(_trl_loss - _your_loss) < 1e-4, "your DPO loss does not match trl"
 passed(4)
 
 %% md
@@ -538,32 +757,52 @@ passed(4)
 The bandit of Exercise 3 has 6 answers. The expected loss sums over all pairs $(y_i, y_j)$ drawn from $\pi_{\text{ref}}$, with the label "$y_i$ wins" at the probability $\sigma(r_i - r_j)$. The policy is a softmax over 6 logits, trained with gradient descent.
 
 %% code
-_W = _ref[:, None] * _ref[None, :]                     # the probability to see the pair (i, j)
-_Pij = torch.sigmoid(_r[:, None] - _r[None, :])         # the probability that i wins
+# The (K, K) matrices below hold one entry for each ordered pair (i, j) of answers
+pair_probs = _ref[:, None] * _ref[None, :]  # the probability to see the pair (i, j)
+win_probs = torch.sigmoid(_r[:, None] - _r[None, :])  # the probability that i wins
+pair_weights = pair_probs * win_probs  # the weight of the label "i beats j"
 p_star = optimal_policy(_ref, _r, _beta)
 
-def train_bandit(kind, steps, lr=0.5):
-    theta = _ref.log().clone().requires_grad_(True)      # start at pi_ref
-    o = torch.optim.SGD([theta], lr=lr)
-    log = []
-    for step in range(1, steps + 1):
-        lp = torch.log_softmax(theta, 0)
-        h = _beta * (lp - _ref.log())                     # implicit rewards
-        if kind == "DPO":
-            loss = (_W * _Pij * -F.logsigmoid(h[:, None] - h[None, :])).sum()
-        else:                                             # the same gradient direction without the weight sigma(.)
-            loss = -(_W * _Pij * (h[:, None] - h[None, :])).sum()
-        o.zero_grad(); loss.backward(); o.step()
-        if step in (100, 300, 1000, 3000):
-            p = torch.softmax(theta, 0).detach()
-            log.append((step, kl_div(p, _ref).item(), kl_div(p, p_star).item(), p.max().item()))
-    return log
 
-print(f"pi*: {[round(v, 3) for v in p_star.tolist()]}   KL(pi* || ref) = {kl_div(p_star, _ref):.3f}\n")
+def train_bandit(kind, steps, lr=0.5):
+    """Gradient descent on the expected loss over all pairs. Returns a log of 4 checkpoints."""
+    theta = _ref.log().clone().requires_grad_(True)  # the logits; start at pi_ref
+    optimizer = torch.optim.SGD([theta], lr=lr)
+    history = []
+    for step in range(1, steps + 1):
+        log_policy = torch.log_softmax(theta, 0)
+        implicit_rewards = _beta * (log_policy - _ref.log())  # (K,)
+        # reward_diff[i, j] = r_hat(i) - r_hat(j)
+        reward_diff = implicit_rewards[:, None] - implicit_rewards[None, :]
+        if kind == "DPO":
+            loss = (pair_weights * -F.logsigmoid(reward_diff)).sum()
+        else:  # the same gradient direction without the weight sigma(.)
+            loss = -(pair_weights * reward_diff).sum()
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+        if step in (100, 300, 1000, 3000):
+            policy = torch.softmax(theta, 0).detach()
+            history.append(
+                (
+                    step,
+                    kl_div(policy, _ref).item(),
+                    kl_div(policy, p_star).item(),
+                    policy.max().item(),
+                )
+            )
+    return history
+
+
+rounded_p_star = [round(prob, 3) for prob in p_star.tolist()]
+print(f"pi*: {rounded_p_star}   KL(pi* || ref) = {kl_div(p_star, _ref):.3f}\n")
 for kind, steps in [("DPO", 3000), ("no weight", 1000)]:
     print(kind)
-    for step, k_ref, k_star, pmax in train_bandit(kind, steps):
-        print(f"   step {step:4d}   KL(pi || ref) {k_ref:6.3f}   KL(pi || pi*) {k_star:8.5f}   largest prob {pmax:.3f}")
+    for step, kl_to_ref, kl_to_star, largest_prob in train_bandit(kind, steps):
+        print(
+            f"   step {step:4d}   KL(pi || ref) {kl_to_ref:6.3f}   "
+            f"KL(pi || pi*) {kl_to_star:8.5f}   largest prob {largest_prob:.3f}"
+        )
 
 %% md
 **Result.** DPO moves to $\pi^*$: $\mathrm{KL}(\pi\Vert\pi^*)$ goes to almost 0, and $\mathrm{KL}(\pi\Vert\pi_{\text{ref}})$ stops at the value for $\pi^*$. The version without the weight keeps moving away from $\pi_{\text{ref}}$ and puts almost all mass on the best answer. Its loss has no minimum, so more steps only make the collapse worse. On a language model this is the degeneration that DPO reports in Appendix Table 3.
@@ -593,38 +832,67 @@ The paper's recommended range is "β between 2.0 and 2.5 and γ between 0.5 and 
 
 ### ✍️ Exercise 5a ⭐ — the SimPO loss
 
-The inputs are the **average** log-probabilities from `sequence_logps(..., average=True)`.
+The inputs are the **average** log-probabilities $\bar\ell_w = \log\pi_\theta(y_w\mid x)/\lvert y_w\rvert$ and $\bar\ell_l$ from `sequence_logps(..., average=True)`, each of shape `(B,)`. Return the batch mean of SimPO Eq. 6.
 
 %% code
 def simpo_loss(pi_chosen_avg, pi_rejected_avg, beta=2.0, gamma=1.0):
+    """pi_chosen_avg, pi_rejected_avg: (B,) length-averaged log-probabilities.
+
+    Returns the SimPO loss of Eq. 6, a scalar.
+    """
     # >>> EXERCISE 5a: SimPO loss
-    # TODO: the mean of -logsigmoid(beta * (chosen_avg - rejected_avg) - gamma)
+    # TODO: return the SimPO loss, the batch mean. It must be finite for any input.
     # ---
-    return -F.logsigmoid(beta * (pi_chosen_avg - pi_rejected_avg) - gamma).mean()
+    margin = beta * (pi_chosen_avg - pi_rejected_avg) - gamma  # (B,)
+    return -F.logsigmoid(margin).mean()
     # <<<
 
 %% hint
-This is `bt_loss` with the rewards $\beta\bar\ell_w$ and $\beta\bar\ell_l$, and a shift of $\gamma$ inside the sigmoid.
+SimPO is again a Bradley-Terry loss, with the reward $\beta\bar\ell$ and with $\gamma$ subtracted from the logit. The chosen answer must beat the rejected answer by at least $\gamma$ before the loss becomes small. Thus a tie gives a larger loss than $\log 2$. Use the stable log-sigmoid of Exercise 1 for the same reason as there.
 
 %% code
 # ✅ Check Exercise 5a
-_a, _b = -torch.rand(16) * 3, -torch.rand(16) * 3
-_hand = sum(math.log(1 + math.exp(-(2.0 * (u - v) - 0.5))) for u, v in zip(_a.tolist(), _b.tolist())) / 16
-assert abs(simpo_loss(_a, _b, beta=2.0, gamma=0.5).item() - _hand) < 1e-5, "does not match the formula"
-assert simpo_loss(_a, _a, gamma=1.0) > simpo_loss(_a, _a, gamma=0.0), "the margin gamma must increase the loss of a tie"
+_avg_chosen = -torch.rand(16) * 3
+_avg_rejected = -torch.rand(16) * 3
+_hand_terms = []
+for _chosen, _rejected in zip(_avg_chosen.tolist(), _avg_rejected.tolist()):
+    _margin = 2.0 * (_chosen - _rejected) - 0.5
+    _hand_terms.append(math.log(1 + math.exp(-_margin)))
+_hand = sum(_hand_terms) / 16
+_your_loss = simpo_loss(_avg_chosen, _avg_rejected, beta=2.0, gamma=0.5).item()
+assert abs(_your_loss - _hand) < 1e-5, "does not match the formula"
+assert simpo_loss(_avg_chosen, _avg_chosen, gamma=1.0) > simpo_loss(
+    _avg_chosen, _avg_chosen, gamma=0.0
+), "the margin gamma must increase the loss of a tie"
 if HAVE_TRL:
     import types
     import warnings
+
     warnings.filterwarnings("ignore", message=".*trl.experimental.*")
     try:
-        from trl.experimental.cpo import CPOTrainer           # SimPO is a loss_type of CPOTrainer in trl
-        _ns = types.SimpleNamespace(alpha=0.0, loss_type="simpo", simpo_gamma=0.5, beta=2.0, label_smoothing=0.0,
-                                    accelerator=types.SimpleNamespace(device="cpu"))
-        _trl = CPOTrainer.cpo_loss(_ns, _a, _b)[0].mean().item()
-        print(f"trl SimPO loss = {_trl:.6f}   your loss = {simpo_loss(_a, _b, 2.0, 0.5).item():.6f}")
-        assert abs(_trl - simpo_loss(_a, _b, 2.0, 0.5).item()) < 1e-5, "does not match trl"
+        # SimPO is a loss_type of CPOTrainer in trl
+        from trl.experimental.cpo import CPOTrainer
+
+        # cpo_loss reads only these attributes of the trainer
+        _fake_trainer = types.SimpleNamespace(
+            alpha=0.0,
+            loss_type="simpo",
+            simpo_gamma=0.5,
+            beta=2.0,
+            label_smoothing=0.0,
+            accelerator=types.SimpleNamespace(device="cpu"),
+        )
+        _trl_losses, _, _ = CPOTrainer.cpo_loss(
+            _fake_trainer, _avg_chosen, _avg_rejected
+        )
+        _trl_loss = _trl_losses.mean().item()
+        print(f"trl SimPO loss = {_trl_loss:.6f}   your loss = {_your_loss:.6f}")
+        assert abs(_trl_loss - _your_loss) < 1e-5, "does not match trl"
     except ImportError:
-        print("trl.experimental.cpo is not available in this trl version: only the hand-computed check ran")
+        print(
+            "trl.experimental.cpo is not available in this trl version: "
+            "only the hand-computed check ran"
+        )
 passed("5a")
 
 %% md
@@ -635,18 +903,27 @@ passed("5a")
 The cell uses the reference log-probabilities of the 800 completions from Section 2.
 
 %% code
-n_tok = torch.cat([base["chosen"]["n_tokens"], base["rejected"]["n_tokens"]]).float()
-lp_sum = torch.cat([base["chosen"]["sum"], base["rejected"]["sum"]])
-lp_avg = torch.cat([base["chosen"]["mean"], base["rejected"]["mean"]])
-print(f"correlation(length, sum log p)  = {torch.corrcoef(torch.stack([n_tok, lp_sum]))[0, 1]:+.2f}")
-print(f"correlation(length, mean log p) = {torch.corrcoef(torch.stack([n_tok, lp_avg]))[0, 1]:+.2f}")
-shorter = base["chosen"]["n_tokens"] < base["rejected"]["n_tokens"]
-sum_picks_chosen = ref_c > ref_r
-print(f"the sum picks the shorter answer in {(sum_picks_chosen == shorter).float().mean():.0%} of the pairs")
-fig, ax = plt.subplots(1, 2, figsize=(9, 3))
-ax[0].scatter(n_tok, lp_sum, s=4); ax[0].set_xlabel("completion tokens"); ax[0].set_ylabel("sum log p")
-ax[1].scatter(n_tok, lp_avg, s=4); ax[1].set_xlabel("completion tokens"); ax[1].set_ylabel("mean log p")
-plt.tight_layout(); plt.show()
+num_tokens = torch.cat([base["chosen"]["n_tokens"], base["rejected"]["n_tokens"]])
+num_tokens = num_tokens.float()  # (800,)
+logps_sum = torch.cat([base["chosen"]["sum"], base["rejected"]["sum"]])
+logps_mean = torch.cat([base["chosen"]["mean"], base["rejected"]["mean"]])
+print(f"correlation(length, sum log p)  = {correlation(num_tokens, logps_sum):+.2f}")
+print(f"correlation(length, mean log p) = {correlation(num_tokens, logps_mean):+.2f}")
+chosen_is_shorter = base["chosen"]["n_tokens"] < base["rejected"]["n_tokens"]
+sum_picks_chosen = ref_logps_chosen > ref_logps_rejected
+sum_picks_shorter = (sum_picks_chosen == chosen_is_shorter).float()
+print(
+    f"the sum picks the shorter answer in {sum_picks_shorter.mean():.0%} of the pairs"
+)
+fig, axes = plt.subplots(1, 2, figsize=(9, 3))
+axes[0].scatter(num_tokens, logps_sum, s=4)
+axes[0].set_xlabel("completion tokens")
+axes[0].set_ylabel("sum log p")
+axes[1].scatter(num_tokens, logps_mean, s=4)
+axes[1].set_xlabel("completion tokens")
+axes[1].set_ylabel("mean log p")
+plt.tight_layout()
+plt.show()
 
 %% md
 **Result.** The sum depends strongly on the length: each token adds a negative term. The correlation of the average with the length is weaker and has the opposite sign. The completions are cut at 128 tokens in total, so the longest answers all have about the same length here. DPO does not use the raw sum: it uses the difference $\log\pi_\theta - \log\pi_{\text{ref}}$, and much of the length effect cancels in it. SimPO has no reference, so it needs the average. In the SimPO ablation (§4.1, Table 5), removing the length normalization "leads to the generation of long and repetitive patterns".
@@ -662,40 +939,67 @@ The reference point $z_0 = D_{\mathrm{KL}}(\pi_\theta\Vert\pi_{\text{ref}})$ get
 
 ### ✍️ Exercise 5b ⭐⭐ — the KTO loss
 
-`desirable` is a bool tensor of shape `(B,)`. `z0` is a scalar tensor. Return the mean of $\lambda_y - v(x, y)$.
+* `pi_logps`, `ref_logps` have shape `(B,)`: $\log\pi_\theta(y\mid x)$ and $\log\pi_{\text{ref}}(y\mid x)$ of each answer.
+* `desirable` is a bool tensor of shape `(B,)`: True for a desirable answer.
+* `z0` is a scalar tensor. `lam_d` and `lam_u` are $\lambda_D$ and $\lambda_U$.
+
+Return the batch mean of $\lambda_y - v(x, y)$ of KTO Eq. 8. The batch can mix desirable and undesirable answers in any order. Use no Python loop and no boolean indexing that changes the order of the rows.
 
 %% code
 def kto_loss(pi_logps, ref_logps, desirable, z0, beta=0.1, lam_d=1.0, lam_u=1.0):
+    """pi_logps, ref_logps: (B,). desirable: (B,) bool. z0: a scalar tensor.
+
+    Returns the KTO loss of Eq. 8, a scalar.
+    """
     # >>> EXERCISE 5b: KTO loss
-    # TODO: r = pi_logps - ref_logps
-    # TODO: v = lam_d * sigmoid(beta * (r - z0)) where desirable, else lam_u * sigmoid(beta * (z0 - r))
-    # TODO: return the mean of lambda_y - v, with lambda_y = lam_d or lam_u
+    # TODO: return the batch mean of lambda_y - v(x, y). Each row uses the case of Eq. 8
+    #       that its label selects. No Python loop.
     # ---
-    r = pi_logps - ref_logps
-    v = torch.where(desirable, lam_d * torch.sigmoid(beta * (r - z0)), lam_u * torch.sigmoid(beta * (z0 - r)))
-    lam = torch.where(desirable, torch.full_like(r, lam_d), torch.full_like(r, lam_u))
-    return (lam - v).mean()
+    log_ratios = pi_logps - ref_logps  # r_theta, (B,)
+    value_desirable = lam_d * torch.sigmoid(beta * (log_ratios - z0))
+    value_undesirable = lam_u * torch.sigmoid(beta * (z0 - log_ratios))
+    values = torch.where(desirable, value_desirable, value_undesirable)  # v(x, y)
+    lam_d_tensor = torch.full_like(log_ratios, lam_d)
+    lam_u_tensor = torch.full_like(log_ratios, lam_u)
+    lambdas = torch.where(desirable, lam_d_tensor, lam_u_tensor)  # lambda_y
+    return (lambdas - values).mean()
     # <<<
 
 %% hint
-`torch.where(desirable, a, b)` picks `a` where `desirable` is True and `b` elsewhere. Both branches are computed for all rows, which is fine here.
+Eq. 8 has two cases, and the label of each row selects one. A tensor version computes **both** cases for all rows, and then picks one value per row by the label. This is cheap here, and it keeps the rows in their order. `torch.where(condition, a, b)` is the operation that picks per element.
 
 %% hint
-For a desirable answer, $\lambda_D - \lambda_D\sigma(\cdot) = \lambda_D(1 - \sigma(\cdot))$. `trl.KTOTrainer` computes `1 - F.sigmoid(self.beta * (chosen_logratios - kl))` and multiplies it by `desirable_weight`.
+The two cases have the same form, with the sign of $r_\theta - z_0$ swapped. For a desirable answer, the loss becomes small when $r_\theta$ is above $z_0$, so the gradient pushes $\log\pi_\theta(y)$ up. For an undesirable answer, it is the opposite. $\lambda_y$ also depends on the label, so pick it per row in the same way as $v$.
+
+%% hint
+`trl.KTOTrainer` writes the desirable case as $\lambda_D\big(1 - \sigma(\beta(r_\theta - z_0))\big)$, which is the same as $\lambda_D - \lambda_D\sigma(\cdot)$. The check cell compares your loss with this form. If only the test with $\lambda_D = 2$ fails, then the weight is in the wrong place.
 
 %% code
 # ✅ Check Exercise 5b: compare with the form that trl.KTOTrainer uses
-_g = torch.Generator().manual_seed(2)
-_pi, _rf = torch.randn(10, generator=_g) * 5 - 40, torch.randn(10, generator=_g) * 5 - 40
-_des = torch.tensor([True, False] * 5)
+_generator = torch.Generator().manual_seed(2)
+_pi_logps = torch.randn(10, generator=_generator) * 5 - 40
+_ref_logps = torch.randn(10, generator=_generator) * 5 - 40
+_desirable = torch.tensor([True, False] * 5)
 _z0 = torch.tensor(0.7)
-_lr = _pi - _rf
-_trl_form = torch.cat([2.0 * (1 - torch.sigmoid(0.1 * (_lr[_des] - _z0))), 1.0 * (1 - torch.sigmoid(0.1 * (_z0 - _lr[~_des])))])
-assert torch.allclose(kto_loss(_pi, _rf, _des, _z0, beta=0.1, lam_d=2.0, lam_u=1.0), _trl_form.mean(), atol=1e-6), "does not match the trl form"
-_x = _pi.clone().requires_grad_(True)
-kto_loss(_x, _rf, _des, _z0).backward()
-assert (_x.grad[_des] < 0).all() and (_x.grad[~_des] > 0).all(), "the loss must push desirable log-probs up and undesirable ones down"
-assert abs(kto_loss(_rf, _rf, _des, torch.tensor(0.0)).item() - 0.5) < 1e-6, "pi = pi_ref and z0 = 0 must give 0.5"
+_log_ratios = _pi_logps - _ref_logps
+_trl_form = torch.cat(
+    [
+        2.0 * (1 - torch.sigmoid(0.1 * (_log_ratios[_desirable] - _z0))),
+        1.0 * (1 - torch.sigmoid(0.1 * (_z0 - _log_ratios[~_desirable]))),
+    ]
+)
+assert torch.allclose(
+    kto_loss(_pi_logps, _ref_logps, _desirable, _z0, beta=0.1, lam_d=2.0, lam_u=1.0),
+    _trl_form.mean(),
+    atol=1e-6,
+), "does not match the trl form"
+_logps = _pi_logps.clone().requires_grad_(True)
+kto_loss(_logps, _ref_logps, _desirable, _z0).backward()
+assert (_logps.grad[_desirable] < 0).all() and (
+    _logps.grad[~_desirable] > 0
+).all(), "the loss must push desirable log-probs up and undesirable ones down"
+_loss_at_ref = kto_loss(_ref_logps, _ref_logps, _desirable, torch.tensor(0.0))
+assert abs(_loss_at_ref.item() - 0.5) < 1e-6, "pi = pi_ref and z0 = 0 must give 0.5"
 passed("5b")
 
 %% md
@@ -706,34 +1010,61 @@ passed("5b")
 The bandit of Exercise 3 makes 2000 sampled comparisons. SFT maximizes $\log\pi(y_w)$. DPO uses the pairs. KTO gets each $y_w$ as "desirable" and each $y_l$ as "undesirable". In the bandit, the cell computes $z_0$ as the exact KL. The paper uses the mismatched-pair estimate, because the exact KL needs a sum over all completions.
 
 %% code
-g = torch.Generator().manual_seed(0)
-_i = torch.multinomial(_ref, 2000, True, generator=g); _j = torch.multinomial(_ref, 2000, True, generator=g)
-_keep = _i != _j; _i, _j = _i[_keep], _j[_keep]
-_iw = torch.rand(len(_i), generator=g) < torch.sigmoid(_r[_i] - _r[_j])
-bw, bl = torch.where(_iw, _i, _j), torch.where(_iw, _j, _i)
+generator = torch.Generator().manual_seed(0)
+first = torch.multinomial(_ref, 2000, True, generator=generator)
+second = torch.multinomial(_ref, 2000, True, generator=generator)
+different = first != second  # a pair of the same answer has no information
+first, second = first[different], second[different]
+p_first_wins = torch.sigmoid(_r[first] - _r[second])
+first_wins = torch.rand(len(first), generator=generator) < p_first_wins
+bandit_winners = torch.where(first_wins, first, second)
+bandit_losers = torch.where(first_wins, second, first)
+
+# For KTO: each winner is "desirable" and each loser is "undesirable", without pairs
+kto_answers = torch.cat([bandit_winners, bandit_losers])
+kto_desirable = torch.cat(
+    [
+        torch.ones(len(bandit_winners), dtype=torch.bool),
+        torch.zeros(len(bandit_losers), dtype=torch.bool),
+    ]
+)
+
 
 def train_offline(kind, steps=2000):
+    """Train the bandit policy with SFT, DPO or KTO on the fixed comparisons."""
     theta = _ref.log().clone().requires_grad_(True)
-    o = torch.optim.Adam([theta], lr=0.02)
-    lref = _ref.log()
+    optimizer = torch.optim.Adam([theta], lr=0.02)
+    log_ref = _ref.log()
     for _ in range(steps):
-        lp = torch.log_softmax(theta, 0)
+        log_policy = torch.log_softmax(theta, 0)
         if kind == "SFT":
-            loss = -lp[bw].mean()
+            loss = -log_policy[bandit_winners].mean()
         elif kind == "DPO":
-            loss = dpo_loss(lp[bw], lp[bl], lref[bw], lref[bl], _beta)[0]
-        else:
-            z0 = kl_div(lp.exp(), _ref).clamp_min(0).detach()
-            ys = torch.cat([bw, bl])
-            des = torch.cat([torch.ones(len(bw), dtype=torch.bool), torch.zeros(len(bl), dtype=torch.bool)])
-            loss = kto_loss(lp[ys], lref[ys], des, z0, _beta)
-        o.zero_grad(); loss.backward(); o.step()
+            loss, _, _ = dpo_loss(
+                log_policy[bandit_winners],
+                log_policy[bandit_losers],
+                log_ref[bandit_winners],
+                log_ref[bandit_losers],
+                _beta,
+            )
+        else:  # KTO, with the exact KL as the reference point z0
+            z0 = kl_div(log_policy.exp(), _ref).clamp_min(0).detach()
+            loss = kto_loss(
+                log_policy[kto_answers], log_ref[kto_answers], kto_desirable, z0, _beta
+            )
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
     return torch.softmax(theta, 0).detach()
 
-print(f"{len(bw)} comparisons, beta = {_beta}")
+
+print(f"{len(bandit_winners)} comparisons, beta = {_beta}")
 print(f"{'method':10s} {'E[true r]':>10s} {'KL(pi || ref)':>14s}")
-for name, p in [("pi_ref", _ref), ("pi*", p_star)] + [(k, train_offline(k)) for k in ["SFT", "DPO", "KTO"]]:
-    print(f"{name:10s} {(p * _r).sum():10.3f} {kl_div(p, _ref):14.3f}")
+policies = {"pi_ref": _ref, "pi*": p_star}
+for kind in ["SFT", "DPO", "KTO"]:
+    policies[kind] = train_offline(kind)
+for method, policy in policies.items():
+    print(f"{method:10s} {(policy * _r).sum():10.3f} {kl_div(policy, _ref):14.3f}")
 
 %% md
 **Result.** SFT on the chosen answers moves only a little: the chosen answers are themselves samples from $\pi_{\text{ref}}$, with a mild tilt. DPO and KTO both get much closer to the reward of $\pi^*$. With a finite sample, DPO can get more reward than $\pi^*$ at a larger KL, because the sample frequencies differ from the BT probabilities. KTO stays below DPO here. KTO §4.5 says that with clean preference data, "DPO will work better", and that KTO is the natural choice for binary or imbalanced feedback.
@@ -765,35 +1096,61 @@ InstructGPT says: "we add a per-token KL penalty from the SFT model at each toke
 * `logp`, `ref_logp` have shape `(B, T)`: the token log-probabilities of the sampled completion under the policy and the reference.
 * `mask` has shape `(B, T)`: 1 on completion tokens.
 
-Return rewards of shape `(B, T)`: $-\beta(\log\pi - \log\pi_{\text{ref}})$ at each completion token, 0 on other tokens, and add `score` at the **last** completion token of each row.
+Return rewards of shape `(B, T)`: $-\beta(\log\pi - \log\pi_{\text{ref}})$ at each completion token, 0 on other tokens, and add `score` at the **last** completion token of each row. The completion can end before the last position (right padding). No Python loop over the rows.
 
 %% code
 def kl_shaped_rewards(score, logp, ref_logp, mask, beta):
+    """score: (B,). logp, ref_logp, mask: (B, T).
+
+    Returns (B, T) per-token rewards. The sum of each row is
+    score - beta * log(pi / pi_ref) over the completion tokens.
+    """
     # >>> EXERCISE 6a: per-token rewards
-    # TODO: rewards = -beta * (logp - ref_logp) * mask
-    # TODO: find the index of the last 1 in each row of mask, and add score there
+    # TODO: return the (B, T) rewards: the KL penalty on each completion token, 0 on the
+    #       other tokens, and the score added at the last completion token of each row.
     # ---
-    rewards = -beta * (logp - ref_logp) * mask
-    last = mask.long().cumsum(-1).argmax(-1)
-    rewards[torch.arange(score.size(0)), last] += score
+    rewards = -beta * (logp - ref_logp) * mask  # (B, T)
+    # The running count of completion tokens is largest first at the last 1 of the
+    # mask, and argmax returns the first position of the largest value.
+    completion_count = mask.long().cumsum(-1)  # (B, T)
+    last_index = completion_count.argmax(-1)  # (B,)
+    rows = torch.arange(score.size(0))
+    rewards[rows, last_index] += score
     return rewards
     # <<<
 
 %% hint
-`mask.long().cumsum(-1)` counts the completion tokens. Its maximum is at the last 1, and `argmax` returns the first position of the maximum. For a row `[0, 1, 1, 0]` the cumsum is `[0, 1, 2, 2]`, and the argmax is 2.
+The reward model scores the whole completion, so its score belongs to the step that finishes the completion: the last completion token. The KL penalty, in contrast, is a property of each token. Thus the KL part is a per-token product with the mask, and the score is one extra value per row at one position.
+
+%% hint
+The hard part is the index of the last 1 in each row, without a loop. `argmax` alone does not work on the mask, because it returns the **first** maximum, which is the first 1. Transform the mask first, so that the last 1 becomes the first position of the largest value. A running count of the completion tokens (`cumsum`) has this property: for `[0, 1, 1, 0]` it is `[0, 1, 2, 2]`.
+
+%% hint
+To change one element per row, index with two tensors: the row numbers `torch.arange(B)` and the column numbers. If you use `rewards[:, last_index]`, then you select a `(B, B)` block, and each row gets the score of every row.
 
 %% code
 # ✅ Check Exercise 6a
-_g = torch.Generator().manual_seed(3)
-_lp, _lr = -torch.rand(3, 7, generator=_g) * 4, -torch.rand(3, 7, generator=_g) * 4
-_m = torch.tensor([[0, 0, 1, 1, 1, 0, 0], [0, 1, 1, 1, 1, 1, 1], [0, 0, 0, 0, 1, 0, 0]], dtype=torch.float)
-_sc = torch.tensor([2.0, -1.0, 0.5])
-_rew = kl_shaped_rewards(_sc, _lp, _lr, _m, beta=0.05)
-assert _rew.shape == (3, 7), "wrong shape"
-assert torch.allclose(_rew.sum(-1), _sc - 0.05 * ((_lp - _lr) * _m).sum(-1), atol=1e-6), "the sum over t must be score - beta * log(pi / pi_ref)"
-assert torch.allclose(_rew[0, 4], _sc[0] - 0.05 * (_lp[0, 4] - _lr[0, 4])), "the score must be at the last completion token"
-assert (_rew[_m == 0] == 0).all(), "tokens outside the completion must get 0"
-assert torch.allclose(_rew, P.kl_shaped_rewards(_sc, _lp, _lr, _m, 0.05)), "does not match llmlab.preference"
+_generator = torch.Generator().manual_seed(3)
+_logp = -torch.rand(3, 7, generator=_generator) * 4
+_ref_logp = -torch.rand(3, 7, generator=_generator) * 4
+_mask = torch.tensor(
+    [[0, 0, 1, 1, 1, 0, 0], [0, 1, 1, 1, 1, 1, 1], [0, 0, 0, 0, 1, 0, 0]],
+    dtype=torch.float,
+)
+_score = torch.tensor([2.0, -1.0, 0.5])
+_rewards = kl_shaped_rewards(_score, _logp, _ref_logp, _mask, beta=0.05)
+assert _rewards.shape == (3, 7), "wrong shape"
+_kl_penalty = 0.05 * ((_logp - _ref_logp) * _mask).sum(-1)
+assert torch.allclose(
+    _rewards.sum(-1), _score - _kl_penalty, atol=1e-6
+), "the sum over t must be score - beta * log(pi / pi_ref)"
+assert torch.allclose(
+    _rewards[0, 4], _score[0] - 0.05 * (_logp[0, 4] - _ref_logp[0, 4])
+), "the score must be at the last completion token"
+assert (_rewards[_mask == 0] == 0).all(), "tokens outside the completion must get 0"
+assert torch.allclose(
+    _rewards, P.kl_shaped_rewards(_score, _logp, _ref_logp, _mask, 0.05)
+), "does not match llmlab.preference"
 passed("6a")
 
 %% md
@@ -807,39 +1164,60 @@ The paper uses "ϵ = 0.2" in its experiments (§3, §6). If $\hat A_t > 0$ and $
 
 ### ✍️ Exercise 6b ⭐⭐ — the PPO clip loss
 
-Return the **negative** of $L^{\text{CLIP}}$ (a loss to minimize), the mean over the tokens where `mask` is 1. All inputs have shape `(B, T)`.
+Return the **negative** of $L^{\text{CLIP}}$ (a loss to minimize), the mean over the tokens where `mask` is 1. All inputs have shape `(B, T)`. `logp_old` and `advantages` are constants: the gradient goes only through `logp_new`.
 
 %% code
 def ppo_clip_loss(logp_new, logp_old, advantages, mask, eps=0.2):
+    """logp_new, logp_old, advantages, mask: (B, T). Returns -L^CLIP, a scalar."""
     # >>> EXERCISE 6b: PPO clipped surrogate
-    # TODO: ratio = exp(logp_new - logp_old)
-    # TODO: surrogate = min(ratio * A, clamp(ratio, 1 - eps, 1 + eps) * A)
-    # TODO: return -(surrogate * mask).sum() / mask.sum()
+    # TODO: return -L^CLIP of PPO Eq. 7, averaged over the tokens where mask is 1.
     # ---
-    ratio = torch.exp(logp_new - logp_old)
-    surr = torch.minimum(ratio * advantages, ratio.clamp(1 - eps, 1 + eps) * advantages)
-    return -(surr * mask).sum() / mask.sum()
+    ratio = torch.exp(logp_new - logp_old)  # rho_t, (B, T)
+    unclipped = ratio * advantages
+    clipped = ratio.clamp(1 - eps, 1 + eps) * advantages
+    surrogate = torch.minimum(unclipped, clipped)
+    return -(surrogate * mask).sum() / mask.sum()
     # <<<
 
 %% hint
-Compute the ratio from log-probabilities: `torch.exp(logp_new - logp_old)`. A division of two small probabilities loses precision.
+The inputs are log-probabilities, so compute $\rho_t$ as the exponential of their difference. The two probabilities are often very small (a token of a long text), and a division of two very small numbers loses precision. In log space, the difference is a normal number.
+
+%% hint
+The minimum of the two terms is what makes the update "pessimistic". If the clipped term is smaller, then it is a constant in $\theta$, and the gradient of that token is 0. Take the minimum element by element (one value per token), not the minimum of the whole tensor.
+
+%% hint
+The mean must be over the completion tokens only. A plain `.mean()` also divides by the padding positions, so the loss moves toward 0 when a batch has more padding. Sum the masked values, and divide by the number of 1s in the mask.
 
 %% code
 # ✅ Check Exercise 6b
-_old = -torch.rand(2, 4) * 3
-_A = torch.tensor([[1.0, 1.0, -1.0, -1.0], [2.0, -2.0, 0.5, 0.0]])
-_mk = torch.ones(2, 4)
-_new = (_old + torch.tensor([[0.5, 0.05, -0.5, 0.05], [0.0, 0.0, 0.1, 0.0]])).requires_grad_(True)
-_loss = ppo_clip_loss(_new, _old, _A, _mk)
-_ratio = torch.exp(_new.detach() - _old)
-_ref_loss = -torch.minimum(_ratio * _A, _ratio.clamp(0.8, 1.2) * _A).mean()
-assert torch.allclose(_loss, _ref_loss, atol=1e-6), "does not match the formula of PPO Eq. 7"
+_logp_old = -torch.rand(2, 4) * 3
+_advantages = torch.tensor([[1.0, 1.0, -1.0, -1.0], [2.0, -2.0, 0.5, 0.0]])
+_mask = torch.ones(2, 4)
+_shift = torch.tensor([[0.5, 0.05, -0.5, 0.05], [0.0, 0.0, 0.1, 0.0]])
+_logp_new = (_logp_old + _shift).requires_grad_(True)
+_loss = ppo_clip_loss(_logp_new, _logp_old, _advantages, _mask)
+_ratio = torch.exp(_logp_new.detach() - _logp_old)
+_expected_loss = -torch.minimum(
+    _ratio * _advantages, _ratio.clamp(0.8, 1.2) * _advantages
+).mean()
+assert torch.allclose(
+    _loss, _expected_loss, atol=1e-6
+), "does not match the formula of PPO Eq. 7"
 _loss.backward()
-assert _new.grad[0, 0] == 0, "ratio 1.65 > 1.2 with A > 0: the clip must stop the gradient"
-assert _new.grad[0, 2] == 0, "ratio 0.61 < 0.8 with A < 0: the clip must stop the gradient"
-assert _new.grad[0, 1] != 0 and _new.grad[0, 3] != 0, "inside the clip range the gradient must not be 0"
-_mk2 = torch.tensor([[1.0, 0, 0, 0], [0, 0, 0, 0]])
-assert torch.allclose(ppo_clip_loss(_old, _old, _A, _mk2), -_A[0, 0]), "use the mask: the mean over unmasked tokens only"
+assert (
+    _logp_new.grad[0, 0] == 0
+), "ratio 1.65 > 1.2 with A > 0: the clip must stop the gradient"
+assert (
+    _logp_new.grad[0, 2] == 0
+), "ratio 0.61 < 0.8 with A < 0: the clip must stop the gradient"
+assert (
+    _logp_new.grad[0, 1] != 0 and _logp_new.grad[0, 3] != 0
+), "inside the clip range the gradient must not be 0"
+_one_token_mask = torch.tensor([[1.0, 0, 0, 0], [0, 0, 0, 0]])
+assert torch.allclose(
+    ppo_clip_loss(_logp_old, _logp_old, _advantages, _one_token_mask),
+    -_advantages[0, 0],
+), "use the mask: the mean over unmasked tokens only"
 passed("6b")
 
 %% md
@@ -850,25 +1228,41 @@ passed("6b")
 The bandit has one "token", so the cell uses the normalized reward of each sample as the advantage, with no value model. Notebook 23 (GRPO) uses the same idea with a group of samples for each prompt.
 
 %% code
+BATCH_SIZE = 64
 torch.manual_seed(0)
 theta = _ref.log().clone().requires_grad_(True)
-o = torch.optim.Adam([theta], lr=0.05)
-n_samples = 0
-for it in range(1, 301):
+optimizer = torch.optim.Adam([theta], lr=0.05)
+best_objective = P.kl_regularized_objective(p_star, _ref, _r, _beta)
+num_samples = 0
+for iteration in range(1, 301):
     with torch.no_grad():
-        lp_old = torch.log_softmax(theta, 0)
-        y = torch.multinomial(lp_old.exp(), 64, replacement=True)                       # 1. rollout
-        mask = torch.ones(64, 1)
-        rew = kl_shaped_rewards(_r[y], lp_old[y][:, None], _ref.log()[y][:, None], mask, _beta).sum(-1)   # 2. + 3.
-        adv = (rew - rew.mean()) / (rew.std() + 1e-8)                                    # 4. no value model
-    n_samples += 64
-    for epoch in range(4):                                                               # 5. 4 epochs on the same samples
-        loss = ppo_clip_loss(torch.log_softmax(theta, 0)[y][:, None], lp_old[y][:, None], adv[:, None], mask)
-        o.zero_grad(); loss.backward(); o.step()
-    if it in (10, 50, 300):
-        p = torch.softmax(theta, 0).detach()
-        print(f"iteration {it:3d}: {n_samples:6d} samples   KL(pi || pi*) = {kl_div(p, p_star):.4f}   "
-              f"objective {P.kl_regularized_objective(p, _ref, _r, _beta):.4f}   (pi*: {P.kl_regularized_objective(p_star, _ref, _r, _beta):.4f})")
+        log_policy_old = torch.log_softmax(theta, 0)
+        # 1. rollout: sample answers from the current policy
+        answers = torch.multinomial(log_policy_old.exp(), BATCH_SIZE, replacement=True)
+        # Each "completion" is one token, so the tensors have T = 1
+        mask = torch.ones(BATCH_SIZE, 1)
+        logp_old = log_policy_old[answers][:, None]  # (64, 1)
+        ref_logp = _ref.log()[answers][:, None]
+        # 2. score and 3. KL penalty
+        token_rewards = kl_shaped_rewards(_r[answers], logp_old, ref_logp, mask, _beta)
+        returns = token_rewards.sum(-1)  # (64,)
+        # 4. advantage: the normalized return, no value model
+        advantages = (returns - returns.mean()) / (returns.std() + 1e-8)
+    num_samples += BATCH_SIZE
+    for _epoch in range(4):  # 5. 4 epochs on the same samples
+        logp_new = torch.log_softmax(theta, 0)[answers][:, None]
+        loss = ppo_clip_loss(logp_new, logp_old, advantages[:, None], mask)
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+    if iteration in (10, 50, 300):
+        policy = torch.softmax(theta, 0).detach()
+        objective = P.kl_regularized_objective(policy, _ref, _r, _beta)
+        print(
+            f"iteration {iteration:3d}: {num_samples:6d} samples   "
+            f"KL(pi || pi*) = {kl_div(policy, p_star):.4f}   "
+            f"objective {objective:.4f}   (pi*: {best_objective:.4f})"
+        )
 
 %% md
 **Result.** PPO gets close to $\pi^*$ and to its objective value. It used thousands of fresh samples and a reward function that it can call at any time. DPO in Section 4 used no samples from the policy. On a language model, each sample is a full generation, and PPO also trains a value model. This cost is the main reason for the popularity of DPO. The advantage of PPO is the same fact from the other side: it learns from its own answers, not only from the answers in a fixed dataset.
@@ -879,53 +1273,100 @@ for it in range(1, 301):
 The run trains LoRA adapters (rank 8 on all attention and MLP projections) with your `dpo_loss` on the 240 train pairs, for one epoch with batches of 4 pairs. `llmlab.preference.add_lora` is a minimal copy of the LoRA of notebook 21. Its $B$ matrix starts at zero, so at step 0 the policy is exactly the reference.
 
 Two tricks make DPO cheap:
-* **Precompute the reference.** $\pi_{\text{ref}}$ does not change. Section 2 computed $\log\pi_{\text{ref}}$ for all pairs once (`ref_c`, `ref_r`). `trl.DPOConfig` has the option `precompute_ref_log_probs` for the same purpose.
+* **Precompute the reference.** $\pi_{\text{ref}}$ does not change. Section 2 computed $\log\pi_{\text{ref}}$ for all pairs once (`ref_logps_chosen`, `ref_logps_rejected`). `trl.DPOConfig` has the option `precompute_ref_log_probs` for the same purpose.
 * **The reference is the base model.** With LoRA, the reference is the same network with the adapters off. `P.lora_disabled(model)` turns them off. `trl` does the same with a PEFT model and `ref_model=None`.
 
 **The limits of this run.** 60 steps on 240 pairs is a demonstration, not an aligned model. The learning rate is $3\times10^{-4}$, much larger than the $10^{-6}$ of DPO Appendix B, because LoRA trains few weights and the run is short. The test of the claim uses the held-out pairs.
 
 %% code
-lora_params = P.add_lora(model, targets=("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"),
-                         r=8, alpha=16)
-n_lora, n_all = sum(p.numel() for p in lora_params), sum(p.numel() for p in model.parameters())
-print(f"LoRA trains {n_lora / 1e6:.2f}M of {n_all / 1e6:.0f}M parameters ({n_lora / n_all:.1%})")
+LORA_TARGETS = (
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "o_proj",
+    "gate_proj",
+    "up_proj",
+    "down_proj",
+)
+lora_params = P.add_lora(model, targets=LORA_TARGETS, r=8, alpha=16)
+num_lora = sum(param.numel() for param in lora_params)
+num_all = sum(param.numel() for param in model.parameters())
+print(
+    f"LoRA trains {num_lora / 1e6:.2f}M of {num_all / 1e6:.0f}M parameters "
+    f"({num_lora / num_all:.1%})"
+)
+
 
 def policy_logps(batch):
-    items = [(p["prompt"], p["chosen"]) for p in batch] + [(p["prompt"], p["rejected"]) for p in batch]
-    lp = P.completion_logps(model, tok, items, max_len=MAX_LEN)["sum"].cpu()   # ref_c and ref_r are on the CPU
-    return lp.chunk(2)
+    """log pi_theta(y | x) of the chosen and the rejected completions of a list of pairs."""
+    chosen_items = [(pair["prompt"], pair["chosen"]) for pair in batch]
+    rejected_items = [(pair["prompt"], pair["rejected"]) for pair in batch]
+    # One forward pass for both: the chosen rows first, then the rejected rows
+    scores = P.completion_logps(
+        model, tokenizer, chosen_items + rejected_items, max_len=MAX_LEN
+    )
+    logps = scores["sum"].cpu()  # the reference log-probs are on the CPU
+    return logps.chunk(2)
 
-with torch.no_grad():                            # at step 0 the policy must equal the reference
-    _pc0, _pr0 = policy_logps(train_pairs[:4])
-assert torch.allclose(_pc0, ref_c[:4], atol=1e-3) and torch.allclose(_pr0, ref_r[:4], atol=1e-3)
+
+with torch.no_grad():  # at step 0 the policy must equal the reference
+    _policy_chosen, _policy_rejected = policy_logps(train_pairs[:4])
+assert torch.allclose(_policy_chosen, ref_logps_chosen[:4], atol=1e-3)
+assert torch.allclose(_policy_rejected, ref_logps_rejected[:4], atol=1e-3)
 print("step 0: policy log-probs == reference log-probs, so the first DPO loss is log 2")
 
-BETA, BATCH = 0.1, 4
-opt = torch.optim.AdamW(lora_params, lr=3e-4)
+BETA = 0.1
+BATCH = 4  # pairs per step
+optimizer = torch.optim.AdamW(lora_params, lr=3e-4)
 model.train()
-perm = torch.randperm(N_TRAIN, generator=torch.Generator().manual_seed(0)).tolist()
-dpo_log = []
+order = torch.randperm(N_TRAIN, generator=torch.Generator().manual_seed(0)).tolist()
+dpo_log = []  # (loss, batch reward accuracy, reward margin) for each step
 t0 = time.time()
-for step, s in enumerate(range(0, N_TRAIN, BATCH)):
-    idx = perm[s:s + BATCH]
-    pc, pr = policy_logps([train_pairs[i] for i in idx])
-    loss, rw_c, rw_r = dpo_loss(pc, pr, ref_c[idx], ref_r[idx], beta=BETA)
-    opt.zero_grad(); loss.backward(); opt.step()
-    dpo_log.append((loss.item(), (rw_c > rw_r).float().mean().item(), (rw_c - rw_r).mean().item()))
+for step, start in enumerate(range(0, N_TRAIN, BATCH)):
+    indices = order[start : start + BATCH]
+    pi_chosen, pi_rejected = policy_logps([train_pairs[index] for index in indices])
+    loss, chosen_rewards, rejected_rewards = dpo_loss(
+        pi_chosen,
+        pi_rejected,
+        ref_logps_chosen[indices],
+        ref_logps_rejected[indices],
+        beta=BETA,
+    )
+    optimizer.zero_grad()
+    loss.backward()
+    optimizer.step()
+    reward_accuracy = (chosen_rewards > rejected_rewards).float().mean().item()
+    reward_margin = (chosen_rewards - rejected_rewards).mean().item()
+    dpo_log.append((loss.item(), reward_accuracy, reward_margin))
     if step % 15 == 0:
-        print(f"step {step:3d}  loss {loss.item():.3f}  margin {(rw_c - rw_r).mean():+.3f}  ({time.time() - t0:.0f} s)")
+        print(
+            f"step {step:3d}  loss {loss.item():.3f}  margin {reward_margin:+.3f}  "
+            f"({time.time() - t0:.0f} s)"
+        )
 model.eval()
 print(f"{len(dpo_log)} steps in {time.time() - t0:.0f} s")
 
 %% code
-def smooth(v, k=10):
-    return [sum(v[max(0, i - k + 1): i + 1]) / len(v[max(0, i - k + 1): i + 1]) for i in range(len(v))]
+def moving_average(values, window=10):
+    """The mean of the last `window` values at each position (fewer at the start)."""
+    averages = []
+    for index in range(len(values)):
+        recent = values[max(0, index - window + 1) : index + 1]
+        averages.append(sum(recent) / len(recent))
+    return averages
 
-fig, ax = plt.subplots(1, 3, figsize=(12, 3))
-for a, k, title in zip(ax, range(3), ["DPO loss", "batch reward accuracy", "reward margin"]):
-    a.plot([d[k] for d in dpo_log], alpha=0.3); a.plot(smooth([d[k] for d in dpo_log])); a.set_title(title); a.set_xlabel("step")
-ax[0].axhline(math.log(2), ls="--", c="gray")
-plt.tight_layout(); plt.show()
+
+fig, axes = plt.subplots(1, 3, figsize=(12, 3))
+titles = ["DPO loss", "batch reward accuracy", "reward margin"]
+for column, (axis, title) in enumerate(zip(axes, titles)):
+    curve = [entry[column] for entry in dpo_log]
+    axis.plot(curve, alpha=0.3)
+    axis.plot(moving_average(curve))
+    axis.set_title(title)
+    axis.set_xlabel("step")
+axes[0].axhline(math.log(2), ls="--", c="gray")
+plt.tight_layout()
+plt.show()
 
 %% md
 ### 🔬 Test the claim: DPO learns a reward that generalizes, and it lowers the likelihood of the chosen answers
@@ -936,25 +1377,48 @@ plt.tight_layout(); plt.show()
 
 %% code
 t0 = time.time()
-after_test = P.score_pairs(model, tok, test_pairs, max_len=MAX_LEN, hidden=False)
-after_train = P.score_pairs(model, tok, train_pairs[:32], max_len=MAX_LEN, hidden=False)
+after_test = P.score_pairs(model, tokenizer, test_pairs, max_len=MAX_LEN, hidden=False)
+after_train = P.score_pairs(
+    model, tokenizer, train_pairs[:32], max_len=MAX_LEN, hidden=False
+)
 print(f"(scored in {time.time() - t0:.0f} s)\n")
 
-def report(name, after, rc, rr):
-    d_c = after["chosen"]["sum"] - rc
-    d_r = after["rejected"]["sum"] - rr
-    acc = bootstrap_ci((d_c > d_r).float().tolist())
-    print(f"{name:20s} reward accuracy {acc[0]:.1%} (95% CI {acc[1]:.1%} - {acc[2]:.1%})   "
-          f"mean change of log p: chosen {d_c.mean():+6.2f}, rejected {d_r.mean():+6.2f}")
-    return d_c, d_r
 
-report("train (32 pairs)", after_train, ref_c[:32], ref_r[:32])
-d_c, d_r = report(f"test ({len(test_pairs)} pairs)", after_test, ref_c[N_TRAIN:], ref_r[N_TRAIN:])
-print(f"test pairs where log p(chosen) fell: {(d_c < 0).float().mean():.0%}")
-m, lo, hi = pair_acc(ref_c, ref_r)
-print(f"\nfor comparison, the reference model's sum log p on the test pairs: {m:.1%} ({lo:.1%} - {hi:.1%})")
-m, lo, hi = bootstrap_ci(rm_test.tolist())
-print(f"for comparison, the reward head of Section 2 on the test pairs:   {m:.1%} ({lo:.1%} - {hi:.1%})")
+def report(name, after, ref_chosen, ref_rejected):
+    """Print the implicit-reward accuracy and the mean change of log p. Return the changes."""
+    # log(pi_theta / pi_ref) = beta^-1 * implicit reward, (num_pairs,)
+    change_chosen = after["chosen"]["sum"] - ref_chosen
+    change_rejected = after["rejected"]["sum"] - ref_rejected
+    correct = (change_chosen > change_rejected).float()
+    accuracy, ci_low, ci_high = bootstrap_ci(correct.tolist())
+    print(
+        f"{name:20s} reward accuracy {accuracy:.1%} "
+        f"(95% CI {ci_low:.1%} - {ci_high:.1%})   "
+        f"mean change of log p: chosen {change_chosen.mean():+6.2f}, "
+        f"rejected {change_rejected.mean():+6.2f}"
+    )
+    return change_chosen, change_rejected
+
+
+report("train (32 pairs)", after_train, ref_logps_chosen[:32], ref_logps_rejected[:32])
+change_chosen, change_rejected = report(
+    f"test ({len(test_pairs)} pairs)",
+    after_test,
+    ref_logps_chosen[N_TRAIN:],
+    ref_logps_rejected[N_TRAIN:],
+)
+chosen_fell = (change_chosen < 0).float()
+print(f"test pairs where log p(chosen) fell: {chosen_fell.mean():.0%}")
+accuracy, ci_low, ci_high = pair_accuracy(ref_logps_chosen, ref_logps_rejected)
+print(
+    "\nfor comparison, the reference model's sum log p on the test pairs: "
+    f"{accuracy:.1%} ({ci_low:.1%} - {ci_high:.1%})"
+)
+accuracy, ci_low, ci_high = bootstrap_ci(rm_test_correct.tolist())
+print(
+    "for comparison, the reward head of Section 2 on the test pairs:   "
+    f"{accuracy:.1%} ({ci_low:.1%} - {ci_high:.1%})"
+)
 
 %% md
 **Result.** Compare the train row with the test row. On the 32 train pairs that the cell scores (the run saw all 240), the implicit reward is almost always right: the run memorizes its training pairs. On test pairs, the accuracy is lower but its interval is above 50%. The mean change of the log-probabilities shows how the margin grows. On train pairs, the chosen log-probability stays almost the same and the rejected one falls far. On test pairs, both fall, and the rejected one falls about twice as much. A higher margin does not mean that the model writes the chosen answers more often. This is one reason for variants with an extra term that keeps $\log\pi(y_w)$ up, such as DPOP (Pal et al.), or an added SFT loss on $y_w$ (in `trl`, the loss type `"sft"` combined with `"sigmoid"`).
@@ -966,32 +1430,59 @@ print(f"for comparison, the reward head of Section 2 on the test pairs:   {m:.1%
 This test is weak for three reasons. The reward head has a test accuracy close to chance. The cell uses only 24 prompts. And the scores of the two models come from the same reward head, which can prefer a property such as length. Thus the cell also prints the length.
 
 %% code
-gen_prompts = [p["prompt"] for p in test_pairs[:24]]
+gen_prompts = [pair["prompt"] for pair in test_pairs[:24]]
 t0 = time.time()
 with P.lora_disabled(model):
-    gen_ref = P.generate(model, tok, gen_prompts, max_new_tokens=48, seed=0)
-gen_dpo = P.generate(model, tok, gen_prompts, max_new_tokens=48, seed=0)
+    answers_ref = P.generate(model, tokenizer, gen_prompts, max_new_tokens=48, seed=0)
+answers_dpo = P.generate(model, tokenizer, gen_prompts, max_new_tokens=48, seed=0)
+
 
 @torch.no_grad()
-def rm_score(prompts, outs):
-    with P.lora_disabled(model):                 # the reward head reads the frozen base model
-        h = torch.cat([P.completion_logps(model, tok, list(zip(prompts[i:i + 12], outs[i:i + 12])), MAX_LEN, hidden=True)["hidden"].cpu()
-                       for i in range(0, len(prompts), 12)])
-    return rm_head(h)
+def rm_score(prompts, answers, batch_size=12):
+    """The reward-head score of each (prompt, answer), shape (len(prompts),)."""
+    hidden_batches = []
+    with P.lora_disabled(model):  # the reward head reads the frozen base model
+        for start in range(0, len(prompts), batch_size):
+            items = list(
+                zip(
+                    prompts[start : start + batch_size],
+                    answers[start : start + batch_size],
+                )
+            )
+            scores = P.completion_logps(model, tokenizer, items, MAX_LEN, hidden=True)
+            hidden_batches.append(scores["hidden"].cpu())
+    return rm_head(torch.cat(hidden_batches))
 
-s_ref, s_dpo = rm_score(gen_prompts, gen_ref), rm_score(gen_prompts, gen_dpo)
-len_ref = torch.tensor([len(tok(o)["input_ids"]) for o in gen_ref]).float()
-len_dpo = torch.tensor([len(tok(o)["input_ids"]) for o in gen_dpo]).float()
+
+def num_tokens_of(answers):
+    lengths = [len(tokenizer(answer)["input_ids"]) for answer in answers]
+    return torch.tensor(lengths).float()
+
+
+score_ref = rm_score(gen_prompts, answers_ref)
+score_dpo = rm_score(gen_prompts, answers_dpo)
+length_ref = num_tokens_of(answers_ref)
+length_dpo = num_tokens_of(answers_dpo)
 print(f"(generated and scored in {time.time() - t0:.0f} s)")
-m, lo, hi = bootstrap_ci((s_dpo - s_ref).tolist())
-print(f"reward-head score: reference {s_ref.mean():+.2f}, DPO {s_dpo.mean():+.2f}, paired difference {m:+.2f} (95% CI {lo:+.2f} to {hi:+.2f})")
-print(f"mean length in tokens: reference {len_ref.mean():.1f}, DPO {len_dpo.mean():.1f} (the limit is 48)")
-_all_s, _all_l = torch.cat([s_ref, s_dpo]), torch.cat([len_ref, len_dpo])
-print(f"correlation(score, length) over all 48 answers: {torch.corrcoef(torch.stack([_all_s, _all_l]))[0, 1]:+.2f}")
-for k in range(2):
-    print(f"\nPROMPT: {gen_prompts[k][:200]}")
-    print(f"  reference: {gen_ref[k][:240]!r}")
-    print(f"  DPO      : {gen_dpo[k][:240]!r}")
+mean_diff, ci_low, ci_high = bootstrap_ci((score_dpo - score_ref).tolist())
+print(
+    f"reward-head score: reference {score_ref.mean():+.2f}, DPO {score_dpo.mean():+.2f}, "
+    f"paired difference {mean_diff:+.2f} (95% CI {ci_low:+.2f} to {ci_high:+.2f})"
+)
+print(
+    f"mean length in tokens: reference {length_ref.mean():.1f}, "
+    f"DPO {length_dpo.mean():.1f} (the limit is 48)"
+)
+all_scores = torch.cat([score_ref, score_dpo])
+all_lengths = torch.cat([length_ref, length_dpo])
+print(
+    "correlation(score, length) over all 48 answers: "
+    f"{correlation(all_scores, all_lengths):+.2f}"
+)
+for index in range(2):
+    print(f"\nPROMPT: {gen_prompts[index][:200]}")
+    print(f"  reference: {answers_ref[index][:240]!r}")
+    print(f"  DPO      : {answers_dpo[index][:240]!r}")
 
 %% md
 **Result.** The claim is not shown. The paired interval includes 0, so this small test cannot tell the two policies apart. The DPO answers are longer, and many of them stop at the limit of 48 tokens. The first example shows a repeated phrase. The tiny run learned a style more than a quality. SimPO §4.2 reports the same kind of "length exploitation" for a reward without length normalization.
@@ -1000,7 +1491,7 @@ This result is the honest end of the CPU run. DPO learned an implicit reward tha
 
 ### 🧑‍🔬 Mini-experiments
 1. Set `BETA = 0.5`. Does the test accuracy change? What happens to the change of $\log\pi(y_w)$?
-2. Replace `dpo_loss` in the training loop with `simpo_loss` on `average=True` log-probabilities (`P.completion_logps(...)["mean"]`), with $\beta = 2$ and $\gamma = 1$. SimPO does not need `ref_c` and `ref_r`.
+2. Replace `dpo_loss` in the training loop with `simpo_loss` on `average=True` log-probabilities (`P.completion_logps(...)["mean"]`), with $\beta = 2$ and $\gamma = 1$. SimPO does not need `ref_logps_chosen` and `ref_logps_rejected`.
 3. Add an SFT term $-\alpha\log\pi_\theta(y_w)/\lvert y_w\rvert$ to the loss with $\alpha = 1$. Does the chosen log-probability still fall on the test pairs?
 
 ---
@@ -1016,7 +1507,9 @@ import subprocess
 import sys
 
 if importlib.util.find_spec("trl") is None or importlib.util.find_spec("peft") is None:
-    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "trl", "peft"], check=True)   # needs PyPI access
+    subprocess.run(
+        [sys.executable, "-m", "pip", "install", "-q", "trl", "peft"], check=True
+    )  # needs PyPI access
 import datasets
 from datasets import Dataset
 from peft import LoraConfig
@@ -1025,27 +1518,72 @@ from trl import DPOConfig, DPOTrainer
 
 datasets.disable_progress_bars()
 gpu_pairs = P.load_preference_pairs(2400, min_gap=2.0, max_chars=2000)
-def to_conv(p):
-    return {"prompt": [{"role": "user", "content": p["prompt"]}],
-            "chosen": [{"role": "assistant", "content": p["chosen"]}],
-            "rejected": [{"role": "assistant", "content": p["rejected"]}]}
-gpu_train = Dataset.from_list([to_conv(p) for p in gpu_pairs[:2000]])
-gpu_test = Dataset.from_list([to_conv(p) for p in gpu_pairs[2000:]])
+
+
+def to_conversation(pair):
+    """The conversational format of trl: lists of chat messages."""
+    return {
+        "prompt": [{"role": "user", "content": pair["prompt"]}],
+        "chosen": [{"role": "assistant", "content": pair["chosen"]}],
+        "rejected": [{"role": "assistant", "content": pair["rejected"]}],
+    }
+
+
+gpu_train = Dataset.from_list([to_conversation(pair) for pair in gpu_pairs[:2000]])
+gpu_test = Dataset.from_list([to_conversation(pair) for pair in gpu_pairs[2000:]])
 
 repo = "HuggingFaceTB/SmolLM2-360M-Instruct"
-gtok = AutoTokenizer.from_pretrained(repo)
-gmodel = AutoModelForCausalLM.from_pretrained(repo, dtype=torch.bfloat16)
-gargs = DPOConfig(output_dir=str(repo_root() / "data" / "22_trl_gpu"), beta=0.1, learning_rate=5e-5,
-                  per_device_train_batch_size=8, per_device_eval_batch_size=8, gradient_accumulation_steps=2,
-                  num_train_epochs=1, max_length=512, logging_steps=10, eval_strategy="no", save_strategy="no",
-                  bf16=True, report_to=[])
-trainer = DPOTrainer(model=gmodel, args=gargs, train_dataset=gpu_train, eval_dataset=gpu_test, processing_class=gtok,
-                     peft_config=LoraConfig(r=16, lora_alpha=32, lora_dropout=0.0, target_modules="all-linear",
-                                            task_type="CAUSAL_LM"))
-print("before:", {k: round(v, 3) for k, v in trainer.evaluate().items() if "rewards/accuracies" in k or k == "eval_loss"})
+gpu_tokenizer = AutoTokenizer.from_pretrained(repo)
+gpu_model = AutoModelForCausalLM.from_pretrained(repo, dtype=torch.bfloat16)
+gpu_args = DPOConfig(
+    output_dir=str(repo_root() / "data" / "22_trl_gpu"),
+    beta=0.1,
+    learning_rate=5e-5,
+    per_device_train_batch_size=8,
+    per_device_eval_batch_size=8,
+    gradient_accumulation_steps=2,
+    num_train_epochs=1,
+    max_length=512,
+    logging_steps=10,
+    eval_strategy="no",
+    save_strategy="no",
+    bf16=True,
+    report_to=[],
+)
+trainer = DPOTrainer(
+    model=gpu_model,
+    args=gpu_args,
+    train_dataset=gpu_train,
+    eval_dataset=gpu_test,
+    processing_class=gpu_tokenizer,
+    peft_config=LoraConfig(
+        r=16,
+        lora_alpha=32,
+        lora_dropout=0.0,
+        target_modules="all-linear",
+        task_type="CAUSAL_LM",
+    ),
+)
+metrics_before = trainer.evaluate()
+print(
+    "before:",
+    {
+        name: round(value, 3)
+        for name, value in metrics_before.items()
+        if "rewards/accuracies" in name or name == "eval_loss"
+    },
+)
 trainer.train()
-print("after: ", {k: round(v, 3) for k, v in trainer.evaluate().items() if "rewards" in k or k == "eval_loss"})
-del trainer, gmodel
+metrics_after = trainer.evaluate()
+print(
+    "after: ",
+    {
+        name: round(value, 3)
+        for name, value in metrics_after.items()
+        if "rewards" in name or name == "eval_loss"
+    },
+)
+del trainer, gpu_model
 torch.cuda.empty_cache()
 
 %% md

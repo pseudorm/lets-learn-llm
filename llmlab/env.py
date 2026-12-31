@@ -1,4 +1,5 @@
 """Common setup for all notebooks: cache folders, device selection, seeds."""
+
 import os
 import random
 from pathlib import Path
@@ -78,7 +79,7 @@ def quiet_libraries() -> None:
     try:
         from huggingface_hub.utils import logging as hub_logging
 
-        hub_logging.set_verbosity_error()     # the "unauthenticated requests" notice: downloads are public
+        hub_logging.set_verbosity_error()  # the "unauthenticated requests" notice: downloads are public
         from huggingface_hub.utils import disable_progress_bars
 
         disable_progress_bars()

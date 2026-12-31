@@ -1,4 +1,5 @@
 """Load small Hugging Face models. All files cache in data/hf (see llmlab.env)."""
+
 from __future__ import annotations
 
 from .env import set_cache_dirs

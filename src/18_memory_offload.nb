@@ -88,75 +88,148 @@ The model adds the embedding ($V d$, twice if the embeddings are not tied) and o
 
 %% code
 def param_count(m: of.ModelShape) -> int:
-    """The number of weights of a dense Llama/Qwen-style model."""
+    """Return the number of weights of the dense Llama/Qwen-style model ``m``.
+
+    The count must equal sum(p.numel() for p in model.parameters()) of the
+    Hugging Face model, for all the options of ModelShape above.
+    """
     # >>> EXERCISE 1: count the weights
-    # TODO: q, k, v, o projections (+ the q/k/v biases if m.qkv_bias)
-    # TODO: the 3 MLP matrices, the 2 norms per layer (+ 2 * head_dim if m.qk_norm)
-    # TODO: the embedding (twice if not m.tie_embeddings) and the final norm
+    # TODO: count all the weights of the model from the layer description above:
+    #       L layers (attention, MLP, norms), the embedding (and the LM head if it is
+    #       not tied), and the final norm.
     # ---
-    attn = m.d_model * m.head_dim * (2 * m.n_heads + 2 * m.n_kv_heads)
+    query_width = m.n_heads * m.head_dim  # h * d_h
+    kv_width = m.n_kv_heads * m.head_dim  # h_kv * d_h
+    attention = (
+        2 * m.d_model * query_width + 2 * m.d_model * kv_width
+    )  # W_Q, W_O, W_K, W_V
     if m.qkv_bias:
-        attn += (m.n_heads + 2 * m.n_kv_heads) * m.head_dim
-    mlp = 3 * m.d_model * m.d_ff
-    norms = 2 * m.d_model + (2 * m.head_dim if m.qk_norm else 0)
-    embed = m.vocab * m.d_model * (1 if m.tie_embeddings else 2)
-    return embed + m.n_layers * (attn + mlp + norms) + m.d_model
+        attention += query_width + 2 * kv_width
+    mlp = 3 * m.d_model * m.d_ff  # gate, up, down
+    norms = 2 * m.d_model
+    if m.qk_norm:
+        norms += 2 * m.head_dim
+    num_embedding_matrices = 1 if m.tie_embeddings else 2
+    embeddings = num_embedding_matrices * m.vocab * m.d_model
+    final_norm = m.d_model
+    return embeddings + m.n_layers * (attention + mlp + norms) + final_norm
     # <<<
 
 
 def kv_bytes_per_token(m: of.ModelShape, bytes_per_el: float = 2.0) -> float:
-    """KV cache bytes for ONE token of context, summed over all layers."""
+    """Return beta_kv: the KV cache bytes of ONE token of context, summed over all layers.
+
+    bytes_per_el is b_kv. m.kv_kind is "mha", "gqa", or "mla".
+    """
     # >>> EXERCISE 1: KV bytes per token
-    # TODO: "mla": n_layers * (kv_rank + rope_dim) * bytes_per_el
-    # TODO: "mha" uses n_heads, "gqa" uses n_kv_heads: 2 * n_layers * heads * head_dim * bytes_per_el
+    # TODO: return beta_kv for the three kinds of attention in the 📐 Notation part:
+    #       MHA and GQA cache one key and one value per KV head, MLA caches one latent.
     # ---
     if m.kv_kind == "mla":
-        return m.n_layers * (m.kv_rank + m.rope_dim) * bytes_per_el
-    heads = m.n_heads if m.kv_kind == "mha" else m.n_kv_heads
-    return 2 * m.n_layers * heads * m.head_dim * bytes_per_el
+        latent_size = m.kv_rank + m.rope_dim  # d_c + d_h^R
+        return m.n_layers * latent_size * bytes_per_el
+    cached_heads = m.n_heads if m.kv_kind == "mha" else m.n_kv_heads
+    return 2 * m.n_layers * cached_heads * m.head_dim * bytes_per_el
     # <<<
 
 
-def memory_budget(m, gpu_bytes=48e9, util=0.92, weight_bytes=2.0, kv_bytes=2.0, act_bytes=2.0,
-                  max_num_batched_tokens=8192, cuda_graph_bytes=0.5 * 2**30) -> dict:
-    """The split of GPU memory. Keys: usable, weights, activations, cuda_graphs, kv_pool, kv_per_token."""
+def memory_budget(
+    m,
+    gpu_bytes=48e9,
+    util=0.92,
+    weight_bytes=2.0,
+    kv_bytes=2.0,
+    act_bytes=2.0,
+    max_num_batched_tokens=8192,
+    cuda_graph_bytes=0.5 * 2**30,
+) -> dict:
+    """Return the split of the GPU memory in bytes, as a dict with the keys:
+
+    usable (u * M_gpu), weights (M_W), activations (M_A), cuda_graphs (M_graph),
+    kv_pool (M_KV), and kv_per_token (beta_kv with kv_bytes per element).
+    """
     # >>> EXERCISE 1: the budget
-    # TODO: usable = util * gpu_bytes, weights = param_count * weight_bytes
-    # TODO: activations = max_num_batched_tokens * (3 * d_ff + 4 * d_model) * act_bytes
-    # TODO: kv_pool = usable - weights - activations - cuda_graphs, kv_per_token from your function
+    # TODO: compute each part of the budget with the formulas of the 📐 Notation part.
+    #       Use your two functions above.
     # ---
-    out = dict(usable=util * gpu_bytes, weights=param_count(m) * weight_bytes,
-               activations=max_num_batched_tokens * (3 * m.d_ff + 4 * m.d_model) * act_bytes,
-               cuda_graphs=cuda_graph_bytes)
-    out["kv_pool"] = out["usable"] - out["weights"] - out["activations"] - out["cuda_graphs"]
-    out["kv_per_token"] = kv_bytes_per_token(m, kv_bytes)
-    return out
+    activation_values_per_token = 3 * m.d_ff + 4 * m.d_model  # the SwiGLU peak
+    budget = {
+        "usable": util * gpu_bytes,
+        "weights": param_count(m) * weight_bytes,
+        "activations": max_num_batched_tokens * activation_values_per_token * act_bytes,
+        "cuda_graphs": cuda_graph_bytes,
+    }
+    # The KV pool gets all the usable memory that the fixed parts do not take.
+    budget["kv_pool"] = (
+        budget["usable"]
+        - budget["weights"]
+        - budget["activations"]
+        - budget["cuda_graphs"]
+    )
+    budget["kv_per_token"] = kv_bytes_per_token(m, kv_bytes)
+    return budget
     # <<<
 
 %% hint
-$W_Q$ and $W_O$ have $d \cdot h d_h$ weights each. $W_K$ and $W_V$ have $d \cdot h_{kv} d_h$ each. Thus the attention has $d\,d_h\,(2h + 2h_{kv})$ weights.
+All $L$ layers have the same shape, so count the weights of one layer and multiply by `m.n_layers`. The embedding, the LM head, and the final norm are outside the layers, so add them only once. The check compares your count with three real models, so a count that is wrong by one vector of size $d$ fails.
 
 %% hint
-Qwen2.5 has biases on q, k, and v (`qkv_bias=True`). Qwen3 has no biases but has a RMSNorm on each query head and each key head (`qk_norm=True`): 2 vectors of size `head_dim` per layer.
+With GQA, the queries and the keys have different widths. $W_Q$ and $W_O$ use the width $h\,d_h$ of all query heads. $W_K$ and $W_V$ use only the width $h_{kv} d_h$ of the KV heads, because several query heads share one KV head. If you use $h$ for all four matrices, then the count is too large for Qwen and correct only for MHA.
+
+%% hint
+The flags add small vectors, and the check sees them. Qwen2.5 has a bias on q, k, and v (`qkv_bias=True`): one value for each output column of these three matrices. Qwen3 has no biases. It has an RMSNorm on each query head and each key head (`qk_norm=True`), and these norms share their weights over the heads: 2 vectors of size `head_dim` per layer.
+
+%% hint
+For `kv_bytes_per_token`, the question is which heads the cache keeps. MHA caches all $h$ heads, and GQA caches only the $h_{kv}$ shared heads. MLA does not cache keys and values at all: it caches one latent of $d_c + d_h^R$ elements, so there is no factor 2.
 
 %% code
 # ✅ Check Exercise 1: compare with the real parameter counts of three Hugging Face models
 from transformers import AutoConfig, AutoModelForCausalLM
 
-for repo in ["HuggingFaceTB/SmolLM2-135M", "Qwen/Qwen2.5-0.5B-Instruct", "Qwen/Qwen3-0.6B"]:
-    cfg = AutoConfig.from_pretrained(repo)
-    with torch.device("meta"):                       # no memory, no download of the weights
-        real = sum(p.numel() for p in AutoModelForCausalLM.from_config(cfg).parameters())
-    shape = of.ModelShape.from_hf_config(cfg, repo)
-    assert param_count(shape) == real, f"{repo}: you count {param_count(shape):,}, the model has {real:,}"
-    print(f"{repo:28s} {real:>12,} weights   KV per token (BF16): {kv_bytes_per_token(shape):>8,.0f} B")
+for repo in [
+    "HuggingFaceTB/SmolLM2-135M",
+    "Qwen/Qwen2.5-0.5B-Instruct",
+    "Qwen/Qwen3-0.6B",
+]:
+    hf_config = AutoConfig.from_pretrained(repo)
+    with torch.device("meta"):  # no memory, no download of the weights
+        hf_model = AutoModelForCausalLM.from_config(hf_config)
+    real_count = sum(p.numel() for p in hf_model.parameters())
+    shape = of.ModelShape.from_hf_config(hf_config, repo)
+    your_count = param_count(shape)
+    assert (
+        your_count == real_count
+    ), f"{repo}: you count {your_count:,}, the model has {real_count:,}"
+    kv_per_token = kv_bytes_per_token(shape)
+    print(
+        f"{repo:28s} {real_count:>12,} weights"
+        f"   KV per token (BF16): {kv_per_token:>8,.0f} B"
+    )
 assert kv_bytes_per_token(of.QWEN3_8B) == 2 * 36 * 8 * 128 * 2
 assert kv_bytes_per_token(of.LLAMA2_7B) == 2 * 32 * 32 * 128 * 2, "MHA must use n_heads"
-mla = of.ModelShape("MLA", 61, 7168, 128, 128, 128, 18432, 129280, kv_kind="mla", kv_rank=512, rope_dim=64)
-assert kv_bytes_per_token(mla, 1) == 61 * 576, "MLA caches kv_rank + rope_dim per layer"
+mla_shape = of.ModelShape(
+    "MLA",
+    n_layers=61,
+    d_model=7168,
+    n_heads=128,
+    n_kv_heads=128,
+    head_dim=128,
+    d_ff=18432,
+    vocab=129280,
+    kv_kind="mla",
+    kv_rank=512,
+    rope_dim=64,
+)
+assert (
+    kv_bytes_per_token(mla_shape, 1) == 61 * 576
+), "MLA caches kv_rank + rope_dim per layer"
 for m in [of.QWEN3_8B, of.QWEN3_32B, of.LLAMA2_7B]:
-    mine, ref = memory_budget(m, kv_bytes=1), of.memory_budget(m, kv_bytes=1)
-    assert all(math.isclose(mine[k], ref[k]) for k in ref), f"memory_budget differs from the module for {m.name}"
+    your_budget = memory_budget(m, kv_bytes=1)
+    reference_budget = of.memory_budget(m, kv_bytes=1)
+    for key, reference_value in reference_budget.items():
+        assert math.isclose(
+            your_budget[key], reference_value
+        ), f"memory_budget differs from the module for {m.name} in {key!r}"
 passed(1)
 
 %% md
@@ -165,18 +238,31 @@ passed(1)
 The cell uses your calculator for three models and four formats. A 32k-token request is 32 768 tokens of context: the prompt and the output together.
 
 %% code
-def show_budget(m, wb=2, kb=2, T=32768):
-    b = memory_budget(m, weight_bytes=wb, kv_bytes=kb)
-    n = of.max_concurrent_requests(b, T)
-    per_req = b["kv_per_token"] * T
-    print(f"{m.name:11s} W {wb}B KV {kb}B | weights {b['weights'] / 1e9:5.1f} GB  act {b['activations'] / 1e9:4.2f} GB  "
-          f"KV pool {b['kv_pool'] / 1e9:6.1f} GB | {per_req / 1e9:5.2f} GB per request -> {n:3d} requests")
+def show_budget(m, weight_bytes=2, kv_bytes=2, context_len=32768):
+    budget = memory_budget(m, weight_bytes=weight_bytes, kv_bytes=kv_bytes)
+    num_requests = of.max_concurrent_requests(budget, context_len)
+    bytes_per_request = budget["kv_per_token"] * context_len
+    print(
+        f"{m.name:11s} W {weight_bytes}B KV {kv_bytes}B"
+        f" | weights {budget['weights'] / 1e9:5.1f} GB"
+        f"  act {budget['activations'] / 1e9:4.2f} GB"
+        f"  KV pool {budget['kv_pool'] / 1e9:6.1f} GB"
+        f" | {bytes_per_request / 1e9:5.2f} GB per request"
+        f" -> {num_requests:3d} requests"
+    )
+
 
 for m in [of.LLAMA2_7B, of.QWEN3_8B, of.QWEN3_32B]:
-    for wb, kb in [(2, 2), (2, 1), (1, 1), (0.5, 1)]:
-        show_budget(m, wb, kb)
-print("\nThe same pool for shorter requests (Qwen3-8B, BF16):",
-      {T: of.max_concurrent_requests(memory_budget(of.QWEN3_8B), T) for T in [2048, 8192, 32768]})
+    for weight_bytes, kv_bytes in [(2, 2), (2, 1), (1, 1), (0.5, 1)]:
+        show_budget(m, weight_bytes, kv_bytes)
+
+qwen3_8b_budget = memory_budget(of.QWEN3_8B)
+requests_by_length = {}
+for context_len in [2048, 8192, 32768]:
+    requests_by_length[context_len] = of.max_concurrent_requests(
+        qwen3_8b_budget, context_len
+    )
+print("\nThe same pool for shorter requests (Qwen3-8B, BF16):", requests_by_length)
 
 %% md
 **Result.** One L40S holds only **5** concurrent 32k requests of Qwen3-8B in BF16. Llama-2-7B is smaller, but it holds only **1**, because its MHA cache is 4 times larger per token than the GQA cache of Qwen3-8B. FP8 KV doubles the count of Qwen3-8B. Qwen3-32B in BF16 does not fit at all: its weights (65.5 GB) are larger than the GPU. With 8-bit weights and FP8 KV it fits, but there is room for only 2 requests.
@@ -193,11 +279,15 @@ from llmlab.hf import load_small_lm
 lm, tok = load_small_lm("smollm2-135m")
 smol = of.ModelShape.from_hf_config(lm.config, "SmolLM2-135M")
 for T in [256, 1024, 2048]:
-    ids = torch.randint(0, lm.config.vocab_size, (1, T))
-    with torch.no_grad(), of.PeakMemory(exclude=list(lm.parameters())) as pm:
-        lm(ids, use_cache=False, logits_to_keep=1)
-    model = of.activation_bytes(smol, T, 4)
-    print(f"T = {T:5d}: measured peak {pm.peak / 1e6:6.1f} MB   model {model / 1e6:6.1f} MB   ratio {pm.peak / model:.3f}")
+    token_ids = torch.randint(0, lm.config.vocab_size, (1, T))
+    tracker = of.PeakMemory(exclude=list(lm.parameters()))
+    with torch.no_grad(), tracker:
+        lm(token_ids, use_cache=False, logits_to_keep=1)
+    predicted = of.activation_bytes(smol, T, 4)  # FP32: 4 bytes per value
+    print(
+        f"T = {T:5d}: measured peak {tracker.peak / 1e6:6.1f} MB"
+        f"   model {predicted / 1e6:6.1f} MB   ratio {tracker.peak / predicted:.3f}"
+    )
 
 %% md
 **Result.** The measured peak is within 2% of the model at each length, and it grows linearly with $T$. The peak is in the MLP, as the model assumes. With `use_cache=False`, the keys and values of a layer are freed after the layer, so they are not in the peak. (In vLLM, they are written into the KV pool, which the budget counts separately.) Attention with a fused kernel (SDPA here, FlashAttention on a GPU) never stores the $T \times T$ scores, so no $T^2$ term appears.
@@ -231,36 +321,55 @@ The easiest way to offload weights is `device_map` in `from_pretrained`. Acceler
 The next cell runs this on CPU. The "fast tier" is the CPU memory, and the slow tier is the disk. The CPU has room for only a part of SmolLM2-135M (300 MB of its 538 MB in FP32).
 
 %% code
-from accelerate import infer_auto_device_map, init_empty_weights
 from collections import Counter
 
-repo = "HuggingFaceTB/SmolLM2-135M"
-cfg = AutoConfig.from_pretrained(repo)
-with init_empty_weights():
-    empty = AutoModelForCausalLM.from_config(cfg, dtype=torch.float32)
-empty.tie_weights()
-dmap = infer_auto_device_map(empty, max_memory={"cpu": "300MB", "disk": "10GB"},
-                             no_split_module_classes=["LlamaDecoderLayer"], dtype=torch.float32)
-print("modules per device:", dict(Counter(dmap.values())))
+from accelerate import infer_auto_device_map, init_empty_weights
+
 from llmlab.env import repo_root
 
-offloaded = AutoModelForCausalLM.from_pretrained(repo, device_map=dmap, dtype=torch.float32,
-                                                 offload_folder=str(repo_root() / "data" / "18_offload"))
-x = tok("The king said that", return_tensors="pt")
+repo = "HuggingFaceTB/SmolLM2-135M"
+smol_config = AutoConfig.from_pretrained(repo)
+with init_empty_weights():  # the module tree only, with no memory for the weights
+    empty_model = AutoModelForCausalLM.from_config(smol_config, dtype=torch.float32)
+empty_model.tie_weights()
+device_map = infer_auto_device_map(
+    empty_model,
+    max_memory={"cpu": "300MB", "disk": "10GB"},
+    no_split_module_classes=["LlamaDecoderLayer"],
+    dtype=torch.float32,
+)
+print("modules per device:", dict(Counter(device_map.values())))
+
+offloaded = AutoModelForCausalLM.from_pretrained(
+    repo,
+    device_map=device_map,
+    dtype=torch.float32,
+    offload_folder=str(repo_root() / "data" / "18_offload"),
+)
+prompt_inputs = tok("The king said that", return_tensors="pt")
 
 
-def gen_time(model, n=2):
-    ts = []
-    for _ in range(n):                           # the fastest of n runs (the machine can be busy)
-        t0 = time.perf_counter(); out = model.generate(**x, max_new_tokens=12, do_sample=False); ts.append(time.perf_counter() - t0)
-    return out, min(ts)
+def timed_generate(model, repeats=2):
+    """Generate 12 tokens. Return the tokens and the fastest time of the repeats
+    (the machine can be busy)."""
+    times = []
+    for _ in range(repeats):
+        start = time.perf_counter()
+        tokens = model.generate(**prompt_inputs, max_new_tokens=12, do_sample=False)
+        times.append(time.perf_counter() - start)
+    return tokens, min(times)
 
 
-out_off, t_off = gen_time(offloaded)
-out_ref, t_ref = gen_time(lm)
-print(f"same tokens: {torch.equal(out_off, out_ref)}   offloaded {t_off:.2f} s   all in memory {t_ref:.2f} s   ({t_off / t_ref:.0f}x slower)")
-print(repr(tok.decode(out_off[0])))
-del offloaded, empty
+offloaded_tokens, offloaded_seconds = timed_generate(offloaded)
+in_memory_tokens, in_memory_seconds = timed_generate(lm)
+same_tokens = torch.equal(offloaded_tokens, in_memory_tokens)
+print(
+    f"same tokens: {same_tokens}   offloaded {offloaded_seconds:.2f} s"
+    f"   all in memory {in_memory_seconds:.2f} s"
+    f"   ({offloaded_seconds / in_memory_seconds:.0f}x slower)"
+)
+print(repr(tok.decode(offloaded_tokens[0])))
+del offloaded, empty_model
 
 %% md
 The output is the same, and only the speed changes: the offloaded model is several times slower (the ratio depends on the disk and the page cache of the machine). Each new token reads the disk layers again. This is the "row-by-row" schedule of FlexGen: each token does all layers before the next token starts, so each weight crosses the slow link once per token.
@@ -291,7 +400,7 @@ Streaming hides the smaller of the two times. When $t_{\text{load}} > t_{\text{c
 
 ### ✍️ Exercise 2 ⭐⭐ — double buffering with a thread
 
-On CPU, a thread plays the role of the copy stream. `ex.submit(load, i)` starts a load in the background and returns a `Future`. `future.result()` waits for it. Write the loop: start the load of layer 0, then for each layer, wait for its weights, start the load of the next layer, and compute.
+On CPU, a thread plays the role of the copy stream. `executor.submit(load, i)` starts a load in the background and returns a `Future`. `future.result()` waits for the load and returns the weights. Write `run_layers`: it gives the same output as the serial loop `x = compute(i, load(i), x)`, but the load of layer $i + 1$ runs while layer $i$ computes.
 
 %% code
 from concurrent.futures import ThreadPoolExecutor
@@ -300,73 +409,98 @@ import numpy as np
 
 
 def run_layers(n_layers, load, compute, x):
-    """Like of.run_layers(..., prefetch=True): load layer i+1 in the background while layer i computes."""
-    with ThreadPoolExecutor(max_workers=1) as ex:
+    """Run n_layers layers with prefetch, like of.run_layers(..., prefetch=True).
+
+    load(i) returns the weights of layer i. compute(i, weights, x) returns the
+    output of layer i. Returns the output of the last layer.
+    """
+    with ThreadPoolExecutor(max_workers=1) as executor:
         # >>> EXERCISE 2: double buffering
-        # TODO: nxt = ex.submit(load, 0)
-        # TODO: for each layer i: w = nxt.result(); if a next layer exists, nxt = ex.submit(load, i + 1); x = compute(i, w, x)
+        # TODO: run the layers in order with the loads on the executor. The load of
+        #       layer i + 1 must start before compute(i, ...) starts. Layer i must not
+        #       compute before its own load is done. Do not load a layer that does
+        #       not exist.
         # ---
-        nxt = ex.submit(load, 0)
+        next_load = executor.submit(load, 0)
         for i in range(n_layers):
-            w = nxt.result()
+            weights = next_load.result()  # wait for the load of layer i
             if i + 1 < n_layers:
-                nxt = ex.submit(load, i + 1)
-            x = compute(i, w, x)
+                next_load = executor.submit(load, i + 1)  # overlaps with compute(i)
+            x = compute(i, weights, x)
         # <<<
     return x
 
 %% hint
-Submit the load of layer `i + 1` **before** you call `compute(i, ...)`. If you submit it after, the load and the compute do not overlap.
+At each moment, at most one load is in flight. Thus you need only one `Future` variable: the load of the next layer. Before the loop, start the load of layer 0, because the first layer has no earlier compute to hide its load behind.
 
 %% hint
-The executor has one worker, so at most one load runs at a time. With two buffers (`i % 2`), the load of layer `i + 1` never writes into the buffer that layer `i` reads.
+The order of the three calls inside the loop sets the overlap. `submit` returns at once, and `compute` blocks the main thread. If you start the load of layer $i + 1$ after `compute(i, ...)`, then the two never run at the same time. The output is still correct, so only the timing part of the check fails.
+
+%% hint
+The executor has one worker, so the loads run one after the other. The `load` function of the check writes into buffer `i % 2`. Thus the load of layer $i + 1$ never writes into the buffer that layer $i$ reads, and two buffers are enough.
 
 %% code
 # ✅ Check Exercise 2: the same output as the serial loop, and the loads overlap with the compute
 torch.manual_seed(0)
-d_s, f_s, L_s = 512, 2048, 8
-host_w = [torch.randn(2, d_s, f_s) * 0.02 for _ in range(L_s)]      # "CPU memory": all layers
-bufs = [torch.empty(2, d_s, f_s) for _ in range(2)]                 # "GPU memory": two layer buffers
-T_LINK = 0.004                                                       # a simulated slow link: 4 ms per layer
-log = []
+toy_width, toy_ffn_width, toy_num_layers = 512, 2048, 8
+# "CPU memory": the two MLP matrices of all layers
+host_weights = [
+    torch.randn(2, toy_width, toy_ffn_width) * 0.02 for _ in range(toy_num_layers)
+]
+# "GPU memory": room for two layers only
+device_buffers = [torch.empty(2, toy_width, toy_ffn_width) for _ in range(2)]
+LINK_SECONDS = 0.004  # a simulated slow link: 4 ms per layer
+event_log = []  # (event, layer, time)
 
 
 def load(i):
-    t = time.perf_counter()
-    log.append(("load start", i, t))
-    b = bufs[i % 2]
-    np.copyto(b.numpy(), host_w[i].numpy())      # one thread: it does not take the OpenMP threads of the matmuls
-    time.sleep(max(0.0, T_LINK - (time.perf_counter() - t)))
-    log.append(("load end", i, time.perf_counter()))
-    return b
+    start = time.perf_counter()
+    event_log.append(("load start", i, start))
+    buffer = device_buffers[i % 2]
+    # numpy copies on one thread, so the load does not take the OpenMP threads of
+    # the matmuls in compute.
+    np.copyto(buffer.numpy(), host_weights[i].numpy())
+    time.sleep(max(0.0, LINK_SECONDS - (time.perf_counter() - start)))
+    event_log.append(("load end", i, time.perf_counter()))
+    return buffer
 
 
-def compute(i, w, x):
-    log.append(("compute start", i, time.perf_counter()))
-    y = x + torch.relu(x @ w[0]) @ w[1].T
-    log.append(("compute end", i, time.perf_counter()))
-    return y
+def compute(i, weights, x):
+    event_log.append(("compute start", i, time.perf_counter()))
+    w_up, w_down = weights[0], weights[1]
+    output = x + torch.relu(x @ w_up) @ w_down.T
+    event_log.append(("compute end", i, time.perf_counter()))
+    return output
 
 
-def slow_compute(i, w, x):                      # for the check only: each layer computes for at least 3 ms
-    t = time.perf_counter()
-    y = compute(i, w, x)
-    time.sleep(max(0.0, 0.003 - (time.perf_counter() - t)))
-    log.append(("compute end", i, time.perf_counter()))  # the dict below keeps the last time of each event
-    return y
+def slow_compute(i, weights, x):
+    """For the check only: each layer computes for at least 3 ms."""
+    start = time.perf_counter()
+    output = compute(i, weights, x)
+    time.sleep(max(0.0, 0.003 - (time.perf_counter() - start)))
+    # A second "compute end": the dict below keeps the last time of each event.
+    event_log.append(("compute end", i, time.perf_counter()))
+    return output
 
 
-x0 = torch.randn(256, d_s)
-ref = x0
-for i in range(L_s):
-    ref = compute(i, host_w[i], ref)
-log.clear()
-y = run_layers(L_s, load, slow_compute, x0)
-assert torch.allclose(y, ref, atol=1e-5), "the output differs from the serial loop"
-t = {(e, i): ts for e, i, ts in log}
-assert all(t[("load start", i + 1)] < t[("compute end", i)] for i in range(L_s - 1)), \
-    "the load of layer i+1 must start before the compute of layer i ends"
-assert all(t[("load end", i)] <= t[("compute start", i)] for i in range(L_s)), "layer i must wait for its load"
+_x = torch.randn(256, toy_width)
+_reference = _x
+for i in range(toy_num_layers):
+    _reference = compute(i, host_weights[i], _reference)
+event_log.clear()
+_output = run_layers(toy_num_layers, load, slow_compute, _x)
+assert torch.allclose(
+    _output, _reference, atol=1e-5
+), "the output differs from the serial loop"
+_event_time = {(event, layer): when for event, layer, when in event_log}
+for i in range(toy_num_layers - 1):
+    assert (
+        _event_time[("load start", i + 1)] < _event_time[("compute end", i)]
+    ), "the load of layer i+1 must start before the compute of layer i ends"
+for i in range(toy_num_layers):
+    assert (
+        _event_time[("load end", i)] <= _event_time[("compute start", i)]
+    ), "layer i must wait for its load"
 passed(2)
 
 %% md
@@ -375,22 +509,39 @@ passed(2)
 The cell measures $t_{\text{load}}$ and $t_{\text{comp}}$ for one layer, predicts both loops with `of.streaming_time`, and measures them. A larger batch makes $t_{\text{comp}}$ longer, but $t_{\text{load}}$ stays the same.
 
 %% code
-def best(fn, n=5):
-    ts = []
-    for _ in range(n):
-        t0 = time.perf_counter(); fn(); ts.append(time.perf_counter() - t0)
-    return min(ts)
+def fastest_seconds(fn, repeats=5):
+    """The fastest of several runs of fn(): the machine can be busy."""
+    times = []
+    for _ in range(repeats):
+        start = time.perf_counter()
+        fn()
+        times.append(time.perf_counter() - start)
+    return min(times)
 
 
-print(" batch | t_load  t_comp | serial: measured  model | streamed: measured  model | speed-up")
+print(
+    " batch | t_load  t_comp | serial: measured  model"
+    " | streamed: measured  model | speed-up"
+)
 for B in [64, 256, 1024]:
-    xb = torch.randn(B, d_s)
-    tl, tc = best(lambda: load(0)), best(lambda: compute(0, host_w[0], xb))
-    s = best(lambda: of.run_layers(L_s, load, compute, xb, prefetch=False))
-    p = best(lambda: run_layers(L_s, load, compute, xb))
-    print(f" {B:5d} | {tl * 1e3:4.1f} ms {tc * 1e3:4.1f} ms | {s * 1e3:7.1f} ms {of.streaming_time(L_s, tl, tc, False) * 1e3:6.1f} ms |"
-          f" {p * 1e3:8.1f} ms {of.streaming_time(L_s, tl, tc, True) * 1e3:6.1f} ms | {s / p:4.2f}x")
-log.clear()
+    x_batch = torch.randn(B, toy_width)
+    t_load = fastest_seconds(lambda: load(0))
+    t_comp = fastest_seconds(lambda: compute(0, host_weights[0], x_batch))
+    serial = fastest_seconds(
+        lambda: of.run_layers(toy_num_layers, load, compute, x_batch, prefetch=False)
+    )
+    streamed = fastest_seconds(
+        lambda: run_layers(toy_num_layers, load, compute, x_batch)
+    )
+    serial_model = of.streaming_time(toy_num_layers, t_load, t_comp, False)
+    streamed_model = of.streaming_time(toy_num_layers, t_load, t_comp, True)
+    print(
+        f" {B:5d} | {t_load * 1e3:4.1f} ms {t_comp * 1e3:4.1f} ms"
+        f" | {serial * 1e3:7.1f} ms {serial_model * 1e3:6.1f} ms"
+        f" | {streamed * 1e3:8.1f} ms {streamed_model * 1e3:6.1f} ms"
+        f" | {serial / streamed:4.2f}x"
+    )
+event_log.clear()
 
 %% md
 **Result.** When the compute is short (batch 64), streaming saves little: the link sets the time. When $t_{\text{comp}}$ grows toward $t_{\text{load}}$ (batch 256), streaming hides more of the load, and the speed-up grows. The model gives its largest speed-up, close to 2x, at $t_{\text{comp}} = t_{\text{load}}$. When $t_{\text{comp}} > t_{\text{load}}$ (batch 1024), the compute sets the time, and the model gives a smaller speed-up again ($1 + t_{\text{load}}/t_{\text{comp}}$). The measured times differ from the model by some milliseconds, and more on a busy machine: two CPU threads compete for the cores, and `time.sleep` wakes late. On a GPU, the copy engine and the compute units are separate hardware, so the overlap is cleaner (the 🖥️ cell that follows).
@@ -402,58 +553,88 @@ log.clear()
 # Layer streaming on a real GPU: pinned host memory, a copy stream, and events.
 # 8 layers of 2 x (4096 x 14336) BF16 weights (235 MB per layer) live in CPU memory.
 gpu = torch.device("cuda")
-Lg, dg, fg = 8, 4096, 14336
-host_layers = [torch.randn(2, dg, fg, dtype=torch.bfloat16).pin_memory() for _ in range(Lg)]
-pageable = [w.clone() for w in host_layers[:1]]                         # not pinned, for comparison
-gbufs = [torch.empty(2, dg, fg, dtype=torch.bfloat16, device=gpu) for _ in range(2)]
+gpu_num_layers, gpu_width, gpu_ffn_width = 8, 4096, 14336
+layer_shape = (2, gpu_width, gpu_ffn_width)
+host_layers = [
+    torch.randn(layer_shape, dtype=torch.bfloat16).pin_memory()
+    for _ in range(gpu_num_layers)
+]
+pageable_layer = host_layers[0].clone()  # not pinned, for comparison
+gpu_buffers = [
+    torch.empty(layer_shape, dtype=torch.bfloat16, device=gpu) for _ in range(2)
+]
 copy_stream = torch.cuda.Stream()
 
 
-def gpu_time(fn, reps=5):
-    fn(); torch.cuda.synchronize()
-    s, e = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-    s.record(); [fn() for _ in range(reps)]; e.record(); torch.cuda.synchronize()
-    return s.elapsed_time(e) / reps / 1e3
+def gpu_seconds(fn, repeats=5):
+    """The mean time of fn() on the GPU, after one warm-up call."""
+    fn()
+    torch.cuda.synchronize()
+    start = torch.cuda.Event(enable_timing=True)
+    end = torch.cuda.Event(enable_timing=True)
+    start.record()
+    for _ in range(repeats):
+        fn()
+    end.record()
+    torch.cuda.synchronize()
+    return start.elapsed_time(end) / repeats / 1e3  # elapsed_time is in ms
 
 
-nbytes = host_layers[0].nbytes
-for name, src in [("pinned", host_layers[0]), ("pageable", pageable[0])]:
-    t = gpu_time(lambda: gbufs[0].copy_(src, non_blocking=True))
-    print(f"H2D copy from {name:8s} memory: {nbytes / t / 1e9:5.1f} GB/s")
+layer_bytes = host_layers[0].nbytes
+for name, source in [("pinned", host_layers[0]), ("pageable", pageable_layer)]:
+    seconds = gpu_seconds(lambda: gpu_buffers[0].copy_(source, non_blocking=True))
+    print(f"H2D copy from {name:8s} memory: {layer_bytes / seconds / 1e9:5.1f} GB/s")
 
 
-def layer(w, x):
-    return x + torch.relu(x @ w[0]) @ w[1].T
+def layer(weights, x):
+    w_up, w_down = weights[0], weights[1]
+    return x + torch.relu(x @ w_up) @ w_down.T
 
 
 def streamed(x, overlap=True):
-    ready = [torch.cuda.Event() for _ in range(Lg)]
-    free = [torch.cuda.Event() for _ in range(2)]
-    for i in range(Lg + 1):
-        if i < Lg:                                       # issue the copy of layer i on the copy stream
-            stream = copy_stream if overlap else torch.cuda.current_stream()
+    """Run all layers with double buffering. overlap=False puts the copies on the
+    compute stream, which gives the serial loop."""
+    loaded = [torch.cuda.Event() for _ in range(gpu_num_layers)]
+    buffer_free = [torch.cuda.Event() for _ in range(2)]
+    stream = copy_stream if overlap else torch.cuda.current_stream()
+    # Step i issues the copy of layer i and the compute of layer i - 1.
+    for i in range(gpu_num_layers + 1):
+        if i < gpu_num_layers:
             with torch.cuda.stream(stream):
                 if i >= 2:
-                    stream.wait_event(free[i % 2])       # the buffer must not be in use by layer i-2
-                gbufs[i % 2].copy_(host_layers[i], non_blocking=True)
-                ready[i].record(stream)
-        if i >= 1:                                       # compute layer i-1 on the default stream
-            j = i - 1
-            torch.cuda.current_stream().wait_event(ready[j])
-            x = layer(gbufs[j % 2], x)
-            free[j % 2].record()
+                    # Layer i - 2 must finish with this buffer before the copy.
+                    stream.wait_event(buffer_free[i % 2])
+                gpu_buffers[i % 2].copy_(host_layers[i], non_blocking=True)
+                loaded[i].record(stream)
+        if i >= 1:
+            previous = i - 1
+            torch.cuda.current_stream().wait_event(loaded[previous])
+            x = layer(gpu_buffers[previous % 2], x)
+            buffer_free[previous % 2].record()
     return x
 
 
 for B in [1, 256, 2048, 8192]:
-    xg = torch.randn(B, dg, dtype=torch.bfloat16, device=gpu)
-    tc = gpu_time(lambda: layer(gbufs[0], xg))
-    t_ser, t_str = gpu_time(lambda: streamed(xg, False)), gpu_time(lambda: streamed(xg, True))
-    tl = gpu_time(lambda: gbufs[0].copy_(host_layers[0], non_blocking=True))     # measured t_load from pinned memory
-    print(f"B = {B:5d}: t_load {tl * 1e3:5.2f} ms t_comp {tc * 1e3:6.2f} ms | serial {t_ser * 1e3:6.1f} ms"
-          f" (model {of.streaming_time(Lg, tl, tc, False) * 1e3:6.1f})  streamed {t_str * 1e3:6.1f} ms"
-          f" (model {of.streaming_time(Lg, tl, tc, True) * 1e3:6.1f})")
-del host_layers, gbufs
+    x_gpu = torch.randn(B, gpu_width, dtype=torch.bfloat16, device=gpu)
+    t_comp = gpu_seconds(lambda: layer(gpu_buffers[0], x_gpu))
+    t_serial = gpu_seconds(lambda: streamed(x_gpu, overlap=False))
+    t_streamed = gpu_seconds(lambda: streamed(x_gpu, overlap=True))
+    # t_load: the copy of one layer from pinned memory
+    t_load = gpu_seconds(
+        lambda: gpu_buffers[0].copy_(host_layers[0], non_blocking=True)
+    )
+    serial_model = of.streaming_time(gpu_num_layers, t_load, t_comp, False)
+    streamed_model = of.streaming_time(gpu_num_layers, t_load, t_comp, True)
+    print(
+        f"B = {B:5d}: t_load {t_load * 1e3:5.2f} ms t_comp {t_comp * 1e3:6.2f} ms"
+        f" | serial {t_serial * 1e3:6.1f} ms (model {serial_model * 1e3:6.1f})"
+        f"  streamed {t_streamed * 1e3:6.1f} ms (model {streamed_model * 1e3:6.1f})"
+    )
+# Free the memory. clear() keeps the names defined, so a later call of streamed()
+# fails with a clear IndexError, not with a NameError.
+host_layers.clear()
+gpu_buffers.clear()
+del pageable_layer
 
 %% md
 **Measured on a g6e.2xlarge (one L40S, December 2026).** The copy from host memory reached 13.5 GB/s, not the 32 GB/s of PCIe Gen4 x16. Pinned and pageable memory gave almost the same bandwidth for this large copy. A copy from pageable memory is still synchronous for the host, and it cannot overlap with compute. The layer copy took 17.4 ms. At batch 8192, the layer computed for 8.9 ms: the serial loop took 209 ms, and the streamed loop took 141 ms. The model predicted 211 ms and 149 ms. Below batch 2048, the compute is less than 2 ms, and the link sets the time of both loops.
@@ -480,39 +661,64 @@ $$\text{tokens/s} \le \frac{B \cdot \text{BW}_{\text{link}}}{(1 - w_g)\, N_{\tex
 where $B$ is the batch and $N_{\text{layers}}$ is the number of weights in the layers (the embeddings stay on the GPU). Write the bound.
 
 %% code
-def tokens_per_s_bound(m: of.ModelShape, batch: int, w_gpu: float, link_bw: float, bytes_per_el: float = 2.0) -> float:
-    """The upper bound on decode tokens/s when (1 - w_gpu) of the layer weights cross the link each step."""
+def tokens_per_s_bound(
+    m: of.ModelShape,
+    batch: int,
+    w_gpu: float,
+    link_bw: float,
+    bytes_per_el: float = 2.0,
+) -> float:
+    """Return the upper bound on decode tokens/s from the formula above.
+
+    w_gpu is w_g, link_bw is BW_link in bytes/s, and bytes_per_el is b_w.
+    Returns math.inf when no weight crosses the link (w_gpu = 1).
+    """
     # >>> EXERCISE 3: the link bound
-    # TODO: layer weights = param_count(m) - embedding weights (vocab * d_model, twice if not tied)
-    # TODO: return batch * link_bw / ((1 - w_gpu) * layer weights * bytes_per_el)   (inf if w_gpu == 1)
+    # TODO: return the bound above. N_layers counts all weights except the embedding
+    #       and the LM head (if the LM head is not tied to the embedding).
     # ---
-    n_layers_w = of.param_count(m) - m.vocab * m.d_model * (1 if m.tie_embeddings else 2)
     if w_gpu >= 1:
-        return math.inf
-    return batch * link_bw / ((1 - w_gpu) * n_layers_w * bytes_per_el)
+        return math.inf  # nothing crosses the link
+    num_matrices = 1 if m.tie_embeddings else 2
+    embedding_weights = num_matrices * m.vocab * m.d_model
+    layer_weights = of.param_count(m) - embedding_weights  # N_layers
+    bytes_per_step = (1 - w_gpu) * layer_weights * bytes_per_el
+    return batch * link_bw / bytes_per_step
     # <<<
 
 %% hint
-The cost model `of.decode_step_time` contains the same load term: `(1 - w_gpu) * w_layer / (link_eff * pcie_bw)` for each layer.
+One decode step makes one new token for each of the $B$ sequences, and it must copy the offloaded bytes once, whatever the batch is. Thus the step takes at least (offloaded bytes) ÷ $\text{BW}_{\text{link}}$ seconds, and the bound is $B$ divided by this time. You can use `of.param_count` (or your own `param_count`) for $N$, and subtract the embedding weights, because they stay on the GPU.
+
+%% hint
+The check compares your bound with the cost model `of.decode_step_time`, which charges the same load per layer: $(1 - w_g)$ × (layer bytes) ÷ (link efficiency × link bandwidth). At batch 1 with $w_g = 0$, the link sets the step time, so the two numbers must be equal. If your $N_{\text{layers}}$ still contains the embedding, then your bound is too low, and the check fails. Return `math.inf` for $w_g = 1$ before you divide, so that you do not divide by zero.
 
 %% code
 # ✅ Check Exercise 3: the bound must never be faster than the full cost model of the module
 for m in [of.QWEN3_8B, of.QWEN3_32B]:
     for B in [1, 16, 64]:
-        for w in [0.0, 0.5, 0.9]:
-            pol = of.OffloadPolicy(B, w)
-            model_tps = B / of.decode_step_time(m, pol, 2048, link_eff=1.0)
-            bound = tokens_per_s_bound(m, B, w, of.L40S["pcie_bw"])
-            assert model_tps <= bound * (1 + 1e-9), "the bound is lower than the cost model: check the bytes"
-            if w == 0.0 and B == 1:
-                assert math.isclose(model_tps, bound, rel_tol=1e-6), "at batch 1 with all weights on the CPU, the link sets the time"
+        for _w_gpu in [0.0, 0.5, 0.9]:
+            _policy = of.OffloadPolicy(B, _w_gpu)
+            _step_seconds = of.decode_step_time(m, _policy, 2048, link_eff=1.0)
+            _model_tokens_per_s = B / _step_seconds
+            _bound = tokens_per_s_bound(m, B, _w_gpu, of.L40S["pcie_bw"])
+            assert _model_tokens_per_s <= _bound * (
+                1 + 1e-9
+            ), "the bound is lower than the cost model: check the bytes"
+            if _w_gpu == 0.0 and B == 1:
+                assert math.isclose(
+                    _model_tokens_per_s, _bound, rel_tol=1e-6
+                ), "at batch 1 with all weights on the CPU, the link sets the time"
 assert tokens_per_s_bound(of.QWEN3_8B, 1, 1.0, 32e9) == math.inf
 passed(3)
 
-w32 = of.param_count(of.QWEN3_32B) * 2
-print(f"Qwen3-32B in BF16 ({w32 / 1e9:.1f} GB): one token streams all layers over the link")
-for name, bw in of.LINKS.items():
-    print(f"  {name:42s} {tokens_per_s_bound(of.QWEN3_32B, 1, 0.0, bw):8.2f} tokens/s at batch 1")
+qwen3_32b_bytes = of.param_count(of.QWEN3_32B) * 2
+print(
+    f"Qwen3-32B in BF16 ({qwen3_32b_bytes / 1e9:.1f} GB):"
+    " one token streams all layers over the link"
+)
+for name, link_bw in of.LINKS.items():
+    bound = tokens_per_s_bound(of.QWEN3_32B, 1, 0.0, link_bw)
+    print(f"  {name:42s} {bound:8.2f} tokens/s at batch 1")
 
 %% md
 At batch 1, a 32B model that streams all its weights over PCIe Gen4 gets at most **0.5 tokens/s**. With the GPU memory of an L40S, it gets at most 13 tokens/s, so the link is 27 times slower than the GPU memory. NVLink-C2C (GH200) is 14 times faster than PCIe Gen4. The network of a g6e.2xlarge is not a usable path for weights.
@@ -522,22 +728,41 @@ At batch 1, a 32B model that streams all its weights over PCIe Gen4 gets at most
 FlexGen's main argument is that the throughput grows with the batch, because the streamed weights are shared by more sequences. The cell runs `of.search_policy`: for each context length, it searches over the batch and $w_g$ for the highest throughput of Qwen3-32B in BF16 on one L40S (90% of 48 GB usable, PCIe at 80% of its peak, matmuls at 50% of the peak FLOP/s). The KV cache stays on the GPU. More weights on the GPU leave less room for the KV cache, and thus for the batch.
 
 %% code
+USABLE_GPU_BYTES = 0.9 * 48e9
+w_gpu_grid = [k / 20 for k in range(21)]  # 0.00, 0.05, ..., 1.00
+
+
+def tokens_per_s(batch, w_gpu, context_len):
+    """Decode tokens/s of Qwen3-32B for one policy, or NaN if it does not fit."""
+    policy = of.OffloadPolicy(batch, w_gpu)
+    if of.gpu_bytes_needed(of.QWEN3_32B, policy, context_len) >= USABLE_GPU_BYTES:
+        return float("nan")
+    return batch / of.decode_step_time(of.QWEN3_32B, policy, context_len)
+
+
 print("Qwen3-32B, BF16 weights, BF16 KV, one L40S:")
 for T in [512, 2048, 8192]:
-    best_p, best_tps = of.search_policy(of.QWEN3_32B, T)
-    b1 = max((1 / of.decode_step_time(of.QWEN3_32B, of.OffloadPolicy(1, k / 20), T), k / 20) for k in range(21)
-             if of.gpu_bytes_needed(of.QWEN3_32B, of.OffloadPolicy(1, k / 20), T) < 0.9 * 48e9)
-    print(f"  context {T:5d}: best policy batch {best_p.batch:3d}, w_gpu {best_p.w_gpu:.2f} -> {best_tps:6.1f} tokens/s"
-          f"   (batch 1: {b1[0]:.2f} tokens/s with w_gpu {b1[1]:.2f})")
+    best_policy, best_tokens_per_s = of.search_policy(of.QWEN3_32B, T)
+    # The best w_gpu at batch 1. NaN (does not fit) is never the maximum.
+    batch1_results = [(tokens_per_s(1, w_gpu, T), w_gpu) for w_gpu in w_gpu_grid]
+    batch1_fits = [result for result in batch1_results if not math.isnan(result[0])]
+    batch1_tokens_per_s, batch1_w_gpu = max(batch1_fits)
+    print(
+        f"  context {T:5d}: best policy batch {best_policy.batch:3d},"
+        f" w_gpu {best_policy.w_gpu:.2f} -> {best_tokens_per_s:6.1f} tokens/s"
+        f"   (batch 1: {batch1_tokens_per_s:.2f} tokens/s with w_gpu {batch1_w_gpu:.2f})"
+    )
 
-ws = [k / 20 for k in range(21)]
 plt.figure(figsize=(6, 3))
 for B in [1, 16, 64, 256]:
-    tps = [B / of.decode_step_time(of.QWEN3_32B, of.OffloadPolicy(B, w), 2048)
-           if of.gpu_bytes_needed(of.QWEN3_32B, of.OffloadPolicy(B, w), 2048) < 0.9 * 48e9 else float("nan") for w in ws]
-    plt.semilogy(ws, tps, label=f"batch {B}")
-plt.xlabel("w_gpu (fraction of weights on the GPU)"); plt.ylabel("tokens/s"); plt.title("Qwen3-32B, context 2048")
-plt.legend(); plt.tight_layout(); plt.show()
+    curve = [tokens_per_s(B, w_gpu, 2048) for w_gpu in w_gpu_grid]
+    plt.semilogy(w_gpu_grid, curve, label=f"batch {B}")
+plt.xlabel("w_gpu (fraction of weights on the GPU)")
+plt.ylabel("tokens/s")
+plt.title("Qwen3-32B, context 2048")
+plt.legend()
+plt.tight_layout()
+plt.show()
 
 %% md
 **Result.** At batch 1, the best policy gives about 1 token/s. At a context of 512, the best batch of 256 gives about 117 tokens/s, more than 100 times more. The optimizer keeps only 10% of the weights on the GPU and uses the rest of the memory for the KV cache of a large batch. A longer context needs more KV cache per sequence, so the batch and the throughput fall in proportion. The curves end where the policy no longer fits on the GPU. This is a cost model with assumed efficiencies, not a measurement: it shows the shape of the trade-off, not exact speeds. The 🖥️ cell of Section 2 measured 13.5 GB/s from host memory on a g6e.2xlarge, about half of the 25.6 GB/s that the model assumes, so the real offloaded speeds are about half as large.
@@ -584,113 +809,150 @@ A lookup walks $h_0, h_1, \dots$ and stops at the first miss. Because $h_j$ depe
 
 ### ✍️ Exercise 4 ⭐⭐⭐ — store on eviction
 
-Write `on_gpu_evict`. The CPU tier is `self.cpu` (`h in self.cpu`, `self.cpu.touch(h)`, `self.cpu.allocate(h, parent)` gives a free slot or `None`). The GPU KV tensor is `self.kv` and the CPU tensor is `self.cpu.kv`, both with shape `(num_blocks, n_layers, 2, n_kv_heads, block_size, head_dim)`. `self.copier.copy(src, src_ids, dst, dst_ids)` starts an asynchronous copy and returns a `Future`.
+Write `on_gpu_evict`. The API that you can use:
+
+* The CPU tier `self.cpu`: `h in self.cpu` tells if hash `h` is stored. `self.cpu.touch(h)` marks `h` as recently used. `self.cpu.allocate(h, parent_hash)` gives `h` a slot index (it evicts a CPU block if the tier is full), or `None` if every CPU block is pinned.
+* The KV tensors: `self.kv` (GPU) and `self.cpu.kv` (CPU), both with the shape `(num_blocks, n_layers, 2, n_kv_heads, block_size, head_dim)`.
+* `self.copier.copy(src, src_ids, dst, dst_ids)` starts an asynchronous copy of the blocks `src[src_ids]` to `dst[dst_ids]` (two lists of indices) and returns a `Future`.
+* `self.pending_stores` is the list of the stores that the engine waits for. `self.stats["stores"]` counts the stores.
 
 %% code
 class MyTieredKVCacheManager(of.TieredKVCacheManager):
     def on_gpu_evict(self, block: of.KVBlock) -> None:
-        """A cached GPU block is about to get new content: keep a copy of it in the CPU tier."""
-        h = block.block_hash
+        """Keep a copy of a cached GPU block in the CPU tier.
+
+        The pool calls this just before the block gets new content.
+        block.block_hash and block.parent_hash are its hash and its parent hash.
+        """
+        block_hash = block.block_hash
         # >>> EXERCISE 4: store on eviction
-        # TODO: if h is already in the CPU tier, touch it (it was used recently) and return
-        # TODO: slot = self.cpu.allocate(h, block.parent_hash). If slot is None, return (every CPU block is in use)
-        # TODO: start the copy self.kv[block.block_id] -> self.cpu.kv[slot] with self.copier.copy,
-        # TODO: append the Future to self.pending_stores, and add 1 to self.stats["stores"]
+        # TODO: start an asynchronous copy of the block into a CPU slot, and count it in
+        #       self.stats["stores"]. Do not wait for the copy. If the tier already has
+        #       this hash, copy nothing. If no slot is available, copy nothing.
         # ---
-        if h in self.cpu:
-            self.cpu.touch(h)
+        if block_hash in self.cpu:
+            self.cpu.touch(block_hash)  # the same content is in the tier already
             return
-        slot = self.cpu.allocate(h, block.parent_hash)
+        slot = self.cpu.allocate(block_hash, block.parent_hash)
         if slot is None:
-            return
-        self.pending_stores.append(self.copier.copy(self.kv, [block.block_id], self.cpu.kv, [slot]))
+            return  # every CPU block is pinned by a pending load
+        store = self.copier.copy(self.kv, [block.block_id], self.cpu.kv, [slot])
+        self.pending_stores.append(store)
         self.stats["stores"] += 1
         # <<<
 
 %% hint
-`self.copier.copy` takes lists of block ids: `self.copier.copy(self.kv, [block.block_id], self.cpu.kv, [slot])`.
+The chained hash names the content of a block. If the tier already has the hash, then it already has the same keys and values, so a second copy only wastes link time and a slot. The block was in use until now, so tell the eviction policy that it was used recently (`touch`).
 
 %% hint
-Do not wait for the copy here. The pool calls this hook inside `get_new_blocks`, in the middle of the scheduling step. The engine waits later, in `wait_for_stores()`.
+Do not wait for the copy in this hook. The pool calls it inside `get_new_blocks`, in the middle of the scheduling step. If you wait here, then the copy cannot overlap with the forward pass. Put the `Future` in `self.pending_stores`: the engine waits for it in `wait_for_stores()`, just before it writes new keys and values into the GPU block.
+
+%% hint
+`copy` takes lists of block indices, because one call can move many blocks (Exercise 5 uses this). For one block, give lists of length 1: the GPU index is `block.block_id`, and the CPU index is the slot from `allocate`. Pass the parent hash to `allocate`, because the tree-aware policy of Exercise 6 needs it.
 
 %% md
 ### ✍️ Exercise 5 ⭐⭐⭐ — load a prefix hit back
 
-Write `get_computed_blocks`. The GPU lookup of the parent class gives the GPU hit. Then:
+Write `get_computed_blocks`. The GPU lookup of the parent class gives the GPU hit. Your method continues the lookup in the CPU tier and loads the CPU hits back:
 
-1. Continue the walk over `req.block_hashes` in the CPU tier, up to `self.max_hit_blocks(req)` blocks. Stop at the first miss.
-2. Protect the GPU hits (`self.pool.touch(blocks)`) and the CPU hits (`self.cpu.pin(h)`), because step 3 can evict blocks.
-3. Get one new GPU block for each CPU hit (`self.pool.get_new_blocks`). Register each one with its hash (`self.pool.cache_block(b, h, parent_hash)`).
-4. Start one copy for all hits, from the CPU slots `self.cpu.slot[h]` to the new GPU blocks. Store `(future, hits)` in `self.pending_loads[req.request_id]`.
-5. Give the protection back (`self.pool.free_blocks`). The new blocks then look like GPU cache hits to `allocate_slots`.
+1. The CPU hits are the hashes of `req.block_hashes` that come after the GPU hit and are in `self.cpu`. The walk stops at the first miss and after `self.max_hit_blocks(req)` blocks in total.
+2. Each CPU hit gets a new GPU block, which is registered in the prefix cache with its hash and its parent hash.
+3. One asynchronous copy moves all hits from their CPU slots to the new GPU blocks. The engine waits for it in `wait_for_transfers(req)`, which reads `self.pending_loads[req.request_id]` as a pair `(future, hits)` and unpins the hits.
+4. The method returns all hit blocks (the GPU hits, then the new blocks) and the number of hit tokens, as the parent class does. All returned blocks are free (reference count 0), so they look like GPU cache hits to `allocate_slots`.
+
+The API that you can use, in addition to the API of Exercise 4:
+
+* The GPU pool `self.pool`: `touch(blocks)` and `free_blocks(blocks)` add 1 to and subtract 1 from the reference count of each block. A block with a count above 0 is never evicted. `num_free()` is the number of free blocks. `get_new_blocks(n)` gives `n` free blocks with a count of 1, and it can evict cached blocks to get them. `cache_block(block, h, parent_hash)` registers a block in the prefix cache (`parent_hash` is `None` for the first block of a request).
+* The CPU tier: `self.cpu.pin(h)` protects `h` from eviction until `unpin`. `self.cpu.slot[h]` is the slot index of `h`.
+* `self.stats["loads"]` counts the loaded blocks, and `self.stats["cpu_hit_tokens"]` counts the CPU hit tokens.
 
 %% code
 class MyTieredKVCacheManager(MyTieredKVCacheManager):
     def get_computed_blocks(self, req: of.Req):
-        blocks, n = of.KVCacheManager.get_computed_blocks(self, req)      # the GPU hit
+        """Return (hit blocks, number of hit tokens), with the hits of both tiers."""
+        gpu_blocks, num_gpu_hit_tokens = of.KVCacheManager.get_computed_blocks(
+            self, req
+        )
         # >>> EXERCISE 5: continue the lookup in the CPU tier, and load the hits back
-        # TODO: hits = the hashes after the GPU hit that are in self.cpu (stop at the first miss, at most max_hit_blocks)
-        # TODO: self.pool.touch(blocks); keep at most self.pool.num_free() hits; touch and pin each CPU hit
-        # TODO: new = self.pool.get_new_blocks(len(hits)); release the GPU hits with self.pool.free_blocks(blocks)
-        # TODO: register each new block: self.pool.cache_block(b, h, req.block_hashes[j - 1] if j else None), j = its index in the request
-        # TODO: if hits: start the copy CPU slots -> new block ids, store (future, hits) in self.pending_loads[req.request_id]
-        # TODO: self.pool.free_blocks(new), add the CPU hit tokens to self.stats, and return blocks + new and the token count
+        # TODO: do steps 1 to 4 above. No block that this method needs (a GPU hit or a
+        #       CPU hit) can be evicted while it runs. Take only as many CPU hits as
+        #       the pool has free blocks for. Count the loads and the CPU hit tokens.
         # ---
-        hits = []
-        for h in req.block_hashes[len(blocks): self.max_hit_blocks(req)]:
-            if h not in self.cpu:
-                break
-            hits.append(h)
-        self.pool.touch(blocks)
-        hits = hits[: self.pool.num_free()]
-        for h in reversed(hits):
-            self.cpu.touch(h)
-            self.cpu.pin(h)
-        new = self.pool.get_new_blocks(len(hits))
-        self.pool.free_blocks(blocks)
-        for i, (b, h) in enumerate(zip(new, hits)):
-            j = len(blocks) + i
-            self.pool.cache_block(b, h, req.block_hashes[j - 1] if j else None)
-        if hits:
-            fut = self.copier.copy(self.cpu.kv, [self.cpu.slot[h] for h in hits], self.kv, [b.block_id for b in new])
-            self.pending_loads[req.request_id] = (fut, hits)
-            self.stats["loads"] += len(hits)
-        self.pool.free_blocks(new)
-        self.stats["cpu_hit_tokens"] += len(hits) * self.block_size
-        return blocks + new, n + len(hits) * self.block_size
+        first_cpu_index = len(gpu_blocks)
+        cpu_hits = []
+        for block_hash in req.block_hashes[first_cpu_index : self.max_hit_blocks(req)]:
+            if block_hash not in self.cpu:
+                break  # the hashes are chained: no later block can match
+            cpu_hits.append(block_hash)
+        self.pool.touch(gpu_blocks)  # protect the GPU hits from eviction
+        cpu_hits = cpu_hits[: self.pool.num_free()]
+        for block_hash in reversed(cpu_hits):  # protect the CPU hits from eviction
+            self.cpu.touch(block_hash)
+            self.cpu.pin(block_hash)
+        # This call can evict (and thus store) other GPU blocks.
+        new_blocks = self.pool.get_new_blocks(len(cpu_hits))
+        self.pool.free_blocks(gpu_blocks)
+        for offset, (new_block, block_hash) in enumerate(zip(new_blocks, cpu_hits)):
+            index = first_cpu_index + offset  # the index of the block in the request
+            parent_hash = req.block_hashes[index - 1] if index > 0 else None
+            self.pool.cache_block(new_block, block_hash, parent_hash)
+        if cpu_hits:
+            cpu_slots = [self.cpu.slot[block_hash] for block_hash in cpu_hits]
+            gpu_ids = [block.block_id for block in new_blocks]
+            load = self.copier.copy(self.cpu.kv, cpu_slots, self.kv, gpu_ids)
+            self.pending_loads[req.request_id] = (load, cpu_hits)
+            self.stats["loads"] += len(cpu_hits)
+        self.pool.free_blocks(new_blocks)  # now they look like GPU cache hits
+        num_cpu_hit_tokens = len(cpu_hits) * self.block_size
+        self.stats["cpu_hit_tokens"] += num_cpu_hit_tokens
+        return gpu_blocks + new_blocks, num_gpu_hit_tokens + num_cpu_hit_tokens
         # <<<
 
 %% hint
-Pin the CPU hits before `get_new_blocks`. That call can evict GPU blocks, and each eviction calls your `on_gpu_evict`, which can evict CPU blocks. A pinned CPU block is never a victim.
+The danger in this method is `get_new_blocks`. It can evict GPU blocks, and each eviction calls your `on_gpu_evict`, which can evict CPU blocks. If one of the victims is a GPU hit or a CPU hit of this request, then the request reads data that is gone. Thus protect both kinds of hits before the call: `touch` the GPU hits, and `pin` the CPU hits. Give the GPU protection back after the call, because the returned blocks must be free.
 
 %% hint
-Touch the CPU hits in reverse order (`reversed(hits)`). The first block of the prefix is then the most recently used, and an LRU tier evicts the end of a prefix before its start. The GPU pool frees blocks tail first for the same reason.
+A new block must be registered with the correct parent hash, because the tree-aware policy of Exercise 6 and the next lookup use the chain. The parent of block $j$ of the request is `req.block_hashes[j - 1]`, so compute $j$ from the number of GPU hits and the position in the CPU hit list. Start the copy only if there are CPU hits, because `wait_for_transfers` waits for each entry in `pending_loads`.
+
+%% hint
+Also `touch` the CPU hits, in reverse order. The first block of the prefix then becomes the most recently used, so an LRU tier evicts the end of a prefix before its start. A prefix without its start can never be found again. The GPU pool frees blocks tail first for the same reason.
 
 %% code
 # ✅ Check Exercise 4 and 5: the same hit rates as the module on a trace, and correct KV data in a real model
-trace = of.make_trace(n_requests=600)
-for G, C in [(64, 128), (64, 400)]:
-    mine, ref = of.replay(MyTieredKVCacheManager(G, C), trace), of.replay(of.TieredKVCacheManager(G, C), trace)
-    assert all(math.isclose(mine[k], ref[k]) for k in ref), f"hit rates differ from the module: {mine} vs {ref}"
-assert of.replay(MyTieredKVCacheManager(64, 128), trace)["cpu"] > 0.1, "the CPU tier must give hits"
+_trace = of.make_trace(n_requests=600)
+for _gpu_blocks, _cpu_blocks in [(64, 128), (64, 400)]:
+    _yours = of.replay(MyTieredKVCacheManager(_gpu_blocks, _cpu_blocks), _trace)
+    _reference = of.replay(of.TieredKVCacheManager(_gpu_blocks, _cpu_blocks), _trace)
+    for _tier, _hit_rate in _reference.items():
+        assert math.isclose(
+            _yours[_tier], _hit_rate
+        ), f"hit rates differ from the module: {_yours} vs {_reference}"
+assert (
+    of.replay(MyTieredKVCacheManager(64, 128), _trace)["cpu"] > 0.1
+), "the CPU tier must give hits"
 
-# A real model: every prompt goes through the tiered cache, and the logits must equal a full forward pass.
-shape = of.kv_shape_of(lm)                      # (n_layers, 2, n_kv_heads, block_size, head_dim)
+# A real model: every prompt goes through the tiered cache, and the logits must
+# equal those of a full forward pass.
+kv_shape = of.kv_shape_of(lm)  # (n_layers, 2, n_kv_heads, block_size, head_dim)
 rng = random.Random(0)
-docs = [[rng.randrange(100, 49000) for _ in range(160)] for _ in range(5)]
-mgr = MyTieredKVCacheManager(num_blocks=24, num_cpu_blocks=80, kv_shape=shape)
-eng = of.PrefixCacheLM(lm, mgr)
-worst = 0.0
-for r in range(3):
-    for dd in docs:
-        prompt = dd + [rng.randrange(100, 49000) for _ in range(7)]
-        logits, info = eng.prefill(prompt)
+_docs = [[rng.randrange(100, 49000) for _ in range(160)] for _ in range(5)]
+_manager = MyTieredKVCacheManager(num_blocks=24, num_cpu_blocks=80, kv_shape=kv_shape)
+_engine = of.PrefixCacheLM(lm, _manager)
+_worst_error = 0.0
+for _round in range(3):
+    for _doc in _docs:
+        _prompt = _doc + [rng.randrange(100, 49000) for _ in range(7)]
+        _logits, _info = _engine.prefill(_prompt)
         with torch.no_grad():
-            full = lm(torch.tensor([prompt]), logits_to_keep=1).logits[0, -1]
-        worst = max(worst, (logits - full).abs().max().item())
-print(f"stats: {mgr.stats}   max |logits - full forward| = {worst:.2e}")
-assert mgr.stats["cpu_hit_tokens"] > 0 and mgr.stats["stores"] > 0, "the GPU pool is too small to hold 5 docs: there must be CPU hits"
-assert worst < 1e-3, "a block that came back from the CPU tier holds wrong keys or values"
+            _full = lm(torch.tensor([_prompt]), logits_to_keep=1).logits[0, -1]
+        _worst_error = max(_worst_error, (_logits - _full).abs().max().item())
+print(f"stats: {_manager.stats}   max |logits - full forward| = {_worst_error:.2e}")
+assert (
+    _manager.stats["cpu_hit_tokens"] > 0 and _manager.stats["stores"] > 0
+), "the GPU pool is too small to hold 5 docs: there must be CPU hits"
+assert (
+    _worst_error < 1e-3
+), "a block that came back from the CPU tier holds wrong keys or values"
 passed("4 and 5")
 
 %% md
@@ -704,35 +966,60 @@ The copier simulates the link. (On this CPU, a copy is a memcpy. The real L40S l
 
 %% code
 rng = random.Random(1)
-docs512 = [[rng.randrange(100, 49000) for _ in range(512)] for _ in range(4)]
-qs = [[rng.randrange(100, 49000) for _ in range(16)] for _ in range(12)]
+docs = [[rng.randrange(100, 49000) for _ in range(512)] for _ in range(4)]
+questions = [[rng.randrange(100, 49000) for _ in range(16)] for _ in range(12)]
+NUM_ROUNDS = 3
 
 
-def mean_ttft(make, n=2):
-    best_t = math.inf
-    for _ in range(n):                           # n runs with a new manager: keep the fastest (the machine can be busy)
-        mgr = make()
-        eng = of.PrefixCacheLM(lm, mgr)
-        ts = []
-        for r in range(3):
-            for i, dd in enumerate(docs512):
-                _, info = eng.prefill(dd + qs[4 * r + i])
-                if r:
-                    ts.append(info["seconds"])
-        best_t = min(best_t, sum(ts) / len(ts))
-    return best_t, mgr
+def mean_ttft(make_manager, repeats=2):
+    """The mean TTFT of rounds 2 and 3, and the last manager.
+
+    Each repeat uses a new manager. The fastest repeat is kept, because the
+    machine can be busy.
+    """
+    best_seconds = math.inf
+    for _ in range(repeats):
+        manager = make_manager()
+        engine = of.PrefixCacheLM(lm, manager)
+        ttfts = []
+        for round_index in range(NUM_ROUNDS):
+            for doc_index, doc in enumerate(docs):
+                question = questions[len(docs) * round_index + doc_index]
+                _, info = engine.prefill(doc + question)
+                if round_index > 0:  # round 1 is a full prefill in all setups
+                    ttfts.append(info["seconds"])
+        best_seconds = min(best_seconds, sum(ttfts) / len(ttfts))
+    return best_seconds, manager
 
 
-t_miss, _ = mean_ttft(lambda: of.KVCacheManager(40, kv_shape=shape))
-kvb = of.kv_bytes_per_token(smol, 4)                         # the FP32 cache of this notebook
-bw_star = 512 * kvb / t_miss                                 # copy of 512 tokens = one full prefill
-print(f"no CPU tier: mean TTFT {t_miss * 1e3:6.1f} ms -> break-even link {bw_star / 1e9:.2f} GB/s for an FP32 prefix\n")
-for label, bw in [("slow link (1/3 of break-even)", bw_star / 3), ("fast link (4x break-even)", 4 * bw_star)]:
-    for dt in [torch.float32, torch.bfloat16]:
-        t, m_ = mean_ttft(lambda: of.TieredKVCacheManager(40, 200, kv_shape=shape, link_bw=bw, cpu_dtype=dt))
-        copy = 512 * kvb * (2 if dt == torch.float32 else 1) / 2 / bw
-        print(f"{label:30s} {str(dt)[6:]:8s} tier: mean TTFT {t * 1e3:6.1f} ms ({t / t_miss:4.2f} of no tier)"
-              f"   copy of the prefix {copy * 1e3:5.1f} ms   CPU hit tokens {m_.stats['cpu_hit_tokens']}")
+t_miss, _ = mean_ttft(lambda: of.KVCacheManager(40, kv_shape=kv_shape))
+fp32_kv_bytes = of.kv_bytes_per_token(smol, 4)  # the FP32 cache of this notebook
+break_even_bw = 512 * fp32_kv_bytes / t_miss  # copy of 512 tokens = one full prefill
+print(
+    f"no CPU tier: mean TTFT {t_miss * 1e3:6.1f} ms"
+    f" -> break-even link {break_even_bw / 1e9:.2f} GB/s for an FP32 prefix\n"
+)
+for label, link_bw in [
+    ("slow link (1/3 of break-even)", break_even_bw / 3),
+    ("fast link (4x break-even)", 4 * break_even_bw),
+]:
+    for cpu_dtype in [torch.float32, torch.bfloat16]:
+        ttft, manager = mean_ttft(
+            lambda: of.TieredKVCacheManager(
+                40, 200, kv_shape=kv_shape, link_bw=link_bw, cpu_dtype=cpu_dtype
+            )
+        )
+        # The copier moves the bytes of the smaller dtype (BF16: half of FP32).
+        bytes_per_value = 4 if cpu_dtype == torch.float32 else 2
+        prefix_bytes = 512 * fp32_kv_bytes * bytes_per_value / 4
+        copy_seconds = prefix_bytes / link_bw
+        dtype_name = str(cpu_dtype).removeprefix("torch.")
+        print(
+            f"{label:30s} {dtype_name:8s} tier: mean TTFT {ttft * 1e3:6.1f} ms"
+            f" ({ttft / t_miss:4.2f} of no tier)"
+            f"   copy of the prefix {copy_seconds * 1e3:5.1f} ms"
+            f"   CPU hit tokens {manager.stats['cpu_hit_tokens']}"
+        )
 
 %% md
 **Result.** Without a CPU tier, each request is a full prefill: the GPU pool holds only one document, and an LRU pool always evicts the document that comes back next. With the CPU tier, each request in rounds 2 and 3 loads its 512-token prefix and computes only the question. The TTFT is then the copy time plus a short prefill.
@@ -769,30 +1056,43 @@ The policy keeps `self.order` (an `OrderedDict` of hashes, front = least recentl
 %% code
 class MyTreeLRU(of.TreeLRUPolicy):
     def victim(self, protected):
-        """The least recently used hash that is not protected and has no cached child."""
+        """Return the hash to evict, or None if every stored hash is protected.
+
+        protected is a collection of hashes that must not be evicted.
+        """
         # >>> EXERCISE 6: evict a leaf
-        # TODO: walk self.order from the front. Return the first h not in protected with self.n_children.get(h, 0) == 0
-        # TODO: if no such leaf exists, fall back to plain LRU: the first h not in protected (or None)
+        # TODO: return the least recently used hash that is not protected and has no
+        #       cached child. If no such leaf exists, return the least recently used
+        #       hash that is not protected (plain LRU).
         # ---
-        for h in self.order:
-            if h not in protected and self.n_children.get(h, 0) == 0:
-                return h
-        return next((h for h in self.order if h not in protected), None)
+        for block_hash in self.order:  # from the least recently used
+            is_leaf = self.n_children.get(block_hash, 0) == 0
+            if is_leaf and block_hash not in protected:
+                return block_hash
+        return of.LRUPolicy.victim(self, protected)  # no leaf: plain LRU
         # <<<
 
 %% hint
-`n_children` can hold a hash whose block is not stored here yet: the GPU frees the end of a prompt first, so a child can arrive before its parent. Use `self.n_children.get(h, 0)`.
+`self.order` is already in eviction order, so the answer is the first hash in it that obeys the two conditions. Thus one walk from the front is enough, and you do not need to sort. The fallback is necessary because all leaves can be protected, for example when a pending load pins the end of every prefix. Then a tier that returns `None` cannot store new blocks, but some unprotected inner block can still be evicted.
+
+%% hint
+A hash can have no entry in `n_children`. A hash with no cached child has no entry, and the policy deletes the entry when the count gets to 0. Thus read the count with a default of 0 (`dict.get`). If you index the dict directly, then the check raises a `KeyError` on the first leaf.
+
+%% hint
+For the fallback, you can call `of.LRUPolicy.victim(self, protected)`, which is plain LRU, or write the same walk without the leaf condition. Do not call `super().victim(...)` here, because the parent class of `MyTreeLRU` is `of.TreeLRUPolicy`, which is already the tree-aware version.
 
 %% code
 # ✅ Check Exercise 6: a small tree by hand, then the full trace against the module
-p = MyTreeLRU()
-for h, par in [("a", None), ("b", "a"), ("c", "b"), ("d", "a")]:      # a -> b -> c, and a -> d
-    p.insert(h, par)
-assert p.victim(set()) == "c", "c is the oldest leaf (a and b have children)"
-assert p.victim({"c"}) == "d", "with c pinned, d is the next leaf"
-p.remove("c")
-assert p.victim(set()) == "b", "after c is removed, b becomes a leaf"
-assert p.victim({"a", "b", "d"}) is None
+_policy = MyTreeLRU()
+# The tree: a -> b -> c, and a -> d. Inserted in this order: a is the oldest.
+for _block_hash, _parent_hash in [("a", None), ("b", "a"), ("c", "b"), ("d", "a")]:
+    _policy.insert(_block_hash, _parent_hash)
+assert _policy.victim(set()) == "c", "c is the oldest leaf (a and b have children)"
+assert _policy.victim({"c"}) == "d", "with c pinned, d is the next leaf"
+_policy.remove("c")
+assert _policy.victim(set()) == "b", "after c is removed, b becomes a leaf"
+assert _policy.victim({"b", "d"}) == "a", "with all leaves pinned, fall back to LRU"
+assert _policy.victim({"a", "b", "d"}) is None
 
 
 def tiered(policy, tail_first):
@@ -800,8 +1100,11 @@ def tiered(policy, tail_first):
 
 
 trace = of.make_trace()
-r_mine, r_ref = of.replay(tiered(MyTreeLRU(), False), trace), of.replay(tiered("tree", False), trace)
-assert math.isclose(r_mine["total"], r_ref["total"]), "your policy gives other hits than the module"
+_yours = of.replay(tiered(MyTreeLRU(), False), trace)
+_reference = of.replay(tiered("tree", False), trace)
+assert math.isclose(
+    _yours["total"], _reference["total"]
+), "your policy gives other hits than the module"
 passed(6)
 
 %% md
@@ -813,12 +1116,19 @@ It runs two free orders of the GPU pool. vLLM frees the blocks of a finished req
 
 %% code
 print(" GPU frees  | CPU blocks | policy | CPU hit  total hit | reachable CPU blocks")
-for tf in [True, False]:
-    for C in [128, 256, 512]:
-        for pol in ["lru", "tree"]:
-            mgr = of.TieredKVCacheManager(64, C, policy=pol, tail_first=tf)
-            r = of.replay(mgr, trace)
-            print(f" {'tail first' if tf else 'head first':10s} | {C:10d} | {pol:6s} | {r['cpu']:7.1%}  {r['total']:9.1%} | {mgr.reachable_fraction():6.1%}")
+for tail_first in [True, False]:
+    free_order = "tail first" if tail_first else "head first"
+    for num_cpu_blocks in [128, 256, 512]:
+        for policy in ["lru", "tree"]:
+            manager = of.TieredKVCacheManager(
+                64, num_cpu_blocks, policy=policy, tail_first=tail_first
+            )
+            hit_rates = of.replay(manager, trace)
+            print(
+                f" {free_order:10s} | {num_cpu_blocks:10d} | {policy:6s}"
+                f" | {hit_rates['cpu']:7.1%}  {hit_rates['total']:9.1%}"
+                f" | {manager.reachable_fraction():6.1%}"
+            )
 
 %% md
 **Result.** With the vLLM free order (tail first), the two policies give the **same** hits, and all CPU blocks stay reachable. The GPU already evicts suffixes before prefixes, so the blocks arrive in the CPU tier in an order where LRU evicts leaves anyway. With the other free order, LRU keeps up to about 6% of its blocks unreachable, and the tree policy gets 0.6 to 1.7 points more hits.
@@ -853,24 +1163,47 @@ For Qwen3-8B at $T = 8192$: $2 \cdot 6.95 \cdot 10^9 + 2 \cdot 36 \cdot 32 \cdot
 
 ### ✍️ Exercise 7 ⭐⭐ — the break-even bandwidth
 
+Write `prefill_flops_per_token`, which gives $F_{\text{tok}}(T)$ of the deep dive, and `break_even_bandwidth`, which gives $\text{BW}^{*}$.
+
 %% code
 def prefill_flops_per_token(m: of.ModelShape, context_len: int) -> float:
-    """2 * (layer weights) + 2 * L * h * d_h * context_len."""
+    """Return F_tok(T): the mean FLOPs to recompute one token of a prefix.
+
+    context_len is T. The LM head is not part of the recompute.
+    """
     # >>> EXERCISE 7: FLOPs to recompute one token
-    # TODO: layer weights = param_count(m) - the embedding weights (vocab * d_model, twice if not tied)
+    # TODO: return F_tok(T) from the deep dive. N_layers is the same as in Exercise 3.
     # ---
-    n = of.param_count(m) - m.vocab * m.d_model * (1 if m.tie_embeddings else 2)
-    return 2 * n + 2 * m.n_layers * m.n_heads * m.head_dim * context_len
+    num_matrices = 1 if m.tie_embeddings else 2
+    layer_weights = of.param_count(m) - num_matrices * m.vocab * m.d_model  # N_layers
+    linear_flops = 2 * layer_weights  # one multiply-add per weight
+    attention_flops = 2 * m.n_layers * m.n_heads * m.head_dim * context_len  # causal
+    return linear_flops + attention_flops
     # <<<
 
 
-def break_even_bandwidth(kv_bytes: float, flops_per_token: float, peak_flops: float, mfu: float = 0.5) -> float:
-    """The link bandwidth (bytes/s) at which a load costs the same time as a recompute."""
+def break_even_bandwidth(
+    kv_bytes: float, flops_per_token: float, peak_flops: float, mfu: float = 0.5
+) -> float:
+    """Return BW* in bytes/s: the link bandwidth at which a load of one token takes
+    the same time as its recompute.
+
+    kv_bytes is beta_kv, flops_per_token is F_tok, and peak_flops is P.
+    """
     # >>> EXERCISE 7: the break-even bandwidth
-    # TODO: kv_bytes * mfu * peak_flops / flops_per_token
+    # TODO: return BW* from the formula above.
     # ---
     return kv_bytes * mfu * peak_flops / flops_per_token
     # <<<
+
+%% hint
+A recompute runs the token through all the layers, so each layer weight does one multiply-add (2 FLOPs). The embedding is a table lookup with no multiplication, and the LM head is not necessary because only the cache is rebuilt. Thus use $N_{\text{layers}}$ of Exercise 3, not $N$. The check compares the term with the matmul FLOPs that PyTorch counts in a real prefill of SmolLM2.
+
+%% hint
+The attention term uses $h$, the number of query heads, not $h_{kv}$. With GQA, each query head still computes its own scores and its own weighted sum over the shared keys and values. The cache is small, but the FLOPs are not. If you use $h_{kv}$, then the attention term of Qwen3-8B is 4 times too small, and the check against the module fails.
+
+%% hint
+For `break_even_bandwidth`, set $t_{\text{load}} = t_{\text{compute}}$ and solve for the bandwidth. A larger cache per token needs a faster link to win, so $\beta_{kv}$ is in the numerator. More FLOPs per token make a recompute slower, so $F_{\text{tok}}$ is in the denominator.
 
 %% code
 # ✅ Check Exercise 7: against the module, and against the FLOPs that PyTorch counts in a real prefill
@@ -878,23 +1211,44 @@ from torch.utils.flop_counter import FlopCounterMode
 
 for m in [of.QWEN3_8B, of.QWEN3_32B, smol]:
     for T in [1024, 32768]:
-        assert math.isclose(prefill_flops_per_token(m, T), of.prefill_flops_per_token(m, T))
+        assert math.isclose(
+            prefill_flops_per_token(m, T), of.prefill_flops_per_token(m, T)
+        )
 T = 512
-fc = FlopCounterMode(display=False)
-with torch.no_grad(), fc:
-    lm.model(torch.randint(0, 49152, (1, T)))           # no LM head: only the layers that build the cache
-counts = {str(k): v for k, v in fc.get_flop_counts()["Global"].items()}
-mm = sum(v for k, v in counts.items() if "mm" in k) / T
-sdpa = sum(v for k, v in counts.items() if "attention" in k) / T
-linear_part = prefill_flops_per_token(smol, 0)                      # the formula with T = 0: only 2 * N_layers
-attn_part = prefill_flops_per_token(smol, T) - linear_part
-print(f"SmolLM2-135M, T = {T}: matmuls {mm / 1e6:.1f} MFLOP/token (formula {linear_part / 1e6:.1f}),"
-      f" attention {sdpa / 1e6:.1f} MFLOP/token (formula, causal {attn_part / 1e6:.1f})")
-assert abs(mm / linear_part - 1) < 0.01, "the 2 * N_layers term must agree with the counted matmul FLOPs"
+_flop_counter = FlopCounterMode(display=False)
+with torch.no_grad(), _flop_counter:
+    # lm.model has no LM head: only the layers that build the cache
+    lm.model(torch.randint(0, 49152, (1, T)))
+_flops_by_op = {
+    str(op): flops for op, flops in _flop_counter.get_flop_counts()["Global"].items()
+}
+_matmul_per_token = sum(f for op, f in _flops_by_op.items() if "mm" in op) / T
+_sdpa_per_token = sum(f for op, f in _flops_by_op.items() if "attention" in op) / T
+_linear_part = prefill_flops_per_token(smol, 0)  # T = 0 leaves only 2 * N_layers
+_attention_part = prefill_flops_per_token(smol, T) - _linear_part
+print(
+    f"SmolLM2-135M, T = {T}: matmuls {_matmul_per_token / 1e6:.1f} MFLOP/token"
+    f" (formula {_linear_part / 1e6:.1f}),"
+    f" attention {_sdpa_per_token / 1e6:.1f} MFLOP/token"
+    f" (formula, causal {_attention_part / 1e6:.1f})"
+)
+assert (
+    abs(_matmul_per_token / _linear_part - 1) < 0.01
+), "the 2 * N_layers term must agree with the counted matmul FLOPs"
 # FlopCounterMode counts the full T x T square of SDPA. A causal kernel skips half of it.
-assert abs(sdpa / (2 * attn_part) - 1) < 0.01, "the attention term must be half of the counted (non-causal) SDPA FLOPs"
-bw = break_even_bandwidth(of.kv_bytes_per_token(of.QWEN3_8B), prefill_flops_per_token(of.QWEN3_8B, 8192), 362e12)
-assert math.isclose(bw, of.break_even_bandwidth(of.kv_bytes_per_token(of.QWEN3_8B), of.prefill_flops_per_token(of.QWEN3_8B, 8192), 362e12))
+assert (
+    abs(_sdpa_per_token / (2 * _attention_part) - 1) < 0.01
+), "the attention term must be half of the counted (non-causal) SDPA FLOPs"
+_kv_bytes = of.kv_bytes_per_token(of.QWEN3_8B)
+_flops = of.prefill_flops_per_token(of.QWEN3_8B, 8192)
+assert math.isclose(
+    break_even_bandwidth(_kv_bytes, _flops, 362e12),
+    of.break_even_bandwidth(_kv_bytes, _flops, 362e12),
+)
+assert math.isclose(
+    break_even_bandwidth(_kv_bytes, _flops, 362e12, mfu=0.25),
+    of.break_even_bandwidth(_kv_bytes, _flops, 362e12, mfu=0.25),
+), "break_even_bandwidth must use mfu"
 passed(7)
 
 %% md
@@ -907,22 +1261,48 @@ from dataclasses import replace
 
 import llmlab.attention_variants as av
 
-base = av.AttnConfig("Qwen3-8B shape", n_layers=36, n_heads=32, n_kv_heads=8, head_dim=128, kv_rank=512, rope_dim=64)
-formats = [("MHA, BF16", av.kv_bytes_per_token("mha", base)),
-           ("GQA-8, BF16", av.kv_bytes_per_token("gqa", base)),
-           ("GQA-8, FP8", av.kv_bytes_per_token("gqa", replace(base, bytes_kv=1))),
-           ("MLA 512+64, BF16", av.kv_bytes_per_token("mla", base)),
-           ("MLA 512+64, FP8", av.kv_bytes_per_token("mla", replace(base, bytes_kv=1)))]
-assert formats[1][1] == of.kv_bytes_per_token(of.QWEN3_8B), "the two cost models must agree for GQA"
-F = prefill_flops_per_token(of.QWEN3_8B, 8192)
-t_comp = F / (0.5 * 362e12)
-print(f"recompute: {F / 1e9:.1f} GFLOP/token -> {t_comp * 1e6:.3f} us/token on an L40S at 50% MFU\n")
-print(f"{'KV format':18s} {'bytes/token':>11s} {'break-even BW':>14s} | load time per token / recompute time")
-print(f"{'':18s} {'':11s} {'':14s} | {'PCIe Gen4':>10s} {'NVMe 7 GB/s':>12s} {'net 2.5 GB/s':>13s}")
-for name, b in formats:
-    be = break_even_bandwidth(b, F, 362e12)
-    ratios = [b / bw_ / t_comp for bw_ in (32e9, 7e9, 2.5e9)]
-    print(f"{name:18s} {b:11,.0f} {be / 1e9:10.1f} GB/s | {ratios[0]:10.2f} {ratios[1]:12.2f} {ratios[2]:13.2f}")
+base = av.AttnConfig(
+    "Qwen3-8B shape",
+    n_layers=36,
+    n_heads=32,
+    n_kv_heads=8,
+    head_dim=128,
+    kv_rank=512,
+    rope_dim=64,
+)
+formats = [
+    ("MHA, BF16", av.kv_bytes_per_token("mha", base)),
+    ("GQA-8, BF16", av.kv_bytes_per_token("gqa", base)),
+    ("GQA-8, FP8", av.kv_bytes_per_token("gqa", replace(base, bytes_kv=1))),
+    ("MLA 512+64, BF16", av.kv_bytes_per_token("mla", base)),
+    ("MLA 512+64, FP8", av.kv_bytes_per_token("mla", replace(base, bytes_kv=1))),
+]
+assert formats[1][1] == of.kv_bytes_per_token(
+    of.QWEN3_8B
+), "the two cost models must agree for GQA"
+L40S_PEAK_FLOPS = 362e12
+flops_per_token = prefill_flops_per_token(of.QWEN3_8B, 8192)
+t_recompute = flops_per_token / (0.5 * L40S_PEAK_FLOPS)
+print(
+    f"recompute: {flops_per_token / 1e9:.1f} GFLOP/token"
+    f" -> {t_recompute * 1e6:.3f} us/token on an L40S at 50% MFU\n"
+)
+print(
+    f"{'KV format':18s} {'bytes/token':>11s} {'break-even BW':>14s}"
+    " | load time per token / recompute time"
+)
+print(
+    f"{'':18s} {'':11s} {'':14s}"
+    f" | {'PCIe Gen4':>10s} {'NVMe 7 GB/s':>12s} {'net 2.5 GB/s':>13s}"
+)
+tier_bandwidths = [32e9, 7e9, 2.5e9]  # PCIe Gen4, NVMe, network
+for name, kv_bytes in formats:
+    break_even = break_even_bandwidth(kv_bytes, flops_per_token, L40S_PEAK_FLOPS)
+    ratios = [kv_bytes / link_bw / t_recompute for link_bw in tier_bandwidths]
+    print(
+        f"{name:18s} {kv_bytes:11,.0f} {break_even / 1e9:10.1f} GB/s"
+        f" | {ratios[0]:10.2f} {ratios[1]:12.2f} {ratios[2]:13.2f}"
+    )
 
 %% md
 **Result.** A ratio below 1 means that a load wins. At a context of 8192, a recompute costs 16.3 GFLOP per token, so even BF16 MHA loads 5 times faster over PCIe than the L40S recomputes it. The slower tiers show the difference between the formats. Over NVMe at 7 GB/s, MHA is at the break-even point (0.94), and GQA-8 wins (0.23). Over a 2.5 GB/s network, MHA loses (2.62), BF16 GQA-8 barely wins (0.65), and FP8 MLA wins by a factor of 11 (0.09).
@@ -948,20 +1328,34 @@ The CPU tier gives recompute a third option. A preempted request frees its block
 The cell runs a long request, preempts it (frees its blocks), and fills the GPU pool with other prompts. Then the request comes back. Without a tier, it is a full prefill. With the tier, its blocks come back from CPU memory.
 
 %% code
-long_req = [random.Random(5).randrange(100, 49000) for _ in range(480)]       # 30 blocks
-fillers = [[random.Random(10 + i).randrange(100, 49000) for _ in range(336)] for i in range(2)]   # 21 blocks each
-for name, make in [("recompute only", lambda: of.KVCacheManager(40, kv_shape=shape)),
-                   ("recompute + CPU tier", lambda: of.TieredKVCacheManager(40, 100, kv_shape=shape))]:
-    t_back = []
-    for _ in range(3):                          # 3 repeats with a new manager: keep the fastest (the machine is busy)
-        mgr = make()
-        eng = of.PrefixCacheLM(lm, mgr)
-        _, first = eng.prefill(long_req)        # the request runs, then it is preempted: its blocks are freed
-        for f_ in fillers:                      # other requests take the GPU pool
-            eng.prefill(f_)
-        _, back = eng.prefill(long_req + [7])   # the request resumes with one more generated token
-        t_back.append(back["seconds"])
-    print(f"{name:21s} resume: {back['cached']:3d} tokens from cache, {back['new']:3d} computed, {min(t_back) * 1e3:6.1f} ms")
+long_request = [random.Random(5).randrange(100, 49000) for _ in range(480)]  # 30 blocks
+fillers = []  # 21 blocks each
+for filler_index in range(2):
+    filler_rng = random.Random(10 + filler_index)
+    fillers.append([filler_rng.randrange(100, 49000) for _ in range(336)])
+
+for name, make_manager in [
+    ("recompute only", lambda: of.KVCacheManager(40, kv_shape=kv_shape)),
+    (
+        "recompute + CPU tier",
+        lambda: of.TieredKVCacheManager(40, 100, kv_shape=kv_shape),
+    ),
+]:
+    resume_seconds = []
+    # 3 repeats with a new manager: keep the fastest (the machine is busy)
+    for _ in range(3):
+        engine = of.PrefixCacheLM(lm, make_manager())
+        # The request runs, then it is preempted: prefill frees its blocks.
+        engine.prefill(long_request)
+        for filler in fillers:  # other requests take the GPU pool
+            engine.prefill(filler)
+        # The request resumes with one more generated token.
+        _, resume = engine.prefill(long_request + [7])
+        resume_seconds.append(resume["seconds"])
+    print(
+        f"{name:21s} resume: {resume['cached']:3d} tokens from cache,"
+        f" {resume['new']:3d} computed, {min(resume_seconds) * 1e3:6.1f} ms"
+    )
 
 %% md
 **Result.** Without the tier, the fillers evict the blocks of the long request, and the resume computes all 481 tokens again. With the tier, the resume loads 480 tokens and computes only 1, and it is faster. On a GPU with a PCIe link, the break-even of Section 4 decides if this load is faster than the recompute.
@@ -1039,50 +1433,80 @@ The Section 4 model predicts the result. Qwen3-8B with BF16 GQA-8 KV has $\beta_
 %% code gpu
 # Needs: 1 NVIDIA GPU with 48 GB (an L40S), vllm (pip install vllm), about 30 GiB of free CPU memory, and
 # a download of Qwen/Qwen3-8B (16 GB). About 10 minutes. Not tested on CPU.
-import gc, importlib.util, random, statistics, time
-import torch
+# The setup cell already imports random, time, and torch.
+import gc
+import importlib.util
+import statistics
 
 MODEL = "Qwen/Qwen3-8B"
-DOC_TOKENS, N_DOCS = 8000, 8
-KV_POOL = int(4 * 2**30)          # 4 GiB of GPU KV pool: about 29k tokens, so only 3 documents fit at a time
+DOC_TOKENS, NUM_DOCS, QUESTION_TOKENS = 8000, 8, 32
+# 4 GiB of GPU KV pool: about 29k tokens, so only 3 documents fit at a time
+KV_POOL_BYTES = int(4 * 2**30)
 
 
 def lab(offload_gib):
+    """Serve each document twice. Return the mean TTFT of round 1 and of round 2."""
     from vllm import LLM, SamplingParams
-    kw = dict(model=MODEL, max_model_len=16384, kv_cache_memory_bytes=KV_POOL, enable_prefix_caching=True)
+
+    llm_args = dict(
+        model=MODEL,
+        max_model_len=16384,
+        kv_cache_memory_bytes=KV_POOL_BYTES,
+        enable_prefix_caching=True,
+    )
     if offload_gib:
-        kw.update(kv_offloading_size=offload_gib, kv_offloading_backend="native")
-    llm = LLM(**kw)
-    rng = random.Random(0)
-    vocab = llm.get_tokenizer().vocab_size
-    docs = [[rng.randrange(1000, vocab - 1000) for _ in range(DOC_TOKENS)] for _ in range(N_DOCS)]
-    sp = SamplingParams(max_tokens=1, temperature=0)
-    llm.generate([{"prompt_token_ids": [1, 2, 3]}], sp, use_tqdm=False)          # warm-up
-    rounds = []
-    for r in range(2):
-        ts = []
-        for d in docs:
-            q = [rng.randrange(1000, vocab - 1000) for _ in range(32)]
-            t0 = time.perf_counter()
-            llm.generate([{"prompt_token_ids": d + q}], sp, use_tqdm=False)
-            ts.append(time.perf_counter() - t0)
-        rounds.append(statistics.mean(ts))
+        llm_args.update(kv_offloading_size=offload_gib, kv_offloading_backend="native")
+    llm = LLM(**llm_args)
+    lab_rng = random.Random(0)
+    vocab_size = llm.get_tokenizer().vocab_size
+
+    def random_tokens(count):
+        return [lab_rng.randrange(1000, vocab_size - 1000) for _ in range(count)]
+
+    lab_docs = [random_tokens(DOC_TOKENS) for _ in range(NUM_DOCS)]
+    one_token = SamplingParams(max_tokens=1, temperature=0)
+    llm.generate(
+        [{"prompt_token_ids": [1, 2, 3]}], one_token, use_tqdm=False
+    )  # warm-up
+    mean_ttfts = []
+    for _round in range(2):
+        ttfts = []
+        for doc in lab_docs:
+            prompt = doc + random_tokens(QUESTION_TOKENS)
+            start = time.perf_counter()
+            llm.generate([{"prompt_token_ids": prompt}], one_token, use_tqdm=False)
+            ttfts.append(time.perf_counter() - start)
+        mean_ttfts.append(statistics.mean(ttfts))
     del llm
-    gc.collect(); torch.cuda.empty_cache()
-    return rounds
+    gc.collect()
+    torch.cuda.empty_cache()
+    return mean_ttfts
 
 
 if importlib.util.find_spec("vllm") is None:
     print("vllm is not installed: pip install vllm, then run this cell again")
 else:
-    off = lab(0)
-    on = lab(12)                  # 12 GiB of pinned CPU memory: about 87k tokens, more than the 8 documents (64k)
-    print(f"CPU tier off: round 1 {off[0] * 1e3:7.1f} ms   round 2 {off[1] * 1e3:7.1f} ms")
-    print(f"CPU tier on : round 1 {on[0] * 1e3:7.1f} ms   round 2 {on[1] * 1e3:7.1f} ms")
-    beta = of.kv_bytes_per_token(of.QWEN3_8B)
-    t_load = DOC_TOKENS * beta / 13.5e9           # the H2D bandwidth measured in Section 2 on a g6e.2xlarge
-    t_comp = DOC_TOKENS * of.prefill_flops_per_token(of.QWEN3_8B, DOC_TOKENS) / (0.5 * 362e12)
-    print(f"speed-up of round 2: {off[1] / on[1]:.1f}x | model: miss {t_comp * 1e3:.0f} ms, CPU hit {t_load * 1e3:.0f} ms + 32 tokens")
+    tier_off = lab(0)
+    # 12 GiB of pinned CPU memory: about 87k tokens, more than the 8 documents (64k)
+    tier_on = lab(12)
+    print(
+        f"CPU tier off: round 1 {tier_off[0] * 1e3:7.1f} ms"
+        f"   round 2 {tier_off[1] * 1e3:7.1f} ms"
+    )
+    print(
+        f"CPU tier on : round 1 {tier_on[0] * 1e3:7.1f} ms"
+        f"   round 2 {tier_on[1] * 1e3:7.1f} ms"
+    )
+    beta_kv = of.kv_bytes_per_token(of.QWEN3_8B)
+    measured_h2d_bw = 13.5e9  # measured in Section 2 on a g6e.2xlarge
+    predicted_load = DOC_TOKENS * beta_kv / measured_h2d_bw
+    doc_flops = DOC_TOKENS * of.prefill_flops_per_token(of.QWEN3_8B, DOC_TOKENS)
+    predicted_miss = doc_flops / (0.5 * 362e12)
+    print(
+        f"speed-up of round 2: {tier_off[1] / tier_on[1]:.1f}x"
+        f" | model: miss {predicted_miss * 1e3:.0f} ms,"
+        f" CPU hit {predicted_load * 1e3:.0f} ms + {QUESTION_TOKENS} tokens"
+    )
 
 %% md
 **What to look for.** Round 1 is a full prefill in both runs, so the two TTFTs must be close. The store to the CPU tier is asynchronous. In round 2 without a tier, the GPU pool holds only the last 3 documents of round 1, and LRU evicts each document before it comes back. Thus round 2 is about as slow as round 1. With the tier, each round-2 request loads 8000 tokens over PCIe (1.18 GB, about 87 ms at 13.5 GB/s) and computes 32 tokens. The vLLM log also prints "CUDA graph pool memory", the number that Section 1 assumed.

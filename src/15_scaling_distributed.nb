@@ -36,6 +36,7 @@ Each multi-process cell calls `ref.launch(fn, world_size, *args)`. It starts `wo
 %% code
 import math
 import time
+from functools import partial
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -87,35 +88,50 @@ Write `gpt_train_flops(cfg, B, T)`: the FLOPs of one forward **and** backward pa
 
 %% code
 def gpt_train_flops(cfg, B, T):
-    """FLOPs of forward + backward of llmlab.gpt.GPT on a (B, T) batch."""
+    """FLOPs of forward + backward of llmlab.gpt.GPT on a (B, T) batch. Returns an int."""
     d, L, V = cfg.n_embd, cfg.n_layer, cfg.vocab_size
     # >>> EXERCISE 1: FLOPs per token, then times 3 and times B * T
-    # TODO: forward FLOPs per token = 2 * (12 L d^2) + 4 L T d + 2 d V
-    # TODO: the backward pass costs 2x the forward pass
+    # TODO: return the training FLOPs of the B * T tokens, with the three terms of the
+    #       table above and the backward-pass rule of this section.
     # ---
-    forward_per_token = 2 * 12 * L * d * d + 4 * L * T * d + 2 * d * V
-    return 3 * forward_per_token * B * T
+    block_weights = 2 * 12 * L * d * d  # 2 FLOPs per weight, N = 12 L d^2
+    attention_scores = 4 * L * T * d  # QK^T and AV, the full T x T square
+    output_layer = 2 * d * V
+    forward_per_token = block_weights + attention_scores + output_layer
+    backward_per_token = 2 * forward_per_token
+    return (forward_per_token + backward_per_token) * B * T
     # <<<
 
 %% hint
-Use `2 * 12 * L * d * d` for the block weights, `4 * L * T * d` for $QK^\top$ and $AV$, and `2 * d * V` for the output layer.
+Count the FLOPs of one token first, because each token goes through the same matrix multiplies. Then multiply by the $B \cdot T$ tokens of the batch. The check also tests this: twice the batch must give exactly twice the FLOPs.
 
 %% hint
-Forward plus backward is 1 + 2 = 3 times the forward FLOPs.
+Each term of the table is "2 FLOPs per multiply-add" times the number of multiply-adds for one token. The backward pass computes two products for each forward product (the gradient of the input and of the weight), so it costs 2 times the forward pass. Thus the total is 3 times the forward FLOPs.
+
+%% hint
+In this small check model ($d = T = 64$, $L = 2$, $V = 65$), the attention term is about 14% of the count, and the output layer is about 3.5%. The correct count gives a ratio of about 0.98. Thus a ratio near 0.84 means that the attention term is missing, and a ratio near 0.94 means that the output layer is missing. A ratio near 0.65 means that the backward pass is not counted as 2 times the forward pass.
 
 %% code
 # ✅ Check Exercise 1
 _cfg = GPTConfig(vocab_size=65, block_size=64, n_layer=2, n_head=2, n_embd=64)
 torch.manual_seed(0)
-_m = GPT(_cfg)
-_x = torch.randint(0, 65, (4, 64))
-def _fwd_bwd():
-    _m(_x, _x)[1].backward()
-_measured = ref.measure_flops(_fwd_bwd)
-_mine = gpt_train_flops(_cfg, 4, 64)
-print(f"FlopCounterMode: {_measured:,}   your count: {_mine:,}   ratio {_mine / _measured:.3f}")
-assert abs(_mine / _measured - 1) < 0.03, "your count is more than 3% from the measured FLOPs"
-assert gpt_train_flops(_cfg, 8, 64) == 2 * _mine, "the FLOPs must grow linearly with B"
+_model = GPT(_cfg)
+_tokens = torch.randint(0, 65, (4, 64))
+
+
+def _forward_backward():
+    _, loss = _model(_tokens, _tokens)
+    loss.backward()
+
+
+_measured = ref.measure_flops(_forward_backward)
+_counted = gpt_train_flops(_cfg, 4, 64)
+_ratio = _counted / _measured
+print(f"FlopCounterMode: {_measured:,}   your count: {_counted:,}   ratio {_ratio:.3f}")
+assert abs(_ratio - 1) < 0.03, "your count is more than 3% from the measured FLOPs"
+assert (
+    gpt_train_flops(_cfg, 8, 64) == 2 * _counted
+), "the FLOPs must grow linearly with B"
 passed(1)
 
 %% md
@@ -126,16 +142,28 @@ On the CPU, PyTorch runs attention with a fused kernel. Its backward kernel coun
 The cell builds three GPTs on the `meta` device. A `meta` tensor has a shape but no memory, so a 1.2B-parameter model takes no RAM. `FlopCounterMode` counts the FLOPs of a real forward and backward pass from the shapes. The vocabulary is the GPT-2 vocabulary (50,304 after padding) and $T = d$ for each model.
 
 %% code
-print(f"{'d':>5} {'L':>3} {'N (blocks)':>14} {'measured FLOPs / (6 N T)':>26} {'your formula / measured':>24}")
+def forward_backward(model, tokens):
+    _, loss = model(tokens, tokens)
+    loss.backward()
+
+
+print(
+    f"{'d':>5} {'L':>3} {'N (blocks)':>14} {'measured FLOPs / (6 N T)':>26} {'your formula / measured':>24}"
+)
 for d, L in [(64, 2), (768, 12), (2048, 24)]:
-    cfg = GPTConfig(vocab_size=50304, block_size=d, n_layer=L, n_head=max(1, d // 64), n_embd=d)
+    T = d
+    cfg = GPTConfig(
+        vocab_size=50304, block_size=T, n_layer=L, n_head=max(1, d // 64), n_embd=d
+    )
     with torch.device("meta"):
-        model = GPT(cfg)
-        x = torch.randint(0, 50304, (1, d))
-    flops = ref.measure_flops(lambda: model(x, x)[1].backward())
-    N = ref.matmul_params(model)
-    print(f"{d:5d} {L:3d} {N:14,d} {flops / (6 * N * d):26.2f} {gpt_train_flops(cfg, 1, d) / flops:24.3f}")
-del model
+        meta_model = GPT(cfg)
+        tokens = torch.randint(0, 50304, (1, T))
+    flops = ref.measure_flops(partial(forward_backward, meta_model, tokens))
+    N = ref.matmul_params(meta_model)
+    six_N_T = 6 * N * T
+    formula_ratio = gpt_train_flops(cfg, 1, T) / flops
+    print(f"{d:5d} {L:3d} {N:14,d} {flops / six_N_T:26.2f} {formula_ratio:24.3f}")
+del meta_model
 
 %% md
 **Result.** For the tiny model, the true count is many times $6ND$: the output layer with $V = 50\,304$ is larger than all its blocks. For a GPT-2-sized model ($d = 768$) the ratio is about 1.6, and for a 1.2B model it is about 1.25. Hoffmann et al. (Appendix F, Table A4) count the embedding in $N$ and report ratios from 0.99 to 1.10. This notebook uses $6ND$ as an estimate, and the exact count where it matters.
@@ -170,10 +198,13 @@ The cell trains character GPTs of 2 layers on Tiny Shakespeare, with widths from
 %% code
 t0 = time.time()
 sweep = ref.train_sweep(widths=[16, 32, 64, 128], eval_steps=[128, 256, 512, 1024])
-N_s = np.array([r["N"] for r in sweep], float)
-D_s = np.array([r["D"] for r in sweep], float)
-L_s = np.array([r["loss"] for r in sweep])
-print(f"{len(sweep)} (N, D, loss) points in {time.time() - t0:.0f} s. D goes from {D_s.min():,.0f} to {D_s.max():,.0f} tokens.")
+N_sweep = np.array([run["N"] for run in sweep], float)
+D_sweep = np.array([run["D"] for run in sweep], float)
+L_sweep = np.array([run["loss"] for run in sweep])
+print(
+    f"{len(sweep)} (N, D, loss) points in {time.time() - t0:.0f} s. "
+    f"D goes from {D_sweep.min():,.0f} to {D_sweep.max():,.0f} tokens."
+)
 
 %% md
 ### ✍️ Exercise 2 ⭐⭐ — the prediction and the objective of the fit
@@ -185,44 +216,71 @@ print(f"{len(sweep)} (N, D, loss) points in {time.time() - t0:.0f} s. D goes fro
 
 %% code
 def log_pred(theta, N, D):
+    """theta = (a, b, e, alpha, beta). N, D: arrays of the same shape. Returns log L_hat, same shape."""
     a, b, e, alpha, beta = theta
-    logN, logD = np.log(N), np.log(D)
+    log_N, log_D = np.log(N), np.log(D)
     # >>> EXERCISE 2a: log L_hat as a log-sum-exp
-    # TODO: stack the three terms a - alpha log N, b - beta log D, e (same shape as N)
-    # TODO: subtract the max, exp, sum, log, add the max back
+    # TODO: return LSE(a - alpha log N, b - beta log D, e) for each run, with no overflow
+    #       for large terms (the check uses a = b = 800). No scipy.
     # ---
-    terms = np.stack([a - alpha * logN, b - beta * logD, np.full_like(logN, e)])
-    m = terms.max(0)
-    return m + np.log(np.exp(terms - m).sum(0))
+    model_term = a - alpha * log_N
+    data_term = b - beta * log_D
+    entropy_term = np.full_like(log_N, e)  # e is a scalar: give it the shape of N
+    terms = np.stack([model_term, data_term, entropy_term])  # (3, runs)
+    largest = terms.max(axis=0)
+    return largest + np.log(np.exp(terms - largest).sum(axis=0))
     # <<<
+
 
 def objective(theta, N, D, L, delta=1e-3):
+    """L: the measured losses, same shape as N. Returns the sum of the Huber losses, a float."""
     # >>> EXERCISE 2b: Huber loss of the log residuals
-    # TODO: r = log_pred(...) - log(L), then the Huber loss of each r, then the sum
+    # TODO: return the sum over the runs of Huber_delta(log_pred - log L), as a Python float
     # ---
-    r = np.abs(log_pred(theta, N, D) - np.log(L))
-    return float(np.where(r <= delta, 0.5 * r ** 2, delta * (r - 0.5 * delta)).sum())
+    residual = log_pred(theta, N, D) - np.log(L)
+    size = np.abs(residual)
+    quadratic = 0.5 * size**2
+    linear = delta * (size - 0.5 * delta)
+    return float(np.where(size <= delta, quadratic, linear).sum())
     # <<<
 
 %% hint
-`np.full_like(logN, e)` makes an array of `e` with the shape of `logN`, so that `np.stack` gets three arrays of the same shape.
+$\log(e^{x_1} + e^{x_2} + e^{x_3}) = c + \log(e^{x_1 - c} + e^{x_2 - c} + e^{x_3 - c})$ for each $c$. If $c$ is the largest $x_i$, then each exponent is $\le 0$, so `np.exp` cannot overflow, and one term is exactly $e^0 = 1$, so the log cannot get 0. This is the trick of notebook 00.
 
 %% hint
-`np.where(r <= delta, 0.5 * r**2, delta * (r - 0.5 * delta))` with `r = np.abs(...)` is the Huber loss of each element.
+Put the three terms in one array with a new first axis of size 3, so that the max, the exp, and the sum are each one NumPy call with `axis=0`. `np.stack` needs arrays of the same shape, but `e` is a scalar: `np.full_like` makes an array of one value with the shape of another array.
+
+%% hint
+The Huber loss has two cases, and NumPy must compute them for all runs at once, with no Python loop. `np.where(condition, a, b)` picks `a` or `b` for each element. Use $|r|$ in both cases, because the linear part $\delta(|r| - \delta/2)$ must grow for negative residuals too.
 
 %% code
 # ✅ Check Exercise 2
-from scipy.special import huber as _huber, logsumexp as _lse
-_th = np.array([6.0, 7.0, 0.3, 0.34, 0.28])
-_N, _D = np.array([1e6, 1e9, 7e10]), np.array([1e8, 2e10, 1.4e12])
-_ref = _lse([_th[0] - _th[3] * np.log(_N), _th[1] - _th[4] * np.log(_D), np.full(3, _th[2])], axis=0)
-assert np.allclose(log_pred(_th, _N, _D), _ref), "log_pred does not match scipy logsumexp"
-assert np.isfinite(log_pred(np.array([800.0, 800.0, 0.0, 1.0, 1.0]), _N, _D)).all(), "log_pred overflows"
-_L = np.exp(_ref) * np.array([1.0, 1.0005, 1.1])
-assert np.isclose(objective(_th, _N, _D, _L), _huber(1e-3, _ref - np.log(_L)).sum()), "objective is wrong"
-p_ours, _ = ref.fit_chinchilla(N_s, D_s, L_s, objective=objective)
-p_ref, _ = ref.fit_chinchilla(N_s, D_s, L_s)
-assert all(abs(p_ours[k] - p_ref[k]) <= 1e-3 * max(1, abs(p_ref[k])) for k in p_ref), "your fit differs from ref.fit_chinchilla"
+from scipy.special import huber as _huber
+from scipy.special import logsumexp as _lse
+
+_theta = np.array([6.0, 7.0, 0.3, 0.34, 0.28])
+_a, _b, _e, _alpha, _beta = _theta
+_N = np.array([1e6, 1e9, 7e10])
+_D = np.array([1e8, 2e10, 1.4e12])
+_expected = _lse(
+    [_a - _alpha * np.log(_N), _b - _beta * np.log(_D), np.full(3, _e)], axis=0
+)
+assert np.allclose(
+    log_pred(_theta, _N, _D), _expected
+), "log_pred does not match scipy logsumexp"
+_large_theta = np.array([800.0, 800.0, 0.0, 1.0, 1.0])
+assert np.isfinite(log_pred(_large_theta, _N, _D)).all(), "log_pred overflows"
+# One residual inside delta = 1e-3, one near it, and one far outside it.
+_losses = np.exp(_expected) * np.array([1.0, 1.0005, 1.1])
+_expected_objective = _huber(1e-3, _expected - np.log(_losses)).sum()
+assert np.isclose(
+    objective(_theta, _N, _D, _losses), _expected_objective
+), "objective is wrong"
+p_ours, _ = ref.fit_chinchilla(N_sweep, D_sweep, L_sweep, objective=objective)
+p_ref, _ = ref.fit_chinchilla(N_sweep, D_sweep, L_sweep)
+assert all(
+    abs(p_ours[k] - p_ref[k]) <= 1e-3 * max(1, abs(p_ref[k])) for k in p_ref
+), "your fit differs from ref.fit_chinchilla"
 passed(2)
 print("fit on the sweep:", {k: round(v, 3) for k, v in p_ours.items()})
 
@@ -232,24 +290,40 @@ print("fit on the sweep:", {k: round(v, 3) for k, v in p_ours.items()})
 A scaling law is useful only if it extrapolates. The cell fits the law **without** the largest model ($N = 393\,216$), then predicts the loss of that model at each $D$.
 
 %% code
-small = N_s < N_s.max()
-p_small, _ = ref.fit_chinchilla(N_s[small], D_s[small], L_s[small])
-pred = ref.chinchilla_loss(N_s[~small], D_s[~small], p_small)
-print(f"fit without the largest model: alpha {p_small['alpha']:.3f}, beta {p_small['beta']:.3f}, E {p_small['E']:.3f}")
+in_fit = N_sweep < N_sweep.max()  # leave out the largest model
+held_out = ~in_fit
+p_small, _ = ref.fit_chinchilla(N_sweep[in_fit], D_sweep[in_fit], L_sweep[in_fit])
+predicted = ref.chinchilla_loss(N_sweep[held_out], D_sweep[held_out], p_small)
+measured = L_sweep[held_out]
+print(
+    f"fit without the largest model: alpha {p_small['alpha']:.3f}, "
+    f"beta {p_small['beta']:.3f}, E {p_small['E']:.3f}"
+)
 print(f"{'D (tokens)':>12} {'measured':>9} {'predicted':>10}")
-for d_, l_, p_ in zip(D_s[~small], L_s[~small], pred):
-    print(f"{d_:12,.0f} {l_:9.3f} {p_:10.3f}")
-err = np.abs(pred - L_s[~small]).mean()
-print(f"mean absolute error {err:.3f} nats   (the loss range of the sweep: {L_s.min():.2f} to {L_s.max():.2f})")
+for D, measured_loss, predicted_loss in zip(D_sweep[held_out], measured, predicted):
+    print(f"{D:12,.0f} {measured_loss:9.3f} {predicted_loss:10.3f}")
+mean_error = np.abs(predicted - measured).mean()
+print(
+    f"mean absolute error {mean_error:.3f} nats   "
+    f"(the loss range of the sweep: {L_sweep.min():.2f} to {L_sweep.max():.2f})"
+)
 
 fig, ax = plt.subplots(figsize=(6, 3.5))
-for w in sorted(set(r["width"] for r in sweep)):
-    pts = [(r["D"], r["loss"]) for r in sweep if r["width"] == w]
-    ax.plot(*zip(*pts), "o", label=f"width {w}")
-    Dg = np.geomspace(D_s.min(), D_s.max() * 4, 50)
-    n_w = next(r["N"] for r in sweep if r["width"] == w)
-    ax.plot(Dg, ref.chinchilla_loss(n_w, Dg, p_small), "--", color=ax.lines[-1].get_color())
-ax.set_xscale("log"); ax.set_xlabel("tokens D"); ax.set_ylabel("validation loss"); ax.legend(); plt.tight_layout(); plt.show()
+D_grid = np.geomspace(D_sweep.min(), D_sweep.max() * 4, 50)
+for width in sorted(set(run["width"] for run in sweep)):
+    runs = [run for run in sweep if run["width"] == width]
+    D_points = [run["D"] for run in runs]
+    loss_points = [run["loss"] for run in runs]
+    (points,) = ax.plot(D_points, loss_points, "o", label=f"width {width}")
+    N_width = runs[0]["N"]
+    fitted = ref.chinchilla_loss(N_width, D_grid, p_small)
+    ax.plot(D_grid, fitted, "--", color=points.get_color())
+ax.set_xscale("log")
+ax.set_xlabel("tokens D")
+ax.set_ylabel("validation loss")
+ax.legend()
+plt.tight_layout()
+plt.show()
 
 %% md
 **Result.** The fit on the three smaller models predicts the fourth model with a mean error of about 0.05 nats, over an 8× range of $D$. This model has 4 times the parameters of the largest model in the fit. The prediction is too low at the smallest $D$ and too high at the largest $D$. A sweep with 4 short runs per width cannot pin the exponents well. The dashed lines continue past the data to 4 times the largest $D$.
@@ -263,17 +337,38 @@ Two limits of this tiny sweep:
 Hoffmann et al. did not publish their runs. Besiroglu et al. (2024, Section 2) read 245 points from the SVG file of Figure 4 of the paper, and published them. The cell fits these points with the same code, without the 5 runs with the fewest tokens per parameter (as in their Section 2).
 
 %% code
-N_c, D_c, L_c = ref.load_chinchilla_points()
-p_c, _ = ref.fit_chinchilla(N_c, D_c, L_c)
-rows = [("our fit", p_c), ("Besiroglu et al., Eq. 3", ref.EPOCH),
-        ("Hoffmann et al., Eq. 10 (rounded)", ref.HOFFMANN), ("Hoffmann et al., TeX source", ref.HOFFMANN_PRECISE)]
-print(f"{len(N_c)} runs, N from {N_c.min():.1e} to {N_c.max():.1e}, D from {D_c.min():.1e} to {D_c.max():.1e}\n")
-print(f"{'parameters':36s} {'A':>7} {'B':>8} {'E':>6} {'alpha':>6} {'beta':>6} {'RMS error':>10}  {'N_opt at 5.76e23 FLOPs':>22}")
-for name, p in rows:
-    rms = np.sqrt(np.mean((ref.chinchilla_loss(N_c, D_c, p) - L_c) ** 2))
-    n_opt, d_opt = ref.compute_optimal(5.76e23, p)
-    print(f"{name:36s} {p['A']:7.1f} {p['B']:8.1f} {p['E']:6.3f} {p['alpha']:6.3f} {p['beta']:6.3f} {rms:10.4f}  "
-          f"{n_opt / 1e9:8.0f}B params, {d_opt / n_opt:4.0f} tok/param")
+N_chin, D_chin, L_chin = ref.load_chinchilla_points()
+p_chin, _ = ref.fit_chinchilla(N_chin, D_chin, L_chin)
+rows = [
+    ("our fit", p_chin),
+    ("Besiroglu et al., Eq. 3", ref.EPOCH),
+    ("Hoffmann et al., Eq. 10 (rounded)", ref.HOFFMANN),
+    ("Hoffmann et al., TeX source", ref.HOFFMANN_PRECISE),
+]
+print(
+    f"{len(N_chin)} runs, N from {N_chin.min():.1e} to {N_chin.max():.1e}, "
+    f"D from {D_chin.min():.1e} to {D_chin.max():.1e}\n"
+)
+print(
+    f"{'parameters':36s} {'A':>7} {'B':>8} {'E':>6} {'alpha':>6} {'beta':>6} {'RMS error':>10}  {'N_opt at 5.76e23 FLOPs':>22}"
+)
+for name, params in rows:
+    residuals = ref.chinchilla_loss(N_chin, D_chin, params) - L_chin
+    rms = np.sqrt(np.mean(residuals**2))
+    N_opt, D_opt = ref.compute_optimal(5.76e23, params)
+    fitted_values = " ".join(
+        [
+            f"{params['A']:7.1f}",
+            f"{params['B']:8.1f}",
+            f"{params['E']:6.3f}",
+            f"{params['alpha']:6.3f}",
+            f"{params['beta']:6.3f}",
+        ]
+    )
+    print(
+        f"{name:36s} {fitted_values} {rms:10.4f}  "
+        f"{N_opt / 1e9:8.0f}B params, {D_opt / N_opt:4.0f} tok/param"
+    )
 
 %% md
 **Result.** Our fit agrees with the fit of Besiroglu et al. to 2 or 3 digits. Both fit the points better than the published Chinchilla values. The rounded values of Eq. 10 have the largest error. Besiroglu et al. found two causes (abstract): the optimizer of Hoffmann et al. "stopped before convergence due to a poor choice of loss scale", and the rounding of the published values.
@@ -301,15 +396,24 @@ Each run uses the same model (width 64), the same steps, and the same $D \approx
 
 %% code
 t0 = time.time()
-rep = ref.repeat_experiment(epochs=[1, 4, 16, 64])
+repeat_runs = ref.repeat_experiment(epochs=[1, 4, 16, 64])
 print(f"({time.time() - t0:.0f} s)")
-base = rep[0]["val"]
-b_ = p_ref["B"] / rep[0]["D"] ** p_ref["beta"]          # the data term of the sweep fit at D
-print(f"\n{'epochs':>6} {'measured val - 1 epoch':>23} {'prediction with R* = 15.4':>26}")
-for r in rep:
-    Dp = ref.effective_data(r["unique"], r["epochs"] - 1)
-    pred_ = p_ref["B"] / Dp ** p_ref["beta"] - b_
-    print(f"{r['epochs']:6d} {r['val'] - base:+23.3f} {pred_:+26.3f}")
+unique_run = repeat_runs[0]  # 1 epoch: all tokens are unique
+
+
+def data_term(D):
+    """The B / D^beta term of the sweep fit."""
+    return p_ref["B"] / D ** p_ref["beta"]
+
+
+print(
+    f"\n{'epochs':>6} {'measured val - 1 epoch':>23} {'prediction with R* = 15.4':>26}"
+)
+for run in repeat_runs:
+    D_effective = ref.effective_data(run["unique"], run["epochs"] - 1)
+    measured_change = run["val"] - unique_run["val"]
+    predicted_change = data_term(D_effective) - data_term(unique_run["D"])
+    print(f"{run['epochs']:6d} {measured_change:+23.3f} {predicted_change:+26.3f}")
 
 %% md
 **Result.** At 4 epochs, the validation loss is only a few hundredths of a nat higher than with unique data. At 16 epochs the loss grows more, and at 64 epochs the model memorizes its small set: the training loss falls far below the validation loss. The last column takes the data term $B/D^\beta$ of the sweep fit, and puts $D'$ in place of $D$. With the $R^*$ of Muennighoff et al., it predicts the same direction, but more loss than this tiny model shows at 16 and 64 epochs. The data term comes from a different set of runs, and $R^*$ comes from models with 10 to 10,000 times more parameters, so only the trend transfers.
@@ -347,58 +451,75 @@ The model is `ref.NgramMLP`: it predicts the next character from the 4 character
 
 ### ✍️ Exercise 3 ⭐⭐ — μP for Adam
 
-Write `my_mup_setup(model, lr, base_width)`. It changes the model in place and returns the Adam parameter groups:
-1. Set the output weight `model.out.weight` to zero.
-2. Set the output multiplier `model.out_mult` to $r = n_0 / n$.
-3. Return two groups: the hidden weights `model.hidden()` with the learning rate $\eta r$, and all the other parameters with $\eta$.
+Write `my_mup_setup(model, lr, base_width)`. It applies the μP column of Table 8 to an `NgramMLP`: it changes the model in place and returns the Adam parameter groups. The SP initialization of the model is already correct for the input and hidden weights.
+
+The API of `NgramMLP`: `model.width` is $n$, `model.out` is the output layer, `model.out_mult` multiplies the output (1.0 in SP), and `model.hidden()` returns the list of the hidden weights.
 
 %% code
 def my_mup_setup(model, lr, base_width=64):
+    """Change model (an NgramMLP) in place to muP. Returns a list of Adam parameter groups."""
     # >>> EXERCISE 3: muP for Adam (Table 8)
-    # TODO: r = base_width / model.width
-    # TODO: zero init of model.out.weight, model.out_mult = r
-    # TODO: return [{"params": hidden, "lr": lr * r}, {"params": the other parameters, "lr": lr}]
+    # TODO: apply the muP column of Table 8 with r = n_0 / n: the output init, the output
+    #       multiplier, and the learning rates. Each parameter must be in exactly one group.
     # ---
     r = base_width / model.width
-    nn.init.zeros_(model.out.weight)
+    nn.init.zeros_(model.out.weight)  # Appendix D.2
     model.out_mult = r
     hidden = model.hidden()
-    ids = {id(p) for p in hidden}
-    others = [p for p in model.parameters() if id(p) not in ids]
+    hidden_ids = {id(param) for param in hidden}
+    others = [param for param in model.parameters() if id(param) not in hidden_ids]
     return [{"params": hidden, "lr": lr * r}, {"params": others, "lr": lr}]
     # <<<
 
 %% hint
-Compare the parameters by identity: `ids = {id(p) for p in model.hidden()}`. A `p in list` test compares tensor values, not identity.
+Read Table 8 one column at a time, and change only the cells that differ from SP. The input weights and the biases keep everything. The output weights get a new initialization and a multiplier, but keep $\eta$. The hidden weights keep their initialization, but get a smaller learning rate. Thus the optimizer needs two parameter groups: the hidden weights, and all the other parameters.
 
 %% hint
-`nn.init.zeros_(model.out.weight)` sets the weight to zero in place. The bias of `out` is already zero.
+A torch optimizer accepts a list of dicts in place of a list of parameters: each dict has `"params"` and its own `"lr"`. This is how one optimizer gives different layers different learning rates.
+
+%% hint
+To find "the other parameters", compare the tensors by identity, with `id(param)`. If you write `param in model.hidden()`, then Python also compares the tensors with `==`. For tensors, `==` compares the values element by element, and the `in` test then raises an error. Change the weight in place (for example with `nn.init.zeros_`), so that the optimizer gets the same tensor object as the model.
 
 %% code
 # ✅ Check Exercise 3
-def _change_after_one_step(width, setup, lr=2 ** -6):
+def _change_after_one_step(width, setup, lr=2**-6):
+    """The mean absolute change of the logits after one Adam step."""
     torch.manual_seed(0)
     model = ref.NgramMLP(width)
     opt = torch.optim.Adam(setup(model, lr, 64))
     x, y = ref.ngram_batch(torch.Generator().manual_seed(0))
-    before = model(x).detach()
+    logits_before = model(x).detach()
     F.cross_entropy(model(x), y).backward()
     opt.step()
-    return (model(x).detach() - before).abs().mean().item()
+    logits_after = model(x).detach()
+    return (logits_after - logits_before).abs().mean().item()
 
-_m = ref.NgramMLP(256)
-_g = my_mup_setup(_m, 0.01)
-assert _m.out.weight.abs().sum() == 0 and _m.out_mult == 0.25, "zero init and multiplier r = 64 / 256"
-_lr = {id(p): g["lr"] for g in _g for p in g["params"]}
-assert len(_lr) == len(list(_m.parameters())), "each parameter must be in exactly one group"
-assert _lr[id(_m.l2.weight)] == 0.01 * 0.25 and _lr[id(_m.l1.weight)] == 0.01 and _lr[id(_m.out.weight)] == 0.01
+
+_model = ref.NgramMLP(256)
+_groups = my_mup_setup(_model, 0.01)
+assert (
+    _model.out.weight.abs().sum() == 0 and _model.out_mult == 0.25
+), "zero init and multiplier r = 64 / 256"
+_lr_of = {}  # id(parameter) -> its learning rate
+for _group in _groups:
+    for _param in _group["params"]:
+        _lr_of[id(_param)] = _group["lr"]
+assert len(_lr_of) == len(
+    list(_model.parameters())
+), "each parameter must be in exactly one group"
+assert _lr_of[id(_model.l2.weight)] == 0.01 * 0.25, "hidden weights: lr * r"
+assert _lr_of[id(_model.l1.weight)] == 0.01, "input weight: lr"
+assert _lr_of[id(_model.out.weight)] == 0.01, "output weight: lr"
 print(f"{'width':>6} {'mean change of the logits after 1 step: SP':>44} {'muP':>8}")
-_ch = {}
-for w in [64, 256, 1024, 4096]:
-    _ch[w] = (_change_after_one_step(w, ref.sp_setup), _change_after_one_step(w, my_mup_setup))
-    print(f"{w:6d} {_ch[w][0]:44.3f} {_ch[w][1]:8.3f}")
-assert _ch[4096][1] < 2 * _ch[64][1], "in muP the change must not grow with the width"
-assert _ch[4096][0] > 20 * _ch[64][0], "in SP the change grows with the width"
+_change_sp, _change_mup = {}, {}
+for _width in [64, 256, 1024, 4096]:
+    _change_sp[_width] = _change_after_one_step(_width, ref.sp_setup)
+    _change_mup[_width] = _change_after_one_step(_width, my_mup_setup)
+    print(f"{_width:6d} {_change_sp[_width]:44.3f} {_change_mup[_width]:8.3f}")
+assert (
+    _change_mup[4096] < 2 * _change_mup[64]
+), "in muP the change must not grow with the width"
+assert _change_sp[4096] > 20 * _change_sp[64], "in SP the change grows with the width"
 passed(3)
 
 %% md
@@ -411,18 +532,32 @@ For each width (64, 256, 1024) and each learning rate (half-octave steps), the c
 %% code
 t0 = time.time()
 lrs = 2.0 ** np.arange(-9.5, -3.5, 0.5)
+log2_lrs = np.log2(lrs)
 widths = [64, 256, 1024]
-res = {name: ref.mlp_lr_sweep(widths, lrs, s, steps=300) for name, s in [("SP", ref.sp_setup), ("muP", my_mup_setup)]}
+sweep_losses = {}  # name -> (len(widths), len(lrs)) validation losses
+for name, setup_fn in [("SP", ref.sp_setup), ("muP", my_mup_setup)]:
+    sweep_losses[name] = ref.mlp_lr_sweep(widths, lrs, setup_fn, steps=300)
 print(f"({time.time() - t0:.0f} s)")
 fig, axes = plt.subplots(1, 2, figsize=(9, 3.2), sharey=True)
-for ax, (name, r) in zip(axes, res.items()):
-    best = [ref.parabola_argmin(np.log2(lrs), row) for row in r]
-    print(f"{name:4s} best log2(lr) by width: {', '.join(f'{w}: {b:.1f}' for w, b in zip(widths, best))}   "
-          f"shift {best[-1] - best[0]:+.1f} octaves   transfer loss {r[-1, r[0].argmin()]:.3f} (best for width 1024: {r[-1].min():.3f})")
-    for w, row in zip(widths, r):
-        ax.plot(np.log2(lrs), row, "o-", ms=3, label=f"width {w}")
-    ax.set_title(name); ax.set_xlabel("log2(learning rate)"); ax.set_ylim(1.9, 2.8)
-axes[0].set_ylabel("validation loss"); axes[0].legend(); plt.tight_layout(); plt.show()
+for ax, (name, losses) in zip(axes, sweep_losses.items()):
+    best = [ref.parabola_argmin(log2_lrs, row) for row in losses]
+    best_by_width = ", ".join(f"{w}: {b:.1f}" for w, b in zip(widths, best))
+    narrow_best_lr = losses[0].argmin()  # the grid index of the best lr of width 64
+    transfer_loss = losses[-1, narrow_best_lr]
+    print(
+        f"{name:4s} best log2(lr) by width: {best_by_width}   "
+        f"shift {best[-1] - best[0]:+.1f} octaves   transfer loss {transfer_loss:.3f} "
+        f"(best for width 1024: {losses[-1].min():.3f})"
+    )
+    for width, row in zip(widths, losses):
+        ax.plot(log2_lrs, row, "o-", ms=3, label=f"width {width}")
+    ax.set_title(name)
+    ax.set_xlabel("log2(learning rate)")
+    ax.set_ylim(1.9, 2.8)
+axes[0].set_ylabel("validation loss")
+axes[0].legend()
+plt.tight_layout()
+plt.show()
 
 %% md
 **Result.** In SP, the best learning rate moves down by about 2 octaves (a factor of 4) from width 64 to width 1024. The learning rate of width 64 is then much too large for width 1024: the "transfer loss" is far above the best loss of width 1024. In μP, the best learning rate moves less, and the learning rate of width 64 gives almost the best loss of width 1024. The minimum in μP is not perfectly fixed: it moves up a little with the width. The proxy is very narrow and the runs are short. Yang et al. use proxies of width 128 and more and train for thousands of steps.
@@ -455,24 +590,27 @@ A ring all-reduce is a reduce-scatter followed by an all-gather. Each one sends 
 
 ### ✍️ Exercise 4 ⭐ — DDP: the gradient all-reduce
 
-Write `ddp_allreduce(model, world_size)`: replace each `p.grad` with the mean of that gradient over all ranks. Use `dist.all_reduce` (it sums in place), then divide.
+Write `ddp_allreduce(model, world_size)`: replace each `param.grad` with the mean of that gradient over all ranks. `dist.all_reduce(tensor, op=dist.ReduceOp.SUM)` replaces `tensor`, in place, with the sum of the tensors of all ranks.
 
 %% code
 def ddp_allreduce(model, world_size):
-    for p in model.parameters():
-        if p.grad is None:
+    """Replace each gradient of model, in place, with its mean over the world_size ranks."""
+    for param in model.parameters():
+        if param.grad is None:
             continue
         # >>> EXERCISE 4: the mean gradient over all ranks
-        # TODO: dist.all_reduce(p.grad, op=dist.ReduceOp.SUM), then divide by world_size
+        # TODO: make param.grad, in place, the mean of this gradient over all ranks
         # ---
-        dist.all_reduce(p.grad, op=dist.ReduceOp.SUM)
-        p.grad /= world_size
+        dist.all_reduce(param.grad, op=dist.ReduceOp.SUM)
+        param.grad /= world_size
         # <<<
 
+
 def ddp_train(rank, world_size, X, Y, steps):
-    model = ref.make_mlp()                                 # the same seed: the same weights on each rank
+    model = ref.make_mlp()  # the same seed: the same weights on each rank
     opt = torch.optim.SGD(model.parameters(), lr=0.1)
-    x, y = X.chunk(world_size)[rank], Y.chunk(world_size)[rank]   # this rank's part of the batch
+    x = X.chunk(world_size)[rank]  # this rank's part of the batch
+    y = Y.chunk(world_size)[rank]
     for _ in range(steps):
         loss = F.mse_loss(model(x), y)
         opt.zero_grad()
@@ -482,22 +620,33 @@ def ddp_train(rank, world_size, X, Y, steps):
     return [p.detach() for p in model.parameters()]
 
 %% hint
-`dist.all_reduce` changes the tensor in place, and all ranks must call it in the same order.
+Why the mean and not the sum? The loss on each rank is a mean over its own rows. All ranks have the same number of rows, so the mean of the rank gradients equals the gradient of the full-batch mean. The sum is $W$ times too large, and SGD then takes a step that is 4 times too long.
 
 %% hint
-The loss on each rank is a mean over its own rows. All ranks have the same number of rows, so the mean of the rank gradients equals the gradient of the full-batch mean.
+There is no all-reduce that computes the mean on the gloo backend, so sum first and divide after. Change `param.grad` in place (`/=`), because the optimizer reads the gradient from the parameter. All ranks must call the collective for the same parameters in the same order, or the ranks wait for each other forever.
 
 %% code
 # ✅ Check Exercise 4: 4 processes against 1 process on the full batch
 torch.manual_seed(0)
 X, Y = torch.randn(32, 8), torch.randn(32, 4)
-single = ref.train_single(ref.make_mlp(), X, Y, 20, lambda p: torch.optim.SGD(p, lr=0.1))
+
+
+def max_difference(tensors_a, tensors_b):
+    """The largest absolute difference between two lists of tensors."""
+    return max((a - b).abs().max().item() for a, b in zip(tensors_a, tensors_b))
+
+
+single = ref.train_single(ref.make_mlp(), X, Y, 20, partial(torch.optim.SGD, lr=0.1))
 t0 = time.time()
-out = ref.launch(ddp_train, 4, X, Y, 20)
-err = max((a - b).abs().max().item() for a, b in zip(out[0], single.parameters()))
-same = max((a - b).abs().max().item() for o in out for a, b in zip(o, out[0]))
-print(f"max difference from 1 process: {err:.1e}   between ranks: {same:.1e}   ({time.time() - t0:.1f} s)")
-assert err < 1e-5 and same == 0
+rank_params = ref.launch(ddp_train, 4, X, Y, 20)  # one list of parameters per rank
+err = max_difference(rank_params[0], single.parameters())
+spread = max(max_difference(params, rank_params[0]) for params in rank_params)
+print(
+    f"max difference from 1 process: {err:.1e}   between ranks: {spread:.1e}   "
+    f"({time.time() - t0:.1f} s)"
+)
+assert err < 1e-5, "DDP must give the same parameters as 1 process"
+assert spread == 0, "all ranks must have the same parameters"
 passed(4)
 
 %% md
@@ -526,79 +675,96 @@ The communication column is from Section 7.2. **FSDP** in PyTorch is ZeRO-3 (Zha
 
 ### ✍️ Exercise 5 ⭐⭐⭐ — ZeRO-1: a sharded Adam
 
-Write the `step` of `MyZeRO1Adam`. The constructor already sees all parameters as one flat vector of length `n`, padded to `S * world` values. It also keeps the slice of this rank in `self.shard`, with its own `torch.optim.Adam`. Thus this rank keeps the Adam state (momentum and variance) for $1/W$ of the parameters only.
+Write the `step` of `MyZeRO1Adam`. The constructor already sees all parameters as one flat vector of `self.n` values, padded to `self.S * self.world` values. Rank $r$ owns slice $r$ of this vector: the values `r * S` to `(r + 1) * S - 1`. The constructor keeps a copy of this slice in `self.shard`, with its own `torch.optim.Adam` in `self.opt`. Thus this rank keeps the Adam state (momentum and variance) for $1/W$ of the parameters only.
 
-In `step`:
-1. Flatten the gradients into one vector `g` and pad it to `S * world` values.
-2. `dist.reduce_scatter_tensor(g_shard, g)`: each rank gets the **sum** of its slice. Divide by `world` for the mean.
-3. Set `self.shard.grad` and call `self.opt.step()`.
-4. `dist.all_gather_into_tensor(full, self.shard)` to get all the updated slices, then copy `full[:n]` into the parameters with `vector_to_parameters`.
+After `step`, the parameters of the model on each rank must be the same as after one step of plain Adam on the mean gradient. The ZeRO-1 algorithm:
+1. Each rank gets the mean gradient of **its own slice** only, with one reduce-scatter.
+2. Each rank does one Adam step on its slice.
+3. One all-gather gives each rank all the updated slices. Each rank copies them into the parameters of its model.
+
+The collectives: `dist.reduce_scatter_tensor(output, input)` and `dist.all_gather_into_tensor(output, input)`. `vector_to_parameters(vector, params)` copies a flat vector into a list of parameters.
 
 %% code
 from torch.nn.utils import parameters_to_vector, vector_to_parameters
 
+
 class MyZeRO1Adam:
     def __init__(self, params, lr, rank, world):
-        self.params, self.rank, self.world = list(params), rank, world
+        self.params = list(params)
+        self.rank = rank
+        self.world = world
         flat = parameters_to_vector(self.params).detach()
         self.n = flat.numel()
-        self.S = math.ceil(self.n / world)                       # the size of one slice
-        flat = F.pad(flat, (0, self.S * world - self.n))
-        self.shard = flat[rank * self.S:(rank + 1) * self.S].clone().requires_grad_(True)
-        self.opt = torch.optim.Adam([self.shard], lr=lr)         # Adam state for this slice only
+        self.S = math.ceil(self.n / world)  # the size of one slice
+        padded = F.pad(flat, (0, self.S * world - self.n))
+        own_slice = padded[rank * self.S : (rank + 1) * self.S]
+        self.shard = own_slice.clone().requires_grad_(True)
+        self.opt = torch.optim.Adam(
+            [self.shard], lr=lr
+        )  # Adam state for this slice only
 
     def zero_grad(self):
-        for p in self.params:
-            p.grad = None
+        for param in self.params:
+            param.grad = None
 
     @torch.no_grad()
     def step(self):
         # >>> EXERCISE 5: reduce-scatter, Adam on the slice, all-gather
-        # TODO: g = the flat padded gradient; g_shard = torch.empty(self.S)
-        # TODO: dist.reduce_scatter_tensor(g_shard, g); self.shard.grad = g_shard / self.world; self.opt.step()
-        # TODO: full = torch.empty(self.S * self.world); dist.all_gather_into_tensor(full, self.shard.detach())
-        # TODO: vector_to_parameters(full[:self.n], self.params)
+        # TODO: do the 3 steps of ZeRO-1 above. Send each value once per collective: no
+        #       all-reduce, and no collective for each parameter tensor.
         # ---
-        g = torch.cat([p.grad.reshape(-1) for p in self.params])
-        g = F.pad(g, (0, self.S * self.world - self.n))
-        g_shard = torch.empty(self.S)
-        dist.reduce_scatter_tensor(g_shard, g, op=dist.ReduceOp.SUM)
-        self.shard.grad = g_shard / self.world
+        padded_len = self.S * self.world
+        flat_grad = torch.cat([param.grad.reshape(-1) for param in self.params])
+        flat_grad = F.pad(flat_grad, (0, padded_len - self.n))  # (S * world,)
+        grad_shard = torch.empty(self.S)
+        dist.reduce_scatter_tensor(grad_shard, flat_grad, op=dist.ReduceOp.SUM)
+        self.shard.grad = grad_shard / self.world  # the sum -> the mean, as in DDP
         self.opt.step()
-        full = torch.empty(self.S * self.world)
-        dist.all_gather_into_tensor(full, self.shard.detach())
-        vector_to_parameters(full[:self.n], self.params)
+        flat_params = torch.empty(padded_len)
+        dist.all_gather_into_tensor(flat_params, self.shard.detach())
+        vector_to_parameters(flat_params[: self.n], self.params)  # drop the padding
         # <<<
+
 
 def zero1_train(rank, world_size, X, Y, steps):
     model = ref.make_mlp()
     opt = MyZeRO1Adam(model.parameters(), 0.01, rank, world_size)
-    x, y = X.chunk(world_size)[rank], Y.chunk(world_size)[rank]
+    x = X.chunk(world_size)[rank]
+    y = Y.chunk(world_size)[rank]
     for _ in range(steps):
         loss = F.mse_loss(model(x), y)
         opt.zero_grad()
         loss.backward()
         opt.step()
-    state = opt.opt.state[opt.shard]
-    return [p.detach() for p in model.parameters()], state["exp_avg"].numel() + state["exp_avg_sq"].numel()
+    adam_state = opt.opt.state[opt.shard]
+    state_numel = adam_state["exp_avg"].numel() + adam_state["exp_avg_sq"].numel()
+    return [param.detach() for param in model.parameters()], state_numel
 
 %% hint
-`dist.reduce_scatter_tensor(output, input)` takes an input of `W * S` values and writes slice `rank` of the sum into an output of `S` values. Slice `r` is `input[r * S:(r + 1) * S]`, the same slice that the constructor gave to rank `r`.
+The collectives work on one flat tensor, and the slices are defined on the flat, padded vector of the constructor. Thus the gradients must have the same layout: flatten them in the order of `self.params` (the order of `parameters_to_vector`), and pad them with zeros to `S * world` values. The padding makes each slice the same size, which `reduce_scatter_tensor` needs.
 
 %% hint
-Use `self.shard.detach()` in the all-gather: the shard is a leaf tensor that requires a gradient.
+`reduce_scatter_tensor(output, input)` takes an input of `W * S` values and writes slice `rank` of the sum into an output of `S` values. Slice $r$ of the input is the same slice that the constructor gave to rank $r$. Thus the result is the summed gradient of `self.shard`. It is a sum, so divide by `self.world` to get the mean gradient of DDP.
+
+%% hint
+`self.opt` reads the gradient from `self.shard.grad`: set it before `self.opt.step()`. The all-gather needs `self.shard.detach()`, because `self.shard` is a leaf tensor that requires a gradient. The gathered vector has `S * world` values: give only the first `self.n` to `vector_to_parameters`, because the rest is padding.
 
 %% code
 # ✅ Check Exercise 5: ZeRO-1 on 4 processes against plain Adam on 1 process
-single = ref.train_single(ref.make_mlp(), X, Y, 20, lambda p: torch.optim.Adam(p, lr=0.01))
+single = ref.train_single(ref.make_mlp(), X, Y, 20, partial(torch.optim.Adam, lr=0.01))
 t0 = time.time()
-out = ref.launch(zero1_train, 4, X, Y, 20)
-err = max((a - b).abs().max().item() for a, b in zip(out[0][0], single.parameters()))
-n_params = sum(p.numel() for p in single.parameters())
+rank_results = ref.launch(zero1_train, 4, X, Y, 20)  # (parameters, state size) per rank
+err = max_difference(rank_results[0][0], single.parameters())
+state_sizes = [state_numel for _, state_numel in rank_results]
+n_params = sum(param.numel() for param in single.parameters())
 print(f"max difference from plain Adam: {err:.1e}   ({time.time() - t0:.1f} s)")
-print(f"Adam state values per rank: {[o[1] for o in out]}   without ZeRO: {2 * n_params} on each rank")
+print(
+    f"Adam state values per rank: {state_sizes}   without ZeRO: {2 * n_params} on each rank"
+)
 assert err < 1e-5, "ZeRO-1 must give the same parameters as plain Adam"
-assert all(o[1] == 2 * math.ceil(n_params / 4) for o in out), "each rank must keep the state of its slice only"
+assert all(
+    size == 2 * math.ceil(n_params / 4) for size in state_sizes
+), "each rank must keep the state of its slice only"
 passed(5)
 
 %% md
@@ -610,14 +776,20 @@ Adam works on each value alone, so a step on 4 slices equals a step on the full 
 
 %% code
 t0 = time.time()
-out = ref.launch(ref.fsdp2_worker, 2, ref.make_mlp().state_dict(), X, Y, 20, 0.01)
-err = max((a - b).abs().max().item() for a, b in zip(out[0]["full"], single.parameters()))
-print(f"parameter type: {out[0]['kind']}   values on rank 0: {out[0]['local_numel']} of {n_params}   "
-      f"max difference from plain Adam: {err:.1e}   ({time.time() - t0:.1f} s)")
+fsdp_results = ref.launch(
+    ref.fsdp2_worker, 2, ref.make_mlp().state_dict(), X, Y, 20, 0.01
+)
+rank0 = fsdp_results[0]
+err = max_difference(rank0["full"], single.parameters())
+print(
+    f"parameter type: {rank0['kind']}   values on rank 0: {rank0['local_numel']} of {n_params}   "
+    f"max difference from plain Adam: {err:.1e}   ({time.time() - t0:.1f} s)"
+)
 
 print("\nModel states per GPU, 7.5B parameters, W = 64 (ZeRO, Figure 1):")
-for stage in range(4):
-    print(f"  {['DDP', 'ZeRO-1', 'ZeRO-2', 'ZeRO-3'][stage]:7s} {ref.zero_model_state_bytes(7.5e9, 64, stage) / 1e9:6.1f} GB")
+for stage, stage_name in enumerate(["DDP", "ZeRO-1", "ZeRO-2", "ZeRO-3"]):
+    state_bytes = ref.zero_model_state_bytes(7.5e9, 64, stage)
+    print(f"  {stage_name:7s} {state_bytes / 1e9:6.1f} GB")
 
 %% md
 **Result.** Each rank keeps half of the parameters as a sharded `DTensor`. After 20 Adam steps, the gathered parameters equal plain Adam on one process. The model-state formula gives 120, 31.4, 16.6, and 1.9 GB for the 7.5B example, the same values as Figure 1 and Table 1 of the ZeRO paper. One L40S has 48 GB.
@@ -651,14 +823,16 @@ In PyTorch, `nn.Linear(d, h).weight` has the shape `(h, d)`. Thus "split $A$ by 
 
 ### ✍️ Exercise 6 ⭐⭐ — the $f$ and $g$ operators
 
-Write the two `torch.autograd.Function` classes and the tensor-parallel MLP. `dist.all_reduce` changes its input in place: clone the tensor first.
+Write the `forward` and the `backward` of the two `torch.autograd.Function` classes, from the table of $f$ and $g$ above. `tp_mlp_mine` then uses them for the tensor-parallel MLP. `dist.all_reduce(tensor)` replaces `tensor`, in place, with the sum over all ranks.
 
 %% code
 class F_op(torch.autograd.Function):
+    """f: identity in the forward pass, all-reduce (sum) of the gradient in the backward pass."""
+
     @staticmethod
     def forward(ctx, x):
         # >>> EXERCISE 6a: identity forward
-        # TODO: return x (use x.view_as(x), so that autograd sees a new tensor)
+        # TODO: return a tensor with the values of x that autograd sees as a new output
         # ---
         return x.view_as(x)
         # <<<
@@ -666,41 +840,50 @@ class F_op(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad):
         # >>> EXERCISE 6b: all-reduce backward
-        # TODO: clone grad, dist.all_reduce it, return it
+        # TODO: return the sum of grad over all ranks. Do not change grad itself.
         # ---
-        grad = grad.clone()
-        dist.all_reduce(grad)
-        return grad
+        grad_sum = grad.clone()
+        dist.all_reduce(grad_sum)
+        return grad_sum
         # <<<
 
+
 class G_op(torch.autograd.Function):
+    """g: all-reduce (sum) in the forward pass, identity in the backward pass."""
+
     @staticmethod
     def forward(ctx, x):
         # >>> EXERCISE 6c: all-reduce forward
-        # TODO: clone x, dist.all_reduce it, return it
+        # TODO: return the sum of x over all ranks. Do not change x itself.
         # ---
-        x = x.clone()
-        dist.all_reduce(x)
-        return x
+        x_sum = x.clone()
+        dist.all_reduce(x_sum)
+        return x_sum
         # <<<
 
     @staticmethod
     def backward(ctx, grad):
         # >>> EXERCISE 6d: identity backward
-        # TODO: return grad
+        # TODO: return the gradient of the identity
         # ---
         return grad
         # <<<
 
+
 def tp_mlp_mine(x, w1, b1, w2, b2):
     """x: (..., d) on every rank. w1: (h/t, d), b1: (h/t,), w2: (d, h/t), b2: (d,)."""
-    h = F.gelu(F_op.apply(x) @ w1.T + b1)
-    return G_op.apply(h @ w2.T) + b2
+    x = F_op.apply(x)
+    hidden = F.gelu(x @ w1.T + b1)  # (..., h/t): this rank's columns of GELU(X A)
+    partial_sum = hidden @ w2.T  # (..., d): this rank's term of the sum over ranks
+    return G_op.apply(partial_sum) + b2  # add b2 once, after the sum
+
 
 def tp_worker(rank, world_size, x, W1, B1, W2, B2):
-    w1 = W1.chunk(world_size, 0)[rank].clone().requires_grad_()   # rows of nn.Linear.weight = columns of A
+    # rows of nn.Linear.weight = columns of A
+    w1 = W1.chunk(world_size, dim=0)[rank].clone().requires_grad_()
     b1 = B1.chunk(world_size)[rank].clone().requires_grad_()
-    w2 = W2.chunk(world_size, 1)[rank].clone().requires_grad_()   # columns of nn.Linear.weight = rows of B
+    # columns of nn.Linear.weight = rows of B
+    w2 = W2.chunk(world_size, dim=1)[rank].clone().requires_grad_()
     b2 = B2.clone().requires_grad_()
     x = x.clone().requires_grad_()
     y = tp_mlp_mine(x, w1, b1, w2, b2)
@@ -708,28 +891,46 @@ def tp_worker(rank, world_size, x, W1, B1, W2, B2):
     return y.detach(), x.grad, w1.grad, w2.grad
 
 %% hint
-`ctx` is not necessary here: the two operators do not save tensors for the backward pass.
+Each operator is the identity in one direction and a sum over ranks in the other. Why does $f$ sum the gradient? Each rank uses $X$ only through its own columns $A_i$, so its gradient of $X$ is only the part from those columns. The full gradient is the sum of the parts of all ranks. The forward pass of $g$ sums the partial outputs $\operatorname{GELU}(X A_i) B_i$ for the same reason.
 
 %% hint
-Add `b2` after $g$, not before. If each rank adds `b2` before the all-reduce, the sum contains `b2` $t$ times.
+The identity forward of $f$ must return a new tensor object, so that autograd sees a new output of your `Function` and connects your `backward` to it. A copy is not necessary: a view (`x.view_as(x)`) has the same values and shares the memory of `x`.
+
+%% hint
+`dist.all_reduce` writes the sum into its argument. Other operations of the graph can use the same input tensor (or the same incoming gradient). If you change it in place, then autograd raises an error or computes wrong gradients. Clone it first, and reduce the copy. The two operators do not save tensors, so they do not use `ctx`.
 
 %% code
 # ✅ Check Exercise 6: TP over 2 and 4 processes against the plain MLP
 torch.manual_seed(0)
-d_, h_ = 16, 64
-W1, B1, W2, B2 = torch.randn(h_, d_) / 4, torch.randn(h_), torch.randn(d_, h_) / 8, torch.randn(d_)
-x_tp = torch.randn(5, d_)
-params_ref = [t.clone().requires_grad_() for t in (W1, B1, W2, B2)]
+d_model, d_hidden = 16, 64
+W1 = torch.randn(d_hidden, d_model) / 4
+B1 = torch.randn(d_hidden)
+W2 = torch.randn(d_model, d_hidden) / 8
+B2 = torch.randn(d_model)
+x_tp = torch.randn(5, d_model)
+
+# The reference: the plain MLP in one process.
+w1_ref, b1_ref, w2_ref, b2_ref = [t.clone().requires_grad_() for t in (W1, B1, W2, B2)]
 x_ref = x_tp.clone().requires_grad_()
-y_ref = F.gelu(x_ref @ params_ref[0].T + params_ref[1]) @ params_ref[2].T + params_ref[3]
+y_ref = F.gelu(x_ref @ w1_ref.T + b1_ref) @ w2_ref.T + b2_ref
 y_ref.square().sum().backward()
+tolerance = 1e-4 * max(1, y_ref.abs().max())
 for t in (2, 4):
-    out = ref.launch(tp_worker, t, x_tp, W1, B1, W2, B2)
-    errs = [(out[0][0] - y_ref).abs().max(), (out[0][1] - x_ref.grad).abs().max(),
-            (torch.cat([o[2] for o in out], 0) - params_ref[0].grad).abs().max(),
-            (torch.cat([o[3] for o in out], 1) - params_ref[2].grad).abs().max()]
-    print(f"t = {t}: max difference of y, dL/dx, dL/dW1, dL/dW2: " + ", ".join(f"{e:.1e}" for e in errs))
-    assert all(e < 1e-4 * max(1, y_ref.abs().max()) for e in errs), "TP does not match the plain MLP"
+    tp_results = ref.launch(tp_worker, t, x_tp, W1, B1, W2, B2)
+    y_tp, grad_x_tp, _, _ = tp_results[0]
+    grad_w1_tp = torch.cat([result[2] for result in tp_results], dim=0)
+    grad_w2_tp = torch.cat([result[3] for result in tp_results], dim=1)
+    errs = [
+        (y_tp - y_ref).abs().max(),
+        (grad_x_tp - x_ref.grad).abs().max(),
+        (grad_w1_tp - w1_ref.grad).abs().max(),
+        (grad_w2_tp - w2_ref.grad).abs().max(),
+    ]
+    print(
+        f"t = {t}: max difference of y, dL/dx, dL/dW1, dL/dW2: "
+        + ", ".join(f"{e:.1e}" for e in errs)
+    )
+    assert all(e < tolerance for e in errs), "TP does not match the plain MLP"
 passed(6)
 
 %% md
@@ -754,38 +955,72 @@ A ring all-reduce is a reduce-scatter followed by an all-gather. Thus sequence p
 
 %% code
 torch.manual_seed(0)
-T_, hs = 64, 128                  # hs / 4 = 32 is not d_ = 16, so the shape test of the hook finds only (., d) tensors
-ln_w, ln_b = torch.randn(d_), torch.randn(d_)
-W1, B1, W2, B2 = torch.randn(hs, d_) / 4, torch.randn(hs), torch.randn(d_, hs) / 8, torch.randn(d_)
-xs_ = torch.randn(T_, d_)
+T_seq = 64
+# d_block / 4 = 32 is not d_model = 16, so the shape test of the hook finds only (., d) tensors
+d_block = 128
+ln_w, ln_b = torch.randn(d_model), torch.randn(d_model)
+W1 = torch.randn(d_block, d_model) / 4
+B1 = torch.randn(d_block)
+W2 = torch.randn(d_model, d_block) / 8
+B2 = torch.randn(d_model)
+x_seq = torch.randn(T_seq, d_model)
+
+
 def full_block(x, w1):
-    return x + F.gelu(F.layer_norm(x, (d_,), ln_w, ln_b) @ w1.T + B1) @ W2.T + B2
-xb = xs_.clone().requires_grad_(); w1b = W1.clone().requires_grad_()
-yb = full_block(xb, w1b); yb.square().sum().backward()
+    normed = F.layer_norm(x, (d_model,), ln_w, ln_b)
+    return x + F.gelu(normed @ w1.T + B1) @ W2.T + B2
+
+
+x_block = x_seq.clone().requires_grad_()
+w1_block = W1.clone().requires_grad_()
+y_block = full_block(x_block, w1_block)
+y_block.square().sum().backward()
+
 
 def sp_tp_worker(rank, world_size, seq_parallel):
-    x = (xs_.chunk(world_size)[rank] if seq_parallel else xs_).clone().requires_grad_()
-    args = (ln_w, ln_b, W1.chunk(world_size, 0)[rank].clone().requires_grad_(), B1.chunk(world_size)[rank],
-            W2.chunk(world_size, 1)[rank], B2)
+    x_rank = x_seq.chunk(world_size)[rank] if seq_parallel else x_seq
+    x = x_rank.clone().requires_grad_()
+    w1 = W1.chunk(world_size, dim=0)[rank].clone().requires_grad_()
+    b1 = B1.chunk(world_size)[rank]
+    w2 = W2.chunk(world_size, dim=1)[rank]
+    block_params = (ln_w, ln_b, w1, b1, w2, B2)
     block = ref.sp_block if seq_parallel else ref.tp_block
-    params = {a.untyped_storage().data_ptr() for a in args}
-    saved = {}
-    def pack(t):
-        if t.untyped_storage().data_ptr() not in params and t.dim() == 2 and t.shape[-1] == d_:
-            saved[t.untyped_storage().data_ptr()] = t.untyped_storage().nbytes()
-        return t
-    with torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t):
-        y = block(x, *args)
-    y.square().sum().backward()
-    return y.detach(), x.grad, args[2].grad, sum(saved.values())
+    param_storages = {param.untyped_storage().data_ptr() for param in block_params}
+    saved_bytes = {}  # storage address -> bytes, so that a shared storage counts once
 
-for sp_ in (False, True):
-    out = ref.launch(sp_tp_worker, 4, sp_)
-    y_all = torch.cat([o[0] for o in out]) if sp_ else out[0][0]
-    gx = torch.cat([o[1] for o in out]) if sp_ else out[0][1]
-    gw = torch.cat([o[2] for o in out])
-    print(f"{'TP + SP' if sp_ else 'TP only':8s} max diff y {(y_all - yb).abs().max():.1e}, dL/dx {(gx - xb.grad).abs().max():.1e}, "
-          f"dL/dW1 {(gw - w1b.grad).abs().max():.1e}   saved (T, d)-sized activations on rank 0: {out[0][3]:,} bytes")
+    def pack(tensor):
+        storage = tensor.untyped_storage()
+        is_param = storage.data_ptr() in param_storages
+        is_token_by_d = tensor.dim() == 2 and tensor.shape[-1] == d_model
+        if is_token_by_d and not is_param:
+            saved_bytes[storage.data_ptr()] = storage.nbytes()
+        return tensor
+
+    def unpack(tensor):
+        return tensor
+
+    with torch.autograd.graph.saved_tensors_hooks(pack, unpack):
+        y = block(x, *block_params)
+    y.square().sum().backward()
+    return y.detach(), x.grad, w1.grad, sum(saved_bytes.values())
+
+
+for seq_parallel in (False, True):
+    sp_results = ref.launch(sp_tp_worker, 4, seq_parallel)
+    if seq_parallel:  # each rank has its rows of y and of dL/dx
+        y_all = torch.cat([result[0] for result in sp_results])
+        grad_x = torch.cat([result[1] for result in sp_results])
+    else:  # each rank has the full y and dL/dx
+        y_all, grad_x = sp_results[0][0], sp_results[0][1]
+    grad_w1 = torch.cat([result[2] for result in sp_results])
+    saved_rank0 = sp_results[0][3]
+    label = "TP + SP" if seq_parallel else "TP only"
+    print(
+        f"{label:8s} max diff y {(y_all - y_block).abs().max():.1e}, "
+        f"dL/dx {(grad_x - x_block.grad).abs().max():.1e}, "
+        f"dL/dW1 {(grad_w1 - w1_block.grad).abs().max():.1e}   "
+        f"saved (T, d)-sized activations on rank 0: {saved_rank0:,} bytes"
+    )
 
 %% md
 **Result.** Both versions give the same output and gradients as one process. With tensor parallelism only, rank 0 saves the full `(T, d)` input of the LayerNorm and of the first linear layer. With sequence parallelism, it saves only its `(T/4, d)` shard of each, 4 times fewer bytes.
@@ -812,45 +1047,63 @@ for sp_ in (False, True):
 
 ### ✍️ Exercise 7 ⭐⭐ — the 1F1B schedule
 
-Write `my_one_f_one_b(p, m, s)`: the list of operations of stage `s`, as tuples `("F", i)` and `("B", i)`.
-1. Warmup: `("F", i)` for `i` in `0 … w-1`, with `w = min(p - s - 1, m)`.
-2. Steady state: while forwards remain, do the next `("F", f)`, then the next `("B", b)`.
-3. Cooldown: the remaining `("B", b)` in order.
+Write `my_one_f_one_b(p, m, s)`: the list of operations of stage `s`, as tuples `("F", i)` and `("B", i)`. Each microbatch gets exactly one F and one B, and each kind of operation goes in microbatch order. The schedule has the three phases of the 1F1B text above:
+1. Warmup: the first $\min(p - s - 1,\ m)$ forwards.
+2. Steady state: while forwards remain, one forward, then one backward.
+3. Cooldown: the remaining backwards.
 
 `ref.simulate_pipeline` runs a schedule as an event simulation. A forward waits for the forward of the stage before it. A backward waits for its own forward and the backward of the stage after it.
 
 %% code
 def my_one_f_one_b(p, m, s):
+    """The 1F1B schedule of stage s (0 ... p-1) for m microbatches: a list of ("F", i) and ("B", i)."""
     # >>> EXERCISE 7: 1F1B for stage s of p, with m microbatches
-    # TODO: warmup forwards, then alternate F and B, then the remaining B
+    # TODO: return the 2 m operations of stage s in the order of the three phases above
     # ---
-    warm = min(p - s - 1, m)
-    ops = [("F", i) for i in range(warm)]
-    f, b = warm, 0
-    while f < m:
-        ops.append(("F", f)); f += 1
-        ops.append(("B", b)); b += 1
-    ops += [("B", i) for i in range(b, m)]
+    num_warmup = min(p - s - 1, m)
+    ops = [("F", i) for i in range(num_warmup)]
+    next_forward, next_backward = num_warmup, 0
+    while next_forward < m:  # steady state: one forward, then one backward
+        ops.append(("F", next_forward))
+        next_forward += 1
+        ops.append(("B", next_backward))
+        next_backward += 1
+    ops += [("B", i) for i in range(next_backward, m)]  # cooldown
     return ops
     # <<<
 
 %% hint
-The last stage ($s = p - 1$) has no warmup: it does F 0, B 0, F 1, B 1, and so on.
+Why does stage $s$ do $p - s - 1$ forwards first? The first backward of microbatch 0 can start on stage $s$ only after microbatch 0 went through all later stages and back. During that time, stage $s$ can do forwards of the next microbatches. The last stage ($s = p - 1$) has no later stage, so it has no warmup: F0, B0, F1, B1, and so on.
 
 %% hint
-For $p = 4$, $m = 8$, stage 0 is: F0 F1 F2, then F3 B0 F4 B1 F5 B2 F6 B3 F7 B4, then B5 B6 B7.
+Keep two counters: the next forward and the next backward to do. The backwards follow the forwards with a lag of exactly the warmup count, so that the stage never keeps more than $p - s$ microbatches. The `min(..., m)` matters only when $m < p - s - 1$: then all forwards are warmup, and there is no steady state.
+
+%% hint
+A check of your phases, for $p = 4$, $m = 8$: stage 0 has 3 warmup forwards, 5 steady-state pairs that start with F3 and B0, and 3 cooldown backwards. Stage 0 thus has at most 4 microbatches in flight.
 
 %% code
 # ✅ Check Exercise 7
-assert my_one_f_one_b(4, 8, 0) == ref.one_f_one_b(4, 8, 0), f"stage 0 of p=4, m=8 is wrong: {my_one_f_one_b(4, 8, 0)}"
-for p_, m_ in [(4, 8), (4, 2), (3, 12), (1, 4)]:
-    for s_ in range(p_):
-        assert my_one_f_one_b(p_, m_, s_) == ref.one_f_one_b(p_, m_, s_), f"p={p_}, m={m_}, stage {s_} is wrong"
-print(f"{'p':>2} {'m':>3} {'schedule':>8} {'time':>6} {'bubble':>7} {'(p-1)/m':>8}   in flight per stage (max)")
-for p_, m_ in [(4, 4), (4, 8), (4, 16)]:
-    for name, fn in [("GPipe", ref.gpipe_schedule), ("1F1B", my_one_f_one_b)]:
-        r = ref.simulate_pipeline(fn, p_, m_)
-        print(f"{p_:2d} {m_:3d} {name:>8} {r['time']:6.0f} {r['bubble']:7.3f} {(p_ - 1) / m_:8.3f}   {r['peak']}")
+_schedule = my_one_f_one_b(4, 8, 0)
+assert _schedule == ref.one_f_one_b(
+    4, 8, 0
+), f"stage 0 of p=4, m=8 is wrong: {_schedule}"
+for _p, _m in [(4, 8), (4, 2), (3, 12), (1, 4)]:
+    for _s in range(_p):
+        assert my_one_f_one_b(_p, _m, _s) == ref.one_f_one_b(
+            _p, _m, _s
+        ), f"p={_p}, m={_m}, stage {_s} is wrong"
+print(
+    f"{'p':>2} {'m':>3} {'schedule':>8} {'time':>6} {'bubble':>7} {'(p-1)/m':>8}   in flight per stage (max)"
+)
+schedules = [("GPipe", ref.gpipe_schedule), ("1F1B", my_one_f_one_b)]
+for p, m in [(4, 4), (4, 8), (4, 16)]:
+    for name, schedule_fn in schedules:
+        sim = ref.simulate_pipeline(schedule_fn, p, m)
+        bubble_formula = (p - 1) / m
+        print(
+            f"{p:2d} {m:3d} {name:>8} {sim['time']:6.0f} {sim['bubble']:7.3f} "
+            f"{bubble_formula:8.3f}   {sim['peak']}"
+        )
 passed(7)
 
 %% md
@@ -862,16 +1115,28 @@ passed(7)
 
 %% code
 torch.manual_seed(0)
-p_, m_, dp, mb = 4, 8, 16, 4
-xs_p = [torch.randn(mb, dp) for _ in range(m_)]
-ys_p = [torch.randn(mb, dp) for _ in range(m_)]
-stages = [ref.make_stage(dp, seed=s) for s in range(p_)]
-F.mse_loss(nn.Sequential(*stages)(torch.cat(xs_p)), torch.cat(ys_p)).backward()   # the reference: 1 process
+p, m = 4, 8
+d_stage, microbatch_size = 16, 4
+xs_pipe = [torch.randn(microbatch_size, d_stage) for _ in range(m)]
+ys_pipe = [torch.randn(microbatch_size, d_stage) for _ in range(m)]
+stages = [ref.make_stage(d_stage, seed=s) for s in range(p)]
+# The reference: 1 process, one backward pass over the full batch.
+full_model = nn.Sequential(*stages)
+F.mse_loss(full_model(torch.cat(xs_pipe)), torch.cat(ys_pipe)).backward()
 t0 = time.time()
-for name, fn in [("GPipe", ref.gpipe_schedule), ("1F1B", my_one_f_one_b)]:
-    out = ref.launch(ref.pipeline_worker, p_, dp, xs_p, ys_p, fn)
-    err = max((a - b.grad).abs().max().item() for s in range(p_) for a, b in zip(out[s]["grads"], stages[s].parameters()))
-    print(f"{name:5s}: max gradient difference from 1 process {err:.1e}   microbatches in flight per stage {[o['peak'] for o in out]}")
+for name, schedule_fn in schedules:
+    stage_results = ref.launch(
+        ref.pipeline_worker, p, d_stage, xs_pipe, ys_pipe, schedule_fn
+    )
+    err = max(
+        max_difference(result["grads"], [param.grad for param in stage.parameters()])
+        for result, stage in zip(stage_results, stages)
+    )
+    peaks = [result["peak"] for result in stage_results]
+    print(
+        f"{name:5s}: max gradient difference from 1 process {err:.1e}   "
+        f"microbatches in flight per stage {peaks}"
+    )
 print(f"({time.time() - t0:.1f} s)")
 
 %% md
@@ -899,14 +1164,25 @@ With a causal mask, rank $r$ needs only the blocks of ranks $0 \dots r$. `ref.ri
 
 %% code
 torch.manual_seed(0)
-T_r, dk = 32, 8
-q, k, v = torch.randn(T_r, dk), torch.randn(T_r, dk), torch.randn(T_r, dk)
+T_ring, d_k = 32, 8
+q, k, v = torch.randn(T_ring, d_k), torch.randn(T_ring, d_k), torch.randn(T_ring, d_k)
+# F.scaled_dot_product_attention wants a batch dimension: add it, then remove it.
 expected = F.scaled_dot_product_attention(q[None], k[None], v[None], is_causal=True)[0]
+
+
 def ring_worker(rank, world_size, q, k, v):
-    return ref.ring_attention_worker(rank, world_size, *(t.chunk(world_size)[rank] for t in (q, k, v)))
-out = ref.launch(ring_worker, 4, q, k, v)
-print(f"max difference from F.scaled_dot_product_attention: {(torch.cat(out) - expected).abs().max():.1e}")
-print(f"keys and values held by one rank at a time: {T_r // 4} of {T_r} positions")
+    q_block = q.chunk(world_size)[rank]  # (T / P, d_k)
+    k_block = k.chunk(world_size)[rank]
+    v_block = v.chunk(world_size)[rank]
+    return ref.ring_attention_worker(rank, world_size, q_block, k_block, v_block)
+
+
+ring_outputs = ref.launch(ring_worker, 4, q, k, v)
+ring_err = (torch.cat(ring_outputs) - expected).abs().max()
+print(f"max difference from F.scaled_dot_product_attention: {ring_err:.1e}")
+print(
+    f"keys and values held by one rank at a time: {T_ring // 4} of {T_ring} positions"
+)
 
 %% md
 ---
@@ -921,18 +1197,48 @@ The backward pass needs the activations of the forward pass. For a GPT layer, Ko
 `ref.saved_tensor_bytes` records each tensor that autograd saves for the backward pass, with `torch.autograd.graph.saved_tensors_hooks`, and adds the sizes of the distinct storages. The parameters are not counted. The model is an 8-layer GPT with $d = 128$, $T = 128$, $B = 8$ in float32.
 
 %% code
+B, T, d, L = 8, 128, 128, 8
 torch.manual_seed(0)
-gpt = GPT(GPTConfig(vocab_size=65, block_size=128, n_layer=8, n_head=4, n_embd=128))
-xg = torch.randint(0, 65, (8, 128))
-t0 = time.time(); plain, loss_a = ref.saved_tensor_bytes(lambda: gpt(xg, xg)[1], list(gpt.parameters())); t_plain = time.time() - t0
-grads = [p.grad.clone() for p in gpt.parameters()]; gpt.zero_grad()
-t0 = time.time(); ckpt, loss_b = ref.saved_tensor_bytes(lambda: ref.checkpointed_gpt_loss(gpt, xg, xg), list(gpt.parameters())); t_ckpt = time.time() - t0
-gdiff = max((g - p.grad).abs().max().item() for g, p in zip(grads, gpt.parameters()))
-B_, T_g, h_g, L_g = 8, 128, 128, 8
-print(f"saved for backward: plain {plain / 2**20:6.1f} MiB   checkpointed {ckpt / 2**20:5.1f} MiB   ratio {plain / ckpt:4.1f}x")
-print(f"one block input: {B_ * T_g * h_g * 4 / 2**20:.1f} MiB x {L_g} blocks = {L_g * B_ * T_g * h_g * 4 / 2**20:.0f} MiB")
-print(f"same loss: {torch.equal(loss_a, loss_b)}   max gradient difference {gdiff:.1e}   time {t_plain:.2f} s -> {t_ckpt:.2f} s")
-del gpt
+gpt = GPT(GPTConfig(vocab_size=65, block_size=T, n_layer=L, n_head=4, n_embd=d))
+tokens = torch.randint(0, 65, (B, T))
+gpt_params = list(gpt.parameters())
+
+
+def plain_loss(model, tokens):
+    _, loss = model(tokens, tokens)
+    return loss
+
+
+# partial binds the model now. A lambda reads the global `gpt` when it runs, and
+# ruff then reports it as undefined (F821) because of the `del gpt` below.
+t0 = time.time()
+plain_bytes, plain_value = ref.saved_tensor_bytes(
+    partial(plain_loss, gpt, tokens), gpt_params
+)
+t_plain = time.time() - t0
+plain_grads = [param.grad.clone() for param in gpt_params]
+gpt.zero_grad()
+t0 = time.time()
+ckpt_bytes, ckpt_value = ref.saved_tensor_bytes(
+    partial(ref.checkpointed_gpt_loss, gpt, tokens, tokens), gpt_params
+)
+t_ckpt = time.time() - t0
+grad_diff = max_difference(plain_grads, [param.grad for param in gpt_params])
+MiB = 2**20
+block_input_bytes = B * T * d * 4  # float32
+print(
+    f"saved for backward: plain {plain_bytes / MiB:6.1f} MiB   "
+    f"checkpointed {ckpt_bytes / MiB:5.1f} MiB   ratio {plain_bytes / ckpt_bytes:4.1f}x"
+)
+print(
+    f"one block input: {block_input_bytes / MiB:.1f} MiB x {L} blocks = "
+    f"{L * block_input_bytes / MiB:.0f} MiB"
+)
+print(
+    f"same loss: {torch.equal(plain_value, ckpt_value)}   "
+    f"max gradient difference {grad_diff:.1e}   time {t_plain:.2f} s -> {t_ckpt:.2f} s"
+)
+del gpt, gpt_params
 
 %% md
 **Result.** Without checkpointing, autograd keeps tens of MiB for this small model. With a checkpoint around each block, it keeps about the 8 block inputs plus the final LayerNorm and logits. The gradients are the same: the recomputation runs the same operations. The time grows because each block runs its forward pass twice. Selective recomputation (Korthikanti et al., Section 5) recomputes only the attention scores, the $5as/h$ term, which is large but cheap to compute.
@@ -949,15 +1255,24 @@ The cost model of the cell: an L40S has PCIe Gen4 x16, 64 GB/s in both direction
 
 %% code
 psi = 13e9
-pcie_one_way = 32e9                                  # bytes/s, half of 64 GB/s bidirectional
-print(f"model states of a {psi / 1e9:.0f}B model: {ref.zero_model_state_bytes(psi, 1, 0) / 1e9:.0f} GB "
-      f"(GPU memory of an L40S: 48 GB). FP16 parameters alone: {2 * psi / 1e9:.0f} GB")
+pcie_one_way = 32e9  # bytes/s, half of 64 GB/s bidirectional
+achieved_flops = 0.4 * 362e12  # 40% of the dense BF16 peak of an L40S
+state_bytes = ref.zero_model_state_bytes(psi, 1, 0)
+print(
+    f"model states of a {psi / 1e9:.0f}B model: {state_bytes / 1e9:.0f} GB "
+    f"(GPU memory of an L40S: 48 GB). FP16 parameters alone: {2 * psi / 1e9:.0f} GB"
+)
+# 2 psi bytes go each way (gradients down, parameters up). The two ways overlap
+# at best, so the time is that of 2 psi bytes on one way, done twice.
+t_pcie = 2 * psi * 2 / pcie_one_way  # the same for each batch size
 print(f"{'tokens per step':>16} {'PCIe time (s)':>14} {'compute time (s)':>17}")
-for tokens in [512, 2_048, 8_192, 65_536]:
-    t_pcie = 2 * psi * 2 / pcie_one_way              # 2 psi bytes each way, the two ways overlap at best
-    t_comp = 6 * psi * tokens / (0.4 * 362e12)
-    print(f"{tokens:16,d} {t_pcie:14.2f} {t_comp:17.2f}")
-print(f"the compute time equals the PCIe time at {t_pcie * 0.4 * 362e12 / (6 * psi):,.0f} tokens per step")
+for tokens_per_step in [512, 2_048, 8_192, 65_536]:
+    t_compute = 6 * psi * tokens_per_step / achieved_flops
+    print(f"{tokens_per_step:16,d} {t_pcie:14.2f} {t_compute:17.2f}")
+break_even_tokens = t_pcie * achieved_flops / (6 * psi)
+print(
+    f"the compute time equals the PCIe time at {break_even_tokens:,.0f} tokens per step"
+)
 
 %% md
 **Result.** A 13B model needs about 208 GB of model states, so it does not fit on one L40S without offload. Its FP16 parameters (26 GB) fit. The PCIe transfer takes about 1.6 seconds per step in this model. With fewer than about 3,000 tokens per step the transfer is slower than the compute. With more tokens, the compute time is larger, and the transfer can overlap with it. This is why ZeRO-Offload adds the "one-step delayed parameter update" for small batches (Section 5.2). The CPU Adam step has a cost too, which this cost model leaves out.
@@ -972,15 +1287,33 @@ The first cell needs 1 NVIDIA GPU (the g6e.2xlarge runner). It runs each mode wi
 
 %% code gpu
 # Needs: 1 NVIDIA GPU (L40S, 48 GB). About 2 minutes.
-import subprocess, sys
+import subprocess
+import sys
+
 from llmlab.env import repo_root
 
+SUMMARY_PREFIXES = ("mode", "peak", "all-reduce")  # the result lines of the script
+
+
 def torchrun(*args, nproc=1):
-    cmd = [sys.executable, "-m", "torch.distributed.run", "--standalone", f"--nproc-per-node={nproc}",
-           "-m", "llmlab.distributed_torchrun", *args]
-    r = subprocess.run(cmd, cwd=repo_root(), capture_output=True, text=True)
-    lines = [l for l in r.stdout.splitlines() if l.startswith(("mode", "peak", "all-reduce"))]
-    print("\n".join(lines) if r.returncode == 0 else r.stdout[-2000:] + r.stderr[-3000:])
+    cmd = [
+        sys.executable,
+        "-m",
+        "torch.distributed.run",
+        "--standalone",
+        f"--nproc-per-node={nproc}",
+        "-m",
+        "llmlab.distributed_torchrun",
+        *args,
+    ]
+    result = subprocess.run(cmd, cwd=repo_root(), capture_output=True, text=True)
+    if result.returncode != 0:  # show the end of the logs, where the error is
+        print(result.stdout[-2000:] + result.stderr[-3000:])
+        return
+    for line in result.stdout.splitlines():
+        if line.startswith(SUMMARY_PREFIXES):
+            print(line)
+
 
 torchrun("--mode", "ddp")
 torchrun("--mode", "ddp", "--ckpt")
@@ -1006,10 +1339,12 @@ The second cell needs **2 nodes with 1 L40S each** (2 × g6e.2xlarge). Run the c
 %% code gpu
 # Needs: 2 nodes, 1 L40S per node, a private network between them (no EFA on g6e.2xlarge).
 # Run these commands in a shell on each node, with NODE_RANK=0 on node 0 and NODE_RANK=1 on node 1.
-master = "10.0.0.10"            # the private IP of node 0: change it
+master = "10.0.0.10"  # the private IP of node 0: change it
 for mode in ["bench", "ddp", "fsdp"]:
-    print(f"NCCL_DEBUG=WARN python -m torch.distributed.run --nnodes 2 --nproc-per-node 1 --node-rank $NODE_RANK "
-          f"--rdzv-backend c10d --rdzv-endpoint {master}:29500 --rdzv-id llmlab15 -m llmlab.distributed_torchrun --mode {mode}")
+    print(
+        f"NCCL_DEBUG=WARN python -m torch.distributed.run --nnodes 2 --nproc-per-node 1 --node-rank $NODE_RANK "
+        f"--rdzv-backend c10d --rdzv-endpoint {master}:29500 --rdzv-id llmlab15 -m llmlab.distributed_torchrun --mode {mode}"
+    )
 
 %% md
 **What to expect.** A g6e.2xlarge has a network baseline of 5 Gbps that bursts to 20 Gbps (EC2 instance data), which is at most 2.5 GB/s. The gradients of GPT-2 small in FP32 are about 0.34 GB. The all-reduce of 2 ranks sends about this many bytes in each direction, so one step waits about 0.15 s or more for the network. On one node with NVLink, the same all-reduce takes a few milliseconds. Notebook 20 measures this network for serving. With one GPU per node, FSDP sends 1.5 times the bytes of DDP. It is useful only when the model states do not fit, and offload or a smaller per-GPU batch are the other ways to fit them.

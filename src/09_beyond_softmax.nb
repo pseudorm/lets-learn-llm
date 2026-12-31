@@ -37,7 +37,7 @@ The main sources are Katharopoulos et al. (2020), Dao and Gu (2024, the Mamba-2 
 ## 0. Setup
 
 %% code
-import llmlab  # first: it silences a tqdm warning that transformers triggers at import
+import llmlab  # noqa: F401, I001 (first, for its side effect: it silences a tqdm warning of transformers)
 import math
 import time
 
@@ -50,7 +50,7 @@ from llmlab import linear_attn as la
 from llmlab.env import passed, setup
 
 device = setup(seed=0)
-transformers.logging.set_verbosity_error()   # hide the "falling back to the PyTorch implementation" notes
+transformers.logging.set_verbosity_error()  # hide the "falling back to the PyTorch implementation" notes
 
 %% md
 ---
@@ -104,44 +104,62 @@ Write the recurrent form. Use one Python loop over $t$. Keep the batch dimension
 
 %% code
 def linear_attention_rnn(q, k, v, eps=1e-6):
-    # q, k: (..., T, d_k), v: (..., T, d_v)  ->  o: (..., T, d_v)
-    fq, fk = la.phi_elu(q), la.phi_elu(k)
+    """Causal linear attention in the recurrent form (Katharopoulos et al. §3.4).
+
+    q, k: (..., T, d_k). v: (..., T, d_v). Returns o: (..., T, d_v).
+    """
+    phi_q = la.phi_elu(q)
+    phi_k = la.phi_elu(k)
     *batch, T, d_k = q.shape
-    S = q.new_zeros(*batch, d_k, v.shape[-1])     # the state, (..., d_k, d_v)
-    z = q.new_zeros(*batch, d_k)                  # the normalizer, (..., d_k)
-    outs = []
+    d_v = v.shape[-1]
+    S = q.new_zeros(*batch, d_k, d_v)  # the state
+    z = q.new_zeros(*batch, d_k)  # the normalizer
+    outputs = []
     for t in range(T):
         # >>> EXERCISE 1: one step of the RNN
-        # TODO: S = S + (outer product of fk[..., t, :] and v[..., t, :])
-        # TODO: z = z + fk[..., t, :]
-        # TODO: o = (fq[..., t, :] @ S) / (fq[..., t, :] · z + eps), then append o to outs
+        # TODO: update S and z with position t, then append o_t, shape (..., d_v), to
+        #       outputs. Add eps to the denominator. Do not make a T x T matrix.
         # ---
-        S = S + fk[..., t, :, None] * v[..., t, None, :]
-        z = z + fk[..., t, :]
-        num = (fq[..., t, :, None] * S).sum(-2)                      # (..., d_v)
-        den = (fq[..., t, :] * z).sum(-1, keepdim=True) + eps        # (..., 1)
-        outs.append(num / den)
+        phi_q_t = phi_q[..., t, :]  # (..., d_k)
+        phi_k_t = phi_k[..., t, :]  # (..., d_k)
+        v_t = v[..., t, :]  # (..., d_v)
+        S = S + phi_k_t[..., :, None] * v_t[..., None, :]  # add phi(k_t)^T v_t
+        z = z + phi_k_t
+        numerator = (phi_q_t[..., :, None] * S).sum(dim=-2)  # phi(q_t) S_t, (..., d_v)
+        denominator = (phi_q_t * z).sum(dim=-1, keepdim=True) + eps  # (..., 1)
+        outputs.append(numerator / denominator)
         # <<<
-    return torch.stack(outs, dim=-2)
+    return torch.stack(outputs, dim=-2)
 
 %% hint
-The outer product of a `(..., d_k)` row and a `(..., d_v)` row is `a[..., :, None] * b[..., None, :]`, with the shape `(..., d_k, d_v)`.
+The output $\mathbf{o}_t$ includes the position $s = t$, so update the two states first, and then read them. If you read before the update, $\mathbf{o}_0$ is $0/\varepsilon$ and not $\mathbf{v}_0$. The check tests this case.
 
 %% hint
-The row vector times the matrix, $\phi(\mathbf{q}_t) S_t$, is `(fq_t[..., :, None] * S).sum(-2)`. With no batch dimensions it is `fq_t @ S`. Keep `keepdim=True` on the denominator, so that it broadcasts over `d_v`.
+The batch dimensions `...` can have any number of axes, so a plain `@` on two rows does not give an outer product. Broadcasting does: if you insert a new axis with `None` after the `d_k` axis of one row and before the `d_v` axis of the other row, then `*` makes a `(..., d_k, d_v)` tensor. A row times the state is the same broadcast, followed by a sum over the `d_k` axis.
+
+%% hint
+The denominator is one number for each batch item, but it divides a `(..., d_v)` row. If the denominator has the shape `(...)`, broadcasting aligns it with the `d_v` axis and divides the wrong entries (or raises a shape error). Keep a last axis of size 1, for example with `keepdim=True`.
 
 %% code
 # ✅ Check Exercise 1: the recurrent form must equal the parallel form
 torch.manual_seed(0)
-_q, _k, _v = torch.randn(2, 3, 50, 8), torch.randn(2, 3, 50, 8), torch.randn(2, 3, 50, 5)
+_q = torch.randn(2, 3, 50, 8)
+_k = torch.randn(2, 3, 50, 8)
+_v = torch.randn(2, 3, 50, 5)
 _o = linear_attention_rnn(_q, _k, _v)
 assert _o.shape == (2, 3, 50, 5), f"wrong shape {_o.shape}"
-_fq, _fk = F.elu(_q) + 1, F.elu(_k) + 1
-_scores = (_fq @ _fk.transpose(-2, -1)).tril()                       # (phi(Q) phi(K)^T) * M
+_phi_q = F.elu(_q) + 1
+_phi_k = F.elu(_k) + 1
+_scores = (_phi_q @ _phi_k.transpose(-2, -1)).tril()  # (phi(Q) phi(K)^T) * M
 _ref = (_scores @ _v) / (_scores.sum(-1, keepdim=True) + 1e-6)
-print("largest difference between the recurrent and the parallel form:", (_o - _ref).abs().max().item())
+print(
+    "largest difference between the recurrent and the parallel form:",
+    (_o - _ref).abs().max().item(),
+)
 assert torch.allclose(_o, _ref, atol=1e-5), "the RNN does not match the parallel form"
-assert torch.allclose(_o[..., 0, :], _v[..., 0, :], atol=1e-5), "o_0 must equal v_0 (only one value is visible)"
+assert torch.allclose(
+    _o[..., 0, :], _v[..., 0, :], atol=1e-5
+), "o_0 must equal v_0 (only one value is visible)"
 passed(1)
 
 %% md
@@ -173,22 +191,52 @@ The cell measures one generation step for one sequence, with 4 heads of size 64:
 * **Linear attention** updates a $64 \times 64$ state for each head and reads it.
 
 %% code
-H, D = 4, 64
-def timeit(fn, n=50):
-    fn()
-    t0 = time.perf_counter()
-    for _ in range(n):
-        fn()
-    return (time.perf_counter() - t0) / n * 1e6         # microseconds
+num_heads, head_dim = 4, 64
+BYTES_PER_FLOAT32 = 4
+MB = 2**20
 
-print(f"{'T':>7} {'softmax step (us)':>18} {'KV cache (MB)':>14} {'linear step (us)':>17} {'state (MB)':>11}")
+
+def time_in_microseconds(fn, repeats=50):
+    fn()  # warm up
+    start = time.perf_counter()
+    for _ in range(repeats):
+        fn()
+    return (time.perf_counter() - start) / repeats * 1e6
+
+
+def softmax_step(q_new, K_cache, V_cache):
+    scores = q_new @ K_cache.transpose(-2, -1) / math.sqrt(head_dim)  # (h, 1, T)
+    return torch.softmax(scores, dim=-1) @ V_cache
+
+
+def linear_step(q_new, k_new, v_new, S):
+    S_new = S + k_new.transpose(-2, -1) @ v_new  # write one outer product
+    return q_new @ S_new
+
+
+def measure_one_step(T):
+    """Time one generation step of both mixers, with a context of T tokens."""
+    K_cache = torch.randn(num_heads, T, head_dim)
+    V_cache = torch.randn(num_heads, T, head_dim)
+    q_new = torch.randn(num_heads, 1, head_dim)
+    S = torch.randn(num_heads, head_dim, head_dim)
+    k_new = torch.randn(num_heads, 1, head_dim)
+    v_new = torch.randn(num_heads, 1, head_dim)
+    softmax_us = time_in_microseconds(lambda: softmax_step(q_new, K_cache, V_cache))
+    linear_us = time_in_microseconds(lambda: linear_step(q_new, k_new, v_new, S))
+    kv_cache_mb = 2 * K_cache.numel() * BYTES_PER_FLOAT32 / MB
+    state_mb = S.numel() * BYTES_PER_FLOAT32 / MB
+    return softmax_us, kv_cache_mb, linear_us, state_mb
+
+
+print(
+    f"{'T':>7} {'softmax step (us)':>18} {'KV cache (MB)':>14} {'linear step (us)':>17} {'state (MB)':>11}"
+)
 for T in [1024, 4096, 16384, 32768]:
-    Kc, Vc, q1 = torch.randn(H, T, D), torch.randn(H, T, D), torch.randn(H, 1, D)
-    S, k1, v1 = torch.randn(H, D, D), torch.randn(H, 1, D), torch.randn(H, 1, D)
-    t_soft = timeit(lambda: torch.softmax(q1 @ Kc.transpose(-2, -1) / 8, -1) @ Vc)
-    t_lin = timeit(lambda: q1 @ (S + k1.transpose(-2, -1) @ v1))
-    print(f"{T:7d} {t_soft:18.0f} {2 * Kc.numel() * 4 / 2**20:14.1f} {t_lin:17.0f} {S.numel() * 4 / 2**20:11.3f}")
-del Kc, Vc
+    softmax_us, kv_cache_mb, linear_us, state_mb = measure_one_step(T)
+    print(
+        f"{T:7d} {softmax_us:18.0f} {kv_cache_mb:14.1f} {linear_us:17.0f} {state_mb:11.3f}"
+    )
 
 %% md
 **Result.** The softmax step becomes slower as $T$ grows, because it reads the full cache. Its cache memory grows in proportion to $T$. The linear step takes about the same time for each $T$, and its state stays at 64 KB. The machine is shared, so the times are noisy, but the trend is clear.
@@ -202,17 +250,28 @@ To isolate the state, the cell uses no feature map and no normalizer. Softmax at
 The 🧮 block after the cell predicts the error $\sqrt{(n-1)/d_k}$.
 
 %% code
+def relative_error(read_values, true_values):
+    """Mean of |read - true| / |true| over all pairs and trials."""
+    error = (read_values - true_values).norm(dim=-1) / true_values.norm(dim=-1)
+    return error.mean().item()
+
+
 torch.manual_seed(0)
 d_k = d_v = 32
-print(f"{'pairs n':>7} {'linear state error':>19} {'predicted sqrt((n-1)/d_k)':>26} {'softmax error':>14}")
+num_trials = 256
+print(
+    f"{'pairs n':>7} {'linear state error':>19} {'predicted sqrt((n-1)/d_k)':>26} {'softmax error':>14}"
+)
 for n in [4, 8, 16, 32, 64, 128]:
-    K = la.l2norm(torch.randn(256, n, d_k))                     # 256 random trials
-    V = torch.randn(256, n, d_v)
-    S = K.transpose(-2, -1) @ V                                 # write all pairs: (256, d_k, d_v)
-    err_lin = ((K @ S - V).norm(dim=-1) / V.norm(dim=-1)).mean().item()
-    soft = torch.softmax(20 * K @ K.transpose(-2, -1), dim=-1) @ V
-    err_soft = ((soft - V).norm(dim=-1) / V.norm(dim=-1)).mean().item()
-    print(f"{n:7d} {err_lin:19.3f} {math.sqrt((n - 1) / d_k):26.3f} {err_soft:14.3f}")
+    K = la.l2norm(torch.randn(num_trials, n, d_k))
+    V = torch.randn(num_trials, n, d_v)
+    S = K.transpose(-2, -1) @ V  # write all pairs: (num_trials, d_k, d_v)
+    linear_error = relative_error(K @ S, V)
+    sharp_scores = 20 * K @ K.transpose(-2, -1)  # temperature 1/20
+    softmax_read = torch.softmax(sharp_scores, dim=-1) @ V
+    softmax_error = relative_error(softmax_read, V)
+    predicted = math.sqrt((n - 1) / d_k)
+    print(f"{n:7d} {linear_error:19.3f} {predicted:26.3f} {softmax_error:14.3f}")
 
 %% md
 **Result.** The error of the linear state follows $\sqrt{(n-1)/d_k}$ closely. At $n = d_k = 32$ pairs the error is about 100%: the noise is as large as the value. Softmax attention reads each value with almost no error, because it keeps every pair. This is the main weakness of a fixed-size state. Section 5 reduces the error with the delta rule, and Section 6 adds back a few softmax layers.
@@ -261,60 +320,81 @@ To compute $L$, take logs: $\log L_{ts} = \sum_{r=s+1}^{t}\log a_r$. This **segm
 
 ### ✍️ Exercise 2 — the segment sum and the quadratic form
 
-**2a ⭐.** `segsum(x)` returns `out[..., t, s] = x[..., s+1] + ... + x[..., t]` for $s \le t$, and $-\infty$ for $s > t$. Use `torch.cumsum`. This is the `segsum` of Listing 1 in the Mamba-2 paper.
+**2a ⭐.** `segsum(x)` returns `out[..., t, s] = x[..., s+1] + ... + x[..., t]` for $s \le t$, and $-\infty$ for $s > t$. Use no Python loop. This is the `segsum` of Listing 1 in the Mamba-2 paper.
 
 **2b ⭐⭐.** `ssd_quadratic(x, a_log, B, C)` returns $Y = (L\odot(CB^{\top}))X$ with $L = \exp(\text{segsum}(a\_log))$.
 
 %% code
 def segsum(x):
-    # x: (..., T)  ->  (..., T, T)
+    """The segment sum of Mamba-2 Listing 1.
+
+    x: (..., T). Returns (..., T, T): entry [t, s] is x[s+1] + ... + x[t] for
+    s <= t, and -inf for s > t.
+    """
     # >>> EXERCISE 2a: the segment sum
-    # TODO: cs = cumulative sum of x along the last dim
-    # TODO: out[..., t, s] = cs[..., t] - cs[..., s]
-    # TODO: fill the positions above the diagonal (s > t) with -inf
+    # TODO: compute all T x T segment sums with no Python loop. Put -inf above the
+    #       diagonal (s > t). The diagonal (an empty sum) is 0.
     # ---
     T = x.size(-1)
-    cs = torch.cumsum(x, dim=-1)
-    out = cs[..., :, None] - cs[..., None, :]
+    prefix_sums = torch.cumsum(x, dim=-1)  # x[0] + ... + x[t]
+    out = prefix_sums[..., :, None] - prefix_sums[..., None, :]  # [t, s] = sum s+1..t
     causal = torch.tril(torch.ones(T, T, dtype=torch.bool, device=x.device))
     return out.masked_fill(~causal, float("-inf"))
     # <<<
 
 
 def ssd_quadratic(x, a_log, B, C):
-    # x: (..., T, P), a_log: (..., T), B, C: (..., T, N)  ->  y: (..., T, P)
+    """The quadratic (attention) form of SSD: Y = (L * (C B^T)) X.
+
+    x: (..., T, P). a_log: (..., T). B, C: (..., T, N). Returns y: (..., T, P).
+    """
     # >>> EXERCISE 2b: the quadratic (attention) form of SSD
-    # TODO: L = exp(segsum(a_log))
-    # TODO: return (L * (C @ B^T)) @ x
+    # TODO: compute Y from the formula above. Use your segsum for L.
     # ---
-    L = segsum(a_log).exp()
-    return (L * (C @ B.transpose(-2, -1))) @ x
+    L = segsum(a_log).exp()  # the decay mask, (..., T, T)
+    scores = C @ B.transpose(-2, -1)  # C_t . B_s, (..., T, T)
+    return (L * scores) @ x
     # <<<
 
 %% hint
-`cs[..., :, None] - cs[..., None, :]` has the shape `(..., T, T)`, and entry `[t, s]` is `cs[t] - cs[s]`. That is the sum from `s+1` to `t`.
+A segment sum is the difference of two prefix sums: if $c_t = x_0 + \dots + x_t$, then $c_t - c_s = x_{s+1} + \dots + x_t$. Thus one `torch.cumsum` gives all $T^2$ segment sums, so you do not need a loop. You only need the difference of every pair $(t, s)$.
 
 %% hint
-`torch.tril(torch.ones(T, T, dtype=torch.bool))` is True on and below the diagonal. Use `out.masked_fill(~mask, float("-inf"))`. In 2b, `exp(-inf)` is 0, so the mask also makes the result causal.
+To get every pair $(t, s)$ at once, broadcast a column of prefix sums against a row of prefix sums (insert a `None` axis in a different place in each). The result has the shape `(..., T, T)`. Make sure that the first index is $t$ (the output position), because the check compares the full matrix with Hugging Face.
+
+%% hint
+Above the diagonal the difference is a real number, not $-\infty$, so you must mask it. `masked_fill` with a boolean lower-triangular mask does this. The value $-\infty$ is the right choice, because in 2b `exp(-inf)` is exactly 0, so the same mask also makes $L$ causal.
 
 %% code
 # ✅ Check Exercise 2
 from transformers.models.mamba2.modeling_mamba2 import segment_sum as hf_segment_sum
 
 torch.manual_seed(0)
-_a = -torch.rand(2, 3, 12)
-assert torch.allclose(segsum(_a), hf_segment_sum(_a), atol=1e-6), "2a does not match segment_sum of Hugging Face Mamba-2"
-assert torch.isinf(segsum(_a)[..., 0, 1]).all() and (segsum(_a)[..., 4, 4] == 0).all(), "2a: -inf above the diagonal, 0 on it"
+_a_log = -torch.rand(2, 3, 12)
+_segsum = segsum(_a_log)
+assert torch.allclose(
+    _segsum, hf_segment_sum(_a_log), atol=1e-6
+), "2a does not match segment_sum of Hugging Face Mamba-2"
+_above_is_inf = torch.isinf(_segsum[..., 0, 1]).all()
+_diagonal_is_zero = (_segsum[..., 4, 4] == 0).all()
+assert _above_is_inf and _diagonal_is_zero, "2a: -inf above the diagonal, 0 on it"
 
-_x, _al = torch.randn(2, 3, 40, 6), -torch.rand(2, 3, 40)
+_x, _a_log = torch.randn(2, 3, 40, 6), -torch.rand(2, 3, 40)
 _B, _C = torch.randn(2, 3, 40, 4), torch.randn(2, 3, 40, 4)
-_y_scan, _ = la.ssd_scan(_x, _al, _B, _C)                         # the recurrent form, a loop over t
-_y_quad = ssd_quadratic(_x, _al, _B, _C)
-print("largest difference between the scan and the quadratic form:", (_y_scan - _y_quad).abs().max().item())
-assert torch.allclose(_y_quad, _y_scan, atol=1e-4), "2b does not match the recurrent form"
-_lin = la.linear_attention_parallel(_C, _B, _x, feature=None, normalize=False)
-assert torch.allclose(ssd_quadratic(_x, torch.zeros_like(_al), _B, _C), _lin, atol=1e-4), \
-    "with a_t = 1 (a_log = 0), SSD must be linear attention without the normalizer"
+_y_scan, _ = la.ssd_scan(_x, _a_log, _B, _C)  # the recurrent form, a loop over t
+_y_quad = ssd_quadratic(_x, _a_log, _B, _C)
+print(
+    "largest difference between the scan and the quadratic form:",
+    (_y_scan - _y_quad).abs().max().item(),
+)
+assert torch.allclose(
+    _y_quad, _y_scan, atol=1e-4
+), "2b does not match the recurrent form"
+_linear = la.linear_attention_parallel(_C, _B, _x, feature=None, normalize=False)
+_no_decay = torch.zeros_like(_a_log)
+assert torch.allclose(
+    ssd_quadratic(_x, _no_decay, _B, _C), _linear, atol=1e-4
+), "with a_t = 1 (a_log = 0), SSD must be linear attention without the normalizer"
 passed("2a and 2b")
 
 %% md
@@ -346,16 +426,25 @@ The cell plots $L$ for 24 tokens in three cases: no decay ($a_t = 1$), a constan
 
 %% code
 T = 24
-cases = {"a = 1 (linear attention)": torch.zeros(T),
-         "a = 0.8 (constant decay)": torch.full((T,), math.log(0.8)),
-         "a = 0.9, reset at t = 12": torch.full((T,), math.log(0.9)).index_fill(0, torch.tensor([12]), math.log(1e-3))}
+cases = {
+    "a = 1 (linear attention)": torch.zeros(T),
+    "a = 0.8 (constant decay)": torch.full((T,), math.log(0.8)),
+    "a = 0.9, reset at t = 12": torch.full((T,), math.log(0.9)).index_fill(
+        0, torch.tensor([12]), math.log(1e-3)
+    ),
+}
 fig, axes = plt.subplots(1, 3, figsize=(11, 3.4))
 for ax, (name, a_log) in zip(axes, cases.items()):
     ax.imshow(segsum(a_log).exp(), cmap="viridis", vmin=0, vmax=1)
-    ax.set_title(name, fontsize=9); ax.set_xlabel("source position s"); ax.set_ylabel("output position t")
-plt.tight_layout(); plt.show()
+    ax.set_title(name, fontsize=9)
+    ax.set_xlabel("source position s")
+    ax.set_ylabel("output position t")
+plt.tight_layout()
+plt.show()
 L_reset = segsum(cases["a = 0.9, reset at t = 12"]).exp()
-print(f"weight of x_11 in y_13: {L_reset[13, 11]:.4f}    weight of x_12 in y_13: {L_reset[13, 12]:.4f}")
+print(
+    f"weight of x_11 in y_13: {L_reset[13, 11]:.4f}    weight of x_12 in y_13: {L_reset[13, 12]:.4f}"
+)
 
 %% md
 **Result.** Without decay, each output sees all earlier inputs with the same weight. With a constant decay, the weight of an old input falls as $0.8^{t-s}$. With a reset token, the outputs after position 12 almost do not see the inputs before it: the weight of $\mathbf{x}_{11}$ in $\mathbf{y}_{13}$ is about 0.001. The reset token itself keeps a weight of 0.9. This "selective" forgetting is the reason for the gate in Mamba and in Gated DeltaNet.
@@ -381,55 +470,91 @@ The chunked form (Mamba-2 §6) cuts the sequence into chunks of $Q$ tokens. Insi
 
 ### ✍️ Exercise 3 ⭐⭐⭐ — the chunked SSD algorithm
 
-The cell reshapes the inputs into chunks for you. `acs` is the cumulative sum of `a_log` inside each chunk, so `acs[..., c, r]` is the log of the decay from the chunk start to position $r$ (included). Fill in steps 1, 2, and 4. Step 3 is given.
+The cell reshapes the inputs into chunks for you. `num_chunks` is $T/Q$. `log_decay_from_start` is the cumulative sum of `a_log` inside each chunk, so `log_decay_from_start[..., c, r]` is the log of the decay from the start of chunk $c$ to position $r$ (included). Step 3 is given as the function `pass_states`. Fill in steps 1, 2, and 4.
 
 %% code
-def ssd_chunked(x, a_log, B, C, chunk=16):
-    # x: (..., T, P), a_log: (..., T), B, C: (..., T, N). T must be a multiple of chunk.
-    # Returns (y: (..., T, P), the final state h_T: (..., N, P)).
-    *batch, T, P = x.shape
-    N, nc = B.shape[-1], T // chunk
-    assert T % chunk == 0, "T must be a multiple of chunk"
-    x, B, C = (t.reshape(*batch, nc, chunk, t.shape[-1]) for t in (x, B, C))   # (..., nc, Q, .)
-    a = a_log.reshape(*batch, nc, chunk)                                       # (..., nc, Q)
-    acs = a.cumsum(-1)                                                         # (..., nc, Q)
-    # >>> EXERCISE 3: the chunked algorithm
-    # TODO step 1: y_diag = the quadratic form inside each chunk, (exp(segsum(a)) * (C @ B^T)) @ x
-    # TODO step 2: decay_to_end = exp(acs[..., -1:] - acs), shape (..., nc, Q)
-    # TODO         states = (B * decay_to_end[..., None])^T @ x, shape (..., nc, N, P)
-    # TODO step 3 is given below: it makes `starts`, the state at the start of each chunk
-    # TODO step 4: y_off = (C * exp(acs)[..., None]) @ starts, then y = y_diag + y_off
-    # ---
-    y_diag = (segsum(a).exp() * (C @ B.transpose(-2, -1))) @ x                # step 1
-    decay_to_end = (acs[..., -1:] - acs).exp()                                 # step 2
-    states = (B * decay_to_end[..., None]).transpose(-2, -1) @ x
-    h, starts = x.new_zeros(*batch, N, P), []                                  # step 3
-    for c in range(nc):
+def pass_states(states, chunk_decay):
+    """Step 3 (given): a short scan over the chunks.
+
+    states: (..., num_chunks, N, P), the end state of each chunk from a start state
+    of 0. chunk_decay: (..., num_chunks), the total decay of each chunk.
+    Returns (starts: (..., num_chunks, N, P), the state at the start of each chunk,
+    and the final state h_T: (..., N, P)).
+    """
+    h = torch.zeros_like(states[..., 0, :, :])  # the state before the first chunk
+    starts = []
+    for c in range(states.shape[-3]):
         starts.append(h)
-        h = acs[..., c, -1, None, None].exp() * h + states[..., c, :, :]
-    starts = torch.stack(starts, dim=-3)                                       # (..., nc, N, P)
-    y_off = (C * acs.exp()[..., None]) @ starts                                # step 4
+        h = chunk_decay[..., c, None, None] * h + states[..., c, :, :]
+    return torch.stack(starts, dim=-3), h
+
+
+def ssd_chunked(x, a_log, B, C, chunk=16):
+    """The chunked SSD algorithm (Mamba-2 §6, Listing 1).
+
+    x: (..., T, P). a_log: (..., T). B, C: (..., T, N). T must be a multiple of chunk.
+    Returns (y: (..., T, P), the final state h_T: (..., N, P)).
+    """
+    *batch, T, P = x.shape
+    N = B.shape[-1]
+    assert T % chunk == 0, "T must be a multiple of chunk"
+    num_chunks = T // chunk
+    # Each sequence of length T becomes num_chunks rows of length Q = chunk.
+    x = x.reshape(*batch, num_chunks, chunk, P)  # (..., num_chunks, Q, P)
+    B = B.reshape(*batch, num_chunks, chunk, N)  # (..., num_chunks, Q, N)
+    C = C.reshape(*batch, num_chunks, chunk, N)  # (..., num_chunks, Q, N)
+    a_log = a_log.reshape(*batch, num_chunks, chunk)  # (..., num_chunks, Q)
+    log_decay_from_start = a_log.cumsum(dim=-1)  # (..., num_chunks, Q)
+    chunk_decay = log_decay_from_start[..., -1].exp()  # (..., num_chunks)
+    # >>> EXERCISE 3: the chunked algorithm
+    # TODO: make y (..., num_chunks, Q, P) and the final state h with steps 1 to 4.
+    #       Step 3 is pass_states(states, chunk_decay). Use only matrix products and
+    #       broadcasting inside the chunks: no Python loop over positions.
+    # ---
+    # Step 1: inside each chunk, the quadratic form of Exercise 2b (start state 0).
+    y_diag = ssd_quadratic(x, a_log, B, C)
+    # Step 2: weight each input by its decay to the chunk end, then sum B_r^T x_r.
+    log_decay_to_end = log_decay_from_start[..., -1:] - log_decay_from_start
+    B_to_end = B * log_decay_to_end.exp()[..., None]  # (..., num_chunks, Q, N)
+    states = B_to_end.transpose(-2, -1) @ x  # (..., num_chunks, N, P)
+    # Step 3: the true state at the start of each chunk.
+    starts, h = pass_states(states, chunk_decay)  # (..., num_chunks, N, P)
+    # Step 4: read each start state, decayed from the chunk start to position r.
+    C_from_start = C * log_decay_from_start.exp()[..., None]  # (..., num_chunks, Q, N)
+    y_off = C_from_start @ starts  # (..., num_chunks, Q, P)
     y = y_diag + y_off
     # <<<
     return y.reshape(*batch, T, P), h
 
 %% hint
-Step 3, written out: `h = x.new_zeros(*batch, N, P)`, then for each chunk `c`, append `h` to `starts` and set `h = exp(acs[..., c, -1]) * h + states[..., c]`. Use `[..., None, None]` on the decay so that it broadcasts over `(N, P)`. Then `starts = torch.stack(starts, dim=-3)`.
+All four steps use the identity $L_{ts} = (\text{decay from the chunk start to } t)\cdot(\text{decay between chunks})\cdot(\text{decay from } s \text{ to its chunk end})$ (the 🧮 block after the check). Each factor is a scale on a row of $C$, a scalar on a state, or a scale on a row of $B$. Thus you never need a $T\times T$ mask: only $Q\times Q$ masks inside the chunks, and scales on rows.
 
 %% hint
-In step 2, `B * decay_to_end[..., None]` scales row $r$ of $B$ by its decay to the chunk end. Its transpose has the shape `(..., nc, N, Q)`, and the product with `x` of shape `(..., nc, Q, P)` gives `(..., nc, N, P)`. In step 4, the row $r$ of $C$ needs the decay from the chunk start, which is `exp(acs[..., r])`.
+Step 1 is exactly Exercise 2b, applied to each chunk. Your `ssd_quadratic` treats all dimensions before the last two as batch dimensions, so the `num_chunks` axis is one more batch axis, and one call does all chunks.
+
+%% hint
+In step 2, the state is $\sum_r w_r\,\mathbf{B}_r^{\top}\mathbf{x}_r$ with the weight $w_r$ = the decay from $r$ to the chunk end. A sum of outer products over $r$ is one matrix product $B^{\top}X$, so scale the rows of $B$ by $w_r$ first, and then multiply. The weight $w_r$ is the difference of two log decays from the chunk start. In step 4, the decay from the chunk start to $r$ is a scale on row $r$ of $C$ in the same way.
+
+%% hint
+A common trap is the decay in step 4. The start state is the state after the last token of the previous chunk, so position $r$ needs the decay $a_{b}\cdots a_r$, which includes $a_r$ itself. That is `log_decay_from_start[..., r]`, not the value at $r - 1$. If you use the wrong one, the shapes are correct, but the check fails. A second trap is the order of the two indices of a log decay in step 2: the decay to the chunk end is "end minus $r$". If you swap them, the weight is larger than 1.
 
 %% code
 # ✅ Check Exercise 3: the chunked form must equal the scan for each chunk size
 torch.manual_seed(0)
-_x, _al = torch.randn(2, 3, 64, 6), -torch.rand(2, 3, 64)
+_x, _a_log = torch.randn(2, 3, 64, 6), -torch.rand(2, 3, 64)
 _B, _C = torch.randn(2, 3, 64, 4), torch.randn(2, 3, 64, 4)
-_y_scan, _h_scan = la.ssd_scan(_x, _al, _B, _C)
-for _Q in [1, 4, 16, 64]:
-    _y, _h = ssd_chunked(_x, _al, _B, _C, chunk=_Q)
-    print(f"chunk = {_Q:2d}: largest difference in y = {(_y - _y_scan).abs().max():.2e}, in the final state = {(_h - _h_scan).abs().max():.2e}")
-    assert torch.allclose(_y, _y_scan, atol=1e-4), f"y is wrong for chunk = {_Q}"
-    assert torch.allclose(_h, _h_scan, atol=1e-4), f"the final state is wrong for chunk = {_Q}"
+_y_scan, _h_scan = la.ssd_scan(_x, _a_log, _B, _C)
+for _chunk in [1, 4, 16, 64]:
+    _y, _h = ssd_chunked(_x, _a_log, _B, _C, chunk=_chunk)
+    _y_error = (_y - _y_scan).abs().max()
+    _h_error = (_h - _h_scan).abs().max()
+    print(
+        f"chunk = {_chunk:2d}: largest difference in y = {_y_error:.2e}, in the final state = {_h_error:.2e}"
+    )
+    assert torch.allclose(_y, _y_scan, atol=1e-4), f"y is wrong for chunk = {_chunk}"
+    assert torch.allclose(
+        _h, _h_scan, atol=1e-4
+    ), f"the final state is wrong for chunk = {_chunk}"
 passed(3)
 
 %% md
@@ -448,22 +573,28 @@ Mamba-2 §6 shows this for $T = 9$ and $Q = 3$. Its §6.3 counts the cost: the s
 The cell times the three forms for 4 heads, $N = P = 32$, chunk size 64. All three give the same numbers (Exercises 2 and 3). The scan is a Python loop over $T$, and that loop is a large part of its cost on a CPU. A GPU kernel removes the Python overhead, but it still has $T$ sequential steps.
 
 %% code
-def ms(fn, n=3):
-    fn()
-    t0 = time.perf_counter()
-    for _ in range(n):
+def time_in_milliseconds(fn, repeats=3):
+    fn()  # warm up
+    start = time.perf_counter()
+    for _ in range(repeats):
         fn()
-    return (time.perf_counter() - t0) / n * 1e3
+    return (time.perf_counter() - start) / repeats * 1e3
 
-print(f"{'T':>5} {'scan (ms)':>10} {'quadratic (ms)':>15} {'chunked (ms)':>13} {'quadratic / chunked':>20}")
+
+print(
+    f"{'T':>5} {'scan (ms)':>10} {'quadratic (ms)':>15} {'chunked (ms)':>13} {'quadratic / chunked':>20}"
+)
 for T in [256, 1024, 4096]:
     torch.manual_seed(0)
     x, a_log = torch.randn(1, 4, T, 32), -0.1 * torch.rand(1, 4, T)
     B, C = torch.randn(1, 4, T, 32), torch.randn(1, 4, T, 32)
-    t_scan = ms(lambda: la.ssd_scan(x, a_log, B, C), n=1)
-    t_quad = ms(lambda: ssd_quadratic(x, a_log, B, C))
-    t_chunk = ms(lambda: ssd_chunked(x, a_log, B, C, chunk=64))
-    print(f"{T:5d} {t_scan:10.1f} {t_quad:15.1f} {t_chunk:13.1f} {t_quad / t_chunk:20.1f}")
+    scan_ms = time_in_milliseconds(lambda: la.ssd_scan(x, a_log, B, C), repeats=1)
+    quadratic_ms = time_in_milliseconds(lambda: ssd_quadratic(x, a_log, B, C))
+    chunked_ms = time_in_milliseconds(lambda: ssd_chunked(x, a_log, B, C, chunk=64))
+    speedup = quadratic_ms / chunked_ms
+    print(
+        f"{T:5d} {scan_ms:10.1f} {quadratic_ms:15.1f} {chunked_ms:13.1f} {speedup:20.1f}"
+    )
 
 %% md
 **Result.** Each row has 4 times more tokens than the row before it. The time of the quadratic form grows by about 16 for each row, as $T^2$ predicts. The time of the chunked form grows by about 4, in proportion to $T$. At $T = 4096$ the chunked form is more than 20 times faster than the quadratic form. The scan also grows in proportion to $T$, but its $T$ sequential Python steps make it slow on this CPU.
@@ -476,13 +607,17 @@ The recurrence $h_t = a_t h_{t-1} + b_t$ has another parallel algorithm. A pair 
 torch.manual_seed(0)
 for T in [8, 100, 1000]:
     a, b = torch.rand(2, T), torch.randn(2, T, 5)
-    h_par, rounds = la.associative_scan(a, b)
-    h, ref = torch.zeros(2, 5), []
+    h_parallel, rounds = la.associative_scan(a, b)
+    h = torch.zeros(2, 5)
+    h_loop = []
     for t in range(T):
         h = a[:, t, None] * h + b[:, t]
-        ref.append(h)
-    print(f"T = {T:4d}: {rounds} parallel rounds (log2 T = {math.log2(T):.1f}), "
-          f"largest difference from the loop = {(h_par - torch.stack(ref, 1)).abs().max():.1e}")
+        h_loop.append(h)
+    difference = (h_parallel - torch.stack(h_loop, dim=1)).abs().max()
+    print(
+        f"T = {T:4d}: {rounds} parallel rounds (log2 T = {math.log2(T):.1f}), "
+        f"largest difference from the loop = {difference:.1e}"
+    )
 
 %% md
 ---
@@ -516,49 +651,89 @@ Equivalent form, which is easier to code: first decay, $S \leftarrow \alpha_t S$
 
 %% code
 def gated_delta_rnn(q, k, v, g, beta):
-    # q, k: (..., T, d_k), v: (..., T, d_v), g = log(alpha): (..., T), beta: (..., T)
-    # Returns (o: (..., T, d_v), the final state S_T: (..., d_k, d_v))
+    """The gated delta rule as an RNN (Gated DeltaNet eq. 10, in row form).
+
+    q, k: (..., T, d_k). v: (..., T, d_v). g = log(alpha): (..., T). beta: (..., T).
+    Returns (o: (..., T, d_v), the final state S_T: (..., d_k, d_v)).
+    """
     *batch, T, d_k = q.shape
-    S = q.new_zeros(*batch, d_k, v.shape[-1])
-    outs = []
+    d_v = v.shape[-1]
+    S = q.new_zeros(*batch, d_k, d_v)
+    outputs = []
     for t in range(T):
-        kt, vt, qt = k[..., t, :], v[..., t, :], q[..., t, :]
+        q_t = q[..., t, :]  # (..., d_k)
+        k_t = k[..., t, :]  # (..., d_k)
+        v_t = v[..., t, :]  # (..., d_v)
         # >>> EXERCISE 4: one step of the gated delta rule
-        # TODO: decay: S = exp(g_t) * S
-        # TODO: read the old value for kt: v_old = kt @ S, shape (..., d_v)
-        # TODO: write: S = S + outer(kt, beta_t * (vt - v_old))
-        # TODO: read the output: o = qt @ S, then append o to outs
+        # TODO: update S with position t (the "equivalent form" above), then append
+        #       o_t = q_t S_t, shape (..., d_v), to outputs.
         # ---
-        S = g[..., t, None, None].exp() * S
-        v_old = (kt[..., :, None] * S).sum(-2)
-        S = S + kt[..., :, None] * (beta[..., t, None] * (vt - v_old))[..., None, :]
-        outs.append((qt[..., :, None] * S).sum(-2))
+        alpha_t = g[..., t, None, None].exp()  # (..., 1, 1), broadcasts over the state
+        beta_t = beta[..., t, None]  # (..., 1), broadcasts over a value row
+        S = alpha_t * S  # decay
+        v_old = (k_t[..., :, None] * S).sum(dim=-2)  # k_t S: the stored value
+        correction = beta_t * (v_t - v_old)  # (..., d_v)
+        S = S + k_t[..., :, None] * correction[..., None, :]  # write k_t^T correction
+        o_t = (q_t[..., :, None] * S).sum(dim=-2)  # q_t S_t
+        outputs.append(o_t)
         # <<<
-    return torch.stack(outs, dim=-2), S
+    return torch.stack(outputs, dim=-2), S
 
 %% hint
-The scalars `g[..., t]` and `beta[..., t]` have the batch shape. Add dimensions so that they broadcast: `g[..., t, None, None]` for the `(d_k, d_v)` state, and `beta[..., t, None]` for a `(d_v,)` row.
+The order of the three operations matters, because each one changes $S$. The decay comes first, so that the read sees the same state that the write changes. The output reads the state after the write, because $\mathbf{o}_t = \mathbf{q}_t S_t$ includes position $t$. If you read $\hat{\mathbf{v}}$ before the decay, the check against Hugging Face fails, but the "overwrite" test with no decay still passes.
 
 %% hint
-A row times the state is `(row[..., :, None] * S).sum(-2)`, as in Exercise 1. The outer product is `kt[..., :, None] * w[..., None, :]`.
+The reads and the write are the same broadcasts as in Exercise 1: a row times the state is a broadcast and a sum over the `d_k` axis, and a write is an outer product. The new part is the scalars $\alpha_t$ and $\beta_t$. They have the batch shape `(...)`, so they need extra axes of size 1 before they can multiply a `(..., d_k, d_v)` state or a `(..., d_v)` row. If they do not have these axes, broadcasting aligns them with the wrong axes.
 
 %% code
 # ✅ Check Exercise 4: compare with the reference code of Qwen3-Next in Hugging Face transformers
-from transformers.models.qwen3_next.modeling_qwen3_next import torch_recurrent_gated_delta_rule
+from transformers.models.qwen3_next.modeling_qwen3_next import (
+    torch_recurrent_gated_delta_rule,
+)
+
+
+def _to_hf_layout(tensor):
+    """(batch, heads, T, dim) -> (batch, T, heads, dim), the layout of Hugging Face."""
+    return tensor.transpose(1, 2)
+
 
 torch.manual_seed(0)
-_q, _k = la.l2norm(torch.randn(2, 3, 30, 16)), la.l2norm(torch.randn(2, 3, 30, 16))
-_v, _g, _b = torch.randn(2, 3, 30, 8), -0.3 * torch.rand(2, 3, 30), torch.rand(2, 3, 30)
-_o, _S = gated_delta_rnn(_q, _k, _v, _g, _b)
-_tr = lambda t: t.transpose(1, 2)            # Hugging Face uses (batch, T, heads, dim)
-_o_hf, _S_hf = torch_recurrent_gated_delta_rule(_tr(_q), _tr(_k), _tr(_v), _tr(_g), _tr(_b), output_final_state=True)
-# Hugging Face multiplies q by 1/sqrt(d_k). The state does not change.
-print("largest difference from Hugging Face:", (_tr(_o_hf) - _o / 4).abs().max().item())
-assert torch.allclose(_tr(_o_hf), _o / 16 ** 0.5, atol=1e-5), "the output does not match Hugging Face"
-assert torch.allclose(_S_hf, _S, atol=1e-5), "the final state does not match Hugging Face"
+_q = la.l2norm(torch.randn(2, 3, 30, 16))
+_k = la.l2norm(torch.randn(2, 3, 30, 16))
+_v, _g, _beta = (
+    torch.randn(2, 3, 30, 8),
+    -0.3 * torch.rand(2, 3, 30),
+    torch.rand(2, 3, 30),
+)
+_o, _S = gated_delta_rnn(_q, _k, _v, _g, _beta)
+_o_hf, _S_hf = torch_recurrent_gated_delta_rule(
+    *(_to_hf_layout(_tensor) for _tensor in (_q, _k, _v, _g, _beta)),
+    output_final_state=True,
+)
+# Hugging Face multiplies q by 1/sqrt(d_k) = 1/4. The state does not change.
+_o_scaled = _o / math.sqrt(16)
+print(
+    "largest difference from Hugging Face:",
+    (_to_hf_layout(_o_hf) - _o_scaled).abs().max().item(),
+)
+assert torch.allclose(
+    _to_hf_layout(_o_hf), _o_scaled, atol=1e-5
+), "the output does not match Hugging Face"
+assert torch.allclose(
+    _S_hf, _S, atol=1e-5
+), "the final state does not match Hugging Face"
 # With beta = 1, a unit key, and no decay, the state must return the last value for that key
-_o1, _S1 = gated_delta_rnn(_q[..., :2, :], _k[..., [0, 0], :], _v[..., :2, :], torch.zeros(2, 3, 2), torch.ones(2, 3, 2))
-assert torch.allclose(_k[..., 0, None, :] @ _S1, _v[..., 1, None, :], atol=1e-5), "the delta rule must overwrite the old value"
+_same_key_twice = _k[..., [0, 0], :]
+_o_overwrite, _S_overwrite = gated_delta_rnn(
+    _q[..., :2, :],
+    _same_key_twice,
+    _v[..., :2, :],
+    torch.zeros(2, 3, 2),
+    torch.ones(2, 3, 2),
+)
+assert torch.allclose(
+    _k[..., 0, None, :] @ _S_overwrite, _v[..., 1, None, :], atol=1e-5
+), "the delta rule must overwrite the old value"
 passed(4)
 
 %% md
@@ -586,17 +761,31 @@ The cell writes $n_{\text{old}}$ random pairs, then 8 new pairs (unit keys, $d_k
 %% code
 torch.manual_seed(0)
 d_k = d_v = 32
-print(f"{'old pairs':>9} {'linear (sum)':>13} {'delta rule':>11} {'gated, alpha = 0.9':>19}   (relative error of the 8 new values)")
+num_trials = 256
+print(
+    f"{'old pairs':>9} {'linear (sum)':>13} {'delta rule':>11} {'gated, alpha = 0.9':>19}   (relative error of the 8 new values)"
+)
+num_new = 8
 for n_old in [0, 32, 64, 128]:
-    n = n_old + 8
-    K, V = la.l2norm(torch.randn(256, n, d_k)), torch.randn(256, n, d_v)
-    ones, zeros = torch.ones(256, n), torch.zeros(256, n)
-    states = {"sum": K.transpose(-2, -1) @ V,
-              "delta": gated_delta_rnn(K, K, V, zeros, ones)[1],
-              "gated": gated_delta_rnn(K, K, V, zeros + math.log(0.9), ones)[1]}
-    Kn, Vn = K[:, n_old:], V[:, n_old:]
-    errs = {name: ((Kn @ S - Vn).norm(dim=-1) / Vn.norm(dim=-1)).mean().item() for name, S in states.items()}
-    print(f"{n_old:9d} {errs['sum']:13.3f} {errs['delta']:11.3f} {errs['gated']:19.3f}")
+    n = n_old + num_new
+    K = la.l2norm(torch.randn(num_trials, n, d_k))
+    V = torch.randn(num_trials, n, d_v)
+    beta_one = torch.ones(num_trials, n)
+    no_decay = torch.zeros(num_trials, n)  # g = log(alpha) = 0
+    decay_09 = torch.full((num_trials, n), math.log(0.9))
+    # The query does not matter here: only the final state is used.
+    _, S_delta = gated_delta_rnn(K, K, V, no_decay, beta_one)
+    _, S_gated = gated_delta_rnn(K, K, V, decay_09, beta_one)
+    states = {
+        "sum": K.transpose(-2, -1) @ V,
+        "delta": S_delta,
+        "gated": S_gated,
+    }
+    K_new, V_new = K[:, n_old:], V[:, n_old:]
+    errors = {name: relative_error(K_new @ S, V_new) for name, S in states.items()}
+    print(
+        f"{n_old:9d} {errors['sum']:13.3f} {errors['delta']:11.3f} {errors['gated']:19.3f}"
+    )
 
 %% md
 **Result.** With the sum, the error of the 8 new values grows with the number of old pairs, as $\sqrt{(n-1)/d_k}$ predicts. With the delta rule, the error stays almost constant: each write replaces the part of the state that its key reads, so old pairs leave little crosstalk. The error is not zero, because the 8 new keys are not orthogonal: a later write changes a little of the value of an earlier key.
@@ -622,31 +811,39 @@ Use `torch.linalg.solve_triangular(A, R, upper=False)` to compute $A^{-1}R$. Do 
 
 %% code
 def ut_transform(k, v, beta, g=None):
-    # k: (..., Q, d_k), v: (..., Q, d_v), beta: (..., Q), g: (..., Q) log decays, or None
-    # Returns W: (..., Q, d_k), U: (..., Q, d_v)
+    """The UT transform of one chunk (Gated DeltaNet eqs. 6 to 9, and §3.3).
+
+    k: (..., Q, d_k). v: (..., Q, d_v). beta: (..., Q). g: (..., Q) log decays, or
+    None for no decay. Returns W: (..., Q, d_k) and U: (..., Q, d_v), from the
+    formulas above.
+    """
     Q = k.shape[-2]
     # >>> EXERCISE 5: the UT transform
-    # TODO: A = beta[..., :, None] * (k @ k^T)                      (row r is scaled by beta_r)
-    # TODO: if g is not None: A = A * exp(segsum(g))                 (this is Gamma, with 0 above the diagonal)
-    # TODO:                   k = k * exp(cumsum(g))[..., None]      (this is diag(gamma) K)
-    # TODO: A = strict lower part of A + identity
-    # TODO: W = solve(A, beta * k), U = solve(A, beta * v)
+    # TODO: build A (..., Q, Q) and compute W and U from the formulas above. Support
+    #       g = None (no decay). Use two triangular solves, not a matrix inverse.
     # ---
-    A = beta[..., :, None] * (k @ k.transpose(-2, -1))
+    beta_column = beta[..., :, None]  # (..., Q, 1): scales row r by beta_r
+    A = beta_column * (k @ k.transpose(-2, -1))  # diag(beta) K K^T
     if g is not None:
-        A = A * segsum(g).exp()
-        k = k * g.cumsum(-1).exp()[..., None]
-    A = A.tril(-1) + torch.eye(Q, dtype=k.dtype, device=k.device)
-    W = torch.linalg.solve_triangular(A, beta[..., None] * k, upper=False)
-    U = torch.linalg.solve_triangular(A, beta[..., None] * v, upper=False)
+        Gamma = segsum(g).exp()  # Gamma[r, i] = gamma_r / gamma_i, 0 above the diagonal
+        A = A * Gamma
+        gamma = g.cumsum(dim=-1).exp()  # (..., Q)
+        k = k * gamma[..., None]  # diag(gamma) K
+    identity = torch.eye(Q, dtype=k.dtype, device=k.device)
+    A = A.tril(diagonal=-1) + identity
+    W = torch.linalg.solve_triangular(A, beta_column * k, upper=False)
+    U = torch.linalg.solve_triangular(A, beta_column * v, upper=False)
     # <<<
     return W, U
 
 %% hint
-`exp(segsum(g))[r, i]` is $\alpha_{i+1}\cdots\alpha_r = \gamma_r/\gamma_i$, which is $\Gamma_{ri}$. Above the diagonal it is 0, and `tril(-1)` removes the diagonal later.
+$A$ is lower triangular with ones on its diagonal, so $A\,W = R$ can be solved by forward substitution, one row after the other. `torch.linalg.solve_triangular` does exactly this in $O(Q^2)$ for each column. It is faster and more precise than an inverse, because it does not make the matrix $A^{-1}$. Thus read $A^{-1}R$ as "solve $A\,W = R$ for $W$".
 
 %% hint
-`A.tril(-1)` keeps the strict lower part. Add `torch.eye(Q)`. `beta[..., None] * k` is $\operatorname{diag}(\beta)K$.
+$\operatorname{diag}(\beta)\,M$ only scales row $r$ of $M$ by $\beta_r$. You do not need to make the diagonal matrix: a broadcast with a `(..., Q, 1)` column of $\beta$ does the same. The same column gives $\operatorname{diag}(\beta)K$ and $\operatorname{diag}(\beta)V$.
+
+%% hint
+With the decay, $\Gamma_{ri} = \gamma_r/\gamma_i = \alpha_{i+1}\cdots\alpha_r$. That is exactly $\exp$ of your `segsum(g)` from Exercise 2a, so you do not need a division (which can overflow when $\gamma_i$ is very small). Add the identity last, after all scales. If you scale by $\beta$ after you add the identity, then the diagonal is $\beta_r$ and not 1, and $W$ and $U$ are wrong. The decay also changes $W$ through $\operatorname{diag}(\gamma)K$, but $U$ does not change.
 
 %% md
 The next cell is given. It uses your `ut_transform` in the chunked algorithm. Compare the loop over chunks with step 3 of Section 4: it is the same idea, with the corrected values $\Delta$.
@@ -655,47 +852,86 @@ The next cell is given. It uses your `ut_transform` in the chunked algorithm. Co
 def gated_delta_chunked(q, k, v, g, beta, chunk=16):
     """The chunked gated delta rule (Gated DeltaNet §3.3). T must be a multiple of chunk."""
     *batch, T, d_k = q.shape
-    nc = T // chunk
-    q, k, v = (t.reshape(*batch, nc, chunk, t.shape[-1]) for t in (q, k, v))
-    g, beta = g.reshape(*batch, nc, chunk), beta.reshape(*batch, nc, chunk)
-    gc = g.cumsum(-1)                                         # log gamma_r inside each chunk
+    d_v = v.shape[-1]
+    num_chunks = T // chunk
+    q = q.reshape(*batch, num_chunks, chunk, d_k)  # (..., num_chunks, Q, d_k)
+    k = k.reshape(*batch, num_chunks, chunk, d_k)
+    v = v.reshape(*batch, num_chunks, chunk, d_v)
+    g = g.reshape(*batch, num_chunks, chunk)  # (..., num_chunks, Q)
+    beta = beta.reshape(*batch, num_chunks, chunk)
+    log_gamma = g.cumsum(dim=-1)  # log gamma_r inside each chunk
     W, U = ut_transform(k, v, beta, g)
-    attn = (q @ k.transpose(-2, -1)) * segsum(g).exp()        # (Q K^T * Gamma), causal with the diagonal
-    q_dec = q * gc.exp()[..., None]                           # q_r decays the start state by gamma_r
-    k_dec = k * (gc[..., -1:] - gc).exp()[..., None]          # k_r decays to the chunk end
-    S, outs = q.new_zeros(*batch, d_k, v.shape[-1]), []
-    for c in range(nc):
-        delta = U[..., c, :, :] - W[..., c, :, :] @ S         # the corrected values
-        outs.append(q_dec[..., c, :, :] @ S + attn[..., c, :, :] @ delta)
-        S = gc[..., c, -1, None, None].exp() * S + k_dec[..., c, :, :].transpose(-2, -1) @ delta
-    return torch.stack(outs, dim=-3).reshape(*batch, T, -1), S
+    Gamma = segsum(g).exp()  # causal, with the diagonal
+    attn = (q @ k.transpose(-2, -1)) * Gamma  # (..., num_chunks, Q, Q)
+    q_decayed = (
+        q * log_gamma.exp()[..., None]
+    )  # q_r reads the start state times gamma_r
+    log_decay_to_end = log_gamma[..., -1:] - log_gamma
+    k_decayed = k * log_decay_to_end.exp()[..., None]  # k_r decays to the chunk end
+    chunk_decay = log_gamma[..., -1].exp()  # (..., num_chunks)
+    S = q.new_zeros(*batch, d_k, d_v)
+    outputs = []
+    for c in range(num_chunks):
+        delta = U[..., c, :, :] - W[..., c, :, :] @ S  # the corrected values
+        outputs.append(q_decayed[..., c, :, :] @ S + attn[..., c, :, :] @ delta)
+        decayed_S = chunk_decay[..., c, None, None] * S
+        S = decayed_S + k_decayed[..., c, :, :].transpose(-2, -1) @ delta
+    return torch.stack(outputs, dim=-3).reshape(*batch, T, d_v), S
 
 %% code
 # ✅ Check Exercise 5
-from transformers.models.qwen3_next.modeling_qwen3_next import torch_chunk_gated_delta_rule
+from transformers.models.qwen3_next.modeling_qwen3_next import (
+    torch_chunk_gated_delta_rule,
+)
 
 torch.manual_seed(0)
 # (1) Without decay, W and U must follow the recursions of Gated DeltaNet eqs. 4 and 5 (row form):
 #     w_r = beta_r (k_r - sum_{i<r} (k_i . k_r) w_i),   u_r = beta_r (v_r - sum_{i<r} (k_i . k_r) u_i)
-_k, _v, _b = la.l2norm(torch.randn(3, 8, 6)), torch.randn(3, 8, 5), torch.rand(3, 8)
-_W, _U = ut_transform(_k, _v, _b)
-_Wr, _Ur = [], []
+_k = la.l2norm(torch.randn(3, 8, 6))
+_v = torch.randn(3, 8, 5)
+_beta = torch.rand(3, 8)
+_W, _U = ut_transform(_k, _v, _beta)
+
+
+def _ut_row(rows, earlier_results, dots, beta_r):
+    """One step of eq. 4 or 5: beta_r (row_r - sum_{i<r} (k_i . k_r) result_i)."""
+    if not earlier_results:
+        return beta_r * rows
+    earlier = torch.stack(earlier_results, dim=1)  # (3, r, dim)
+    return beta_r * (rows - (dots * earlier).sum(dim=1))
+
+
+_W_rows, _U_rows = [], []
 for _r in range(8):
-    _dots = (_k[:, :_r] * _k[:, _r : _r + 1]).sum(-1, keepdim=True)          # (3, r, 1)
-    _Wr.append(_b[:, _r, None] * (_k[:, _r] - (_dots * torch.stack(_Wr, 1)).sum(1) if _r else _k[:, _r]))
-    _Ur.append(_b[:, _r, None] * (_v[:, _r] - (_dots * torch.stack(_Ur, 1)).sum(1) if _r else _v[:, _r]))
-assert torch.allclose(_W, torch.stack(_Wr, 1), atol=1e-5), "W does not follow eq. 4"
-assert torch.allclose(_U, torch.stack(_Ur, 1), atol=1e-5), "U does not follow eq. 5"
+    _dots = (_k[:, :_r] * _k[:, _r : _r + 1]).sum(-1, keepdim=True)  # (3, r, 1)
+    _beta_r = _beta[:, _r, None]
+    _W_rows.append(_ut_row(_k[:, _r], _W_rows, _dots, _beta_r))
+    _U_rows.append(_ut_row(_v[:, _r], _U_rows, _dots, _beta_r))
+assert torch.allclose(_W, torch.stack(_W_rows, 1), atol=1e-5), "W does not follow eq. 4"
+assert torch.allclose(_U, torch.stack(_U_rows, 1), atol=1e-5), "U does not follow eq. 5"
 # (2) With decay, the chunked form must equal your RNN and the chunked code of Hugging Face
-_q, _k = la.l2norm(torch.randn(2, 3, 64, 16)), la.l2norm(torch.randn(2, 3, 64, 16))
-_v, _g, _b = torch.randn(2, 3, 64, 8), -0.3 * torch.rand(2, 3, 64), torch.rand(2, 3, 64)
-_o_rnn, _S_rnn = gated_delta_rnn(_q, _k, _v, _g, _b)
-for _Q in [4, 16, 64]:
-    _o_ch, _S_ch = gated_delta_chunked(_q, _k, _v, _g, _b, chunk=_Q)
-    print(f"chunk = {_Q:2d}: largest difference from the RNN = {(_o_ch - _o_rnn).abs().max():.2e}")
-    assert torch.allclose(_o_ch, _o_rnn, atol=1e-4) and torch.allclose(_S_ch, _S_rnn, atol=1e-4), f"wrong for chunk = {_Q}"
-_o_hf, _ = torch_chunk_gated_delta_rule(_tr(_q), _tr(_k), _tr(_v), _tr(_g), _tr(_b), chunk_size=16)
-assert torch.allclose(_tr(_o_hf), _o_rnn / 4, atol=1e-4), "the result does not match torch_chunk_gated_delta_rule"
+_q = la.l2norm(torch.randn(2, 3, 64, 16))
+_k = la.l2norm(torch.randn(2, 3, 64, 16))
+_v, _g, _beta = (
+    torch.randn(2, 3, 64, 8),
+    -0.3 * torch.rand(2, 3, 64),
+    torch.rand(2, 3, 64),
+)
+_o_rnn, _S_rnn = gated_delta_rnn(_q, _k, _v, _g, _beta)
+for _chunk in [4, 16, 64]:
+    _o_chunked, _S_chunked = gated_delta_chunked(_q, _k, _v, _g, _beta, chunk=_chunk)
+    _error = (_o_chunked - _o_rnn).abs().max()
+    print(f"chunk = {_chunk:2d}: largest difference from the RNN = {_error:.2e}")
+    _o_matches = torch.allclose(_o_chunked, _o_rnn, atol=1e-4)
+    _S_matches = torch.allclose(_S_chunked, _S_rnn, atol=1e-4)
+    assert _o_matches and _S_matches, f"wrong for chunk = {_chunk}"
+_o_hf, _ = torch_chunk_gated_delta_rule(
+    *(_to_hf_layout(_tensor) for _tensor in (_q, _k, _v, _g, _beta)),
+    chunk_size=16,
+)
+assert torch.allclose(
+    _to_hf_layout(_o_hf), _o_rnn / math.sqrt(16), atol=1e-4
+), "the result does not match torch_chunk_gated_delta_rule"
 passed(5)
 
 %% md
@@ -740,62 +976,117 @@ Thus 3 of each 4 layers are Gated DeltaNet, and each 4th layer is softmax attent
 
 %% code
 def layer_types(n_layers, interval):
+    """Returns a list of n_layers strings: "full_attention" or "linear_attention"."""
     # >>> EXERCISE 6a: the layer layout
-    # TODO: a list of n_layers strings, "full_attention" when (i + 1) % interval == 0, else "linear_attention"
+    # TODO: return the layout of the rule above. Layer i counts from 0.
     # ---
-    return ["full_attention" if (i + 1) % interval == 0 else "linear_attention" for i in range(n_layers)]
+    types = []
+    for i in range(n_layers):
+        layer_number = i + 1  # the rule counts layers from 1
+        if layer_number % interval == 0:
+            types.append("full_attention")
+        else:
+            types.append("linear_attention")
+    return types
     # <<<
 
 
 def cache_bytes(cfg, T, kv_bytes=2, state_bytes=4):
+    """The bytes that one sequence of T tokens keeps during generation.
+
+    cfg: a Hugging Face Qwen3_5TextConfig. kv_bytes: bytes for each key, value, and
+    convolution number. state_bytes: bytes for each number of the delta-rule state.
+    """
     total = 0
     for kind in cfg.layer_types:
         # >>> EXERCISE 6b: the cache bytes of one layer
-        # TODO: full_attention: add 2 * num_key_value_heads * head_dim * T * kv_bytes
-        # TODO: linear_attention: add the state (v heads * key dim * value dim * state_bytes)
-        # TODO:                   and the conv state (conv_dim * linear_conv_kernel_dim * kv_bytes)
+        # TODO: add the bytes of this layer to total, from the two rules above.
         # ---
         if kind == "full_attention":
-            total += 2 * cfg.num_key_value_heads * cfg.head_dim * T * kv_bytes
+            kv_numbers = 2 * cfg.num_key_value_heads * cfg.head_dim * T  # keys, values
+            total += kv_numbers * kv_bytes
         else:
-            conv_dim = 2 * cfg.linear_num_key_heads * cfg.linear_key_head_dim + cfg.linear_num_value_heads * cfg.linear_value_head_dim
-            total += cfg.linear_num_value_heads * cfg.linear_key_head_dim * cfg.linear_value_head_dim * state_bytes
-            total += conv_dim * cfg.linear_conv_kernel_dim * kv_bytes
+            state_numbers = (
+                cfg.linear_num_value_heads
+                * cfg.linear_key_head_dim
+                * cfg.linear_value_head_dim
+            )
+            q_and_k_channels = 2 * cfg.linear_num_key_heads * cfg.linear_key_head_dim
+            v_channels = cfg.linear_num_value_heads * cfg.linear_value_head_dim
+            conv_dim = q_and_k_channels + v_channels
+            conv_numbers = conv_dim * cfg.linear_conv_kernel_dim
+            total += state_numbers * state_bytes + conv_numbers * kv_bytes
         # <<<
     return total
 
 %% hint
-Read the fields with `cfg.num_key_value_heads`, `cfg.linear_num_value_heads`, and so on. The cache of a full attention layer grows with `T`. The state of a linear attention layer does not depend on `T`.
+For 6a, the rule counts the layers from 1, but Python counts from 0. If you test `i % interval == 0`, then layer 0 is full attention, and the check against `Qwen3_5TextConfig` fails. Python's `%` operator gives the remainder of a division.
 
 %% hint
-For 6a, Python's `%` gives the remainder: `(i + 1) % interval == 0` is true for layers 3, 7, 11, … when `interval = 4`.
+For 6b, the two kinds of layer scale differently, and this is the main point of a hybrid. The KV cache of a full attention layer has one key and one value for each token, so it grows with `T`. A linear attention layer keeps only its state and the last inputs of its short convolution, so `T` is not in its formula. All the sizes are fields of `cfg`, for example `cfg.num_key_value_heads`.
+
+%% hint
+The two terms of a linear attention layer use different dtypes: the state uses `state_bytes` (float32 in Hugging Face), and the convolution inputs use `kv_bytes`. If you use one byte size for both, the check with `kv_bytes=4, state_bytes=4` still passes, but the 🔬 cell after it gives a wrong cache size.
 
 %% code
 # ✅ Check Exercise 6: compare with the Hugging Face config, and measure the cache of a real (tiny, random) Qwen3.5 model
 from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
 from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5ForCausalLM
 
-for _n in [4, 8, 10, 24]:
-    assert layer_types(_n, 4) == Qwen3_5TextConfig(num_hidden_layers=_n).layer_types, f"6a is wrong for {_n} layers"
+for _n_layers in [4, 8, 10, 24]:
+    _hf_types = Qwen3_5TextConfig(num_hidden_layers=_n_layers).layer_types
+    assert layer_types(_n_layers, 4) == _hf_types, f"6a is wrong for {_n_layers} layers"
 
 torch.manual_seed(0)
-_cfg = Qwen3_5TextConfig(vocab_size=256, hidden_size=64, intermediate_size=128, num_hidden_layers=8,
-                         num_attention_heads=4, num_key_value_heads=2, head_dim=16, linear_num_key_heads=2,
-                         linear_num_value_heads=2, linear_key_head_dim=16, linear_value_head_dim=16)
-_tiny = Qwen3_5ForCausalLM(_cfg).eval()                 # random weights, float32, about 0.2M parameters
+_cfg = Qwen3_5TextConfig(
+    vocab_size=256,
+    hidden_size=64,
+    intermediate_size=128,
+    num_hidden_layers=8,
+    num_attention_heads=4,
+    num_key_value_heads=2,
+    head_dim=16,
+    linear_num_key_heads=2,
+    linear_num_value_heads=2,
+    linear_key_head_dim=16,
+    linear_value_head_dim=16,
+)
+_tiny = Qwen3_5ForCausalLM(
+    _cfg
+).eval()  # random weights, float32, about 0.2M parameters
+
+
+def _get_cache(model_output):
+    """Newer transformers return the cache as "cache", older ones as past_key_values."""
+    if "cache" in model_output:
+        return model_output["cache"]
+    return model_output.past_key_values
+
+
+def _measured_cache_bytes(cache, layer_kinds):
+    """The bytes of all tensors that a Hugging Face Qwen3.5 cache keeps."""
+    total = 0
+    for layer_index, kind in enumerate(layer_kinds):
+        if kind == "full_attention":
+            layer = cache.layers[layer_index]
+            tensors = [layer.keys, layer.values]
+        else:
+            tensors = [
+                cache.get_recurrent_state(layer_index),
+                cache.get_conv_state(layer_index),
+            ]
+        total += sum(tensor.numel() * tensor.element_size() for tensor in tensors)
+    return total
+
+
 for _T in [20, 37]:
     with torch.no_grad():
         _out = _tiny(torch.randint(0, 256, (1, _T)), use_cache=True)
-    _cache = _out["cache"] if "cache" in _out else _out.past_key_values
-    _measured = 0
-    for _i, _kind in enumerate(_cfg.layer_types):
-        if _kind == "full_attention":
-            _tensors = [_cache.layers[_i].keys, _cache.layers[_i].values]
-        else:
-            _tensors = [_cache.get_recurrent_state(_i), _cache.get_conv_state(_i)]
-        _measured += sum(t.numel() * t.element_size() for t in _tensors)
-    print(f"T = {_T}: measured cache {_measured} bytes, your formula {cache_bytes(_cfg, _T, 4, 4)} bytes")
-    assert _measured == cache_bytes(_cfg, _T, kv_bytes=4, state_bytes=4), "6b does not match the measured cache"
+    _cache = _get_cache(_out)
+    _measured = _measured_cache_bytes(_cache, _cfg.layer_types)
+    _formula = cache_bytes(_cfg, _T, kv_bytes=4, state_bytes=4)
+    print(f"T = {_T}: measured cache {_measured} bytes, your formula {_formula} bytes")
+    assert _measured == _formula, "6b does not match the measured cache"
 del _tiny
 passed(6)
 
@@ -807,19 +1098,31 @@ The cell loads the config of the real Qwen3.5-0.8B (only `config.json`, a few KB
 %% code
 from transformers import AutoConfig
 
-real = AutoConfig.from_pretrained("Qwen/Qwen3.5-0.8B").text_config
-print("Qwen3.5-0.8B:", real.num_hidden_layers, "layers, layer_types[:4] =", real.layer_types[:4])
-layouts = {"3:1 hybrid (real)": real.layer_types,
-           "all full attention": ["full_attention"] * real.num_hidden_layers,
-           "all Gated DeltaNet": ["linear_attention"] * real.num_hidden_layers}
-print(f"\n{'T':>7} " + " ".join(f"{name:>20}" for name in layouts) + f" {'hybrid / full':>14}")
+real_config = AutoConfig.from_pretrained("Qwen/Qwen3.5-0.8B").text_config
+num_layers = real_config.num_hidden_layers
+print(
+    "Qwen3.5-0.8B:",
+    num_layers,
+    "layers, layer_types[:4] =",
+    real_config.layer_types[:4],
+)
+layouts = {
+    "3:1 hybrid (real)": real_config.layer_types,
+    "all full attention": ["full_attention"] * num_layers,
+    "all Gated DeltaNet": ["linear_attention"] * num_layers,
+}
+header = " ".join(f"{name:>20}" for name in layouts)
+print(f"\n{'T':>7} {header} {'hybrid / full':>14}")
 for T in [1024, 32768, 262144]:
-    mb = {}
+    cache_mb = {}
     for name, types in layouts.items():
-        cfg = Qwen3_5TextConfig(**{**real.to_dict(), "layer_types": types})
-        mb[name] = cache_bytes(cfg, T, kv_bytes=2, state_bytes=4) / 2**20
-    print(f"{T:7d} " + " ".join(f"{mb[name]:17.1f} MB" for name in layouts)
-          + f" {mb['3:1 hybrid (real)'] / mb['all full attention']:14.3f}")
+        settings = real_config.to_dict()
+        settings["layer_types"] = types
+        layout_config = Qwen3_5TextConfig(**settings)
+        cache_mb[name] = cache_bytes(layout_config, T, kv_bytes=2, state_bytes=4) / MB
+    ratio = cache_mb["3:1 hybrid (real)"] / cache_mb["all full attention"]
+    row = " ".join(f"{cache_mb[name]:17.1f} MB" for name in layouts)
+    print(f"{T:7d} {row} {ratio:14.3f}")
 
 %% md
 **Result.** The pure Gated DeltaNet stack keeps the same 25 MB for every length. The all-attention stack grows in proportion to $T$, to 12 GB at 262,144 tokens (the `max_position_embeddings` of this model). The real hybrid keeps 6 of 24 layers as full attention. At short lengths its fixed states are a large part of its cache, so the ratio to the all-attention stack is above 0.25. At long lengths the KV cache of the 6 attention layers dominates, and the ratio goes down to almost exactly 0.25. Notebook 18 uses this formula to plan the memory of a server.
@@ -851,29 +1154,42 @@ The model must predict $a_j$ at each query. `la.mqar_batch` makes these sequence
 This is a very small experiment: 2 layers, 600 steps, one seed. It shows the trend, not a precise result. The 🖥️ cell at the end of this section repeats it with 3 seeds and more steps.
 
 %% code
-configs = {"softmax": ("softmax", "softmax"), "linear": ("linear", "linear"), "ssd": ("ssd", "ssd"),
-           "gdn": ("gdn", "gdn"), "hybrid": ("softmax", "gdn")}
+configs = {
+    "softmax": ("softmax", "softmax"),
+    "linear": ("linear", "linear"),
+    "ssd": ("ssd", "ssd"),
+    "gdn": ("gdn", "gdn"),
+    "hybrid": ("softmax", "gdn"),
+}
 test_pairs = [4, 8, 12, 16, 24, 32, 48]
 results, models = {}, {}
 for name, kinds in configs.items():
-    model, _, secs = la.train_recall(kinds, n_pairs=(2, 12), steps=600, lr=5e-3, n_keys=64, seed=0)
+    model, _, seconds = la.train_recall(
+        kinds, n_pairs=(2, 12), steps=600, lr=5e-3, n_keys=64, seed=0
+    )
     results[name] = [la.recall_accuracy(model, n, n_keys=64) for n in test_pairs]
     models[name] = model
-    print(f"{name:8s} trained in {secs:5.1f} s | accuracy at {test_pairs} pairs: "
-          + " ".join(f"{a:.2f}" for a in results[name]))
+    accuracies = " ".join(f"{accuracy:.2f}" for accuracy in results[name])
+    print(
+        f"{name:8s} trained in {seconds:5.1f} s | accuracy at {test_pairs} pairs: {accuracies}"
+    )
 
 %% code
 plt.figure(figsize=(6, 3.5))
-for name, accs in results.items():
-    plt.plot(test_pairs, accs, "o-", label=name)
+for name, accuracies in results.items():
+    plt.plot(test_pairs, accuracies, "o-", label=name)
 plt.axvspan(2, 12, color="gray", alpha=0.15, label="training range")
 plt.axvline(32, color="k", ls=":", lw=1)
 plt.text(33, 0.05, "state size\nof one head", fontsize=8)
-plt.xlabel("number of key-value pairs in the test"); plt.ylabel("recall accuracy"); plt.ylim(0, 1.05)
-plt.legend(fontsize=8); plt.tight_layout(); plt.show()
+plt.xlabel("number of key-value pairs in the test")
+plt.ylabel("recall accuracy")
+plt.ylim(0, 1.05)
+plt.legend(fontsize=8)
+plt.tight_layout()
+plt.show()
 print(f"{'':8s} " + " ".join(f"{n:>5d}" for n in test_pairs))
-for name, accs in results.items():
-    print(f"{name:8s} " + " ".join(f"{a:5.2f}" for a in accs))
+for name, accuracies in results.items():
+    print(f"{name:8s} " + " ".join(f"{accuracy:5.2f}" for accuracy in accuracies))
 
 %% md
 **Result.** Read the table together with the plot. In this run:
@@ -894,37 +1210,62 @@ for name, accs in results.items():
 import statistics
 
 gpu = torch.device("cuda")
-gpu_configs = {"softmax": ("softmax", "softmax"), "linear": ("linear", "linear"), "ssd": ("ssd", "ssd"),
-               "gdn": ("gdn", "gdn"), "hybrid (attn first)": ("softmax", "gdn"),
-               "hybrid (attn last)": ("gdn", "softmax"), "3:1 (4 layers)": ("gdn", "gdn", "gdn", "softmax")}
+gpu_configs = {
+    "softmax": ("softmax", "softmax"),
+    "linear": ("linear", "linear"),
+    "ssd": ("ssd", "ssd"),
+    "gdn": ("gdn", "gdn"),
+    "hybrid (attn first)": ("softmax", "gdn"),
+    "hybrid (attn last)": ("gdn", "softmax"),
+    "3:1 (4 layers)": ("gdn", "gdn", "gdn", "softmax"),
+}
 for name, kinds in gpu_configs.items():
-    accs = []
+    accuracies_per_seed = []
     for seed in range(3):
-        model, _, _ = la.train_recall(kinds, n_pairs=(2, 12), steps=3000, lr=5e-3, n_keys=64, seed=seed, device=gpu)
-        accs.append([la.recall_accuracy(model, n, n_keys=64) for n in test_pairs])
-    mean = [statistics.mean(a[i] for a in accs) for i in range(len(test_pairs))]
-    print(f"{name:20s} mean of 3 seeds: " + " ".join(f"{m:.2f}" for m in mean))
+        model, _, _ = la.train_recall(
+            kinds,
+            n_pairs=(2, 12),
+            steps=3000,
+            lr=5e-3,
+            n_keys=64,
+            seed=seed,
+            device=gpu,
+        )
+        accuracies_per_seed.append(
+            [la.recall_accuracy(model, n, n_keys=64) for n in test_pairs]
+        )
+    mean_accuracies = [
+        statistics.mean(accuracies[index] for accuracies in accuracies_per_seed)
+        for index in range(len(test_pairs))
+    ]
+    print(
+        f"{name:20s} mean of 3 seeds: "
+        + " ".join(f"{accuracy:.2f}" for accuracy in mean_accuracies)
+    )
 
 %% code gpu
 # Needs: 1 NVIDIA GPU with about 4 GB free, and a download of the Qwen3.5-0.8B weights into data/hf.
 # Measures the real cache of Qwen3.5-0.8B and compares it with your cache_bytes formula.
 from llmlab.hf import load_small_lm
 
-qwen, tok = load_small_lm("Qwen/Qwen3.5-0.8B", device="cuda", dtype=torch.bfloat16)
-cfg = qwen.config.text_config if hasattr(qwen.config, "text_config") else qwen.config
+qwen, tokenizer = load_small_lm(
+    "Qwen/Qwen3.5-0.8B", device="cuda", dtype=torch.bfloat16
+)
+if hasattr(qwen.config, "text_config"):
+    qwen_config = qwen.config.text_config
+else:
+    qwen_config = qwen.config
 for T in [512, 4096]:
-    ids = torch.randint(0, cfg.vocab_size, (1, T), device="cuda")
+    ids = torch.randint(0, qwen_config.vocab_size, (1, T), device="cuda")
     with torch.no_grad():
         out = qwen(ids, use_cache=True)
-    cache = out["cache"] if "cache" in out else out.past_key_values
-    measured = 0
-    for i, kind in enumerate(cfg.layer_types):
-        tensors = ([cache.layers[i].keys, cache.layers[i].values] if kind == "full_attention"
-                   else [cache.get_recurrent_state(i), cache.get_conv_state(i)])
-        measured += sum(t.numel() * t.element_size() for t in tensors)
-    print(f"T = {T}: measured {measured / 2**20:.1f} MB, formula {cache_bytes(cfg, T, 2, 4) / 2**20:.1f} MB")
-prompt = tok("The capital of France is", return_tensors="pt").to("cuda")
-print(tok.decode(qwen.generate(**prompt, max_new_tokens=12, do_sample=False)[0]))
+    cache = _get_cache(out)
+    measured_mb = _measured_cache_bytes(cache, qwen_config.layer_types) / MB
+    formula_mb = cache_bytes(qwen_config, T, kv_bytes=2, state_bytes=4) / MB
+    print(f"T = {T}: measured {measured_mb:.1f} MB, formula {formula_mb:.1f} MB")
+prompt = tokenizer("The capital of France is", return_tensors="pt").to("cuda")
+generated = qwen.generate(**prompt, max_new_tokens=12, do_sample=False)
+print(tokenizer.decode(generated[0]))
 del qwen
 
 %% md

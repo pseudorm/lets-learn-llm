@@ -9,11 +9,12 @@ that returns the log-probability of each continuation token given the context.
 ``make_hf_scorer`` and ``make_gpt_scorer`` build one for a Hugging Face model
 and for ``llmlab.gpt.GPT``.
 """
+
 from __future__ import annotations
 
 import math
 import random
-from typing import Callable, Sequence
+from collections.abc import Callable, Sequence
 
 import torch
 import torch.nn.functional as F
@@ -24,7 +25,9 @@ Scorer = Callable[[list[int], list[int]], list[float]]
 @torch.no_grad()
 def token_logprobs(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
     """log p(targets[t] | ...) for each position. logits (T, V), targets (T,) -> (T,)."""
-    return F.log_softmax(logits.float(), dim=-1).gather(-1, targets[:, None]).squeeze(-1)
+    return (
+        F.log_softmax(logits.float(), dim=-1).gather(-1, targets[:, None]).squeeze(-1)
+    )
 
 
 def perplexity(total_nll_nats: float, n_tokens: int) -> float:
@@ -59,7 +62,7 @@ def make_gpt_scorer(model, device="cpu") -> Scorer:
 
     @torch.no_grad()
     def score(ctx: list[int], cont: list[int]) -> list[float]:
-        ids = (ctx + cont)[-(block + 1):]
+        ids = (ctx + cont)[-(block + 1) :]
         n_cont = min(len(cont), len(ids) - 1)
         x = torch.tensor([ids[:-1]], device=device)
         logits, _ = model(x)
@@ -69,8 +72,13 @@ def make_gpt_scorer(model, device="cpu") -> Scorer:
     return score
 
 
-def loglik_choice(score: Scorer, ctx: list[int], choices: Sequence[list[int]],
-                  choice_texts: Sequence[str] | None = None, norm: str = "none") -> int:
+def loglik_choice(
+    score: Scorer,
+    ctx: list[int],
+    choices: Sequence[list[int]],
+    choice_texts: Sequence[str] | None = None,
+    norm: str = "none",
+) -> int:
     """Index of the choice with the highest (normalized) log-likelihood.
 
     norm: "none" (sum of log-probs), "token" (mean per token), or "char"
@@ -88,11 +96,15 @@ def loglik_choice(score: Scorer, ctx: list[int], choices: Sequence[list[int]],
     return best_i
 
 
-def bootstrap_ci(values: Sequence[float], n_boot: int = 2000, alpha: float = 0.05, seed: int = 0):
+def bootstrap_ci(
+    values: Sequence[float], n_boot: int = 2000, alpha: float = 0.05, seed: int = 0
+):
     """Mean and a (1 - alpha) percentile bootstrap confidence interval."""
     rng = random.Random(seed)
     n = len(values)
-    means = sorted(sum(values[rng.randrange(n)] for _ in range(n)) / n for _ in range(n_boot))
+    means = sorted(
+        sum(values[rng.randrange(n)] for _ in range(n)) / n for _ in range(n_boot)
+    )
     lo, hi = means[int(alpha / 2 * n_boot)], means[int((1 - alpha / 2) * n_boot) - 1]
     return sum(values) / n, lo, hi
 
