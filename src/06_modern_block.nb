@@ -12,6 +12,38 @@ GELU MLP, d_ff = 4d                ──►    SwiGLU MLP, three matrices, d_ff
 x + sublayer(x)                    ──►    x + sublayer(x), or n residual streams (mHC, DeepSeek-V4)
 ```
 
+Where each part sits in one block. The numbers are the sections of this notebook:
+
+```
+ x (B, T, d)  the residual stream
+ │
+ ├──────────────────────────────────────────┐
+ ▼                                          │
+ RMSNorm (1)                                │
+ ▼                                          │
+ q_proj, k_proj, v_proj   no bias (5)       │
+ ▼                                          │
+ QK-norm (5) on q and k, then RoPE (2)      │  residual
+ ▼                                          │  (or n streams: mHC, 7)
+ attention with GQA (4)                     │
+ ▼                                          │
+ o_proj                                     │
+ ▼                                          │
+ (+) ◄──────────────────────────────────────┘
+ │
+ ├──────────────────────────────────────────┐
+ ▼                                          │
+ RMSNorm (1)                                │  residual
+ ▼                                          │
+ SwiGLU MLP (3)                             │
+ ▼                                          │
+ (+) ◄──────────────────────────────────────┘
+ ▼
+ x to the next block
+```
+
+The skeleton is the pre-norm block of notebook 01: two sublayers, each with a norm before it and a residual around it. Each modern change replaces a part inside this skeleton. None of them changes the skeleton, except mHC.
+
 | # | Exercise | Difficulty | Used again in |
 |---|---|---|---|
 | 1 | RMSNorm | ⭐ | 08, 16, 26 |
@@ -69,6 +101,23 @@ LayerNorm (notebook 01) does two things to each vector: it subtracts the mean (r
 $$\operatorname{RMSNorm}(\mathbf{x}) = \frac{\mathbf{x}}{\operatorname{RMS}(\mathbf{x})} \odot \mathbf{g}, \qquad \operatorname{LayerNorm}(\mathbf{x}) = \frac{\mathbf{x} - \mu}{\sigma} \odot \mathbf{g} + \mathbf{b}.$$
 
 If the mean $\mu$ of $\mathbf{x}$ is 0, the two are equal (Zhang and Sennrich, 2019, §4). After RMSNorm, the vector has length $\sqrt{d}$ before the gain.
+
+### A worked example: one vector, both norms
+
+Take $\mathbf{x} = (1, 2, 3, 6)$, so $d = 4$, with $\epsilon = 0$ and the gain 1.
+
+```
+                      LayerNorm                          RMSNorm
+step 1     mean  μ = (1+2+3+6)/4 = 3                     (no step 1)
+step 2     x - μ = (-2, -1, 0, 3)                        x = (1, 2, 3, 6)
+step 3     σ² = (4+1+0+9)/4 = 3.5, σ = 1.871             RMS² = (1+4+9+36)/4 = 12.5, RMS = 3.536
+step 4     (x - μ)/σ = (-1.069, -0.535, 0, 1.604)        x/RMS = (0.283, 0.566, 0.849, 1.697)
+result     mean 0, mean square 1                         mean square 1, mean NOT 0
+```
+
+Both results have a mean square of 1, so both fix the **scale** of the vector. Only LayerNorm also moves the vector so that its mean is 0. RMSNorm keeps the direction of $\mathbf{x}$ exactly: its output is $\mathbf{x}$ times one positive number. LayerNorm changes the direction, because it subtracts the same number from each entry.
+
+**What RMSNorm does not do.** It does not center the vector, and it has no bias $\mathbf{b}$. The claim of Zhang and Sennrich is that the centering is not the part that matters (the 🧭 section). It does not change the shape or the dtype, and it does not mix the positions: each vector of the sequence is normalized alone.
 
 ### ✍️ Exercise 1 ⭐ — RMSNorm
 
@@ -181,6 +230,41 @@ Notebook 01 (Exercise 1b) proved a fact about the sinusoidal encoding: a shift o
 
 RoPE (Su et al., 2021) uses the same rotations, but in a different place. It rotates the **query and the key of each head**, after $W_Q$ and $W_K$. Nothing is added to the residual stream.
 
+```
+notebook 01 (added):  x + PE[m] ──► W_Q ──► q         the position is mixed into x
+RoPE (rotation):      x ──► W_Q ──► q ──► turn by m ──► q'     only q and k get the position
+                      x ──► W_K ──► k ──► turn by n ──► k'
+                      x ──► W_V ──► v                          v is not turned
+```
+
+### The idea: a clock for each pair of dimensions
+
+Think of each pair of dimensions of a query as the hand of a clock. RoPE turns the hand of the query at position $m$ by the angle $m\theta$, and the hand of the key at position $n$ by $n\theta$. A dot product of two 2-D vectors depends only on their lengths and on the **angle between them**. The angle between the two hands is $(m - n)\theta$ plus the angle that they had before. Thus the score sees the distance $m - n$, and not $m$ or $n$ alone.
+
+A worked example with one pair, $\theta = 0.5$ radian per position, and $\mathbf{q} = \mathbf{k} = (1, 0)$. A turn by $\alpha$ moves $(1, 0)$ to $(\cos\alpha, \sin\alpha)$.
+
+```
+ query at m   key at n   q turned by 0.5·m     k turned by 0.5·n     q · k      m - n
+     2           1       (0.540,  0.841)       (0.878, 0.479)        0.878        1
+     5           4       (-0.801, 0.598)       (-0.416, 0.909)       0.878        1
+     3           1       (0.071,  0.997)       (0.878, 0.479)        0.540        2
+```
+
+The first two rows have different positions but the same distance, so they have the same score: $\cos(0.5) = 0.878$. The third row has the distance 2, so its score is $\cos(1.0) = 0.540$.
+
+### The idea: many clocks at different speeds
+
+One clock is not enough: a hand that turns by 0.5 per position is at the same angle again after $2\pi/0.5 \approx 12.6$ positions. Thus RoPE uses $d_k/2$ pairs, and each pair turns at its own speed $\theta_i$. With $d_k = 8$ and the base $10^4$:
+
+```
+pair i        0        1        2        3
+θ_i         1.0      0.1     0.01    0.001       radian per position
+wavelength  6.3     62.8    628.3   6283.2       positions for one full turn
+             fast ◄──────────────────────► slow
+```
+
+The fast pairs tell apart near positions, as the seconds hand of a clock. The slow pairs tell apart far positions, as the hours hand. These are the same frequencies as the sinusoidal encoding of notebook 01.
+
 ### 📐 Notation
 
 | Symbol | Meaning | Range or shape |
@@ -197,6 +281,21 @@ RoPE (Su et al., 2021) uses the same rotations, but in a different place. It rot
 In the half-split layout, with $\mathbf{x} = (\mathbf{x}_1, \mathbf{x}_2)$ as two halves:
 $$\operatorname{RoPE}(\mathbf{x}, m) = \mathbf{x}\odot\cos(m\boldsymbol\theta) + \operatorname{rotate\_half}(\mathbf{x})\odot\sin(m\boldsymbol\theta), \qquad \operatorname{rotate\_half}(\mathbf{x}_1, \mathbf{x}_2) = (-\mathbf{x}_2,\ \mathbf{x}_1),$$
 where $\cos(m\boldsymbol\theta)$ is the row `cos[m]` of length $d_k$: the $d_k/2$ angles, written two times.
+
+The two layouts, for $d_k = 8$. The numbers are the index of the pair that each dimension belongs to:
+
+```
+dimension      0   1   2   3   4   5   6   7
+RoFormer       0   0   1   1   2   2   3   3      adjacent pairs (2i, 2i+1)
+half-split     0   1   2   3   0   1   2   3      pairs (i, i + d_k/2)
+
+half-split table:  cos[m] = [ c0 c1 c2 c3 | c0 c1 c2 c3 ]     with c_i = cos(m θ_i)
+                               first half    the same again
+```
+
+`rotate_half` moves the second half to the front with a minus sign: $(x_0, x_1, x_2, x_3, x_4, x_5, x_6, x_7) \mapsto (-x_4, -x_5, -x_6, -x_7, x_0, x_1, x_2, x_3)$. Thus dimension $i$ meets its partner $i + d_k/2$, and the formula rotates each pair.
+
+**What RoPE does not do.** It adds no parameters. It does not change the values $\mathbf{v}$, so the output of attention has no position in it. It does not change the length of $\mathbf{q}$ or $\mathbf{k}$, because a rotation keeps the length. And it does not extrapolate on its own past the training length (notebook 08).
 
 ### ✍️ Exercise 2a ⭐ — the cos and sin tables
 
@@ -410,6 +509,35 @@ The MLP of notebook 01 and GPT-2 is $\operatorname{GELU}(\mathbf{x}W_1)W_2$. Sha
 | $\odot$ | elementwise product | |
 
 $$\operatorname{FFN}_{\text{SwiGLU}}(\mathbf{x}) = \big(\operatorname{SiLU}(\mathbf{x}W_{\text{gate}}) \odot \mathbf{x}W_{\text{up}}\big)\,W_{\text{down}} \qquad \text{(Shazeer, 2020, Eq. 6, no bias)}.$$
+
+```
+GELU MLP (notebook 01):                       SwiGLU MLP:
+
+x (d) ──► W_1 ──► GELU ──► W_2 ──► (d)        x (d) ──► W_gate ──► SiLU ──┐
+          d → d_ff          d_ff → d                                       (⊙) ──► W_down ──► (d)
+                                              x (d) ──► W_up ─────────────┘
+                                                        d → d_ff              d_ff → d
+```
+
+### The idea: a gate that opens and closes each hidden unit
+
+Each hidden unit $j$ of SwiGLU computes two numbers from the same input: a **gate** $\operatorname{SiLU}(\mathbf{x}\cdot\mathbf{a}_j)$ and a **value** $\mathbf{x}\cdot\mathbf{b}_j$. It outputs their product. SiLU is close to 0 for a negative input and close to its input for a large positive input:
+
+```
+z            -4       -1       0       1       4
+SiLU(z)    -0.072   -0.269    0     0.731    3.928
+```
+
+Thus the gate decides how much of the value passes. A worked example for one unit:
+
+```
+gate input x·a_j   value x·b_j   unit output SiLU(x·a_j)·(x·b_j)   product (x·a_j)(x·b_j)
+        3                2                   5.715                          6
+        3               -2                  -5.715                         -6
+       -3                2                  -0.285                         -6
+```
+
+When the gate is open (the first two rows), the unit output is almost the product of two different directions of $\mathbf{x}$. When the gate is closed (the third row), the unit is almost off, whatever the value is. A GELU unit cannot do this with one unit: its output depends on only one direction, $\mathbf{x}\cdot\mathbf{w}_j$.
 
 SwiGLU has three matrices instead of two. To keep the parameter count, the paper reduces $d_{ff}$ "by a factor of 2/3" (§2). LLaMA uses "a dimension of $\frac{2}{3}4d$ instead of $4d$" (§2.2). Real models round this value: SmolLM2-135M has $d = 576$ and $d_{ff} = 1536 = \frac{2}{3}\cdot 4 \cdot 576$.
 
@@ -638,8 +766,8 @@ passed("4a")
 A better kernel never makes the copies. It uses one more observation: the $g$ query heads of a group read the **same** keys. Thus you can stack the $g$ queries of a group as the rows of one matrix, and do one matrix product with the key head of the group:
 
 ```
-repeat_kv:  for each of the h query heads:   (T, d_k) @ copy of its key head (d_k, S)    reads h key heads
-grouped:    for each of the h_kv groups:  (g*T, d_k) @ the key head        (d_k, S)    reads h_kv key heads
+repeat_kv:  for each of h query heads:     (T, d_k) @ copy of its key head (d_k, S)   reads h heads
+grouped:    for each of h_kv groups:  (g * T, d_k) @ the key head (d_k, S)          reads h_kv heads
 ```
 
 The FLOPs are the same: $g \cdot T$ rows times $S$ keys, in both versions. Only the number of bytes changes. FlashAttention and `F.scaled_dot_product_attention(..., enable_gqa=True)` use this idea.
@@ -1064,6 +1192,22 @@ With QK-norm, $\hat{\mathbf{q}} = \operatorname{RMSNorm}(\mathbf{q})$ and $\hat{
 $$\Big|\frac{\hat{\mathbf{q}}\cdot\hat{\mathbf{k}}}{\sqrt{d_k}}\Big| \le \sqrt{d_k}\,\max_j|g_{q,j}|\,\max_j|g_{k,j}|.$$
 Without QK-norm, the logit grows with the norms of $W_Q$, $W_K$, and of the input.
 
+### Why the logit can grow without limit, and how the norm stops it
+
+```
+without QK-norm:  x ──► W_Q ──► q      logit = q·k/√d_k      |q| grows with |W_Q|
+                  x ──► W_K ──► k                            |k| grows with |W_K|
+                  a large learning rate makes |W_Q| and |W_K| larger: the logit grows as the product
+
+with QK-norm:     x ──► W_Q ──► q ──► RMSNorm ──► q̂      |q̂| = √d_k · gain, for each |W_Q|
+                  x ──► W_K ──► k ──► RMSNorm ──► k̂      |k̂| = √d_k · gain, for each |W_K|
+                  the logit can grow only through the small gains
+```
+
+A large logit is a problem because of softmax. If one logit is 100 and the others are near 0, the weight of that key is $e^{100}/(e^{100} + \dots)$, which is 1 to many decimals. Then the gradient that softmax sends back is almost 0 (notebook 01, the 🧮 deep dive on $\sqrt{d_k}$), and the attention cannot learn to change. The 🔬 cell measures this growth.
+
+**What QK-norm does not do.** It does not normalize the values $\mathbf{v}$, or the output of the attention. It bounds the logits, but it does not fix other instabilities. The 🔬 cell shows a learning rate at which both models train badly.
+
 ### 🧭 Why this design? QK-norm
 
 **The problem.** Dehghani et al. (2023, §2, "QK Normalization") trained ViT-22B and "observed divergent training loss after a few thousand steps", at about 8B parameters. It "was caused by extremely large values in attention logits, which lead to (almost one-hot) attention weights with near-zero entropy". A LayerNorm on the queries and the keys prevents the "divergence due to uncontrolled attention logit growth".
@@ -1139,6 +1283,15 @@ print(f"bound at initialization with QK-norm: sqrt(d_k) = {math.sqrt(16):.1f}")
 PaLM (Chowdhery et al., 2022, §2) writes: "No biases were used in any of the dense kernels or layer norms. We found this to result in increased training stability for large models." LLaMA, Qwen3, and DeepSeek-V4 also have no bias in attention (`attention_bias: false` in their configs). Qwen3 (§2) removes "QKV-bias used in Qwen2".
 
 There is also a simple argument for the **key** bias. Without RoPE, a key bias $\mathbf{b}_k$ adds $\mathbf{q}_t\cdot\mathbf{b}_k$ to each score in row $t$. The same value goes to each key, and softmax does not change when you add a constant to a row (notebook 00, Exercise 3). Thus the key bias has no effect, and its gradient is zero. With RoPE, the bias is rotated by a different angle at each position, so it has an effect.
+
+```
+one row of scores (query t):   key 0       key 1       key 2
+no bias                        q·k_0       q·k_1       q·k_2
+key bias, no RoPE              q·k_0 + c   q·k_1 + c   q·k_2 + c     c = q·b_k: the SAME c
+key bias and RoPE              q·k_0 + c_0 q·k_1 + c_1 q·k_2 + c_2   b_k turned: a different c_s
+```
+
+A worked example: the scores $(1, 2, 0.5)$ give the weights $(0.231, 0.629, 0.140)$. The scores $(4, 5, 3.5)$, which are the same plus 3, give exactly the same weights. Thus the constant $c$ has no effect on the output, and no gradient can reach $\mathbf{b}_k$.
 
 ### 🔬 Test the claim: the gradient of the key bias is zero without RoPE
 
@@ -1310,7 +1463,23 @@ The symbols follow the mHC paper. The DeepSeek-V4 paper calls the same three map
 
 $$X_{\ell+1} = H^{\text{res}}_\ell X_\ell + H^{\text{post}\,\top}_\ell\, \mathcal{F}_\ell\big(H^{\text{pre}}_\ell X_\ell\big) \qquad \text{(mHC Eq. 3, V4 Eq. 1)}.$$
 
-With $n = 1$ and $H^{\text{pre}} = H^{\text{res}} = H^{\text{post}} = 1$, this is the normal residual connection. HC §2.1 copies the embedding into the $n$ streams, and sums the streams before the final norm. The layer itself still works at width $d$, so the cost in FLOPs is small.
+```
+normal residual (n = 1):        mHC with n = 4 streams, around one sublayer F:
+
+x ───────────────┐              X = [x_1, x_2, x_3, x_4]           (n, d): four streams
+│                │               │
+└─► F ──► (+) ◄──┘               ├──► read:  h = Σ_j H_pre[j]·x_j      (d): one vector
+          │                      │             │
+          ▼                      │             ▼
+                                 │           F(h)                    (d): F runs once, at width d
+                                 │             │
+                                 │             ▼ write: H_post[i]·F(h) into each stream i
+                                 ├──► mix:   Σ_j H_res[i, j]·x_j      (n, d)
+                                 ▼
+                                X' = mix + write                     (n, d)
+```
+
+The layer itself still sees one vector of width $d$, so its cost does not change. Only the cheap read, write, and mix steps work on the $n$ streams. With $n = 1$ and $H^{\text{pre}} = H^{\text{res}} = H^{\text{post}} = 1$, this is the normal residual connection. HC §2.1 copies the embedding into the $n$ streams, and sums the streams before the final norm. The layer itself still works at width $d$, so the cost in FLOPs is small.
 
 **The three maps depend on the input** (mHC Eqs. 7–8, V4 Eqs. 3–7). Flatten $X_\ell$ to $\hat{\mathbf{x}} = \operatorname{RMSNorm}(\operatorname{vec}(X_\ell))$ of length $nd$. Then
 $$H^{\text{pre}} = \sigma\big(\alpha^{\text{pre}}\,\hat{\mathbf{x}}\varphi^{\text{pre}} + \mathbf{b}^{\text{pre}}\big), \quad H^{\text{post}} = 2\sigma\big(\alpha^{\text{post}}\,\hat{\mathbf{x}}\varphi^{\text{post}} + \mathbf{b}^{\text{post}}\big), \quad H^{\text{res}} = \operatorname{SK}\big(\alpha^{\text{res}}\operatorname{mat}(\hat{\mathbf{x}}\varphi^{\text{res}}) + \mathbf{b}^{\text{res}}\big).$$
@@ -1321,6 +1490,20 @@ The gating factors $\alpha$ start small (0.01 in mHC Table 5). $\operatorname{SK
 **HC.** Zhu et al. (2025, §1) describe a "seesaw effect": pre-norm risks representation collapse in deep layers, and post-norm risks vanishing gradients. HC learns the strength of the connections instead of fixing it. Their initialization makes HC equal to a pre-norm residual (§2.3). In OLMo-1B ablations (Table 1), $n > 1$ beats the baseline, $n = 4$ is a good choice, and $n = 8$ gives "minimal additional benefits" (§4.1).
 
 **The problem with HC.** Unroll the update over many layers. The identity path becomes the product $\prod_i H^{\text{res}}_{L-i}$ (mHC Eq. 4). An unconstrained product can grow or shrink without limit. In a 27B model, mHC Fig. 3 measures the largest row sum or column sum of this product (the "Amax Gain Magnitude"). It has "peaks of 3000", and HC "exhibits an unexpected loss surge around the 12k step" (§3.1).
+
+### Why a product of mixing matrices can explode, and why doubly stochastic ones cannot
+
+The identity path of $L$ layers multiplies $L$ mixing matrices. A small error in one matrix becomes large after many layers. A worked example with $n = 2$, and the same matrix in each of 10 layers:
+
+```
+unconstrained, near I:  A = [1.2 0.1]     A^10: row sums 9.79 and 2.59    a gain of almost 10
+                           [0.0 1.1]
+
+doubly stochastic:      D = [0.9 0.1]     D^10 = [0.554 0.446]   row sums 1, 1
+                           [0.1 0.9]            [0.446 0.554]   column sums 1, 1
+```
+
+Each row of a doubly stochastic matrix is a set of weights that sums to 1. Thus each output stream is a **weighted mean** of the input streams, and a mean cannot be larger than the largest input. A product of such matrices is again doubly stochastic, so the bound holds after any number of layers. The cost: the streams become more similar with depth, because each layer averages them. In $D^{10}$, the two streams are already close to their mean.
 
 **The mHC fix.** Constrain $H^{\text{res}}$ to the **doubly stochastic** matrices: non-negative entries, each row and each column sums to 1 (the Birkhoff polytope, mHC Eq. 6). Three properties follow (§4.1):
 * The spectral norm is at most 1, so the map is non-expansive.
@@ -1334,6 +1517,23 @@ $H^{\text{pre}}$ and $H^{\text{post}}$ go through a sigmoid, so they are non-neg
 ### ✍️ Exercise 5 ⭐⭐ — the Sinkhorn-Knopp projection
 
 Start from $M^{(0)} = \exp(\text{logits})$. Then repeat: normalize the columns, then normalize the rows: $M^{(t)} = T_r(T_c(M^{(t-1)}))$ (mHC Eq. 9). The function works on a batch of matrices `(..., n, n)`.
+
+A trace of the algorithm on a positive $2 \times 2$ matrix. Each normalization fixes one set of sums and breaks the other a little. The error becomes smaller at each iteration:
+
+```
+start                       [4 1]
+                            [1 1]
+iteration 1   columns ──►   [0.800 0.500]   rows ──►   [0.615 0.385]    column sums 0.901, 1.099
+                            [0.200 0.500]              [0.286 0.714]
+iteration 2   columns ──►   [0.683 0.350]   rows ──►   [0.661 0.339]    column sums 0.989, 1.011
+                            [0.317 0.650]              [0.328 0.672]
+iteration 3                                 rows ──►   [0.666 0.334]    column sums 0.999, 1.001
+                                                       [0.333 0.667]
+iteration 4                                 rows ──►   [0.667 0.333]    column sums 1.000, 1.000
+                                                       [0.333 0.667]
+```
+
+After each iteration, the rows sum to exactly 1, because the row step is the last one. The column sums go to 1: the error is 0.099, then 0.011, then 0.001. DeepSeek-V4 stops after 20 iterations.
 
 %% code
 def sinkhorn_knopp(logits, iters=20):
@@ -1541,6 +1741,14 @@ The last experiment compares `llmlab.gpt.GPT` (the model of notebook 03) with `M
 |---|---|---|---|
 | GPT | $Q, K, V, O$: $4d^2 = 65{,}536$ | GELU, $d_{ff} = 4d$: $8d^2 = 131{,}072$ | 196,608 |
 | ModernGPT | $Q, O$: $2d^2$, and $K, V$ with $h_{kv} = 2$: $d^2$. Total 49,152 | SwiGLU, $d_{ff} = 3d$: $9d^2 = 147{,}456$ | 196,608 |
+
+```
+parameters of one block, d = 128:
+
+GPT        attention  ████████████████ 65,536      MLP  ████████████████████████████████ 131,072
+ModernGPT  attention  ████████████ 49,152          MLP  ████████████████████████████████████ 147,456
+                      GQA saves 16,384 here  ──────────────►  and SwiGLU uses them here
+```
 
 Thus GQA pays for the wider SwiGLU, and the forward pass has the same number of multiply-adds per token ($\approx 2N$). The "no SwiGLU" variant uses a GELU MLP with $d_{ff} = 576 = 4.5d$, so it also has 196,608 parameters per block. Each model trains for 250 steps with the recipe of `llmlab.gpt` on the same batches. 250 steps is short: this is a quick CPU version.
 
