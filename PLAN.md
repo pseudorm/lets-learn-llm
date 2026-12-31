@@ -519,7 +519,7 @@ I deliver one batch at a time. I stop for your review after each batch. Before e
 ## 7. Decisions
 
 1. **SCA** means **CSA** (Compressed Sparse Attention, DeepSeek-V4). Notebook 08 covers it together with HCA.
-2. **GPUs:** NVIDIA L40S (`g6e.2xlarge` on the EKS cluster `<CLUSTER>`, namespace `<NAMESPACE>`), 1 GPU per node, 2 or more nodes.
+2. **GPUs:** NVIDIA L40S (`g6e.2xlarge` on an EKS cluster), 1 GPU per node, 2 or more nodes.
 5. **Test runs:** `scripts/k8s_test.py` runs the solution notebooks in a pod on the cluster. The `cpu` runner tests the CPU path. The `gpu` runner also runs the 🖥️ cells.
 3. **Trainium:** `trn2.48xlarge`.
 4. **Containers:** use Docker for the Linux-only CPU tests (Triton interpreter, NKI simulator).

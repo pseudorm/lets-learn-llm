@@ -119,10 +119,13 @@ PLATFORM=linux/amd64 scripts/docker_test.sh 13   # the NKI simulator (x86_64 onl
 
 The Docker container mounts only this folder. Docker stores its images in the Docker Desktop VM.
 
-**On the EKS cluster** (`<CLUSTER>`, namespace `<NAMESPACE>`):
+**On an EKS cluster.** The cluster must have Karpenter with a CPU NodePool and a GPU NodePool. Set the names of your cluster in environment variables. The command-line options of `scripts/k8s_test.py` override them.
 
 ```bash
-aws eks update-kubeconfig --region us-east-1 --name <CLUSTER> --alias <CLUSTER> \
+export LLMLAB_K8S_CONTEXT=<CLUSTER> LLMLAB_K8S_NAMESPACE=<NAMESPACE>
+export LLMLAB_K8S_CPU_NODEPOOL=<CPU_NODEPOOL> LLMLAB_K8S_GPU_NODEPOOL=<GPU_NODEPOOL>
+export LLMLAB_AWS_PROFILE=<AWS_PROFILE>
+aws eks update-kubeconfig --region <REGION> --name <CLUSTER> --alias <CLUSTER> \
     --kubeconfig .cache/kubeconfig --profile <AWS_PROFILE>
 .venv/bin/python scripts/k8s_test.py up cpu          # start the CPU runner and install the packages
 .venv/bin/python scripts/k8s_test.py run cpu 03 06   # run notebooks; the outputs come back to solutions/

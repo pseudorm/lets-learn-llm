@@ -5,8 +5,11 @@ once on the pod's volume, runs scripts/run_all.sh there, and copies the
 executed solution notebooks back. The pod opens no ports. Nothing is pushed
 to a registry, and no credentials go into the cluster.
 
-Usage (the defaults are for the <CLUSTER> cluster, namespace <NAMESPACE>):
-    aws eks update-kubeconfig --region us-east-1 --name <CLUSTER> --alias <CLUSTER> \
+Usage:
+    export LLMLAB_K8S_CONTEXT=<CLUSTER> LLMLAB_K8S_NAMESPACE=<NAMESPACE>
+    export LLMLAB_K8S_CPU_NODEPOOL=<CPU_NODEPOOL> LLMLAB_K8S_GPU_NODEPOOL=<GPU_NODEPOOL>
+    export LLMLAB_AWS_PROFILE=<AWS_PROFILE>
+    aws eks update-kubeconfig --region <REGION> --name <CLUSTER> --alias <CLUSTER> \
         --kubeconfig .cache/kubeconfig --profile <AWS_PROFILE>
     python scripts/k8s_test.py up cpu
     python scripts/k8s_test.py run cpu 03 04
@@ -21,9 +24,9 @@ into solutions/ (only for notebooks that passed; gpu runs go to .cache/gpu-solut
 Every kubectl call names --kubeconfig, --context, and --namespace, so nothing
 else is touched. The kube config stays in .cache/ of this repository.
 
-The cpu runner asks Karpenter for an on-demand c-family node (pool
-<CPU_NODEPOOL>). The gpu runner asks for an on-demand g6e node (1 L40S)
-in <GPU_NODEPOOL>. Both cost money while they exist: run "down" after use.
+The cpu runner asks Karpenter for an on-demand c-family node in the
+CPU NodePool. The gpu runner asks for an on-demand g6e node (1 L40S)
+in the GPU NodePool. Both cost money while they exist: run "down" after use.
 """
 
 from __future__ import annotations
@@ -55,13 +58,14 @@ KINDS = {
         STORAGE="150Gi",
     ),
 }
-# Defaults for the <CLUSTER> cluster. Override them with the command-line options.
+# The cluster settings come from environment variables. The command-line options
+# override them. The script stops with an error if a setting is missing.
 DEFAULTS = dict(
-    context="<CLUSTER>",
-    namespace="<NAMESPACE>",
-    cpu_nodepool="<CPU_NODEPOOL>",
-    gpu_nodepool="<GPU_NODEPOOL>",
-    profile="<AWS_PROFILE>",
+    context=os.environ.get("LLMLAB_K8S_CONTEXT"),
+    namespace=os.environ.get("LLMLAB_K8S_NAMESPACE"),
+    cpu_nodepool=os.environ.get("LLMLAB_K8S_CPU_NODEPOOL"),
+    gpu_nodepool=os.environ.get("LLMLAB_K8S_GPU_NODEPOOL"),
+    profile=os.environ.get("LLMLAB_AWS_PROFILE"),
     kubeconfig=str(ROOT / ".cache" / "kubeconfig"),
 )
 # Files that the pod does not need. data/ is excluded because the pod has its own cache.
@@ -263,7 +267,7 @@ def main() -> None:
     ap.add_argument("--namespace", default=DEFAULTS["namespace"])
     ap.add_argument(
         "--nodepool",
-        help="Karpenter NodePool (default: <CPU_NODEPOOL> or <GPU_NODEPOOL>)",
+        help="Karpenter NodePool (default: LLMLAB_K8S_CPU_NODEPOOL or LLMLAB_K8S_GPU_NODEPOOL)",
     )
     ap.add_argument(
         "--profile", default=DEFAULTS["profile"], help="AWS profile for the EKS token"
@@ -277,6 +281,15 @@ def main() -> None:
     )
     a = ap.parse_args()
     nodepool = a.nodepool or DEFAULTS[f"{a.kind}_nodepool"]
+    settings = {
+        "--context (LLMLAB_K8S_CONTEXT)": a.context,
+        "--namespace (LLMLAB_K8S_NAMESPACE)": a.namespace,
+        "--profile (LLMLAB_AWS_PROFILE)": a.profile,
+        f"--nodepool (LLMLAB_K8S_{a.kind.upper()}_NODEPOOL)": nodepool,
+    }
+    missing = [name for name, value in settings.items() if not value]
+    if missing:
+        ap.error("set these options or environment variables: " + ", ".join(missing))
     k = Kube(a.context, a.namespace, a.kubeconfig, a.profile)
     if a.action == "render":
         print(render(a.kind, a.namespace, nodepool))
