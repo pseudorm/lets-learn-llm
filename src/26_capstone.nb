@@ -1,12 +1,13 @@
 %% md
 # 26 — Capstone: pretrain, evaluate, SFT, GRPO, quantize, serve, evaluate again
 
-In this notebook you take one model through the full life cycle of an LLM. The model is a nano Llama with less than one million parameters. Each stage is a short version of a full notebook of the series:
+Every earlier notebook took one stage of an LLM's life and looked at it closely. This one takes a single model through all of them, in order, and asks a question that no single stage can answer: what does the whole thing cost, and does the model you deploy still do what the model you trained did?
 
-```
- text ─► BPE tokenizer ─► pretrain ─► evaluate ─► SFT ─► GRPO ─► quantize ─► serve ─► evaluate again ─► model card
- (02)       (02)           (03, 06)     (04)       (21)   (23)     (17)       (16, 20)     (04)
-```
+The model is a nano Llama with less than one million parameters, small enough that the full life cycle runs on a CPU in a few minutes. Each stage is a short version of a full notebook of the series (the number in brackets):
+
+![The six stages of the pipeline and the result that each one measured](figures/26/pipeline.png)
+
+Read the figure from left to right. The top row is what each stage does to the model: a tokenizer (02), pretraining (03, 06), SFT (21), GRPO (23), quantization (17), and serving (16, 20). The bottom row is what we measured after it, with the evaluation tools of notebook 04. Notice that the accuracy stays at 94.4% through quantization and serving. That isn't automatic, and Sections 6 to 8 show you why it has to be checked.
 
 At the end, a **model card** lists the result and the cost (wall time and FLOPs) of each stage.
 
@@ -26,12 +27,12 @@ At the end, a **model card** lists the result and the cost (wall time and FLOPs)
 * Each major idea has four parts: 📐 **Notation**, 🧭 **Why this design?**, 🧮 **Deep dive** (collapsed), and 🔬 **Test the claim**.
 * The stages depend on each other. Run the cells from top to bottom.
 
-The reference code is in `llmlab/capstone.py`. It repeats small parts of notebooks 06, 16, 17, 21 and 23, so that this notebook runs without them. The full notebook runs on a CPU in a few minutes. All training runs are very short, and the notebook says so at each run. The `🖥️` cells export the model and serve it with `vllm serve` on a GPU.
+The reference code is in `llmlab/capstone.py`. It repeats small parts of notebooks 06, 16, 17, 21 and 23, so this notebook runs without them. The full notebook runs on a CPU in a few minutes. Every training run is very short, and we say so at each one, because a short run changes what the results mean. The `🖥️` cells export the model and serve it with `vllm serve` on a GPU.
 
 %% md
 ## 0. Setup
 
-The cell starts a clock for the whole notebook and makes an empty model card. Each stage adds one row to the card.
+The cell starts a clock for the whole notebook and makes an empty model card. Each stage adds one row to the card as it finishes, so by Section 10 the card fills itself in.
 
 %% code
 import copy
@@ -73,24 +74,24 @@ def stage_clock(store: dict, key: str = "seconds"):
 
 ### 🧭 Why this order?
 
-InstructGPT (Ouyang et al., 2022, §3.1) gives the recipe that most chat models still use. Start with a pretrained model. Fine-tune it on demonstrations (SFT). Then improve it with RL. DeepSeekMath (Shao et al., 2024, §4) uses the same order, with GRPO for the RL stage and a rule-based reward for math.
+The order isn't arbitrary. InstructGPT (Ouyang et al., 2022, §3.1) gives the recipe that most chat models still use: start with a pretrained model, fine-tune it on demonstrations (SFT), then improve it with RL. DeepSeekMath (Shao et al., 2024, §4) uses the same order, with GRPO for the RL stage and a rule-based reward for math.
 
-Each stage needs the one before it:
-* **Pretraining** gives the model the language and most of its knowledge. In a real model, it uses almost all of the compute. Section 10 shows that this nano pipeline is different.
-* **SFT** teaches the format of the answers. Without it, RL starts from a policy that never writes a correct answer, so every reward is 0 and the gradient is 0 (notebook 23 measures this).
-* **RL** improves the policy with a reward. It does not need correct demonstrations, only a way to score an answer.
-* **Quantization and serving** come last, because each changes the numbers that the model computes. Thus you must **evaluate again** after you deploy.
+The reason is that each stage needs what the one before it built:
+* **Pretraining** gives the model the language and most of its knowledge. In a real model it uses almost all of the compute. Section 10 shows that this nano pipeline is different, and why.
+* **SFT** teaches the format of the answers. Skip it, and RL starts from a policy that never writes a correct answer. Then every reward is 0, every advantage is 0, and the gradient is 0: RL has nothing to push on (notebook 23 measures this).
+* **RL** improves the policy with a reward. It doesn't need correct demonstrations, only a way to score an answer. That is its whole selling point, and Section 5 asks whether it pays off here.
+* **Quantization and serving** come last, because each one changes the numbers that the model computes. A model that passed its tests in float32 is not the model behind the endpoint. So you must **evaluate again** after you deploy.
 
 ### The model card
 
-Mitchell et al. (2019, "Model Cards for Model Reporting", §4) propose a short document for each trained model. It has nine sections, for example "Model Details", "Intended Use", "Metrics", "Training Data", and "Quantitative Analyses". Section 10 of this notebook writes a card with these sections. It adds one column that most cards leave out: the cost of each stage.
+A trained model without a description is hard to use safely. Mitchell et al. (2019, "Model Cards for Model Reporting", §4) propose a short document for each model, with nine sections such as "Model Details", "Intended Use", "Metrics", "Training Data", and "Quantitative Analyses". Section 10 writes a card with these sections, plus one column that most cards leave out: the cost of each stage.
 
 ---
 ## 2. Stage 1: pretrain a nano Llama
 
 ### The data and the tokenizer
 
-The data is Tiny Shakespeare (about 1.1 MB). The first 90% of the characters is the training text. The last 10% is the validation text. The tokenizer of notebook 02 learns 256 merges on the training text only. It also gets three special tokens for the chat format of Section 4.
+The data is Tiny Shakespeare (about 1.1 MB). The first 90% of the characters is the training text and the last 10% is the validation text. The tokenizer of notebook 02 learns 256 merges on the training text only, so that nothing about the validation text leaks in through the vocabulary. It also gets three special tokens for the chat format of Section 4.
 
 %% code
 tok_info = {}
@@ -121,7 +122,7 @@ card.append(
 %% md
 ### The model
 
-`C.NanoLlama` is the block of notebook 06: RMSNorm before each sub-layer, rotary position embeddings (RoPE), a SwiGLU feed-forward network, and grouped-query attention (GQA). Llama (Touvron et al., 2023, §2.2) lists the first three changes. The input embedding and the output layer share one matrix (tied embeddings), as in small models such as SmolLM2.
+`C.NanoLlama` is the block of notebook 06: RMSNorm before each sub-layer, rotary position embeddings (RoPE), a SwiGLU feed-forward network, and grouped-query attention (GQA). Llama (Touvron et al., 2023, §2.2) lists the first three changes. The input embedding and the output layer share one matrix (tied embeddings), as in small models such as SmolLM2. Tying matters more at this size than at a large one: the $V \times d$ matrix is about 66 k of the 853 k parameters, so a second copy would add about 8%.
 
 ### 📐 Notation
 
@@ -152,16 +153,22 @@ print(
 %% md
 ### Count the cost: FLOPs per token
 
-A model card needs the cost of each stage. The standard estimate of training compute is $C \approx 6ND$: 2 FLOPs per weight for the forward pass, and 4 for the backward pass (Kaplan et al., 2020, §2.1). This estimate leaves out two terms: the attention scores, and (with Kaplan's $N$) the output layer. For a nano model, these terms are not small.
+A model card needs the cost of each stage, and for that you need the cost of one token. The standard shortcut is $C \approx 6ND$: 2 FLOPs per weight for the forward pass (one multiply and one add), and 4 for the backward pass, which computes two gradients for each weight use (Kaplan et al., 2020, §2.1). It's a good shortcut for big models. But it leaves out two terms: the attention scores, and (with Kaplan's $N$, which excludes embeddings) the output layer. For a nano model, neither is small.
 
-`torch.utils.flop_counter.FlopCounterMode` counts the FLOPs of each matrix multiplication that PyTorch runs. It counts 2 FLOPs for each multiply-add. Your function must give the same number as the counter.
+So we count exactly instead. A token passes through a fixed list of matrix multiplications, and each one costs 2 FLOPs per multiply-add. The figure draws the 7 weight matrices of one block to scale, so the area of each one is its cost:
+
+![The seven weight matrices of one block drawn to scale, with their FLOPs per token](figures/26/block_matmuls.png)
+
+Look at two things. First, the MLP (the three brown matrices) is three quarters of the block, because $d_{ff} = 3d$ and there are three of them. Second, GQA shows up directly: with $h_{kv} = 1$, `wk` and `wv` have output width $h_{kv} d_k = 64$, half of `wq`. One block costs $393{,}216$ FLOPs per token in its linear layers, the same for every token. Attention is different: a token's query meets $T$ keys and $T$ values, so its cost grows with the position in the sequence.
+
+`torch.utils.flop_counter.FlopCounterMode` counts the FLOPs of each matrix multiplication that PyTorch runs, at 2 FLOPs per multiply-add. Your function must give the same number as the counter.
 
 ### ✍️ Exercise 1 ⭐⭐ — FLOPs of one token
 
 Count the matrix multiplications of one token in a sequence of length $T$:
 * Each `nn.Linear` with $n_{in}$ inputs and $n_{out}$ outputs costs $2\,n_{in}\,n_{out}$. Each block has 7 linear layers: `wq`, `wk`, `wv`, `wo`, `w_gate`, `w_up`, `w_down`. The model has one more, `lm_head`.
-* Attention costs two products in each block: $QK^\top$ and $AV$. For one token and one query head, each costs $2\,T\,d_k$. The counter does not subtract the masked half of a causal mask.
-* For training, the backward pass of a linear layer costs 2× its forward pass. The backward pass of attention costs 2.5× (5 products instead of 2).
+* Attention costs two products in each block: $QK^\top$ and $AV$. For one token and one query head, each costs $2\,T\,d_k$. The counter does not subtract the masked half of a causal mask, because PyTorch multiplies the full matrices and masks afterwards.
+* For training, the backward pass of a linear layer costs 2× its forward pass (one product for the input gradient, one for the weight gradient). The backward pass of attention costs 2.5× (5 products instead of 2).
 
 %% code
 def flops_per_token(cfg, T, train=False):
@@ -227,7 +234,7 @@ passed(1)
 %% md
 ### 🔬 Test the claim: 6N is a low estimate for a nano model
 
-Kaplan et al. (2020, §2.1) drop the attention term for models with $d_{model} > n_{ctx}/12$. They also do not count the embedding matrices in $N$. The cell splits the training FLOPs of one token into parts.
+Kaplan et al. (2020, §2.1) drop the attention term for models with $d_{model} > n_{ctx}/12$, and they don't count the embedding matrices in $N$. Both choices are safe for a model with $d$ in the thousands. Here $d = 128$ and $n_{ctx} = 128$, far from that regime. The cell splits the training FLOPs of one token into its parts, and compares the total with two versions of $6N$.
 
 %% code
 _T = 128
@@ -261,11 +268,17 @@ for label, n_params in [
     )
 
 %% md
-**Result.** The attention term is about 15% of the cost. Its share grows with $T/d$, and here $T = d = 128$. $6N$ with all the parameters is closer, but it is still low. For a large model ($d$ in the thousands) the linear layers dominate, and $6N$ is a good estimate. This notebook uses the exact count of Exercise 1 for every stage.
+**Result.** Here are the printed numbers as a picture:
+
+![The training FLOPs of one token split into parts, against two 6N estimates, and the attention share as a function of T](figures/26/flop_budget.png)
+
+On the left, the exact count is 6.032 MFLOPs per token. $6N$ with Kaplan's non-embedding $N$ gives 4.726, which is 78% of it: it is almost exactly the brown bar, the linear layers of the blocks, and nothing else. $6N$ with all the parameters gets 85%, because the tied embedding counts once and stands in for the `lm_head`. Neither one sees attention, which is 15% of the cost here.
+
+The right panel shows why this is a small-model problem. Attention grows with $T$ and $d$, while the linear layers grow with $d^2$, so the share of attention follows $T/d$. Our model has $T = d = 128$ and sits at 15.2%. Scale the same shapes to $d = 4096$ and the share at $T = 128$ is below 1%: there, $6N$ is a good estimate. This notebook uses the exact count of Exercise 1 for every stage.
 
 ### Train
 
-The cell trains for 600 steps of 16 × 128 tokens, about 1.2 M tokens. This is very short. Chinchilla (Hoffmann et al., 2022, Table 3) gives 8.0 billion tokens for a compute-optimal 400M model, about 20 tokens per parameter. With 20 tokens per parameter, this model needs about 17 M tokens.
+The cell trains for 600 steps of 16 × 128 tokens, about 1.2 M tokens. That is very short. Chinchilla (Hoffmann et al., 2022, Table 3) gives 8.0 billion tokens for a compute-optimal 400M model, about 20 tokens per parameter. At 20 tokens per parameter, this model would need about 17 M tokens, 14 times more than it gets. We stop early because the point is the pipeline, not the best possible base model, and Section 10 shows what this choice does to the cost budget.
 
 %% code
 pretrain_info = {}
@@ -298,11 +311,11 @@ plt.show()
 
 ### Perplexity and bits per byte
 
-Notebook 04 defines both metrics:
-* **Perplexity** is $\exp(\text{mean NLL per token})$. It depends on the tokenizer: a tokenizer with longer tokens has fewer, harder predictions.
-* **Bits per byte** divides the total NLL (in bits) by the number of UTF-8 bytes of the text. It does not depend on the tokenizer.
+The training loss tells you the model is learning, but a number like "3.1 nats per token" is hard to compare with anything. Notebook 04 defines two metrics that help:
+* **Perplexity** is $\exp(\text{mean NLL per token})$, roughly "how many tokens the model hesitates between". It depends on the tokenizer: a tokenizer with longer tokens makes fewer but harder predictions, so the same model can have very different perplexities under two tokenizers.
+* **Bits per byte** divides the total NLL (in bits) by the number of UTF-8 bytes of the text. The text has the same bytes whatever the tokenizer, so this metric doesn't depend on it.
 
-The cell scores 32,768 validation tokens in windows of 128. For context, it also scores two baselines that see no context: a uniform model, and the unigram frequencies of the training tokens.
+A number means more next to a baseline. The cell scores 32,768 validation tokens in windows of 128, and it also scores two baselines that see no context: a uniform model, and the unigram frequencies of the training tokens.
 
 %% code
 base_eval = {}
@@ -331,11 +344,11 @@ print_metrics_row("unigram (no context)", unigram_nll)
 print_metrics_row("nano Llama, 600 steps", nll)
 
 %% md
-The model is far better than the unigram baseline, so it uses the context. A character model of notebook 01 or 03 reports nats per character. Compare it with bits per byte, not with perplexity.
+The model is far better than the unigram baseline: 2.264 bits per byte against 3.842. The unigram model knows which tokens are common but sees no context, so the whole gap is what the model gets from the context. If you want to compare with a character model of notebook 01 or 03, which reports nats per character, use bits per byte, not perplexity: the two models predict different units.
 
 ### A small task: the true word order
 
-A loss is not a task. The cell makes a small cloze task from the validation text, in the style of notebook 04. Each item has 200 characters of context and four continuations of 8 words. One continuation is the true text. The other three have the same words in a random order. Thus all four choices have the same characters, and only a model that knows the language can find the true order. Chance is 25%.
+A loss is not a task. A model can lower its loss by getting common words right and still not know how sentences are built. So the cell makes a small cloze task from the validation text, in the style of notebook 04. Each item has 200 characters of context and four continuations of 8 words. One continuation is the true text. The other three have the same words in a random order. All four choices therefore have the same characters, so word frequency can't help: only a model that knows how English (well, Shakespeare's English) orders words can find the true one. Chance is 25%.
 
 The scorer `make_gpt_scorer` of `llmlab.eval` works with this model, because `NanoLlama` returns `(logits, loss)` and has `cfg.block_size`. `bootstrap_ci` gives a 95% confidence interval.
 
@@ -398,20 +411,20 @@ card.append(
 )
 
 %% md
-**Result.** With random weights the score is near chance, as it must be. The pretrained model finds the true order much more often, and the two confidence intervals do not overlap. The FLOPs of the cloze task use the mean length of a scored sequence, so they are an estimate.
+**Result.** With random weights the score is 25.5%, near chance, as it must be: this run checks that the task has no shortcut. The pretrained model picks the true order 95.0% of the time, and the two confidence intervals (19.5% to 31.5%, and 92.0% to 98.0%) are far apart. So 600 short steps already taught real word order. The FLOPs of the cloze task use the mean length of a scored sequence, so they are an estimate.
 
 ---
 ## 4. Stage 3: supervised fine-tuning (SFT)
 
 ### The chat format
 
-The base model continues text. A chat model must answer a question and then stop. SFT teaches this with demonstrations in a **chat template**:
+The base model continues text. Give it a question and it writes more text that looks like the question, and it never stops by itself. A chat model must answer and then stop. SFT teaches this with demonstrations in a **chat template**:
 
 ```
 <|user|>What is 47+85?<|end|><|assistant|>132<|end|>
 ```
 
-The task is two-digit addition, the same task as notebook 23. `C.ArithmeticChat` makes all 8,100 pairs $(a, b)$ with $10 \le a, b \le 99$. It keeps 500 pairs for the test and trains on the other 7,600. A rule scores an answer: the text before the first `<|end|>` must be the correct sum.
+The special tokens act like stage directions: `<|assistant|>` says "your turn", and `<|end|>` says "stop here". The task is two-digit addition, the same task as notebook 23. `C.ArithmeticChat` makes all 8,100 pairs $(a, b)$ with $10 \le a, b \le 99$. It keeps 500 pairs for the test and trains on the other 7,600. A rule scores an answer: the text before the first `<|end|>` must be the correct sum.
 
 %% code
 task = C.ArithmeticChat(tok, n_test=500, seed=0)
@@ -424,7 +437,7 @@ print(
 print(f"accuracy of the base model (greedy): {C.accuracy(model, task, task.test):.1%}")
 
 %% md
-The tokenizer splits each digit into its own token: the GPT-4 pattern splits numbers into groups of at most 3 digits, and the Shakespeare text has almost no digits to merge. Thus each prompt has the same length, and a batch needs no padding.
+The base model scores 0.0%, which is what you should expect: it has never seen digits used this way. Notice also how the tokenizer cut the row. Each digit is its own token: the GPT-4 pattern splits numbers into groups of at most 3 digits, and the Shakespeare text has almost no digits to merge. So every prompt has the same length (12 tokens), and a batch needs no padding.
 
 ### 📐 Notation
 
@@ -437,6 +450,12 @@ The tokenizer splits each digit into its own token: the GPT-4 pattern splits num
 
 The SFT loss is the mean NLL of the response tokens only:
 $$\mathcal{L}_{\text{SFT}} = -\frac{1}{\sum_t m_t}\sum_t m_t \log q_\theta(y_t \mid x_{\le t}).$$
+
+The tricky part is the index. A language model at position $t$ predicts the *next* token, so the target $y_t$ is the row token at $t + 1$. The mask lives on the targets, and that shifts everything by one place. Here is the row of 47+85 with $T = 16$:
+
+![The SFT row for 47+85: the row, the inputs x, the shifted targets y, and the loss mask](figures/26/sft_mask.png)
+
+Follow the red arrows. The input at position 11 is `<|assistant|>`, and its target is `1`, the first digit of the answer. So the first unmasked target is at $P - 1 = 11$, not at $P = 12$, even though the answer starts at row position 12. The last unmasked target is `<|end|>` at position 14. Everything else, the prompt and the trailing padding, gets the target `-100`.
 
 ### ✍️ Exercise 2 ⭐ — an SFT example with a loss mask
 
@@ -499,13 +518,13 @@ passed(2)
 %% md
 ### 🧭 Why mask the prompt?
 
-The prompt comes from the user, not from the model. A loss on the prompt teaches the model to write questions, and it spends model capacity on text that the model never writes at inference time. Notebook 21 measures the effect. InstructGPT trains SFT on labeler demonstrations (Ouyang et al., 2022, §3.5).
+The prompt comes from the user, not from the model. A loss on the prompt would teach the model to write questions, which it never has to do at inference time, and it would spend some of a very small model's capacity on that. It would also dilute the signal: here the prompt is 12 tokens and the answer only 3 or 4, so most of the loss would go to text that doesn't matter. Notebook 21 measures the effect. InstructGPT trains SFT on labeler demonstrations (Ouyang et al., 2022, §3.5).
 
 ### 🔬 Test the claim: SFT on a narrow task makes the model forget
 
-The SFT data has one format and 10 digits. With only this data, the model can forget the language that it learned in pretraining. InstructGPT saw a similar problem after RL and named it an "alignment tax" (Ouyang et al., 2022, §4.2). Their fix (PPO-ptx, Eq. 2) mixes the pretraining loss into the RL loss.
+The SFT data is narrow: one format, 10 digits, and a few fixed words. A model trained only on it has no reason to keep what it learned about Shakespeare, and gradient descent will happily reuse those weights for addition. InstructGPT saw a similar problem after RL and named it an "alignment tax" (Ouyang et al., 2022, §4.2). Their fix (PPO-ptx, Eq. 2) mixes the pretraining loss into the RL loss, so the model keeps paying attention to ordinary text.
 
-The cell trains two copies for 1,200 steps of 64 rows. One copy sees only chat examples. The other copy replaces 25% of each batch with 16-token windows of the pretraining text. The cell then measures the arithmetic accuracy and the validation loss on Shakespeare.
+We test the same idea on SFT. The cell trains two copies for 1,200 steps of 64 rows. One copy sees only chat examples. The other replaces 25% of each batch with 16-token windows of the pretraining text. The cell then measures the arithmetic accuracy and the validation loss on Shakespeare.
 
 %% code
 sft = {}
@@ -539,9 +558,13 @@ for name, run in sft_runs.items():
     print(f"{name:30s} {run['acc']:14.1%} {run['val']:24.3f}")
 
 %% md
-**Result.** With chat data only, the validation loss on Shakespeare becomes many times larger than the loss of a uniform model ($\log V \approx 6.2$). The model is now confidently wrong on all ordinary text. The mix keeps the loss close to the pretrained value.
+**Result.** The two panels show the two sides of the trade:
 
-The accuracy after 1,200 steps is not stable. In our test runs with 4 seeds and the same data, 3 runs learned addition (more than 90%) and one run stayed near 20%. The number of CPU threads also changes the result, because it changes the order of the float sums. Thus your accuracy can be different from the accuracy in the saved outputs.
+![Test accuracy and Shakespeare validation loss for the pretrained model and the two SFT runs](figures/26/sft_forgetting.png)
+
+With chat data only, the Shakespeare loss goes from 3.150 to 16.859 nats per token. That is far worse than the uniform model ($\log V \approx 6.2$, the dashed line), which knows nothing. A loss above uniform means the model is *confidently wrong*: it puts high probability on the wrong tokens, most likely the digits and chat tokens it now sees all the time. The mix keeps the loss at 3.353, close to the pretrained value.
+
+The mixed run also learned addition much better in this run (90.4% against 8.0%), but don't read too much into that one comparison. The accuracy after 1,200 steps is not stable. In our test runs with 4 seeds and the same data, 3 runs learned addition (more than 90%) and one run stayed near 20%. The number of CPU threads also changes the result, because it changes the order of the float sums. So your accuracy can be different from the accuracy in the saved outputs. The loss result is the robust one.
 
 The capstone continues with the mixed model.
 
@@ -583,6 +606,8 @@ card.append(
 ---
 ## 5. Stage 4: GRPO with a verifiable reward
 
+SFT copied correct answers. GRPO does something different: it lets the model try, checks each try with a rule, and makes the tries that did better than their siblings more likely. It needs no demonstrations at all, only the checker.
+
 ### 📐 Notation
 
 | Symbol | Meaning | Shape |
@@ -595,9 +620,21 @@ card.append(
 | $\rho_{i,t} = \dfrac{\pi_\theta(o_{i,t}\mid q, o_{i,<t})}{\pi_{\theta_{old}}(o_{i,t}\mid q, o_{i,<t})}$ | probability ratio of the token to the sampling policy | `(N, L)` |
 | $\varepsilon$, $\beta$ | clip range, KL coefficient | 0.2, 0.04 |
 
+The "group-relative" part is the key idea. A reward of 1 says little on its own: on an easy prompt every sample gets 1. So GRPO grades each completion against the other completions of the *same* prompt, like grading on a curve within one class:
+
+![Advantages of two groups of 8 completions: a mixed group and an all-correct group](figures/26/group_advantage.png)
+
+In the left group, 6 of 8 are correct, so the mean is 0.75 and the (sample) std is 0.463. Each correct answer gets $(1 - 0.75)/0.463 = +0.54$, a mild push up, and each wrong one gets $(0 - 0.75)/0.463 = -1.62$, a strong push down. The rarer an outcome is in the group, the larger its advantage. In the right group, every answer is correct, the std is 0, and every advantage is 0: that prompt teaches nothing this step. (The code adds $10^{-4}$ to the std so this case gives 0, not 0/0.) The training log below counts these "groups with zero advantage", and they are a third of all groups by the end.
+
 The GRPO objective (Shao et al., 2024, Eq. 3) is the mean over the group, and over the tokens of each completion, of
 $$\min\big(\rho_{i,t}\hat A_i,\ \operatorname{clip}(\rho_{i,t}, 1-\varepsilon, 1+\varepsilon)\hat A_i\big) - \beta\,\mathbb{D}_{KL}[\pi_\theta \Vert \pi_{ref}].$$
 The KL term uses the estimator of Eq. 4 for each token: $\dfrac{\pi_{ref}}{\pi_\theta} - \log\dfrac{\pi_{ref}}{\pi_\theta} - 1$.
+
+Each step makes $\mu$ gradient updates on the same samples, so the policy drifts away from the policy that sampled them. The ratio $\rho$ measures that drift for each token, and the clip limits how far one batch of samples can drag the policy:
+
+![The clipped objective of one token for a positive and a negative advantage, and the KL estimator](figures/26/clip_and_kl.png)
+
+With $\hat A = +1$ (left), raising the token's probability helps, but only until $\rho = 1.2$. Past that, the objective is flat and the gradient is 0: this batch has had its say. With $\hat A = -1$ (middle), the same happens at $\rho = 0.8$ in the other direction. Note what the $\min$ does *not* clip: if a step went the wrong way (a bad token became more likely), the slope stays, so the loss can always undo a mistake. The right panel is the KL estimator as a function of $x = \log(\pi_{ref}/\pi_\theta)$: it is $e^x - x - 1$, which is never negative and is 0 only when the two policies agree on the token. It's a leash to the SFT model.
 
 ### ✍️ Exercise 3 ⭐⭐ — the GRPO loss
 
@@ -676,9 +713,9 @@ passed(3)
 %% md
 ### 🔬 Test the claim: a warmup protects the first RL steps
 
-Adam divides each gradient by its running RMS. In the first step, this makes the step of almost every weight about equal to the learning rate, whatever the size of its gradient. For a small model that is close to a good policy, one such step can change the policy a lot.
+Adam divides each gradient by its running RMS. At the very first step, that running RMS is just the size of the current gradient, so the update of almost every weight comes out at about the learning rate, whatever the size of its gradient. Weights that barely mattered get the same full-size nudge as the important ones. For a small model that is already close to a good policy, one such step can change the policy a lot.
 
-The cell runs 5 GRPO steps at the learning rate $5\cdot10^{-4}$, with and without a linear warmup over 10 steps. It prints the KL to the reference model at each step.
+A warmup is the standard fix: it starts the learning rate near 0, so that the first steps are small while Adam's statistics settle. The cell runs 5 GRPO steps at the learning rate $5\cdot10^{-4}$, with and without a linear warmup over 10 steps, and prints the KL to the reference model at each step.
 
 %% code
 for warmup_steps in [1, 10]:
@@ -697,7 +734,11 @@ for warmup_steps in [1, 10]:
 del policy
 
 %% md
-**Result.** Without a warmup, the KL after the first step is many times larger than with the warmup: the first update moves the policy far from the reference. With the warmup, the KL starts near 0 and grows slowly. The capstone uses a smaller learning rate and a warmup of 5 steps.
+**Result.** The log scale makes the gap clear:
+
+![KL to the reference after each of 5 GRPO steps, with and without warmup](figures/26/warmup_kl.png)
+
+Without a warmup, the KL after the first step is 258.8. That is not a small adjustment: the policy now disagrees violently with the SFT model, and the next steps spend their effort coming back (75.7, then 1.3). With the warmup, the KL starts at 0.008 and stays below 0.04. For the real run, the capstone uses a smaller learning rate and a warmup of 5 steps.
 
 ### Train with GRPO
 
@@ -772,13 +813,15 @@ card.append(
 )
 
 %% md
-**Result.** Read the printed interval. The paired difference compares the two models on the same 500 problems, so it is more precise than two separate accuracies. The validation loss on Shakespeare stays close to the SFT value: the KL term and the small learning rate keep the policy near the reference. The reward curve is noisy, because each step has only 512 samples.
+**Result.** GRPO moves greedy accuracy from 90.4% to 94.4%, and the sampled accuracy (one try at temperature 1) from 71.7% to 79.9%. Is the +4.0 points real? The paired difference answers that. It compares the two models on the same 500 problems, item by item, so it cancels out how hard each problem is, and it is more precise than two separate accuracies. Its 95% interval is +1.8% to +6.2%, which doesn't include 0, so in this run the gain is real.
 
-A short RL run is fragile. The accuracy of the SFT model, and the gain of 60 GRPO steps, change a lot with the seed and even with the number of CPU threads, because the float sums change. Notebook 23 compares seeds and variants.
+The validation loss on Shakespeare barely moves (3.353 to 3.360): the KL term and the small learning rate keep the policy near the reference. The reward curve is noisy, because each step has only 512 samples.
+
+A short RL run is fragile, though. The accuracy of the SFT model, and the gain of 60 GRPO steps, change a lot with the seed and even with the number of CPU threads, because the float sums change. Notebook 23 compares seeds and variants.
 
 ### 🔬 Test the claim: is RL better than more SFT?
 
-GRPO needs only a checker, not correct demonstrations. Here you have the demonstrations, so a fair question is: what does the same wall time of SFT give? The cell continues the SFT model with more SFT steps for about the wall time of the GRPO run.
+GRPO needs only a checker, not correct demonstrations. But here you *have* the demonstrations, so the fair question is: what would the same wall time of SFT give? The cell continues the SFT model with more SFT steps for about the wall time of the GRPO run.
 
 %% code
 more_sft_model = copy.deepcopy(sft_model)
@@ -808,12 +851,22 @@ print(
 del more_sft_model
 
 %% md
-**Result.** In the same wall time, more SFT gives a much higher accuracy than GRPO. On this task, SFT gets a dense signal: the correct digit at each position. GRPO gets one bit for each completion. Thus, when you have correct demonstrations, more SFT is a strong baseline. RL is the tool for tasks where you can check an answer but you cannot write it, for example long proofs, or code with unit tests. Notebook 23 shows the DeepSeek-R1 recipe that uses both.
+**Result.** In the same wall time (108 s against 107 s), 1,650 more SFT steps reach 95.8%, a little above GRPO's 94.4%. Both are near the top, so on 500 items this gap is within the noise, but the lesson holds: RL didn't win. That makes sense once you compare the signals. SFT gets a dense signal: the correct digit at each position. GRPO gets one bit for each completion, and about a third of its groups give no signal at all.
+
+So when you have correct demonstrations, more SFT is a strong baseline. RL is the tool for tasks where you can check an answer but you can't write it, for example long proofs, or code with unit tests. Notebook 23 shows the DeepSeek-R1 recipe that uses both.
 
 ---
 ## 6. Stage 5: quantize
 
-The weights are float32: 4 bytes for each weight. Group-wise integer quantization (notebook 17) stores each weight in $b$ bits, plus one scale for each group of $g$ weights along a row.
+The weights are float32: 4 bytes for each weight. During decoding, a model reads every weight once per token, so fewer bytes means faster serving and a smaller GPU. Group-wise integer quantization (notebook 17) stores each weight in $b$ bits, plus one scale for each group of $g$ weights along a row.
+
+The question is how to pick the scale. A $b$-bit integer has only $2^b - 1$ usable levels (15 for INT4), spaced evenly from $-q_{max}$ to $+q_{max}$. The scale stretches that ruler over the weights, and it must stretch far enough to reach the largest one. That's where the trouble starts:
+
+![INT4 quantization of one row with an outlier: one scale for the row versus one scale per group of 4](figures/26/group_quant.png)
+
+The row has one outlier, 2.10, and seven small weights. With one scale for the row (blue), $s = 2.10/7 = 0.300$, so the levels are 0.3 apart. Every small weight has to round to 0 or ±0.3: three of them become 0, and the relative error is 10.0%. Split the row into groups of 4 (green), and the first group never sees the outlier. Its scale is $0.31/7 = 0.0443$, the levels are 7 times closer (right panel), and the four small weights keep their values to about 0.01. Only the second group still pays for the outlier, and the error drops to 7.1%.
+
+The cost is storage: one extra 16-bit scale for every $g$ weights. With $g = 32$ and $b = 4$, that's 16 bits on top of 128, or 12.5% more than the bare 4-bit weights. (A per-row scale costs a little too, so against INT4 per row the total grows by only 6%, as the table below shows.)
 
 ### ✍️ Exercise 4 ⭐ — group-wise INT-$b$ quantization (symmetric absmax)
 
@@ -876,7 +929,7 @@ passed(4)
 %% md
 ### Measure the loss of quality
 
-`C.quantize_model` quantizes each linear weight in the blocks. The tied embedding stays in float32, as in most INT4 weight-only formats. The cell measures the validation loss (more tokens than the test, so less noise), the arithmetic accuracy, and the bytes of the weights with one 16-bit scale for each group.
+`C.quantize_model` quantizes each linear weight in the blocks. The tied embedding stays in float32, as in most INT4 weight-only formats, because it is a lookup table as well as the output layer, and its errors go straight into the logits. The cell measures the validation loss (on more tokens than the test, so with less noise), the arithmetic accuracy, and the bytes of the weights with one 16-bit scale for each group.
 
 %% code
 quant_info = {}
@@ -938,13 +991,19 @@ card.append(
 )
 
 %% md
-**Result.** INT8 changes the loss by a very small amount. INT4 per row costs more. Groups of 32 give a loss that is equal to or lower than the per-row loss, for 6% more bytes. INT3 costs more again, and INT2 breaks the model. The accuracies are on 500 problems, so a difference of a few points is noise (95% intervals are about ±4 points). The loss on 32,768 tokens is the more precise metric.
+**Result.** Plot the printed table as bytes against quality:
+
+![Validation loss and test accuracy against weight bytes for each quantization format](figures/26/quant_tradeoff.png)
+
+INT8 is free: a quarter of the bytes (25.4%), the same loss to the fourth decimal, the same accuracy. INT4 per row costs 0.016 nats and drops the accuracy to 78.4%. Groups of 32 give a loss that is equal to or lower than the per-row loss (3.3726 against 3.3753), for 6% more bytes (710,656 against 671,744). INT3 costs more again, and INT2 breaks the model (5.4%).
+
+Notice how different the two panels look. The loss of INT4 and INT3 barely moves, but the accuracy falls by 14 to 45 points. Exact-match arithmetic is unforgiving: one wrong digit is a wrong answer. And the accuracies are on 500 problems, so a difference of a few points is noise (95% intervals are about ±4 points, the gray bars). The loss on 32,768 tokens is the more precise metric, which is why we use it to compare INT4 per row with INT4 in groups.
 
 GPTQ (Frantar et al., 2023, §5) reports the same effect of groups at a large scale: groups of 128 improve the 4-bit perplexity of OPT-175B and BLOOM-176B. The capstone deploys the INT8 model.
 
 ### 🔬 Test the claim: groups help because of outliers in a row
 
-A per-row scale must cover the largest value of the whole row. Then the small values of the row get few levels. A small group has a smaller maximum, so its levels are closer together.
+The figure at the start of this section made a claim: a per-row scale has to cover the largest value of the whole row, so the small values of the row get few levels, while a small group has a smaller maximum and closer levels. If that is the mechanism, then the gain of groups should track how much smaller the group maximum is.
 
 The cell measures two numbers for each weight of block 0, per row and with groups of 32:
 * The mean ratio $\max|w| / \operatorname{rms}(w)$ of a row or a group. A larger ratio puts the levels farther apart, relative to a typical weight.
@@ -991,16 +1050,26 @@ for name, weight in [
     )
 
 %% md
-**Result.** For each weight, a group of 32 has a smaller max/RMS ratio than a full row, and INT4 with groups has a smaller error. The two ratios in each line are almost equal: the error of round-to-nearest grows with the distance between the levels. `w_down` has the largest outliers in its rows, so it gains the most. Notebook 17 shows the outlier features of activations, which make INT8 activations much harder than INT8 weights.
+**Result.** For each weight, a group of 32 has a smaller max/RMS ratio than a full row, and INT4 with groups has a smaller error. The test is in the two "ratio" columns: they are almost equal in every line (1.18 and 1.19 for `wq`, 1.34 and 1.36 for `w_down`). That is what the mechanism predicts: the error of round-to-nearest is proportional to the distance between levels, and that distance is proportional to max/RMS. `w_down` has the largest outliers in its rows, so it gains the most.
+
+These are *weight* outliers, and they are mild. Notebook 17 shows the outlier features of activations, which are far larger and are why INT8 activations are much harder than INT8 weights.
 
 ---
 ## 7. Stage 6: serve with continuous batching
 
-A server gets requests at different times, with different lengths. **Static batching** starts a batch, and waits until the longest request of the batch is done. **Continuous batching** (iteration-level scheduling) decides after **each** step: it removes the requests that are done and adds waiting requests to the free places. The vLLM paper (Kwon et al., 2023, §2.3) describes this method, from Orca (Yu et al., 2022).
+A server gets requests at different times, with different lengths. The GPU is most efficient when it decodes many requests in one forward pass, so it batches them. The question is when a request may join the batch.
+
+**Static batching** starts a batch and waits until the longest request of the batch is done before it lets anyone new in. **Continuous batching** (iteration-level scheduling) decides after **each** step: it removes the requests that are done and puts waiting requests into the free places. The vLLM paper (Kwon et al., 2023, §2.3) describes this method, from Orca (Yu et al., 2022).
 
 `C.Engine` is a minimal engine:
 * A **KV cache** with `n_slots` rows. Each running request owns one row (one "slot") until it is done. Notebook 16 replaces the slots with paged blocks.
 * `step()` calls the scheduler, runs one **prefill** forward pass for each new request, then one **decode** forward pass for all other running requests together.
+
+The figure runs the engine's step loop (without a model) on 10 requests that want 8, 2, 3, 2, 6, 2, 3, 2, 7, and 2 tokens, with 4 slots:
+
+![Slots over engine steps for static and continuous batching on 10 requests of mixed lengths](figures/26/continuous_batching.png)
+
+In the static run (top), R0 wants 8 tokens, so slots 1 to 3 finish early and then sit idle (gray) until step 8, when R0 is done. The same happens again with R4 and then R8. In the continuous run (bottom), each slot takes the next waiting request at the step after its last request finished, so the gray is all at the end. The work is the same, 10 prefills and the same decode tokens, but continuous batching needs 22 forward passes instead of 28 and finishes in 14 steps instead of 22.
 
 ### ✍️ Exercise 5 ⭐⭐⭐ — the scheduler
 
@@ -1084,7 +1153,7 @@ passed(5)
 %% md
 ### 🔬 Test the claim: continuous batching wins when the lengths differ
 
-The cell sends 64 requests with 8 slots. In one run all requests want 16 tokens. In the other run the lengths are 2, 4, 8, or 60 tokens. The cell counts the forward passes and measures the wall time.
+The figure in the previous section predicts two things: if all requests have the same length, the two schedulers should do exactly the same work, because every slot frees at the same step anyway. If the lengths differ, continuous batching should need fewer passes. The cell sends 64 requests to 8 slots. In one run all requests want 16 tokens. In the other run the lengths are 2, 4, 8, or 60 tokens. The cell counts the forward passes and measures the wall time.
 
 %% code
 bench_prompts = [
@@ -1113,11 +1182,15 @@ for label, new_tokens in [
         )
 
 %% md
-**Result.** With equal lengths, the two schedulers do the same work. With mixed lengths, a static batch waits for its 60-token request, and the other slots are empty. Continuous batching fills each free slot at the next step, so it needs fewer passes and less time. The token counts are equal in each pair of runs.
+**Result.** Both predictions hold:
+
+![Forward passes and tokens per second of the two schedulers on equal and mixed lengths](figures/26/batching_bench.png)
+
+With equal lengths, both schedulers need 184 forward passes and run at about 2,100 tokens per second. With mixed lengths, a static batch that holds a 60-token request keeps its other 7 slots idle for most of its life: it needs 536 passes. Continuous batching fills each free slot at the next step and needs 229, about twice the throughput (1,903 against 972 tokens per second). The token counts are equal in each pair of runs, so the whole gain is less waiting, not less work.
 
 ### An HTTP endpoint
 
-`C.serve_http` puts the engine behind a small server with the two routes of the OpenAI API that the evaluation needs: `GET /v1/models` and `POST /v1/completions`. The server binds to `127.0.0.1`, so only this machine can connect. It has no authentication, so do not bind it to another address. `vllm serve` gives the same API (Section 9).
+`C.serve_http` puts the engine behind a small server with the two routes of the OpenAI API that the evaluation needs: `GET /v1/models` and `POST /v1/completions`. The server binds to `127.0.0.1`, so only this machine can connect. It has no authentication, so do not bind it to another address. `vllm serve` gives the same API (Section 9), which is why the same evaluation code works against both.
 
 %% code
 srv_info = {}
@@ -1137,7 +1210,7 @@ print(
 ---
 ## 8. Stage 7: evaluate the endpoint
 
-Evaluate the system that you deploy, not only the checkpoint. The endpoint runs a different code path: the INT8 weights, the KV cache, the batch of the engine, and the tokenizer of the server. `C.eval_endpoint` sends the 500 test prompts over HTTP and scores the text that comes back.
+Evaluate the system that you deploy, not only the checkpoint. It's tempting to think the endpoint is "the same model", but it runs a different code path: INT8 weights, a KV cache instead of full recomputation, batches made by the engine, and the tokenizer of the server. A bug in any of them (a wrong position in the cache, a lost special token) would pass every offline test. `C.eval_endpoint` sends the 500 test prompts over HTTP and scores the text that comes back.
 
 %% code
 with stage_clock(srv_info):
@@ -1183,20 +1256,26 @@ card.append(
 )
 
 %% md
-**Result.** The endpoint gives the same score as the offline evaluation on each item. This is the expected result here: one process, the same weights, the same tokenizer, and float32 math. A real server can differ: `vllm serve` computes in 16-bit floats, and its batch shapes change the order of the sums. Section 9 measures this on a GPU.
+**Result.** The endpoint scores 94.4%, the same as the offline INT8 model, and the same score on each of the 500 items. That's the expected result here: one process, the same weights, the same tokenizer, and float32 math. Note that this is a stronger check than equal accuracies: two systems can both score 94.4% while failing on different items.
+
+A real server can differ. `vllm serve` computes in 16-bit floats, and its batch shapes change the order of the sums, so a borderline answer can flip. Section 9 measures this on a GPU.
 
 ---
 ## 9. Stage 8: export to Hugging Face and serve with vLLM
 
-`vllm serve` and `transformers` load a folder with `config.json`, the weights in `model.safetensors`, and the tokenizer files. The architecture of `NanoLlama` is the architecture of `LlamaForCausalLM`, so the export only renames the weights.
+`vllm serve` and `transformers` load a folder with `config.json`, the weights in `model.safetensors`, and the tokenizer files. The architecture of `NanoLlama` is the architecture of `LlamaForCausalLM`, so the export only has to rename the weights. There is one trap, though, and it hides in RoPE.
 
 ### 🧭 Why the "rotate half" form of RoPE?
 
-RoPE turns pairs of dimensions. Meta's original Llama code turns the pairs `(0, 1), (2, 3), …`. The Hugging Face `LlamaForCausalLM` turns the pairs `(0, d/2), (1, d/2 + 1), …` with `rotate_half`. Both are correct if the $W_Q$ and $W_K$ rows are in the matching order. Thus the conversion script of `transformers` (`convert_llama_weights_to_hf.py`) applies a `permute` to `wq` and `wk` ("permute for sliced rotary"). `NanoLlama` uses `rotate_half` from the start, so its export needs no permutation.
+RoPE turns pairs of dimensions, each pair at its own frequency. But *which* dimensions form a pair is a convention, and two conventions exist:
+
+![The two ways to pair the dimensions of one head for RoPE: interleaved and rotate_half](figures/26/rope_pairs.png)
+
+Meta's original Llama code turns the pairs `(0, 1), (2, 3), …` (top). The Hugging Face `LlamaForCausalLM` turns the pairs `(0, d/2), (1, d/2 + 1), …` with `rotate_half` (bottom). Both are correct, as long as the rows of $W_Q$ and $W_K$ are in the matching order: a row that one convention pairs with its neighbour, the other pairs with the row $d/2$ away. Load Meta weights into the Hugging Face code without reordering, and every head rotates the wrong pairs. The model still runs, and its outputs are garbage. That's why the conversion script of `transformers` (`convert_llama_weights_to_hf.py`) applies a `permute` to `wq` and `wk` ("permute for sliced rotary"). `NanoLlama` uses `rotate_half` from the start, so its export needs no permutation.
 
 ### ✍️ Exercise 6 ⭐⭐ — rename the weights
 
-Return the weights of the model in a dict with the `LlamaForCausalLM` names. The tensors do not change, only their names.
+Return the weights of the model in a dict with the `LlamaForCausalLM` names. The tensors don't change, only their names.
 * `C.HF_NAMES` maps each name without a layer number to its Hugging Face name. Two names are global: `tok_emb.weight` and `norm.weight`. The other names are relative to one block, for example `attn.wq.weight`.
 * The weight `blocks.{i}.{name}` of block $i$ becomes `model.layers.{i}.{hf_name}`.
 * `lm_head.weight` is the same tensor as the embedding (tied), so it is not in the result.
@@ -1289,11 +1368,13 @@ del hf_model
 passed(6)
 
 %% md
-The exported folder holds the float32 GRPO model. `vllm serve` loads it in a 16-bit format (`--dtype auto` uses FP16 for a float32 model). For a smaller deployment, vLLM can also load pre-quantized checkpoints, for example GPTQ or AWQ. Notebook 17 covers these formats.
+The check is strict on purpose: the logits of `LlamaForCausalLM` are equal to ours (the maximum difference is 0.0), so the renaming and the RoPE convention both match.
+
+The exported folder holds the float32 GRPO model, not the INT8 one. `vllm serve` loads it in a 16-bit format (`--dtype auto` uses FP16 for a float32 model), so the GPU endpoint is a third version of the model: neither the float32 checkpoint nor our INT8 copy. For a smaller deployment, vLLM can also load pre-quantized checkpoints, for example GPTQ or AWQ. Notebook 17 covers these formats.
 
 ### 🖥️ Serve the export with `vllm serve` and evaluate it again
 
-The `🖥️` cell starts `vllm serve` on `127.0.0.1` with the exported folder and runs `C.eval_endpoint` against it. This is the same evaluation as Section 8. vLLM can need a different version of PyTorch than this notebook. Thus the cell installs vLLM and its PyTorch in a separate folder under `data/`, and talks to the server only over HTTP.
+The `🖥️` cell starts `vllm serve` on `127.0.0.1` with the exported folder and runs `C.eval_endpoint` against it. This is the same evaluation as Section 8. vLLM can need a different version of PyTorch than this notebook, so the cell installs vLLM and its PyTorch in a separate folder under `data/`, and talks to the server only over HTTP.
 
 %% code gpu
 # Needs: 1 NVIDIA GPU (written for an L40S, 48 GB), internet access to PyPI, and about 10 GB of disk for vllm
@@ -1404,7 +1485,7 @@ finally:
 
 The table lists each stage with its main result, its wall time on this machine, and its FLOPs from Exercise 1. The FLOPs count only the matrix multiplications. The wall time includes all the Python overhead of a nano model, so it is not proportional to the FLOPs.
 
-The GRPO FLOPs include the sampling. The sampler of `C.grpo_train` has no KV cache, so each new token runs the whole row again. This makes sampling cost more than the `Engine` of Section 7.
+The GRPO FLOPs include the sampling. The sampler of `C.grpo_train` has no KV cache, so each new token runs the whole row again. This makes sampling cost more than it would in the `Engine` of Section 7.
 
 %% code
 card.insert(
@@ -1424,7 +1505,11 @@ print(
 )
 
 %% md
-**Result.** In this nano pipeline, SFT and GRPO together use more FLOPs than pretraining. The reason is the very short pretraining: 1.4 tokens per parameter. A real model trains on trillions of tokens, and its post-training is a much smaller part of the total.
+**Result.** Here is the card's cost columns as a picture:
+
+![Counted FLOPs and wall time of each stage of the pipeline](figures/26/stage_compute.png)
+
+In this nano pipeline, SFT and GRPO together use 66% of the counted FLOPs, and pretraining only 29%. GRPO alone is the most expensive stage, partly because its sampler has no KV cache. The reason for the whole picture is the very short pretraining: 1.4 tokens per parameter, against about 20 for a compute-optimal run. A real model trains on trillions of tokens, and its post-training is a much smaller part of the total. The right panel is a reminder that FLOPs are not time: evaluating the base model is 2% of the FLOPs but 8 seconds, most likely because it runs many small forward passes, where the Python overhead and not the FLOPs sets the time.
 
 The card follows the sections of Mitchell et al. (2019, §4). The numbers come from the runs of this notebook.
 

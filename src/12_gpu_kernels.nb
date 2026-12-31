@@ -1,11 +1,13 @@
 %% md
 # 12 — GPU kernels: CUDA, Triton, FlashAttention
 
-Notebook 11 showed that most operations of a model are limited by memory, not by arithmetic. This notebook goes one level down. You write the **kernels**: the programs that run on the GPU. You learn the thread model of CUDA, then you write five Triton kernels, and you end with the FlashAttention forward pass.
+Notebook 11 left us with an uncomfortable fact: most operations of a model don't wait for arithmetic, they wait for memory. The GPU can multiply far faster than it can fetch the numbers to multiply. This notebook goes one level down, to the **kernels**, the programs that actually run on the GPU, and asks how you write one that doesn't waste the memory system.
 
-Each kernel has two versions:
+We build up in steps. First the thread model of CUDA, because everything else is a convenience on top of it. Then five Triton kernels, each one a new trick for moving fewer bytes: fusion, the online softmax, tiling, and launch order. The finale is the FlashAttention forward pass, which combines all of them.
+
+Each kernel comes in two versions, so you can learn the algorithm even without a GPU:
 * A **Triton kernel**. It runs on an NVIDIA or AMD GPU, and on a Linux CPU in the Triton interpreter (`TRITON_INTERPRET=1`).
-* A **plain PyTorch reference with the same tiles**. It runs on each CPU, also on macOS. Thus you learn each algorithm on a laptop.
+* A **plain PyTorch reference with the same tiles**. It runs on any CPU, macOS included. The tiles, the loop, and the index arithmetic are the same as in the kernel; only the speed is missing.
 
 | # | Exercise | Difficulty | Runs on | Used again in |
 |---|---|---|---|---|
@@ -57,18 +59,22 @@ print(
 ---
 ## 1. How a GPU runs a kernel
 
-A **kernel** is one function that the GPU runs many times at the same time, once for each **thread**. Each thread gets its own index and uses the index to select its data.
+A **kernel** is one function that the GPU runs many thousands of times at once, once for each **thread**. Every thread runs the same code. The only thing that makes them different is an index: each thread asks "who am I?", and the answer tells it which piece of the data is its job.
 
-The threads have a fixed hierarchy:
+The threads come in a fixed hierarchy, and each level exists for a hardware reason:
 
 ```
 grid            all threads of one kernel launch
- └─ block       up to 1024 threads. All threads of a block run on the same SM and can share memory.
-     └─ warp    32 threads. The SM issues one instruction for all 32 threads of a warp at the same time.
+ └─ block       up to 1024 threads. They all run on the same SM and can share memory.
+     └─ warp    32 threads. The SM issues one instruction for all 32 at the same time.
          └─ thread
 ```
 
 The hardware has a matching hierarchy. An **SM** (streaming multiprocessor) is one core of the GPU. It has registers, a small fast on-chip memory (**shared memory**, called SRAM in the FlashAttention papers), and the arithmetic units. All SMs share the **L2 cache** and the large off-chip memory (**DRAM**, called HBM or global memory).
+
+![A grid of blocks of warps on the left; SMs, L2, and DRAM on the right](figures/12/thread_hierarchy.png)
+
+Read the figure from left to right. You launch a grid of blocks. The GPU hands each block to one SM, and the block stays there until it finishes, which is why the threads of a block can share that SM's shared memory and the threads of different blocks can't. Inside a block, the threads are cut into warps of 32 (the colored strips), and a warp is the real unit of execution: one instruction, 32 lanes. Everything below the SMs is shared and slow, and the rest of this notebook is about touching it as little as possible.
 
 ### 📐 Notation and the numbers of the L40
 
@@ -88,11 +94,11 @@ The hardware has a matching hierarchy. An **SM** (streaming multiprocessor) is o
 
 Sources: the NVIDIA L40 datasheet (January 2023), the compute-capability table of the CUDA Programming Guide, and the Ada tuning guide. The Ada tuning guide gives an L2 cache of 98,304 KB (96 MB) for AD102, the chip of the Ada generation. The L40 datasheet does not give the L2 size.
 
-The **ridge point** of the roofline (notebook 11) is the peak FLOP rate divided by the DRAM bandwidth. For BF16 on the L40, it is $181 \cdot 10^{12} / 864 \cdot 10^{9} \approx 210$ FLOP per byte. A kernel with a lower arithmetic intensity is limited by memory.
+One number in this table sets the tone for the whole notebook. The **ridge point** of the roofline (notebook 11) is the peak FLOP rate divided by the DRAM bandwidth. For BF16 on the L40, it is $181 \cdot 10^{12} / 864 \cdot 10^{9} \approx 210$ FLOP per byte. Put differently: for every byte that a kernel brings from DRAM, it must do about 210 operations, or the Tensor Cores sit idle waiting. A kernel with a lower arithmetic intensity is limited by memory, and most kernels are.
 
 ### The first kernel: vector add
 
-In CUDA, you write the code of **one thread**. Each thread computes its global index and handles one element:
+In CUDA, you write the code of **one thread**. The thread works out where it is in the whole grid, and handles that one element:
 
 ```cuda
 __global__ void add_kernel(const float* x, const float* y, float* out, int n) {
@@ -103,7 +109,13 @@ __global__ void add_kernel(const float* x, const float* y, float* out, int n) {
 add_kernel<<<(n + 255) / 256, 256>>>(x, y, out, n);
 ```
 
-`llmlab.kernels_triton.simt_launch(kernel, grid, block, *args)` runs a kernel like this on the CPU, one thread after the other. Each thread gets a `ThreadCtx` with `blockIdx`, `threadIdx`, `blockDim`, `gridDim`, `warp`, and `lane`. The simulator is slow and has no shared memory, but it shows the index arithmetic exactly.
+The index formula is easiest to see with small numbers. Take $n = 10$ elements and blocks of 4 threads. Three blocks are needed, and the last one is only half used:
+
+![CUDA thread indices and the equivalent Triton tile with its mask, for n = 10 and blocks of 4](figures/12/global_index.png)
+
+Look at the top row. Block 1 starts where block 0 stops, at $1 \cdot 4 = 4$, and each thread adds its position in the block. Threads 2 and 3 of block 2 get indices 10 and 11, which are past the end of the vector, so the `if (i < n)` stops them from writing. The bottom row is the same launch in Triton (Section 2): one program does the work of a whole block, its indices are a vector, and the `if` becomes a mask. Keep this picture in mind; every kernel in this notebook starts with these two lines.
+
+`llmlab.kernels_triton.simt_launch(kernel, grid, block, *args)` runs a kernel like this on the CPU, one thread after the other. Each thread gets a `ThreadCtx` with `blockIdx`, `threadIdx`, `blockDim`, `gridDim`, `warp`, and `lane`. The simulator is slow and has no shared memory, but it does the index arithmetic exactly as the GPU would, so an off-by-one error shows up here too.
 
 ### ✍️ Exercise 1 ⭐ — a CUDA-style vector add
 
@@ -162,13 +174,19 @@ passed(1)
 %% md
 ### Warps, and why the memory access pattern matters
 
-The 32 threads of a warp execute one load instruction together. The memory system combines their addresses into **32-byte sectors**. The CUDA Best Practices Guide (§10.2.1) states that the accesses of a warp "coalesce into a number of transactions equal to the number of 32-byte transactions necessary" to serve all its threads. If lane $j$ reads element $j$ of a float32 array, the warp reads 128 contiguous bytes: 4 sectors, all bytes useful. If lane $j$ reads element $2j$, the warp touches 8 sectors and uses half of each byte. The guide (§10.2.1.4): "A stride of 2 results in a 50% of load/store efficiency".
+Here is the first place where the warp matters to you. The 32 threads of a warp execute one load instruction together, so the memory system sees 32 addresses at once. It doesn't fetch 32 separate floats. It fetches whole **32-byte sectors** (8 floats each) and hands each lane its piece. The CUDA Best Practices Guide (§10.2.1) states that the accesses of a warp "coalesce into a number of transactions equal to the number of 32-byte transactions necessary" to serve all its threads.
 
-A CPU has the same effect for a different reason: it moves whole **cache lines** (128 bytes on this Mac). The next cell shows the GPU model and then measures the CPU.
+So what matters is how many distinct sectors the 32 addresses fall into:
+
+![32 lanes reading x at lane times stride, and the 32-byte sectors that the memory system moves, for strides 1, 2, and 8](figures/12/coalescing.png)
+
+With stride 1 (top), the 32 floats are 128 contiguous bytes: 4 sectors, and every byte that moves is used. With stride 2, the same 32 floats are spread over 8 sectors, and half of each sector (the white gaps) is fetched for nothing. The guide (§10.2.1.4): "A stride of 2 results in a 50% of load/store efficiency". With stride 8 (bottom), every lane gets a sector of its own, and only 4 bytes of each 32 are useful: 12.5 %. Going to stride 32 can't make it worse, because one sector per lane is already the worst case.
+
+A CPU shows the same effect for a different reason: it moves whole **cache lines** (128 bytes on this Mac). The next cell prints the GPU model and then measures the CPU.
 
 ### 🔬 Test the claim: a strided read wastes bandwidth
 
-The cell reads one value out of every `stride` values of a 128 MB array. If the hardware moves whole lines or sectors, the time stays almost the same until the stride is one full line. Then the useful bandwidth decreases as $1/\text{stride}$.
+The cell reads one value out of every `stride` values of a 128 MB array, so it does $1/\text{stride}$ of the useful work. If the hardware moves whole lines, it still has to move every line, so the time should stay almost the same until the stride reaches one full line. That means the useful bandwidth should fall as $1/\text{stride}$.
 
 %% code
 print("GPU model: one warp reads float32 element lane * stride")
@@ -202,11 +220,17 @@ for stride in [1, 2, 4, 8, 16, 32, 64]:
 del big, strided
 
 %% md
-**Result.** The model gives an efficiency of $1/\text{stride}$ until each lane uses its own sector. On the CPU, the time is almost the same from stride 1 to stride 32 (32 floats = one 128-byte line). Thus the useful bandwidth decreases by about the same factor. After one full line, each value needs its own line, and the time decreases with the stride. The exact numbers change from run to run on a busy machine. The rule for kernels: **neighboring threads must read neighboring addresses.** Each kernel in this notebook reads rows of contiguous memory for this reason.
+**Result.** The prediction holds. The GPU model gives an efficiency of $1/\text{stride}$ until each lane has its own sector (stride 8), and then stays at 12.5 %. On the CPU, the time barely moves from stride 1 to stride 16, even though the work falls 16 times: the machine is moving the same lines either way.
+
+![Measured CPU time and useful bandwidth against the stride, with the GPU warp model](figures/12/strided_bandwidth.png)
+
+In the right panel, the measured useful bandwidth (orange) follows the dashed $1/\text{stride}$ line almost exactly, from 29.4 GB/s down to about 1 GB/s. At stride 32 (one float per 128-byte line) each value finally needs a line of its own, and from there on fewer lines move, so the time starts to fall (left panel). The exact numbers change from run to run on a busy machine, but the shape doesn't.
+
+The rule that comes out of this is the most important one for writing kernels: **neighboring threads must read neighboring addresses.** Every kernel in this notebook is arranged so that a program reads rows of contiguous memory.
 
 ### Occupancy: how many warps an SM can hold
 
-An SM hides the latency of DRAM (several hundred cycles) by switching to another warp while one warp waits. Thus it needs many resident warps. Each block uses registers and shared memory, and these resources limit the number of blocks on one SM. The **occupancy** is the number of resident warps divided by the maximum (48 on sm_89).
+A load from DRAM takes several hundred cycles. A warp that waits for one can't do anything, but the SM can: it switches to another warp that is ready, at no cost. So an SM hides latency by juggling many warps, and the more it holds, the better it hides. The catch is that every resident block keeps its registers and shared memory on the SM for its whole life, and these are finite. The **occupancy** is the number of resident warps divided by the maximum (48 on sm_89).
 
 `kt.occupancy_sm89` is a simplified model with the limits of compute capability 8.9. It ignores the allocation granularity, so the real occupancy can be lower.
 
@@ -226,7 +250,13 @@ for name, threads, registers, smem_bytes in configs:
     )
 
 %% md
-**Result.** A simple kernel with few registers fills the SM with warps. A matmul tile needs many registers for its accumulator and much shared memory for its input tiles, so only a few blocks fit. A large tile has a high arithmetic intensity (Section 4) but a low occupancy. Fast kernels then hide the latency in a different way: they load the next tiles while they compute the current ones (Section 7, pipelining).
+**Result.** The table, as a picture:
+
+![Resident warps per SM for each configuration, colored by the resource that limits it](figures/12/occupancy.png)
+
+The vector add needs almost nothing per thread, so six blocks fill all 48 warp slots. The softmax row doubles the registers, and registers run out at 32 warps. The matmul tiles are a different story: shared memory runs out after one to three blocks, and the big tile leaves the SM with just 4 warps, 8 %.
+
+This looks like a problem, because Section 4 will show that big tiles are exactly what a matmul needs for a high arithmetic intensity. Both are true at once, and fast kernels resolve the conflict by hiding the latency in a different way: instead of switching between many warps, a few warps load the next tiles while they compute the current one (Section 7, pipelining). So low occupancy is not a bug in itself; it's a trade.
 
 <details><summary>🧮 Deep dive: the simplified occupancy model, step by step</summary>
 
@@ -240,13 +270,13 @@ The constants are from the compute-capability table of the CUDA Programming Guid
 
 ### 🧭 Why this design? SIMT
 
-**The problem.** A GPU must keep thousands of arithmetic units busy. One instruction decoder for each unit costs too much chip area and power.
+**The problem.** A GPU must keep thousands of arithmetic units busy. If each unit had its own instruction decoder and scheduler, most of the chip would be control logic instead of arithmetic, and it would burn the power budget doing bookkeeping.
 
-**The design.** NVIDIA calls the model **SIMT** (single instruction, multiple threads). The programmer writes scalar code for one thread. The hardware groups 32 threads into a warp and issues each instruction once for the warp. If threads of a warp take different branches, the warp executes both paths one after the other and turns off the inactive lanes. This is **divergence**.
+**The design.** NVIDIA's answer is **SIMT** (single instruction, multiple threads). You write scalar code for one thread, as in Exercise 1. The hardware groups 32 threads into a warp and decodes and issues each instruction once for all 32. One decoder now feeds 32 lanes. The price shows up at a branch: if some lanes of a warp take the `if` and others the `else`, the warp runs both paths one after the other, with the inactive lanes switched off. This is **divergence**, and in the worst case it makes the warp 32 times slower.
 
-**The alternative.** A CPU uses SIMD instructions (AVX, NEON). There the programmer or the compiler writes vector code explicitly. SIMT puts the vector width into the hardware, so the programmer writes scalar code, and a branch is legal in each thread. AMD CDNA GPUs use the same model with 64 threads in a **wavefront** (notebook 14).
+**The alternative.** A CPU uses SIMD instructions (AVX, NEON), where the programmer or the compiler writes the vector code explicitly. SIMT hides the vector width in the hardware: you write scalar code, and a branch in a thread is legal, merely slow when the lanes disagree. AMD CDNA GPUs use the same model with 64 threads in a **wavefront** (notebook 14).
 
-**The cost.** The programmer must think about the warp: about coalescing, about divergence, and about bank conflicts in shared memory. Triton (Section 2) moves most of this work into the compiler.
+**The cost.** The illusion of independent threads leaks. To get speed, you still have to think about the warp: whether its 32 loads coalesce, whether its lanes diverge, and whether its shared-memory accesses hit the same bank. Triton (Section 2) moves most of this thinking into the compiler.
 
 %% code gpu
 # Needs an NVIDIA GPU, the CUDA toolkit (nvcc), and a C++ compiler. Written for an L40 (sm_89).
@@ -370,7 +400,9 @@ del source, x, y
 ---
 ## 2. Triton: program a block, not a thread
 
-CUDA makes you write the code of one thread. **Triton** (Tillet, Kung, and Cox, 2019, MAPL) makes you write the code of one **program**, and a program handles a whole block of data. The basic values are tiles: `tl.arange(0, BLOCK)` is a vector of `BLOCK` indices, and `tl.load` reads a whole tile.
+Section 1 ended with a list of things a CUDA programmer has to keep in mind about warps. **Triton** (Tillet, Kung, and Cox, 2019, MAPL) takes a different starting point: you write the code of one **program**, and a program handles a whole block of data at once. The values in a Triton kernel aren't scalars, they're tiles. `tl.arange(0, BLOCK)` is a vector of `BLOCK` indices, and one `tl.load` reads a whole tile. Go back to the bottom row of the `global_index` figure: that is a Triton launch, with one program per tile and a mask instead of an `if`.
+
+The compiler then decides how the tile is spread over threads and warps, and it can arrange the loads so that they coalesce, because it sees the whole tile at once.
 
 | | CUDA | Triton |
 |---|---|---|
@@ -380,7 +412,7 @@ CUDA makes you write the code of one thread. **Triton** (Tillet, Kung, and Cox, 
 | Threads, warps, shared memory, coalescing | you manage them | the compiler. You give `num_warps` and `num_stages` as hints. |
 | Matrix unit | `mma` / `wgmma` instructions, or a library | `tl.dot(a, b)` |
 
-The Triton documentation of `triton.Config` explains `num_warps`: with `num_warps=8`, each program instance is "automatically parallelized to cooperatively execute using 8 * 32 = 256 threads". Thus one Triton program becomes one CUDA block.
+How does a "program" map to the hardware? The Triton documentation of `triton.Config` explains `num_warps`: with `num_warps=8`, each program instance is "automatically parallelized to cooperatively execute using 8 * 32 = 256 threads". So one Triton program becomes one CUDA block, and everything from Section 1 (one SM per block, shared memory, occupancy) still applies. You just don't write the per-thread part.
 
 ### 📐 Notation
 
@@ -395,7 +427,7 @@ The Triton documentation of `triton.Config` explains `num_warps`: with `num_warp
 
 ### ✍️ Exercise 2 ⭐ — the Triton vector add
 
-The exercise is in a 🐧 Linux cell. On macOS, read the solution and the `add_kernel` of `llmlab.kernels_triton`, then continue with Section 3.
+This is Exercise 1 again, one level up: the same index arithmetic, but for a tile instead of a thread. The exercise is in a 🐧 Linux cell. On macOS, read the solution and the `add_kernel` of `llmlab.kernels_triton`, then continue with Section 3.
 
 %% code linux
 import triton
@@ -455,7 +487,13 @@ passed(2)
 ---
 ## 3. Fused softmax and the online softmax
 
-A softmax over the rows of an `(M, N)` matrix in plain PyTorch is five kernels: max, subtract, exp, sum, divide. Each kernel reads its input from DRAM and writes its output to DRAM. The Triton fused-softmax tutorial counts the traffic: the naive version reads $5MN + 2M$ elements and writes $3MN + 2M$ elements. A **fused** kernel reads each row once, computes the softmax in registers, and writes it once: $MN$ reads and $MN$ writes. The tutorial expects "a theoretical speed-up of ~4x", that is $(8MN + 4M)/2MN$.
+The vector add does one addition per 12 bytes moved, so its speed is entirely set by DRAM. Softmax isn't much better: a few operations per element. When the arithmetic is that cheap, the only way to go faster is to move fewer bytes. This section shows two ways: fuse the steps into one kernel, and, when a row is too big for that, compute the softmax statistics in a single streaming pass.
+
+Write a row softmax of an `(M, N)` matrix in plain PyTorch, and you get five kernels: max, subtract, exp, sum, divide. Each one is a separate launch, so each one reads its input from DRAM and writes its result back to DRAM, even though the next kernel will immediately read it again.
+
+![The five eager kernels of softmax, each with a round trip to DRAM, against one fused kernel](figures/12/softmax_fusion.png)
+
+Add up the arrows. The Triton fused-softmax tutorial does this count: the naive version reads $5MN + 2M$ elements and writes $3MN + 2M$ elements. A **fused** kernel reads each row once, does all five steps in registers, and writes the result once: $MN$ reads and $MN$ writes. The intermediate results never touch DRAM. The tutorial expects "a theoretical speed-up of ~4x", that is $(8MN + 4M)/2MN$. The bar chart shows the numbers for the $4096 \times 1024$ matrix of the next cell.
 
 ### 🔬 Test the claim: the five kernels move about 4 times more data
 
@@ -491,11 +529,13 @@ print(
 )
 
 %% md
-**Result.** The count of the eager operations is exactly the formula of the tutorial: $8MN + 4M$ elements, 4 times the traffic of the fused kernel. On this CPU, the fused `torch.softmax` is also faster, but by less than 4 times. A CPU has large caches, so part of the traffic of the eager version stays in the cache. On a GPU the gap is larger, because each eager kernel goes through DRAM (the GPU cell in Section 3 measures it).
+**Result.** The count of the eager operations is exactly the formula of the tutorial: 33,570,816 elements, which is $8MN + 4M$, against 8,388,608 for the fused kernel, a ratio of 4.00. On this CPU, the fused `torch.softmax` is also faster (2.5 ms against 17.6 ms in the run above), but don't read the time ratio as a test of the traffic ratio. A CPU has large caches, so part of the eager traffic stays in the cache, while the eager version pays other costs (five passes, five temporary tensors) that have nothing to do with DRAM. The time ratio also changes from machine to machine. On a GPU the traffic argument is the one that counts, because each eager kernel really does go through DRAM (the GPU cell in Section 3 measures it).
 
 ### The problem: a row that does not fit
 
-The fused kernel loads a whole row into registers. A row of 128k logits (a vocabulary) does not fit. The stable softmax of notebook 00 then needs three passes over the row: one for the max $m$, one for the sum $\ell = \sum_j e^{x_j - m}$, and one for the output. Milakov and Gimelshein (2018, Algorithm 3) compute $m$ and $\ell$ in **one** pass. This **online softmax** is the core of FlashAttention.
+Fusion has a hidden assumption: the whole row fits in registers. A row of 128k logits (the vocabulary of a large model) doesn't. Without the whole row, the stable softmax of notebook 00 needs three passes over it: one to find the max $m$, one for the sum $\ell = \sum_j e^{x_j - m}$, and one for the output. The first two passes look inseparable, because you can't compute $e^{x_j - m}$ before you know $m$.
+
+Milakov and Gimelshein (2018, Algorithm 3) found a way around it, and compute $m$ and $\ell$ in **one** pass. The trick is to keep a running max, and whenever it grows, to correct the sum you already have. This **online softmax** is the core of FlashAttention, so it's worth understanding thoroughly.
 
 ### 📐 Notation
 
@@ -510,7 +550,13 @@ The fused kernel loads a whole row into registers. A row of 128k logits (a vocab
 The update when block $j$ comes:
 $$m^{(j)} = \max\big(m^{(j-1)}, \max_i x^{(j)}_i\big), \qquad \ell^{(j)} = \ell^{(j-1)}\, e^{m^{(j-1)} - m^{(j)}} + \sum_i e^{x^{(j)}_i - m^{(j)}}.$$
 
-The factor $e^{m^{(j-1)} - m^{(j)}} \le 1$ **rescales** the old sum to the new max.
+The factor $e^{m^{(j-1)} - m^{(j)}} \le 1$ **rescales** the old sum to the new max. Here's why it is needed. Every term in $\ell^{(j-1)}$ was written as $e^{x - m^{(j-1)}}$, relative to the old max. The new terms are relative to the new max. You can't add numbers measured against two different references, any more than you can add prices in two currencies. Multiplying by $e^{m^{(j-1)} - m^{(j)}}$ converts the old sum to the new reference, because $e^{x - m^{(j-1)}} \cdot e^{m^{(j-1)} - m^{(j)}} = e^{x - m^{(j)}}$.
+
+A worked example with six logits in blocks of two:
+
+![The online softmax trace on x = (1, 3, 2, 5, 0, 4), block by block](figures/12/online_softmax_trace.png)
+
+Follow the rows. After block 0 the max is 3 and $\ell = e^{-2} + e^{0} = 1.1353$. Block 1 contains a 5, so the max grows (the red row): the old sum is multiplied by $e^{3-5} = 0.1353$ before the new terms are added. Block 2 doesn't raise the max, so the factor is exactly 1 and nothing is rescaled. The final $\ell = 1.5781$ is exactly what you get from the whole row with its true max of 5, but the row was read only once.
 
 <details><summary>🧮 Deep dive: proof that the online update is exact</summary>
 
@@ -532,7 +578,7 @@ Add the terms of block $j$, and you get the sum over all seen values relative to
 
 ### ✍️ Exercise 3 ⭐⭐ — the online softmax statistics
 
-Return $m$ and $\ell$ of each row in **one** loop over blocks of `block` columns. Do not use the max of the full row.
+Return $m$ and $\ell$ of each row in **one** loop over blocks of `block` columns, exactly as in the trace above, but for all $M$ rows at once. Do not use the max of the full row: that's the second pass we are trying to remove.
 
 %% code
 def softmax_stats(x, block=128):
@@ -593,15 +639,15 @@ passed(3)
 %% md
 ### 🧭 Why this design? Fusion, and the online softmax
 
-**The problem.** Softmax, LayerNorm, and RMSNorm do very little arithmetic for each byte. The FlashAttention paper (Dao et al., 2022, §2.1) lists them as memory-bound: "elementwise (e.g., activation, dropout), and reduction (e.g., sum, softmax, batch norm, layer norm)". The same section names the fix: "The most common approach to accelerate memory-bound operations is kernel fusion".
+**The problem.** Softmax, LayerNorm, and RMSNorm do very little arithmetic for each byte, so their speed is set by memory traffic alone. The FlashAttention paper (Dao et al., 2022, §2.1) lists them as memory-bound: "elementwise (e.g., activation, dropout), and reduction (e.g., sum, softmax, batch norm, layer norm)". The same section names the fix: "The most common approach to accelerate memory-bound operations is kernel fusion".
 
-**The limit of fusion.** A fused kernel needs the full row in fast memory. Milakov and Gimelshein (2018, §2) note that the safe softmax "does three passes over input vector" and needs 4 memory accesses for each element. Their online normalizer (§3) "reduces memory accesses from 4 down to 3 per vector element". They report a speedup of up to 1.3x for softmax alone, and up to 5x for a fused softmax and top-k (abstract).
+**The limit of fusion.** Fusion only works while the whole row fits in fast memory. Past that, the safe softmax falls back to several passes. Milakov and Gimelshein (2018, §2) note that it "does three passes over input vector" and needs 4 memory accesses for each element. Their online normalizer (§3) "reduces memory accesses from 4 down to 3 per vector element". On its own that's a modest gain, and they report a speedup of up to 1.3x for softmax alone. The bigger win comes when the softmax is fused with what follows it: up to 5x for a fused softmax and top-k (abstract).
 
-**What won.** The online softmax won because its statistics can be **merged**. Two partial results combine in any order. Thus a kernel can split a row over time (one block after the other) or over workers (thread blocks in parallel). FlashAttention (Section 6) splits the keys of attention in exactly this way.
+**What won.** The real value of the online softmax isn't the saved pass, it's that its statistics can be **merged**. Two partial results $(m_a, \ell_a)$ and $(m_b, \ell_b)$ combine into the statistics of the union, in any order (the deep dive above shows the formula). So a kernel can split a row over time, one block after the other as in Exercise 3, or over workers, several thread blocks in parallel. FlashAttention (Section 6) splits the keys of attention in exactly this way.
 
 ### ✍️ Exercise 4 ⭐⭐ — a fused softmax kernel in Triton
 
-One program handles one row. It loads the row with `other=float("-inf")` for the padding, so that the padding does not change the max or the sum. `BLOCK` is the smallest power of 2 that is at least the row length.
+Now the fused kernel itself, for rows that do fit. One program handles one row, so the launch grid has one program per row. `tl.arange` needs a power of 2, so `BLOCK` is the smallest power of 2 that is at least the row length, and the extra lanes are padding, like the gray lanes of the `global_index` figure. They load `other=float("-inf")`, so that the padding cannot be the max and adds $e^{-\infty} = 0$ to the sum.
 
 %% code linux
 # >>> EXERCISE 4: the fused softmax kernel
@@ -685,7 +731,13 @@ del x_gpu
 ---
 ## 4. Tiled matrix multiplication
 
-A matmul $C = AB$ with $A$ of shape `(M, K)` and $B$ of shape `(K, N)` does $2MNK$ FLOPs on $(MK + KN + MN)$ elements. Its arithmetic intensity is high, but only if each loaded element is used many times. A **tiled** kernel gives each program one `(BM, BN)` tile of $C$. The program steps through $K$ in chunks of `BK`. In each step it loads a `(BM, BK)` tile of $A$ and a `(BK, BN)` tile of $B$ into fast memory and adds their product to an accumulator in registers.
+Softmax had no hope of reaching the ridge point; it simply does too little arithmetic. A matmul is the opposite. $C = AB$ with $A$ of shape `(M, K)` and $B$ of shape `(K, N)` does $2MNK$ FLOPs on only $(MK + KN + MN)$ elements, so each element takes part in many operations: row $i$ of $A$ meets every column of $B$. The catch is that this reuse only helps if the element stays in fast memory while it's being reused. If each of the $N$ uses fetched row $i$ from DRAM again, the matmul would be as memory-bound as softmax.
+
+A **tiled** kernel organizes the reuse. Each program owns one `(BM, BN)` tile of $C$ and walks along $K$ in steps of `BK`:
+
+![Program (1, 2) computes one tile of C from a row strip of A and a column strip of B, one K step at a time](figures/12/tiled_matmul.png)
+
+The program for output tile `(pid_m, pid_n) = (1, 2)` needs row strip 1 of $A$ and column strip 2 of $B$, and nothing else. In each K step (one color) it loads a `(BM, BK)` tile of $A$ and a `(BK, BN)` tile of $B$ into fast memory, multiplies them, and adds the product to an accumulator that stays in registers for the whole loop. Inside one step, every loaded element of $A$ is used `BN` times and every element of $B$ is used `BM` times. That's where the intensity comes from.
 
 ```
 for each output tile (pid_m, pid_n)        <- one program each, in parallel
@@ -705,6 +757,8 @@ for each output tile (pid_m, pid_n)        <- one program each, in parallel
 | `GROUP_M` | the number of tile rows in one group of the launch order |
 | intensity of one K step | $\dfrac{2\,\text{BM}\,\text{BN}\,\text{BK}}{(\text{BM} + \text{BN})\,\text{BK} \cdot \text{bytes}}$ FLOP per byte, if every tile comes from DRAM |
 
+The last row of the table is worth a worked example. One K step loads $(\text{BM} + \text{BN})\,\text{BK}$ elements and does $2\,\text{BM}\,\text{BN}\,\text{BK}$ FLOPs. In fp16 (2 bytes), `BK` cancels and the intensity is $\text{BM}\,\text{BN}/(\text{BM} + \text{BN})$. For a $64 \times 64$ tile: $4096 / 128 = 32$ FLOP per byte. Doubling both sides doubles it, to 64. So a bigger tile always helps, but slowly, and the next cell asks whether any tile that fits on the chip is big enough.
+
 ### 🔬 Test the claim: a large tile has a high intensity, but one tile is not enough
 
 %% code
@@ -720,22 +774,27 @@ print(
 )
 
 %% md
-**Result.** The intensity grows with the tile: it is $\text{BM}\,\text{BN}/(\text{BM} + \text{BN})$ FLOP per byte for fp16. Even a 256 × 256 tile reaches only 128 FLOP/byte from DRAM, below the ridge point of about 210. A real tile is also limited by the 99 KB of shared memory of one block. Thus a fast matmul on the L40 also needs **reuse between tiles**. If two programs read the same tile of $A$ at about the same time, the second program gets it from the L2 cache, not from DRAM. The order of the output tiles decides how much reuse happens.
+**Result.** The tiny reference `tiled_matmul_ref` matches `A @ B`, so the loop is right. The intensities are the bad news:
+
+![Arithmetic intensity of one K step for each tile size, against the L40 ridge point](figures/12/tile_intensity.png)
+
+The intensity grows with the tile, $\text{BM}\,\text{BN}/(\text{BM} + \text{BN})$, but even a $256 \times 256$ tile reaches only 128 FLOP/byte from DRAM, well below the ridge point of about 210. And you can't make the tile much bigger, because its input tiles must fit in the 99 KB of shared memory of one block (Section 1).
+
+So tiling within one program isn't enough. A fast matmul on the L40 also needs **reuse between programs**. Many programs read the same strips: every program in tile row 1 reads row strip 1 of $A$. If two of them run at about the same time, the second one finds the strip in the L2 cache and doesn't go to DRAM at all. Whether that happens depends on which programs run at the same time, which is set by the order of the program ids.
 
 ### The launch order: grouped tiles
 
-In practice, the GPU starts the programs in about the order of `pid`. In **row-major** order, the first programs compute the first row of output tiles. They all read the same row of $A$, but every column of $B$. The Triton matmul tutorial uses a 9 × 9 grid of tiles as an example. To compute the first 9 output tiles, row-major order loads 90 tiles, and **grouped** order loads 54. In grouped order, `GROUP_M` rows of tiles form a group, and the program ids go down the columns inside a group.
+In practice, the GPU starts the programs in about the order of `pid`, a wave at a time. The obvious order is **row-major**: program 0 computes tile (0, 0), program 1 tile (0, 1), and so on along the first row. Count what a wave of 9 programs needs in the 9 × 9 example of the Triton matmul tutorial:
 
-```
-row-major (GROUP_M = 1)          grouped (GROUP_M = 3)
- 0  1  2  3  4  5  6  7  8         0  3  6  9 12 15 18 21 24
- 9 10 11 ...                       1  4  7 10 ...
-18 19 20 ...                       2  5  8 11 ...
-```
+![Row-major and grouped launch order on a 9 × 9 grid of output tiles, with the input strips the first 9 programs need](figures/12/grouped_order.png)
+
+On the left, the first 9 programs (purple) are one full row of output tiles. They share one row strip of $A$ (9 tiles, since K is 9 tiles long), but each needs a different column strip of $B$: all 9 of them, 81 tiles. Total: 90. On the right, the **grouped** order with `GROUP_M = 3` makes the first 9 programs a $3 \times 3$ square. Now they need 3 strips of $A$ and 3 strips of $B$: 27 + 27 = 54 tiles, for the same 9 output tiles. The reason is plain geometry: a square has a shorter perimeter than a line of the same area, and the input strips are the perimeter.
+
+The numbers in the cells are the program ids. In grouped order, `GROUP_M` rows of tiles form a group, and inside a group the ids go *down* the columns first (0, 1, 2, then 3, 4, 5). Exercise 5a asks you to compute this mapping.
 
 ### ✍️ Exercise 5a ⭐⭐ — the grouped tile order
 
-Map a program id to its output tile `(pid_m, pid_n)`. With `group_m = 1`, the result must be the row-major order. The last group can have fewer than `group_m` rows.
+Map a program id to its output tile `(pid_m, pid_n)`, so that the ids land as in the right panel of the figure. With `group_m = 1`, the result must be the row-major order of the left panel. The last group can have fewer than `group_m` rows (for example, 10 tile rows in groups of 4 leave a last group of 2).
 
 %% code
 def my_grouped_pid(pid, num_pid_m, num_pid_n, group_m):
@@ -783,7 +842,7 @@ passed("5a")
 %% md
 ### 🔬 Test the claim: grouped order loads fewer tiles
 
-The cell first counts the tiles of the 9 × 9 example of the tutorial. Then it simulates a full matmul of $32 \times 32$ output tiles with 32 steps in $K$. The programs run in waves of 64, and an LRU cache of 256 tiles models the L2 cache. This is a model: a real L2 cache has sets and lines, and other kernels also use it.
+The cell first counts the tiles of the 9 × 9 example, the numbers in the figure. One wave is not the whole story, though, because a strip can also survive in the cache from one wave to the next. So the cell then simulates a full matmul of $32 \times 32$ output tiles with 32 steps in $K$. The programs run in waves of 64, and an LRU cache of 256 tiles plays the L2 cache. This is a model, not a measurement: a real L2 cache has sets and lines, and other kernels use it at the same time.
 
 %% code
 print(
@@ -800,11 +859,21 @@ for group_m in [1, 2, 4, 8, 16]:
     )
 
 %% md
-**Result.** The 9 × 9 count is 90 against 54, the same numbers as the Triton tutorial. In the full simulation, all orders read each tile many times, but most reads come from the cache. Row-major order (`GROUP_M = 1`) gets 17,408 tiles from DRAM. `GROUP_M = 8` gets 8,192, about half. A group of 8 rows and 8 columns of tiles is the most square shape for a wave of 64 programs, so it needs the fewest distinct tiles. The tutorial reports that grouped order raises its matmul from 220 to 245 TFLOPS on an A100.
+**Result.** The 9 × 9 count is 90 against 54, the same numbers as the Triton tutorial. The full simulation:
+
+![Tiles read from DRAM in the L2 model for each GROUP_M](figures/12/l2_misses.png)
+
+All orders request the same 65,536 tile reads, and most of them come from the cache in every case. The difference is in the misses. Row-major order (`GROUP_M = 1`) gets 17,408 tiles from DRAM. `GROUP_M = 8` gets 8,192, about half. The minimum at 8 is the perimeter argument again: a wave of 64 programs with groups of 8 rows covers an $8 \times 8$ square of output tiles, the most compact shape. With `GROUP_M = 2` a wave is a $2 \times 32$ strip, exactly the two full rows that a row-major wave covers, which is why the two bars are equal; with 16 it's a $16 \times 4$ rectangle, which is worse than the square. The Triton tutorial reports that grouped order raises its matmul from 220 to 245 TFLOPS on an A100, a real but modest gain, because the L2 cache already catches much of the reuse.
 
 ### ✍️ Exercise 5b ⭐⭐⭐ — a tiled matmul in Triton, with autotuning
 
-The kernel uses your launch order, a K loop with `tl.dot`, and masks for the edges. `@triton.autotune` runs each config in `kt.matmul_configs()` once for each new `(M, N, K)` and keeps the fastest. In the interpreter there is no GPU timer, so `kt.cpu_bench` measures the CPU time. Those times say nothing about a GPU: here the autotuner only shows the mechanism.
+Now put the pieces together: your launch order, the K loop of the `tiled_matmul` figure with `tl.dot`, and masks for the edges. Two details of the addressing trip up almost everyone, so here they are in a picture first:
+
+![A pointer tile built from strides, the same shape with different strides, and the mask of an edge tile](figures/12/pointer_tile.png)
+
+A tile of pointers is built from a column of row indices times the row stride plus a row of column indices times the column stride. The left two panels show why the strides matter and not the shape: a contiguous `(4, 3)` tensor and the transpose of a `(3, 4)` tensor have the same shape, but element `(1, 0)` is at address 3 in one and address 1 in the other. The right panel is an edge tile. With $M = 5$ and $K = 5$, the tile that starts at row 4 and K offset 4 has only one real element. The mask loads it and fills the other 15 slots with 0, which is harmless, because a 0 adds nothing to a dot product.
+
+`@triton.autotune` runs each config in `kt.matmul_configs()` once for each new `(M, N, K)` and keeps the fastest. In the interpreter there is no GPU timer, so `kt.cpu_bench` measures the CPU time. Those times say nothing about a GPU: here the autotuner only shows the mechanism.
 
 %% code linux
 # >>> EXERCISE 5b: the tiled matmul kernel
@@ -955,18 +1024,20 @@ for n in [1024, 2048, 4096]:
 %% md
 ### 🧭 Why this design? Tiles, and a compiler for tiles
 
-**The problem.** A high-performance matmul in CUDA needs many details. Examples are tiles in shared memory, loads with no bank conflicts, Tensor Core instructions with fixed register layouts, and a pipeline of loads. Libraries like cuBLAS and CUTLASS do this work for standard shapes. A new fused operation needs a new kernel.
+**The problem.** The kernel you just wrote is about 60 lines, and it's far from cuBLAS. A high-performance matmul in CUDA also needs tiles staged in shared memory, loads arranged to avoid bank conflicts, Tensor Core instructions with fixed register layouts, and a pipeline of loads. Libraries like cuBLAS and CUTLASS do all of this for standard shapes. But the moment you want a *fused* operation, a matmul with a custom epilogue or an attention variant, there's no library kernel, and someone has to write one.
 
-**The design of Triton.** Tillet, Kung, and Cox (2019) make the **tile** the unit of the program. The programmer chooses the tile sizes and the loop over $K$. The compiler chooses the thread layout, the shared-memory layout, the vector width of the loads, and the matrix instruction. The Triton documentation lists the work of the compiler: "automatic coalescing, thread swizzling, pre-fetching, automatic vectorization", and "shared memory allocation/synchronization, asynchronous copy scheduling".
+**The design of Triton.** Tillet, Kung, and Cox (2019) bet that the right level is the **tile**. You choose what an expert would choose anyway: the tile sizes and the loop over $K$. The compiler chooses everything below that: the thread layout, the shared-memory layout, the vector width of the loads, and the matrix instruction. The Triton documentation lists the work of the compiler: "automatic coalescing, thread swizzling, pre-fetching, automatic vectorization", and "shared memory allocation/synchronization, asynchronous copy scheduling". Your Exercise 5b never mentions a thread: the compiler decides how each tile is spread over the warps.
 
-**The trade.** The ThunderKittens paper (Spector et al., 2024) describes the cost. Compilers like Triton "provide users with simpler interfaces, but fewer optimizations" (§1). It "can also be difficult to manage asynchronous execution and register usage in high level frameworks" (§2.3). Section 7 shows the hardware features that make this difficult on Hopper and Blackwell.
+**The trade.** What you give up is control. The ThunderKittens paper (Spector et al., 2024) puts it plainly: compilers like Triton "provide users with simpler interfaces, but fewer optimizations" (§1). It "can also be difficult to manage asynchronous execution and register usage in high level frameworks" (§2.3). Section 7 shows the hardware features of Hopper and Blackwell that make this especially hard.
 
-**Autotuning.** The best tile size depends on the shape, the data type, and the GPU. The FlashAttention-2 authors (Dao, 2023, §3.3) tuned their block sizes by hand and wrote that this "could benefit from auto-tuning". `@triton.autotune` measures each config on the real shape and keeps the fastest.
+**Autotuning.** There's no single best tile size: it depends on the shape, the data type, and the GPU. The FlashAttention-2 authors (Dao, 2023, §3.3) tuned their block sizes by hand and wrote that this "could benefit from auto-tuning". `@triton.autotune` just tries each config on the real shape and keeps the fastest, which turns a guessing game into a measurement.
 
 ---
 ## 5. Fused RMSNorm + RoPE
 
-Qwen3 applies RMSNorm to each query and key head (QK-norm), and then RoPE (notebook 06). In eager PyTorch this is about a dozen kernels for each of $Q$ and $K$. One fused kernel reads each row once, normalizes it, rotates it, and writes it once.
+Back to memory-bound territory, with a real example from a modern model. Qwen3 applies RMSNorm to each query and key head (QK-norm), and then RoPE (notebook 06). Both are cheap per element, and in eager PyTorch they are about a dozen kernels for each of $Q$ and $K$, each with its own round trip to DRAM, just like the eager softmax. One fused kernel reads each row once, normalizes it, rotates it, and writes it once.
+
+The only new idea is how to do RoPE inside a kernel without the `cat` and `rotate_half` of notebook 06.
 
 ### 📐 Notation
 
@@ -981,7 +1052,11 @@ Qwen3 applies RMSNorm to each query and key head (QK-norm), and then RoPE (noteb
 
 The half-split RoPE of Llama (notebook 06) rotates each pair $(y_{1,i}, y_{2,i})$:
 $$\text{out}_1 = \mathbf{y}_1 \odot \mathbf{c}_1 - \mathbf{y}_2 \odot \mathbf{s}_1, \qquad \text{out}_2 = \mathbf{y}_2 \odot \mathbf{c}_1 + \mathbf{y}_1 \odot \mathbf{s}_1.$$
-The table of `rope_cache` repeats the angles, so $\mathbf{c}_2 = \mathbf{c}_1$ and $\mathbf{s}_2 = \mathbf{s}_1$. Thus the kernel loads the two halves of the row as two tiles and needs no `cat` and no `rotate_half`.
+The table of `rope_cache` repeats the angles, so $\mathbf{c}_2 = \mathbf{c}_1$ and $\mathbf{s}_2 = \mathbf{s}_1$. That makes a neat trick possible:
+
+![One row of D = 8 as two tiles of 4, with the pairs of RoPE, and the measured traffic of eager against fused](figures/12/rmsnorm_rope_halves.png)
+
+In the half-split layout, element $i$ is paired with element $i + D/2$ (the arcs). If the kernel loads the row as two tiles, `x1 = row[0:4]` and `x2 = row[4:8]`, then lane $i$ of one tile and lane $i$ of the other are a pair, and the rotation becomes plain element-wise arithmetic between two tiles: no shuffle, no concatenation. Only the first half of the cos and sin rows is needed. The one thing to watch is RMSNorm: its mean is over the whole row, so the kernel must add the sums of squares of *both* tiles (step 1). The right panel shows what fusion buys here; the next cell measures it.
 
 ### 🔬 Test the claim: the reference is the code of notebook 06, and fusion removes most of the traffic
 
@@ -1013,11 +1088,13 @@ print(
 )
 
 %% md
-**Result.** The reference gives the same values as the RMSNorm and RoPE of notebook 06. The eager version has 13 operations and moves about 6 times more data than the fused kernel. The fused kernel still reads three rows (`x`, `cos[p]`, `sin[p]`) and writes one row for each row of output. A kernel that computes the angles with `sin` and `cos` instead of a table reads only $\mathbf{x}$, but it uses the slow special-function units (Section 7).
+**Result.** The reference gives the same values as the RMSNorm and RoPE of notebook 06, so it's a faithful target. The eager version has 13 operations and moves 46.2 MiB against 8.0 MiB for the fused kernel, a ratio of 5.7.
+
+Notice that the fused kernel's 8 MiB is not just $\mathbf{x}$ in and $\mathbf{y}$ out: for each row it still reads `cos[p]` and `sin[p]`, so half of its traffic is the table. (In the formula of the cell they are counted as full rows of `D`; the kernel of Exercise 6 reads only their first halves, so the real number is a bit lower.) A kernel could compute the angles with `sin` and `cos` on the fly and read only $\mathbf{x}$, but those functions run on the slow special-function units (Section 7), so it trades bytes for a different bottleneck.
 
 ### ✍️ Exercise 6 ⭐⭐ — fused RMSNorm + RoPE in Triton
 
-One program handles one row of length `D` (a power of 2). Load the two halves as two tiles of length `HALF = D // 2`.
+One program handles one row of length `D` (a power of 2). Load the two halves as two tiles of length `HALF = D // 2`, as in the figure, and follow its three steps.
 
 %% code linux
 # >>> EXERCISE 6: the fused RMSNorm + RoPE kernel
@@ -1093,9 +1170,15 @@ passed(6)
 
 Standard attention for one head computes
 $$S = QK^\top / \sqrt{d}, \qquad P = \operatorname{softmax}(S), \qquad O = PV.$$
-$S$ and $P$ have shape `(N, N)`. Algorithm 0 of the FlashAttention paper (Dao et al., 2022) writes $S$ to HBM, reads it back for the softmax, writes $P$, and reads $P$ again for the second matmul. For $N = 16{,}384$, one $S$ of one head in fp16 is 512 MiB. Softmax is memory-bound (Section 3), so these reads and writes decide the time.
+Everything so far comes together here. Look at the shapes: $Q$, $K$, $V$, and $O$ are `(N, d)`, small. But $S$ and $P$ are `(N, N)`. Algorithm 0 of the FlashAttention paper (Dao et al., 2022), the straightforward way, writes $S$ to HBM, reads it back for the softmax, writes $P$, and reads $P$ again for the second matmul. For $N = 16{,}384$, one $S$ of one head in fp16 is 512 MiB. The matmuls are fast, but the softmax in the middle is memory-bound (Section 3), so these four trips through an $N \times N$ matrix decide the time.
 
-**FlashAttention** never makes $S$ or $P$ in HBM. Each program loads one block of queries and loops over blocks of keys and values. It keeps the online-softmax statistics of Section 3 for each query row, and an output accumulator.
+Why not just fuse all three steps, as we fused the softmax? Because a row of $S$ has $N$ entries, and for long sequences it doesn't fit on the chip: the exact problem that the online softmax solved.
+
+**FlashAttention** combines the two ideas. It cuts $S$ into tiles and never stores it at all:
+
+![Standard attention writes the whole N × N score matrix to HBM; FlashAttention walks one row of tiles at a time on the chip](figures/12/flash_tiling.png)
+
+On the left, the whole score matrix goes through HBM. On the right, program $i = 3$ owns query block $Q_3$. It loads $Q_3$ once, then walks along its row of tiles: for each key block $j$ it computes the score tile $S_3^{(j)}$ on the chip, uses it, and throws it away. With a causal mask, the tiles above the diagonal would be all $-\infty$, so the loop simply stops at the diagonal. The only thing that survives from one tile to the next is a little state per query row: the online-softmax statistics of Section 3, and an output accumulator.
 
 ### 📐 Notation
 
@@ -1116,6 +1199,18 @@ The loop for one query block (FlashAttention-2, Algorithm 1, lines 8–13):
 $$m_i^{(j)} = \max\big(m_i^{(j-1)}, \operatorname{rowmax}(S_i^{(j)})\big), \qquad \tilde P_i^{(j)} = \exp\big(S_i^{(j)} - m_i^{(j)}\big),$$
 $$\ell_i^{(j)} = e^{m_i^{(j-1)} - m_i^{(j)}}\,\ell_i^{(j-1)} + \operatorname{rowsum}(\tilde P_i^{(j)}), \qquad \tilde O_i^{(j)} = e^{m_i^{(j-1)} - m_i^{(j)}}\,\tilde O_i^{(j-1)} + \tilde P_i^{(j)} V_j,$$
 and at the end $O_i = \tilde O_i^{(T_c)} / \ell_i^{(T_c)}$.
+
+The first three formulas are Exercise 3, row by row. The new one is the last, and it's easier to read as matrices:
+
+![One inner step of FlashAttention-2 with the shapes of every tile](figures/12/flash_step.png)
+
+The top row makes the score tile and its statistics, as in the online softmax. The bottom row is the new part. The output accumulator $\tilde O_i$ is a sum over keys, just like $\ell_i$: it is $\sum_t e^{s_t - m}\, v_t$, a weighted sum of value rows instead of a sum of weights. So it has the same problem as $\ell$ when the max grows, and the same cure: multiply each row by the same factor $\alpha = e^{m^{(j-1)} - m^{(j)}}$, then add the new contribution $\tilde P_i^{(j)} V_j$. Because $\ell$ and $\tilde O$ are always scaled together, their ratio is unaffected, and one division at the very end gives the exact softmax-weighted average.
+
+Here is the whole algorithm by hand, for one query, four keys in two blocks, and $d = 1$:
+
+![FlashAttention on scores (1, 2, 4, 0) and values (10, 20, 30, 40), block by block](figures/12/flash_trace.png)
+
+Block 0 sets the max to 2. Block 1 contains a score of 4, so $\ell$ and $\tilde o$ from block 0 are both multiplied by $e^{2-4} = 0.1353$ before the new terms are added. At the end, $\tilde o / \ell = 28.2002$, exactly the softmax-weighted average of the four values. At no point did we need all four scores at once.
 
 <details><summary>🧮 Deep dive: derivation of the output update from the online softmax</summary>
 
@@ -1138,7 +1233,9 @@ Then add the new terms $\sum_{t \in j} e^{s_t - m^{(j)}} v_t$, which is the row 
 
 ### ✍️ Exercise 7a ⭐⭐⭐ — FlashAttention in PyTorch tiles
 
-Write one step of the inner loop of FlashAttention-2: the update of $m_i$, $\ell_i$, and $\tilde O_i$ with one key block, from the formulas above. The cell gives the outer loop over query blocks and the inner loop over key blocks. Never make a tensor with $N \times N$ entries. For `causal=True`, the query block that starts at row `i` needs only the key blocks before `i + Br` (the loop skips the others). In the blocks that remain, a query must not see a key with a larger index.
+Write one step of the inner loop of FlashAttention-2: the update of $m_i$, $\ell_i$, and $\tilde O_i$ with one key block, from the formulas above (the `flash_step` figure gives every shape). The cell gives the outer loop over query blocks and the inner loop over key blocks. Never make a tensor with $N \times N$ entries.
+
+For `causal=True`, the query block that starts at row `i` needs only the key blocks before `i + Br`, so the loop skips the others, as in the `flash_tiling` figure. But the tile *on* the diagonal is only half allowed: inside it, a query must not see a key with a larger index. That needs a mask inside the tile.
 
 %% code
 def flash_attention(q, k, v, causal=False, Br=64, Bc=64):
@@ -1215,10 +1312,10 @@ passed("7a")
 %% md
 ### 🔬 Test the claim: no N × N tensor, and far less HBM traffic
 
-The first part measures the largest tensor that each version creates. The second part uses the traffic model `kt.attention_hbm_elems`:
-* Standard attention (Algorithm 0) moves $4Nd + 4N^2$ elements.
-* FlashAttention-2 with no cache reads $Q$ once and $K, V$ once for each query block: $2Nd + 2Nd\lceil N/B_r \rceil$.
-* If $K$ and $V$ stay in the L2 cache, FlashAttention moves only $4Nd$. The real value is between the two FlashAttention numbers.
+Two claims to check. First, that no $N \times N$ tensor ever exists: the cell measures the largest tensor that each version creates. Second, that the traffic falls. For that the cell uses the traffic model `kt.attention_hbm_elems`, which counts the elements each version moves for one head:
+* Standard attention (Algorithm 0) moves $4Nd + 4N^2$ elements: the inputs and output, plus four trips through $S$ and $P$.
+* FlashAttention-2 with no cache reads $Q$ once, but $K$ and $V$ once for *each* query block, because every program walks the whole row: $2Nd + 2Nd\lceil N/B_r \rceil$.
+* If $K$ and $V$ stay in the L2 cache after the first program reads them, FlashAttention moves only $4Nd$. The real value is somewhere between the two FlashAttention numbers.
 
 %% code
 def naive_attention(q, k, v):
@@ -1250,30 +1347,36 @@ for seq_len in [1024, 4096, 16384, 65536]:
     )
 
 %% md
-**Result.** Naive attention creates a tensor of $N^2 = 1{,}048{,}576$ entries. `flash_attention` never creates anything larger than its `(N, d)` output of 65,536 entries. Its score tile has only $64 \times 64 = 4{,}096$ entries.
+**Result.** Naive attention creates a tensor of $N^2 = 1{,}048{,}576$ entries. `flash_attention` never creates anything larger than its `(N, d)` output of 65,536 entries, and its score tile has only $64 \times 64 = 4{,}096$ entries. The memory claim holds exactly.
 
-In the traffic model with $d = 64$ and $B_r = 128$, FlashAttention with no cache moves about 4 times less data for each $N$. Both terms grow as $N^2$, because each query block reads all of $K$ and $V$: $2Nd \cdot N/B_r = N^2$ here, against $4N^2$. A larger $B_r$ (more on-chip memory) gives a larger ratio. This is the $d^2/M$ factor of Theorem 2 in the deep dive. If $K$ and $V$ stay in the L2 cache, the ratio grows linearly in $N$: 17 at $N = 1024$, more than 1000 at $N = 65536$.
+The traffic table, on a log scale:
 
-For comparison, the FlashAttention paper (Figure 2, left) measures the forward and backward pass of GPT-2 medium on an A100 ($N = 1024$, $d = 64$). Standard attention does 66.6 GFLOPs with 40.3 GB of HBM traffic in 41.7 ms. FlashAttention does **more** FLOPs (75.2 GFLOPs, because it recomputes $S$ in the backward pass), with 4.4 GB of traffic, in 7.3 ms.
+![HBM traffic of standard attention and the two FlashAttention bounds, for N from 1024 to 65536](figures/12/attention_traffic.png)
 
-The CPU version here is not faster than `F.scaled_dot_product_attention`. It runs a Python loop, and a CPU has large caches. The speedup is a GPU result: the GPU cell after Exercise 7b measures it.
+The orange line is the honest surprise. With no cache, FlashAttention moves only about 4 times less data than standard attention (×3.8 to ×4.0), and its line is *parallel* to the red one: both grow as $N^2$. The reason is the repeated reading of $K$ and $V$: each of the $N/B_r$ query blocks reads all of them, which is $2Nd \cdot N/B_r = N^2$ elements here ($d = 64$, $B_r = 128$), against $4N^2$ for standard attention. A larger $B_r$, possible with more on-chip memory, gives a larger ratio. This is the $d^2/M$ factor of Theorem 2 in the deep dive.
+
+The green line shows what the cache adds. If $K$ and $V$ stay in L2 after the first read, the traffic is only $4Nd$, linear in $N$, and the ratio grows with $N$: 17 at $N = 1024$, more than 1000 at $N = 65536$. A real GPU lands between the two lines.
+
+For comparison, the FlashAttention paper (Figure 2, left) measures the forward and backward pass of GPT-2 medium on an A100 ($N = 1024$, $d = 64$). Standard attention does 66.6 GFLOPs with 40.3 GB of HBM traffic in 41.7 ms. FlashAttention does **more** FLOPs (75.2 GFLOPs, because it recomputes $S$ in the backward pass), with 4.4 GB of traffic, in 7.3 ms. It is the clearest demonstration of the theme of this notebook: more arithmetic, fewer bytes, and almost 6 times faster.
+
+Don't expect that from the CPU version here. It isn't faster than `F.scaled_dot_product_attention`: it runs a Python loop, and a CPU has large caches that hide much of the naive traffic. The speedup is a GPU result, and the GPU cell after Exercise 7b measures it.
 
 ### 🧭 Why this design? FlashAttention, then FlashAttention-2
 
-**The problem.** Dao et al. (2022, abstract) observe that attention approximations with fewer FLOPs "often do not achieve wall-clock speedup". The reason: those methods do not reduce the memory traffic. The authors call their method "IO-aware" and count HBM accesses instead of FLOPs.
+**The problem.** By 2022, many papers had proposed approximate attention with fewer FLOPs. Dao et al. (2022, abstract) observe that these methods "often do not achieve wall-clock speedup". They counted the wrong thing: attention was limited by memory traffic, and the approximations didn't reduce it. The authors call their method "IO-aware" and count HBM accesses instead of FLOPs, which is the roofline thinking of notebook 11 applied to one operation.
 
-**FlashAttention (2022, §3.1).** Two methods: **tiling** with the softmax decomposition of Section 3, and **recomputation**. The backward pass needs $P$. Instead of saving $P$ ($N^2$ entries), the kernel saves $O$ and the softmax statistics, and recomputes the tiles of $S$ and $P$ from $Q$, $K$, $V$ on the chip. The original loop order has $K, V$ outside and $Q$ inside (Algorithm 1, lines 5 and 7). Thus each step reads and writes $O_i$, $\ell_i$, and $m_i$ in HBM.
+**FlashAttention (2022, §3.1).** Two methods: **tiling** with the softmax decomposition of Section 3, and **recomputation**. The backward pass needs $P$. Instead of saving $P$ ($N^2$ entries), the kernel saves $O$ and the softmax statistics, and recomputes the tiles of $S$ and $P$ from $Q$, $K$, $V$ on the chip. That's the extra FLOPs in Figure 2: recomputing is cheaper than storing. The original loop order had $K, V$ outside and $Q$ inside (Algorithm 1, lines 5 and 7), the opposite of the `flash_tiling` figure. So each step had to read and write $O_i$, $\ell_i$, and $m_i$ in HBM.
 
-**FlashAttention-2 (Dao, 2023).** Three changes:
-* §3.1.1: an un-normalized accumulator and only $L$ for the backward pass. The reason: on an A100, a non-matmul FLOP costs about 16 times a matmul FLOP (312 against 19.5 TFLOPS).
-* §3.2: the loops swap. $Q$ is outside, and each thread block owns one query block. The thread blocks are independent, so the kernel also parallelizes over the sequence length. The paper notes that Phil Tillet first used this order in the Triton tutorial.
-* §3.3: the warps of a block split $Q$, not $K$ and $V$. Then the warps do not exchange partial results through shared memory.
+**FlashAttention-2 (Dao, 2023).** Three changes, each a response to a cost of the first version:
+* §3.1.1: an un-normalized accumulator and only $L$ for the backward pass. The reason: on an A100, a non-matmul FLOP costs about 16 times a matmul FLOP (312 against 19.5 TFLOPS), so a division per step is expensive, and one division at the end is not.
+* §3.2: the loops swap. $Q$ is outside, and each thread block owns one query block, as in the figure. The thread blocks are independent, so the kernel also parallelizes over the sequence length, and the statistics stay in registers. The paper notes that Phil Tillet first used this order in the Triton tutorial.
+* §3.3: the warps of a block split $Q$, not $K$ and $V$. Then each warp owns whole query rows and its own statistics, and the warps never need to exchange partial results through shared memory.
 
-For causal attention, FlashAttention-2 skips the key blocks above the diagonal. The paper reports a speedup of "around 1.7-1.8×" from this skip. The `key_end = min(N, i + Br)` of Exercise 7a is the same skip.
+For causal attention, FlashAttention-2 skips the key blocks above the diagonal, the white tiles of the figure. That's almost half the work, and the paper reports a speedup of "around 1.7-1.8×" from this skip. The `key_end = min(N, i + Br)` of Exercise 7a is the same skip.
 
 ### ✍️ Exercise 7b ⭐⭐⭐ — FlashAttention forward pass in Triton
 
-The grid is 2-D: `program_id(0)` is the query block, and `program_id(1)` is the (batch, head) pair. The inputs are contiguous `(B·H, N, D)` tensors. `D` must be a power of 2 and at least 16, because `tl.dot` needs tiles of at least 16.
+This is Exercise 7a written as one program, with the pointer tiles of Exercise 5b. Each program is one query block of one head, so the grid is 2-D: `program_id(0)` is the query block (the row of tiles in the `flash_tiling` figure), and `program_id(1)` is the (batch, head) pair. The inputs are contiguous `(B·H, N, D)` tensors. `D` must be a power of 2 and at least 16, because `tl.dot` needs tiles of at least 16.
 
 %% code linux
 # >>> EXERCISE 7b: the FlashAttention forward kernel
@@ -1419,7 +1522,9 @@ for N in [1024, 4096, 8192]:
 ---
 ## 7. Hopper and Blackwell: TMA, WGMMA, warp specialization
 
-The kernels of this notebook use two kinds of hardware: normal loads and the Tensor Cores through `tl.dot`. Newer GPUs add hardware that changes how fast kernels are written. The L40 is Ada (`sm_89`), so it has **none** of the Hopper and Blackwell features of this section: no TMA, no WGMMA, no Tensor Memory, and no thread block clusters. This section explains them, and the Linux cell compiles the same Triton kernel for each generation to show the difference.
+The kernels of this notebook use two kinds of hardware: normal loads and the Tensor Cores through `tl.dot`. Each new GPU generation makes the Tensor Cores much faster, and memory and the other units only a little faster, so the pressure from Section 1 keeps growing. Hopper and Blackwell answer with new hardware that changes how fast kernels are written: units that move data and multiply matrices *on their own*, while the threads do something else.
+
+The L40 is Ada (`sm_89`), so it has **none** of the Hopper and Blackwell features of this section: no TMA, no WGMMA, no Tensor Memory, and no thread block clusters. This section explains them, and the Linux cell compiles the same Triton kernel for each generation to show the difference.
 
 ### 📐 Notation: the features of each generation
 
@@ -1438,7 +1543,7 @@ Sources: the PTX ISA (the "Target ISA Notes" of each instruction), the feature t
 
 ### 🔬 Test the claim: the same Triton source compiles to different instructions
 
-`kt.compile_report` compiles a kernel for a target with no GPU and lists the matrix and memory instructions in the PTX. It compiles two kernels: the matmul of Section 4, and `tma_scale_kernel`, which loads and stores a tile through a **tensor descriptor** (`tl.make_tensor_descriptor`).
+If Triton chooses the instructions, the same source should become different programs on different GPUs. `kt.compile_report` checks this: it compiles a kernel for a target with no GPU present and lists the matrix and memory instructions in the PTX. It compiles two kernels: the matmul of Section 4, and `tma_scale_kernel`, which loads and stores a tile through a **tensor descriptor** (`tl.make_tensor_descriptor`).
 
 %% code linux
 print(f"{'kernel':10} {'target':8} {'shared':>8}  instructions")
@@ -1456,17 +1561,19 @@ for kernel, blocks in [("matmul", (128, 128, 32)), ("tma_scale", (64, 64, 0))]:
 * For `sm_90a` (H100), the matmul uses `wgmma.mma_async`, and the descriptor kernel uses `cp.async.bulk.tensor` (TMA) with an `mbarrier` to wait for the copy.
 * For `sm_100a` (B200), the matmul uses `tcgen05.mma` and allocates Tensor Memory with `tcgen05.alloc`.
 
-Thus a Triton kernel is portable, but its speed on a new GPU depends on how well the compiler uses the new hardware.
+So a Triton kernel is portable, but its speed on a new GPU depends on how well the compiler uses the new hardware. That is a real limitation, and the rest of this section is about why.
 
 ### TMA and pipelining: hide the latency of DRAM
 
-A load from DRAM takes several hundred cycles. A kernel that loads a tile and then waits for it leaves the Tensor Cores idle. **Pipelining** uses a circular buffer of $s$ stages in shared memory. While the Tensor Cores compute tile $j$, the loads of tiles $j+1 \dots j+s-1$ are in progress. Triton exposes this as `num_stages`. The `triton.Config` documentation describes it as "the number of stages that the compiler should use when software-pipelining loops".
+Section 1 ended with a promise. Big matmul tiles leave room for only a few warps, so the SM can't hide DRAM latency by switching warps. What else can it do? The K loop gives the answer: tile $j+1$ doesn't depend on tile $j$, so its load can start before tile $j$ is done.
 
-On Ada, `cp.async` does the copy, but the threads must compute each address. On Hopper, **TMA** copies a whole tile from one descriptor. One thread issues the copy, and the other threads are free for other work.
+**Pipelining** uses a circular buffer of $s$ stages in shared memory. While the Tensor Cores compute tile $j$, the loads of tiles $j+1 \dots j+s-1$ are already in flight. Triton exposes this as `num_stages`. The `triton.Config` documentation describes it as "the number of stages that the compiler should use when software-pipelining loops".
+
+How the loads are issued depends on the hardware. On Ada, `cp.async` does the copy in the background, but the threads still have to compute every address. On Hopper, **TMA** copies a whole tile from one descriptor: one thread issues the copy, and the other threads are free for other work.
 
 ### 🔬 Test the claim: enough stages hide the latency
 
-`kt.pipeline_time` models one producer and one consumer with $s$ buffer slots. A load takes 4 time units until its data arrives, and the producer can issue a new load every 0.25 units. One tile takes 1 unit of compute. Tile $j$ can only use its slot after the consumer has finished tile $j - s$.
+`kt.pipeline_time` models one producer and one consumer with $s$ buffer slots. A load takes 4 time units until its data arrives, and the producer can issue a new load every 0.25 units. One tile takes 1 unit of compute. Tile $j$ can only use its slot after the consumer has finished tile $j - s$, because until then the slot still holds tile $j - s$.
 
 %% code
 n_tiles, latency, compute = 16, 4.0, 1.0
@@ -1479,19 +1586,25 @@ for stages in [1, 2, 3, 4, 5, 6, 8]:
     )
 
 %% md
-**Result.** With one stage, each tile waits for its own load: $16 \times (4 + 1) = 80$ units, and the Tensor Cores are busy only 20 % of the time. Each additional stage hides more of the latency. With $s = 5 = \text{latency}/\text{compute} + 1$ stages, the time is $16 + 4 = 20$ units, the best possible: only the first load is visible. More stages give no more gain but use more shared memory. This trade is one of the choices of the autotuner, together with the tile size and `num_warps`.
+**Result.** The schedules of three of these runs, drawn out (the figure recomputes them with the same rules, and checks the totals against `kt.pipeline_time`):
+
+![Load and compute timelines for 1, 2, and 5 pipeline stages](figures/12/pipeline_timeline.png)
+
+With one stage (top), there's one slot, so the next load can't start until the current tile is computed: load, wait, compute, repeat, $16 \times (4 + 1) = 80$ units, and the Tensor Cores (purple) are busy only 20 % of the time. With two slots, two loads overlap and the tiles arrive in pairs, 41 units. With five slots (bottom), there are always enough loads in flight to cover the latency, and the compute bars sit back to back. The time is $16 + 4 = 20$ units, the best possible: only the first load is visible. That's no accident: $s = 5 = \text{latency}/\text{compute} + 1$ is just enough slots to keep 4 units of loads in flight behind each tile being computed.
+
+More stages give no further gain, but each one costs a tile's worth of shared memory, which competes with the tile size itself. This trade is one of the choices of the autotuner, together with the tile size and `num_warps`.
 
 ### Warp specialization and WGMMA
 
-On Hopper, both TMA and WGMMA are asynchronous. A kernel can start them and do other work until they finish. **Warp specialization** gives the warps of a block different roles. The FlashAttention-3 paper (Shah et al., 2024, §2.2) describes kernels "where the warps of a CTA are divided into producer or consumer roles that only ever issue either data movement or computation". The producer warpgroup issues TMA loads into a circular buffer. The consumer warpgroups issue WGMMA and do the softmax. With `setmaxnreg`, the producer gives some of its registers to the consumers (§2.2).
+The pipeline above has a producer and a consumer. On Ada, the same warps play both roles, taking turns. On Hopper, both TMA and WGMMA are asynchronous: a kernel can start them and do other work until they finish. That makes it natural to split the roles between different warps, like a kitchen where one cook fetches ingredients and the others only cook. **Warp specialization** gives the warps of a block different roles. The FlashAttention-3 paper (Shah et al., 2024, §2.2) describes kernels "where the warps of a CTA are divided into producer or consumer roles that only ever issue either data movement or computation". The producer warpgroup issues TMA loads into a circular buffer. The consumer warpgroups issue WGMMA and do the softmax. With `setmaxnreg`, the producer gives some of its registers to the consumers (§2.2).
 
-FlashAttention-3 (§3.1) adds **pingpong scheduling**: two consumer warpgroups take turns, so that the softmax of one warpgroup runs while the other uses the Tensor Cores. The reason is the exponential. The paper states that the H100 SXM5 "has 989 TFLOPS of FP16 matmul but only 3.9 TFLOPS of special functions such as exponential". For head dimension 128, the exponentials "can take 50% of the cycle compared to matmul". Pingpong scheduling improved their FP16 forward pass "from 570 TFLOPS to 620-640 TFLOPS" (head dimension 128, sequence length 8192). The full kernel reaches up to 740 TFLOPS in FP16, 75 % of the peak (abstract).
+FlashAttention-3 (§3.1) adds **pingpong scheduling**: two consumer warpgroups take turns, so that the softmax of one warpgroup runs while the other uses the Tensor Cores. Why bother? Because in attention there's a third bottleneck besides memory and matmul: the exponential in the softmax, which runs on separate, much slower units. The paper states that the H100 SXM5 "has 989 TFLOPS of FP16 matmul but only 3.9 TFLOPS of special functions such as exponential". For head dimension 128, the exponentials "can take 50% of the cycle compared to matmul". Pingpong scheduling improved their FP16 forward pass "from 570 TFLOPS to 620-640 TFLOPS" (head dimension 128, sequence length 8192). The full kernel reaches up to 740 TFLOPS in FP16, 75 % of the peak (abstract).
 
 ### Blackwell and FlashAttention-4: rescale less often
 
-On Blackwell, the Tensor Cores grew faster than the exponential units again. The FlashAttention-4 post (Dao, 2026) lists two answers. The first is "A software emulation of the exponential function implemented via polynomial approximation on FMA units", which uses a cubic polynomial for $2^{x}$ on $[0, 1)$. The second is "conditional online softmax rescaling": the kernel rescales only "if $m_j - m_{j-1} > \tau$". This is still exact: "At the end we still normalize using the true final statistics, so skipping small rescale steps preserves the final output".
+On Blackwell, the Tensor Cores grew faster than the exponential units again, so the softmax became an even larger share of the time. The FlashAttention-4 post (Dao, 2026) lists two answers. The first is "A software emulation of the exponential function implemented via polynomial approximation on FMA units", which uses a cubic polynomial for $2^{x}$ on $[0, 1)$. The second is "conditional online softmax rescaling": the kernel rescales only "if $m_j - m_{j-1} > \tau$". This is still exact: "At the end we still normalize using the true final statistics, so skipping small rescale steps preserves the final output".
 
-The reason is the deep dive of Section 6. $\ell$ and $\tilde O$ can use **any** reference value, if both use the same one. The reference only has to be large enough that the exponentials do not overflow. `kt.flash_attention_ref(..., rescale_threshold=τ)` keeps the old reference until the new block max is more than τ above it.
+Why is skipping a rescale allowed? Go back to the `flash_trace` figure. Nothing in the algorithm needs $m$ to be the *true* running max. $\ell$ and $\tilde O$ are both written relative to some reference value, and as long as both use the same one, the final ratio $\tilde O / \ell$ is exact: the reference cancels. The max is merely a convenient reference, because it guarantees that no exponential exceeds 1. Any reference a little below the max works as well, as long as the exponentials stay far from overflow. `kt.flash_attention_ref(..., rescale_threshold=τ)` keeps the old reference until the new block max is more than τ above it, so the exponentials are at most $e^{\tau}$.
 
 ### 🔬 Test the claim: lazy rescaling gives the same output with far fewer rescales
 
@@ -1519,11 +1632,17 @@ for tau in [0.0, 1.0, 4.0, 8.0]:
     )
 
 %% md
-**Result.** With τ = 0 (the FlashAttention-2 rule), the reference max changes in about 20 % of the (row, key block) steps. Each change costs a rescale of a row of the accumulator. With τ = 1, only about 3 % of the steps rescale, and with τ = 4 none do in this test. The error stays at float32 rounding for each τ. The exponentials are at most $e^{\tau}$, so a τ of about 8 is still far from an overflow in float32. The post gives no value for τ. In a real kernel, the decision is made "at warp granularity to avoid divergence", and a separate "correction" warpgroup does the rescale.
+**Result.**
+
+![Fraction of (row, key block) steps that rescale, for each threshold τ](figures/12/lazy_rescale.png)
+
+With τ = 0 (the FlashAttention-2 rule), the reference max changes in 12,332 of the 61,440 (row, key block) steps, about 20 %, and each change costs a rescale of one row of the accumulator. With τ = 1, only 2,038 steps (about 3 %) rescale, and with τ = 4 none do in this test: with these random inputs, no key block ever raises a row's max by more than 4 over the reference. The max error is the same 3.6e-07, float32 rounding, for every τ, which is the exactness argument at work. Since the exponentials are at most $e^{\tau}$, even τ = 8 ($e^8 \approx 3000$) is very far from an overflow in float32.
+
+The post gives no value for τ. In a real kernel, the decision is made "at warp granularity to avoid divergence" (the SIMT cost of Section 1 again), and a separate "correction" warpgroup does the rescale.
 
 ### CUTLASS, CuTe, and ThunderKittens
 
-You can write a kernel at three levels of abstraction:
+Warp specialization, TMA descriptors, and Tensor Memory are hard to express in Triton's "one program, one tile" model, which is why the fastest Hopper and Blackwell kernels are written with other tools. You can write a kernel at several levels of abstraction, from full control to full automation:
 
 | Tool | Level | Main idea |
 |---|---|---|
@@ -1534,14 +1653,16 @@ You can write a kernel at three levels of abstraction:
 
 ### 🧭 Why this design? Asynchronous hardware
 
-**The problem.** The FlashAttention-3 paper (abstract) reports that FlashAttention-2 reaches "only 35% utilization on the H100 GPU". The kernel was correct, but it used the synchronous Ampere instructions. ThunderKittens (§1) adds that FlashAttention-2 "suffered a 47% performance degradation when translated to the H100 GPU".
+**The problem.** A kernel that was excellent on one generation can be mediocre on the next. The FlashAttention-3 paper (abstract) reports that FlashAttention-2 reaches "only 35% utilization on the H100 GPU". The kernel was correct, but it used the synchronous Ampere instructions. ThunderKittens (§1) adds that FlashAttention-2 "suffered a 47% performance degradation when translated to the H100 GPU".
 
-**The cause.** Each new generation adds more Tensor Core throughput than memory bandwidth or exponential throughput. ThunderKittens (§1) notes that the BF16 Tensor Cores of the A100 and H100 "represent 16× the FLOPs available relative to general-purpose BF16 / FP32 compute". If the threads that compute also load the data and do the softmax, the Tensor Cores wait.
+**The cause.** Each new generation adds more Tensor Core throughput than memory bandwidth or exponential throughput. ThunderKittens (§1) notes that the BF16 Tensor Cores of the A100 and H100 "represent 16× the FLOPs available relative to general-purpose BF16 / FP32 compute". So everything that isn't a matmul (computing addresses, issuing loads, the softmax) becomes relatively more expensive. If the same threads that feed the Tensor Cores also do all of that, the Tensor Cores wait.
 
-**The answer.** The hardware takes the data movement (TMA) and the matmul (WGMMA, `tcgen05`) away from the threads and makes them asynchronous. The software then needs explicit pipelines: buffers, barriers, and warps with fixed roles. This is why CUTLASS, CuTe, and ThunderKittens exist. On the L40 none of this is available, so the Triton kernels of this notebook with `cp.async` and `mma.sync` are close to the best design for Ada.
+**The answer.** The hardware takes the data movement (TMA) and the matmul (WGMMA, `tcgen05`) away from the threads and makes them asynchronous. The cost moves to the software, which now needs explicit pipelines: buffers, barriers, and warps with fixed roles, all the things the `pipeline_timeline` figure hides behind one number. This is why CUTLASS, CuTe, and ThunderKittens exist. On the L40 none of this hardware is available, so the Triton kernels of this notebook, with `cp.async` and `mma.sync`, are close to the best design for Ada.
 
 ---
 ## 🎓 Summary
+
+One idea runs through every kernel of this notebook: arithmetic is cheap and DRAM is expensive, so a fast kernel is one that moves each byte as few times as possible. Coalescing makes each byte that moves useful. Fusion keeps intermediate results on the chip. The online softmax removes a pass, and, because its statistics merge, lets a long row be processed in tiles. Tiling and launch order make each loaded tile serve many outputs. FlashAttention uses all of these at once, and the Hopper and Blackwell features exist to keep that up while the Tensor Cores keep getting faster.
 
 | Kernel | Idea | What you measured |
 |---|---|---|

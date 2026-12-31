@@ -1,7 +1,9 @@
 %% md
 # 11 — How accelerators run a model
 
-A GPU or a Trainium chip can do hundreds of trillions of operations each second. Most LLM code gets only a small part of that speed. The reason is almost always memory: the chip waits for data. This notebook gives you a model that predicts the speed of an operation from two numbers, and tests the model with real measurements.
+A GPU or a Trainium chip can do hundreds of trillions of operations each second, and most LLM code gets only a small part of that speed. It's tempting to blame the code, but the usual reason is simpler: the chip is waiting for data. Arithmetic got cheap long ago; moving bytes from memory to the compute units did not.
+
+This notebook gives you a model that predicts the speed of an operation from two numbers about the operation (how much math, how many bytes) and two numbers about the chip (how fast it computes, how fast it reads memory). Then we test the model against real measurements, use it to explain why `torch.compile` and batching help, and finish with the small number formats (BF16, FP8, FP4) that attack the byte side of the problem directly.
 
 | # | Exercise | Difficulty | Used again in |
 |---|---|---|---|
@@ -20,12 +22,12 @@ A GPU or a Trainium chip can do hundreds of trillions of operations each second.
 * 💡 The **Hint** dropdowns help when you are stuck. The **Solution** dropdown is the last resort.
 * Each major idea has four parts: 📐 **Notation**, 🧭 **Why this design?**, 🧮 **Deep dive** (collapsed), and 🔬 **Test the claim**.
 
-**Hardware.** All experiments run on a CPU. A CPU has the same memory hierarchy as a GPU, with smaller numbers. The cells marked 🖥️ repeat the measurements on an NVIDIA L40. The device numbers in this notebook come from the vendor documents that the Sources section lists. The full notebook runs on a CPU in about three minutes.
+**Hardware.** All experiments run on a CPU. That's less of a compromise than it sounds: a CPU has the same memory hierarchy as a GPU, just with smaller numbers, so the same model explains both. The cells marked 🖥️ repeat the measurements on an NVIDIA L40. The device numbers in this notebook come from the vendor documents that the Sources section lists. The full notebook runs on a CPU in about three minutes.
 
 %% md
 ## 0. Setup
 
-`torch.compile` writes compiled code to a cache folder. The setup cell puts that folder inside the repository, before the first compile.
+`torch.compile` writes the code it compiles to a cache folder. The setup cell points that folder inside the repository, and it has to do so before the first compile, because the folder is read once.
 
 %% code
 import math
@@ -58,7 +60,11 @@ print(
 ---
 ## 1. The memory hierarchy
 
-A chip computes on values in its registers. All other values are farther away. Each level of memory away from the compute units is larger and slower than the level before it.
+A chip can only compute on values that sit in its registers, right next to the arithmetic units. Everything else is farther away, and "farther" means slower. Think of a desk, a bookshelf, and a library across town: the desk holds a few things you can grab instantly, the library holds everything but each trip takes a while. Chips are built the same way, because fast memory is expensive in area and power, so there can't be much of it.
+
+![The capacity of each memory level of the L40 and of one Trainium2 chip, on a log scale](figures/11/memory_hierarchy.png)
+
+Look at the bottom bar of each panel. Main memory is hundreds of times larger than all the on-chip memory together, and it's the only level big enough to hold a model's weights. So every weight has to travel over the link from main memory to the chip at least once, and the speed of that link (864 GB/s on the L40, 2.9 TB/s on Trainium2) is the number $\beta$ that the rest of the notebook keeps coming back to.
 
 ### 📐 Notation: the levels on three devices
 
@@ -70,10 +76,10 @@ A chip computes on values in its registers. All other values are farther away. E
 | Main memory | 48 GB GDDR6, **864 GB/s** | 96 GiB HBM, **2.9 TB/s** | 16 GB unified memory, **120 GB/s** |
 
 * An **SM** (streaming multiprocessor) is one of the 142 compute blocks of the L40. A **NeuronCore** is one of the 8 compute blocks of a Trainium2 chip.
-* A **cache** (L1, L2) keeps copies of recent data automatically. A **scratchpad** (GPU shared memory, Trainium SBUF) holds only the data that the program copies into it.
+* A **cache** (L1, L2) keeps copies of recent data automatically: the hardware guesses what you'll need again. A **scratchpad** (GPU shared memory, Trainium SBUF) holds only the data that the program copies into it. That's more work for the programmer, but nothing gets evicted behind your back. Trainium has no large cache at all, which is why its kernels (notebook 13) manage the SBUF by hand.
 * The bandwidth of main memory is the number that this notebook uses most. Notebook 12 writes kernels for the L40. Notebook 13 writes kernels for the Trainium2 SBUF.
 
-`llmlab.roofline` stores these numbers. A peak number is an upper bound from the vendor. Real code gets less.
+`llmlab.roofline` stores these numbers. Treat every peak number as the vendor's upper bound: real code gets less, and part of this notebook is measuring how much less.
 
 %% code
 for spec in (rl.L40, rl.TRN2, rl.APPLE_M4):
@@ -86,7 +92,7 @@ for spec in (rl.L40, rl.TRN2, rl.APPLE_M4):
 
 **Claim.** If the data fits in a cache, the chip reads it faster than from main memory.
 
-The cell reads one vector many times with `vector.expand(repeats, num_values).sum(dim=1)`. `expand` makes no copy, so the same `num_values` values come back `repeats` times. Each call reads 256 MiB in total. Only the size of the vector changes. A small vector stays in L1 or L2. A large vector must come from main memory each time.
+To test this fairly, we need to do the *same amount* of reading every time and change only *where* the data lives. The cell reads one vector many times with `vector.expand(repeats, num_values).sum(dim=1)`. `expand` makes no copy, so the same `num_values` values come back `repeats` times, and each call reads 256 MiB in total. Only the size of the vector changes. A small vector stays in L1 or L2 after the first pass; a large one gets pushed out before it comes round again, so it must come from main memory every time.
 
 %% code
 def read_bandwidth(working_set_kib, total_bytes=256 * 2**20):
@@ -120,12 +126,20 @@ plt.tight_layout()
 plt.show()
 
 %% md
-**Result.** The small working sets read several times faster than the 256 MiB working set. The steps between the levels are not sharp. The CPU prefetches data, and other programs on this laptop share the caches. The exact numbers change from run to run.
+**Result.** The same 256 MiB of reads ran about 10 times faster when the vector stayed in the caches. Here are the numbers of one run, with the cache sizes shaded:
+
+![Measured read bandwidth against the working set, with the L1, L2 and main-memory regions](figures/11/cache_bandwidth.png)
+
+You can see three plateaus: L1, L2, and main memory at about 30 GB/s. The steps aren't sharp, because the CPU prefetches data ahead of time and other programs on the machine share the caches, so the exact numbers change from run to run. But the lesson is robust: once your data doesn't fit on the chip, you're paying the main-memory price.
 
 ---
 ## 2. The roofline model and arithmetic intensity
 
-Each operation does some arithmetic and moves some bytes between main memory and the chip. The two jobs overlap. Thus the time is at least the longer of the two.
+Every operation has two jobs: do some arithmetic, and move some bytes between main memory and the chip. The chip has separate hardware for each, and the two run at the same time: while the arithmetic units work on one tile, the memory system is already fetching the next. So the time isn't the *sum* of the two jobs, it's the *longer* of the two. Here are two L40 matmuls, worked out:
+
+![Compute time and memory time of a matrix-vector product and a large square matmul on the L40](figures/11/two_jobs_overlap.png)
+
+The matrix-vector product does almost no math (0.19 µs worth) but has to read the whole 4096 × 4096 weight (38.9 µs worth), so the arithmetic units sit idle 99 % of the time. The square matmul is the opposite: it reads only 3 matrices but does $n$ multiply-adds with each value, so the math takes longest. The same chip, two completely different bottlenecks. The rest of this section turns that picture into a formula.
 
 ### 📐 Notation
 
@@ -139,13 +153,23 @@ Each operation does some arithmetic and moves some bytes between main memory and
 | $I^* = P / \beta$ | the **ridge point**, where the two roofs meet | FLOP/byte |
 | $t_{\min} = \max(F/P,\; Q/\beta)$ | the roofline time: no implementation can be faster | s |
 
+The key quantity is the **arithmetic intensity** $I$: how many FLOPs the op does for each byte it moves. It's a property of the operation, not the chip. The chip has its own ratio, $I^* = P/\beta$: how many FLOPs it *can* do in the time it takes to read one byte. Compare the two and you know which job is slower:
+
 * If $I < I^*$, the op is **memory-bound**: the bytes take longer than the math. A faster chip with the same memory does not help.
 * If $I > I^*$, the op is **compute-bound**.
 * The attainable speed is $\min(P,\; I \cdot \beta)$. On a log-log plot this is a slanted line and a flat roof: the **roofline**.
 
+![The L40 BF16 roofline, with its memory-bound and compute-bound regions and four ops placed by their intensity](figures/11/roofline_anatomy.png)
+
+Read the plot from left to right. On the slanted part, the speed is $I \cdot \beta$: each extra FLOP per byte buys proportionally more speed, because memory is the limit. At the ridge (210 FLOP/byte for the L40 in BF16) the two jobs take equally long, and beyond it the flat roof $P$ caps everything. The dots are real ops of this notebook. Notice how far left most of them sit: only the big QKV projection reaches the roof.
+
 For a matmul $C = AB$ with $A$ of shape `(M, K)` and $B$ of shape `(K, N)`:
 $$F = 2MNK, \qquad Q = b\,(MK + KN + MN),$$
-where $b$ is the number of bytes per element (4 for FP32, 2 for BF16, 1 for FP8). This $Q$ assumes that each matrix moves once. Notebook 12 shows the tiling that makes this true.
+where $b$ is the number of bytes per element (4 for FP32, 2 for BF16, 1 for FP8). Here is the count on a matrix small enough to check by hand:
+
+![A (2, 3) @ B (3, 4) = C (2, 4): one element of C costs K multiply-adds; the bytes are the three matrices once each](figures/11/matmul_cost_grid.png)
+
+Each element of $C$ is a row of $A$ times a column of $B$: $K$ multiply-adds, or $2K$ FLOPs, and $C$ has $MN$ elements. That gives $F = 2MNK$. The bytes are just the three matrices, each moved once. This $Q$ is an idealisation: a real kernel may have to read parts of $A$ and $B$ several times, because they don't fit on the chip together. Notebook 12 shows the tiling that gets close to "once each".
 
 ### ✍️ Exercise 1a ⭐ — FLOPs and bytes
 
@@ -263,23 +287,31 @@ passed("1b")
 %% md
 <details><summary>🧮 Deep dive: the intensity of a matmul, and why element-wise ops are always memory-bound</summary>
 
+The intuition behind every case below is **reuse**: how many times does each value that the chip loads get used before it's thrown away? Intensity is reuse in disguise.
+
 **Square matmul.** With $M = N = K = n$:
 $$I = \frac{2n^3}{3 b n^2} = \frac{2n}{3b}.$$
-The intensity grows with $n$. Each value that the chip loads is used in $n$ multiply-adds. In BF16 ($b = 2$), $I = n/3$. The L40 BF16 ridge is about 210 FLOP/byte, so a square BF16 matmul is compute-bound from about $n = 630$.
+The FLOPs grow like $n^3$ but the bytes only like $n^2$, because each value that the chip loads is used in $n$ multiply-adds. In BF16 ($b = 2$), $I = n/3$. The L40 BF16 ridge is about 210 FLOP/byte, so a square BF16 matmul is compute-bound from about $n = 630$.
 
 **Matrix times a thin matrix.** A linear layer with a batch of $M$ tokens has $K = d_{in}$ and $N = d_{out}$, both large. If $M \ll K, N$, the weight $KN$ is most of the bytes:
 $$I \approx \frac{2MKN}{b\,KN} = \frac{2M}{b}.$$
-The intensity grows with the batch, not with the model size. Exercise 3 uses this result.
+Each weight is loaded once and used once per token, so the reuse is $M$. The intensity grows with the batch, not with the model size: a bigger model doesn't help at all. Exercise 3 uses this result.
 
-**Element-wise ops.** An op that does $c$ FLOPs per element and reads and writes one value has $I = c/(2b)$. For GELU in BF16, $c$ is about 10 and $I \approx 2.5$. This is two orders of magnitude below every ridge in the table that follows. No element-wise op gets near the compute roof. Only fusion helps (Section 4).
+![Intensity of a square matmul and of a 4096 x 4096 linear layer against n or M, with the L40 ridge](figures/11/intensity_growth.png)
+
+The two lines cross the ridge at the two numbers of this deep dive: $n \approx 630$ for the square matmul, and $M = 234$ for the linear layer (you'll compute that one in Exercise 3). The linear layer's line bends over at large $M$, because then $x$ and $y$ are no longer small next to $W$ and the approximation $2M/b$ stops holding.
+
+**Element-wise ops.** An op that does $c$ FLOPs per element and reads and writes one value has $I = c/(2b)$. Each value is used once, so there is no reuse to exploit. For GELU in BF16, $c$ is about 10 and $I \approx 2.5$. This is two orders of magnitude below every ridge in the table that follows. No element-wise op gets near the compute roof, however good its kernel. Only fusion helps (Section 4).
 
 </details>
 
 ### 🧭 Why this design? The roofline model
 
-Williams, Waterman, and Patterson (2009, "Roofline: An Insightful Visual Performance Model for Multicore Architectures", Section 3) wanted a model that was simpler than a cycle-accurate simulation. They expected memory bandwidth to be the constraining resource for the foreseeable future. Their model uses two numbers of the machine and one number of the kernel. About the ridge point they write: "The x-coordinate of the ridge point is the minimum operational intensity required to achieve maximum performance."
+Williams, Waterman, and Patterson (2009, "Roofline: An Insightful Visual Performance Model for Multicore Architectures", Section 3) wanted something much simpler than a cycle-accurate simulation: a model a programmer could sketch on a napkin. They expected memory bandwidth to be the constraining resource for the foreseeable future, so they built the model around it. It uses two numbers of the machine and one number of the kernel. About the ridge point they write: "The x-coordinate of the ridge point is the minimum operational intensity required to achieve maximum performance."
 
-The paper uses the term **operational intensity** for FLOPs per byte of DRAM traffic, after the caches filter the traffic. Many later texts, and this notebook, call the same quantity arithmetic intensity. The model has a known limit. It gives an upper bound, and real kernels can be far below both roofs. The measurements in Section 3 show this.
+The paper uses the term **operational intensity** for FLOPs per byte of DRAM traffic, after the caches filter the traffic. Many later texts, and this notebook, call the same quantity arithmetic intensity.
+
+What the model does *not* do is predict the exact time. It gives an upper bound on speed, and a real kernel can sit far below both roofs: it might stall on instruction latency, synchronise too often, or simply be badly written. The measurements in Section 3 show this. The roofline's real value is that it tells you *which* roof to aim at, so you don't spend a week optimising the math of an op whose time is all bytes.
 
 ### The ridge points of the three devices
 
@@ -306,14 +338,18 @@ for spec in (rl.L40, rl.TRN2, cpu):
         )
 
 %% md
-The ridge of the L40 in BF16 is about 210 FLOP/byte. In FP8 it is about 420. An op must do hundreds of FLOPs for each byte to use the L40 fully. Each new chip generation raises the compute peak faster than the bandwidth, so the ridge moves to the right. Thus the low-precision formats of Section 5 matter twice: they raise $P$ and they reduce $Q$.
+The ridge of the L40 in BF16 is about 210 FLOP/byte, and in FP8 about 420. Put differently: to keep the L40 busy, an op must do *hundreds* of FLOPs for every byte it reads. Very few ops do. And the trend makes it worse: each new chip generation raises the compute peak faster than the bandwidth, so the ridge keeps moving to the right. (The CPU in this run, with a ridge of about 7, is far more forgiving.)
+
+This is why the low-precision formats of Section 5 matter twice. They raise $P$, because narrow multipliers are cheaper, and they reduce $Q$, because each value is fewer bytes. For a memory-bound op only the second effect counts, and it counts fully.
 
 ---
 ## 3. Predict, then measure
 
 ### ✍️ Exercise 2 ⭐⭐ — the cost of attention scores and softmax
 
-The scores are $S = QK^{\top}$ for each batch item and each head. `q` has shape `(B, h, T, d_k)` and `k` has shape `(B, h, S, d_k)`. The output has shape `(B, h, T, S)`.
+Now apply the cost model to the two parts of attention that notebook 12 will rewrite. The scores are $S = QK^{\top}$ for each batch item and each head. `q` has shape `(B, h, T, d_k)` and `k` has shape `(B, h, S, d_k)`. The output has shape `(B, h, T, S)`.
+
+Notice the shapes before you count. The inputs grow with $d_k$ (64 here), but the output grows with $S$. With $T = S = 512$ and $d_k = 64$, the score matrix of one head is 8 times larger than `q` and `k` together, so most of the bytes are the *output*. That's an unusual situation for a matmul, and it's what keeps the intensity low.
 
 %% code
 def attention_scores_cost(B, h, T, S, d_k, bytes_per_el=4):
@@ -378,13 +414,19 @@ The next cell profiles six ops of a Transformer block on this CPU, in FP32. Befo
 
 * The QKV projection is a matmul with 16384 tokens: compute-bound on both devices.
 * Layer norm, GELU, softmax, and the residual add are memory-bound on both devices.
-* The attention scores are the interesting case. With $d_k = 64$ the intensity is about 26 FLOP/byte in FP32 and about 51 in BF16. This is above the ridge of this CPU (about 16), but far below the ridge of the L40 (about 210). **The same op is compute-bound on the CPU and memory-bound on the L40.** This is the reason that FlashAttention exists (notebook 12).
+* The attention scores are the interesting case. With $d_k = 64$ the intensity is about 26 FLOP/byte in FP32 and about 51 in BF16. This is above the ridge of this CPU (7.2 in the solution run; it changes with the number of threads), but far below the ridge of the L40 (about 210). **The same op is compute-bound on the CPU and memory-bound on the L40.** This is the reason that FlashAttention exists (notebook 12).
+
+![The intensity of the six profiled ops against the ridge of the CPU and of the L40](figures/11/same_op_two_chips.png)
+
+Everything stays on its side except the red dot. A chip with a high ridge is a demanding customer: an op that is "fine" on a CPU can leave most of an L40 idle.
 
 </details>
 
 ### 🔬 Test the claim: the profiler agrees with the roofline
 
-`rl.profile_self_times` runs an op under `torch.profiler` and returns the self time of each `aten` op. The element-wise tensors are 64 MiB or more, so they do not fit in the caches.
+`rl.profile_self_times` runs an op under `torch.profiler` and returns the self time of each `aten` op. The element-wise tensors are 64 MiB or more, so they do not fit in the caches; otherwise we'd be measuring the cache bandwidth of Section 1, not main memory.
+
+How do you check a prediction of "memory-bound" with a stopwatch? Compute two utilisations: the FLOP/s the op reached as a fraction of the peak, and the bytes/s as a fraction of the bandwidth. A memory-bound op should score high on the second and low on the first, and a compute-bound op the other way round.
 
 %% code
 torch.manual_seed(0)
@@ -438,13 +480,17 @@ for name, (op_fn, flops, nbytes) in ops.items():
     )
 
 %% md
-**Result.** Read the two percentage columns:
-* The QKV linear is predicted compute-bound. It runs near the "peak" that the 2048 × 2048 matmul measured in Section 2, and it uses only a few percent of the bandwidth. A value above 100 % means that this larger matmul is more efficient than the small benchmark.
-* The four element-wise ops are predicted memory-bound. Each uses only a few percent of the compute peak, or less. The residual add moves data close to the measured copy bandwidth.
-* Layer norm, GELU, and softmax are below both roofs on this CPU. Their `exp`, `tanh` and reductions cost many instructions, and the CPU kernels do not overlap all of the math with the memory traffic. The roofline is an upper bound, not a prediction of the exact time.
+**Result.** Here are the two percentage columns of the solution run, side by side:
+
+![Percent of peak FLOP/s and percent of peak bandwidth that each op reached on the CPU](figures/11/profile_fractions.png)
+
+The pattern matches the prediction: the two matmuls lean on the purple bar, the four element-wise ops on the orange one. In detail:
+* The QKV linear is predicted compute-bound. It runs near the "peak" that the 2048 × 2048 matmul measured in Section 2, and it uses only a few percent of the bandwidth. A value above 100 % (possible in other runs) means that this larger matmul is more efficient than the small benchmark.
+* The four element-wise ops are predicted memory-bound. Each uses only a few percent of the compute peak, or less. The residual add, the simplest of them, moves data at about half of the measured copy bandwidth.
+* Layer norm, GELU, and softmax are below both roofs on this CPU: neither bar is near 100 %. Their `exp`, `tanh` and reductions cost many instructions, and the CPU kernels do not overlap all of the math with the memory traffic. This is the roofline's limit showing: it's an upper bound, not a prediction of the exact time.
 * The attention scores use a batched matmul of small `(512, 64)` blocks. They reach only a part of the compute roof (30 to 50 % in our runs).
 
-The L40 column changes one answer: the attention scores move to the memory-bound side.
+The L40 column of the table changes one answer: the attention scores move to the memory-bound side. The next plot puts the measured dots on the CPU roofline, next to the rooflines of the two accelerators. See how much higher and further right the accelerator ridges are.
 
 %% code
 fig, ax = plt.subplots(figsize=(7, 4.5))
@@ -474,7 +520,13 @@ plt.show()
 %% md
 ### ✍️ Exercise 3 ⭐⭐ — the critical batch size of a linear layer
 
-The deep dive of Section 2 showed that a linear layer with $M$ tokens has an intensity of about $2M/b$. During decoding, an LLM processes one new token per sequence. Thus $M$ is the number of sequences in the batch.
+This exercise answers a question every LLM server has to face: how many requests should it process together?
+
+During decoding, an LLM produces one new token per sequence per step, so a linear layer sees $M$ = the number of sequences in the batch. And every step reads the whole weight matrix, whether $M$ is 1 or 100:
+
+![x (M, K) @ W (K, N) for M = 1 and M = 4: the weight is the same, only the thin x and y grow](figures/11/weight_reuse.png)
+
+The weight dominates the bytes: at the real size of 4096 × 4096, it is still 97 % of the traffic with 64 tokens. So the extra tokens ride along almost for free, and the intensity grows like $2M/b$ (the deep dive of Section 2). At some $M$ the intensity crosses the ridge, and from then on more tokens really do cost more time. That $M$ is the **critical batch**.
 
 Write `critical_batch`: the smallest $M$ for which `x (M, K) @ W (K, N)` is compute-bound. Use your `matmul_cost` and `bound`.
 
@@ -529,11 +581,13 @@ assert (
 passed(3)
 
 %% md
-The critical batch of the L40 is the same for FP32, BF16, and FP8. Each halving of the bytes per value comes with a doubling of the peak, so the ridge in values (not bytes) stays the same.
+Look at the L40 lines: the critical batch is 234 for FP32, BF16, and FP8 alike. That surprises most people, since FP8 is "faster". But each halving of the bytes per value comes with a doubling of the peak, so the ridge measured in *values* per FLOP, not bytes, stays the same. FP8 makes the whole step twice as fast; it doesn't change where the knee is. The CPU's knee is at 15, because its ridge is so much lower.
 
 ### 🔬 Test the claim: below the critical batch, more tokens are almost free
 
 **Claim.** If the batch is below the critical batch, the weight traffic sets the time. Then the time of one step stays almost constant when the batch grows.
+
+This is a strong claim: it says that serving 16 users costs about as much as serving one. The cell sweeps $M$ for a 4096 × 4096 FP32 weight (64 MiB, much larger than the caches) and compares the stopwatch with the roofline.
 
 %% code
 torch.manual_seed(0)
@@ -564,11 +618,15 @@ plt.tight_layout()
 plt.show()
 
 %% md
-**Result.** The measured time grows slowly from $M = 2$ to $M = 64$: 32 times more tokens cost less than 1.5 times the time. After the knee, the time grows about linearly with the batch, and it comes close to the roofline. The knee is near the predicted critical batch. For small batches the measured time is above the roofline, because this matmul reads the 64 MiB weight at less than the copy bandwidth. $M = 1$ is faster than $M = 2$, because PyTorch uses a different kernel for a single row.
+**Result.** Look at the tokens/s column: it climbs from 348 at $M = 1$ to over 5000 at $M = 256$, because the weight traffic is shared by more and more tokens. The time per step grows much more slowly than the batch below the knee, and about linearly after it, where it comes close to the roofline. The knee is near the predicted critical batch.
+
+Two details don't fit the simple model, and both are worth understanding. For small batches the measured time is above the roofline, because this matmul reads the 64 MiB weight at less than the copy bandwidth: the CPU matmul kernel isn't tuned for a thin $x$. The exact numbers of the small batches also vary from run to run, with the number of threads and the load on the machine: in the solution run, the time grows about 7 times while the batch grows 32 times from $M = 2$ to $M = 64$. PyTorch also uses a different kernel for a single row, so $M = 1$ can be faster than $M = 2$.
 
 ### 🔬 Test the claim: one decode step of a real LLM is memory-bound
 
-SmolLM2-135M has about 135 M parameters. In FP32 the weights are about 540 MB. One decode step reads all weights once (the output head shares its matrix with the embedding). With the context set to one token, the KV cache is negligible. The roofline time of one step is $\max(2NB/P,\; 4N/\beta)$.
+The sweep above used one matrix. A real model is a few hundred of them, plus many small ops. Does the same picture survive?
+
+SmolLM2-135M has about 135 M parameters. In FP32 the weights are about 540 MB. One decode step reads all weights once (the output head shares its matrix with the embedding). With the context set to one token, the KV cache is negligible. The roofline time of one step is $\max(2NB/P,\; 4N/\beta)$, where $N$ is the number of parameters and $B$ the batch.
 
 %% code
 from functools import partial
@@ -602,7 +660,13 @@ time_ratio = step_times[16] / step_times[1]
 print(f"\nbatch 16 does 16x the work of batch 1 in {time_ratio:.1f}x the time")
 
 %% md
-**Result.** At batch 1 the step takes longer than the roofline time: a real model also runs hundreds of small ops, and each has a fixed cost. When the batch grows 16 times, the time grows only about 2 times. At batch 64 the roofline says "compute-bound", and the time grows faster. This is the reason that LLM servers batch many requests together (notebook 16), and the reason that a smaller weight format makes decoding faster (Section 5 and notebook 17).
+**Result.** The picture survives:
+
+![SmolLM2-135M decode step: measured and roofline time per step, and tokens per second, for batch 1 to 64](figures/11/decode_batch.png)
+
+At batch 1 the step takes more than twice the roofline time: a real model also runs hundreds of small ops (norms, activations, reshapes), and each has a fixed launch cost that the roofline ignores. But the shape is right. When the batch grows 16 times, the time grows only about 2 times (1.7 in the solution run), so the throughput grows almost 10 times. From batch 16 the roofline says "compute-bound" on this CPU, and the time starts to grow with the batch.
+
+This one plot explains two big engineering choices. LLM servers batch many requests together (notebook 16), because below the critical batch the extra requests are nearly free. And a smaller weight format makes decoding faster (Section 5 and notebook 17), because a memory-bound step's time is its weight bytes.
 
 %% code
 del lm, lm_tok
@@ -712,16 +776,13 @@ for name, (op_fn, flops, nbytes) in gpu_ops.items():
 ---
 ## 4. Kernel fusion and `torch.compile`
 
-In eager mode, PyTorch runs one kernel for each op. Each kernel reads its inputs from main memory and writes its output back. A chain of $k$ element-wise ops on $n$ values moves about $2kn$ values. A **fused** kernel does all $k$ ops on a value while it is in a register. It moves $2n$ values.
+Section 2 left us with a gloomy result: element-wise ops are hopelessly memory-bound, whatever kernel runs them. But look at *where* the bytes go. In eager mode, PyTorch runs one kernel for each op, and it has no idea what comes next. So each kernel reads its inputs from main memory and writes its output back, even if the very next op reads that output straight in again. The intermediate tensors make a pointless round trip.
 
-```
-eager:  read x → op 1 → write t1 → read t1 → op 2 → write t2 → ... → write y      (2k n values)
-fused:  read x → op 1 → op 2 → ... → op k → write y                               (2 n values)
-```
+![Three element-wise ops, eager with a round trip to main memory per op, and fused into one kernel](figures/11/fusion_traffic.png)
 
-The FLOPs do not change. Only $Q$ changes, so the intensity grows by $k$. For a memory-bound chain, the time drops by up to $k$.
+A chain of $k$ element-wise ops on $n$ values moves about $2kn$ values in eager mode (top). A **fused** kernel (bottom) does all $k$ ops on a value while it sits in a register, and moves only $2n$ values. The FLOPs do not change; only $Q$ changes, so the intensity grows by $k$. For a memory-bound chain, the time should drop by up to $k$.
 
-`torch.compile` captures the Python code as a graph (TorchDynamo) and gives the graph to a compiler (TorchInductor). On a GPU, TorchInductor writes Triton kernels. On a CPU, it writes C++ with OpenMP, so it needs a C compiler.
+Fusion needs someone who sees the whole chain before it runs, and that's the job of a compiler. `torch.compile` captures the Python code as a graph (TorchDynamo) and gives the graph to a compiler (TorchInductor). On a GPU, TorchInductor writes Triton kernels. On a CPU, it writes C++ with OpenMP, so it needs a C compiler. (The solution run had none, so the cells below printed a note instead of timings. The 🖥️ cell after Exercise 4 runs the same test on a GPU.)
 
 ### 🔬 Test the claim: eager time grows with k, fused time does not
 
@@ -756,9 +817,9 @@ else:
     )
 
 %% md
-**Result.** The eager time grows about linearly with the number of ops. The compiled time grows much more slowly, because the fused kernel reads `x` once and writes `y` once. For a few ops, the speed-up is close to the ratio of the bytes, as the traffic model predicts. For 16 ops the speed-up is below the byte ratio of 16, because the fused kernel does enough math to show in its time.
+**Result.** With a C compiler, you should see the eager time grow about linearly with the number of ops, while the compiled time grows much more slowly: the fused kernel reads `x` once and writes `y` once, however long the chain. For a few ops, the speed-up is close to the ratio of the bytes, as the traffic model predicts. For 16 ops the speed-up falls below the byte ratio of 16, because by then the fused kernel does enough math for the math to show in its time. Its intensity has climbed towards the ridge, which is exactly what fusion is for.
 
-The cell that follows shows the C++ that TorchInductor wrote for four steps. It is one loop that loads each value once (`loadu`), does all eight operations in registers, and stores once. `run_and_get_code` is an internal helper of PyTorch. It can change between versions.
+The cell that follows shows the C++ that TorchInductor wrote for four steps, so you can check the claim in the code itself. It is one loop that loads each value once (`loadu`), does all eight operations in registers, and stores once. `run_and_get_code` is an internal helper of PyTorch. It can change between versions.
 
 %% code
 if HAVE_CC:
@@ -780,7 +841,7 @@ if HAVE_CC:
 
 RMSNorm (notebook 06) is
 $$\operatorname{RMSNorm}(\mathbf{x}) = \frac{\mathbf{x}}{\sqrt{\tfrac{1}{d}\sum_i x_i^2 + \varepsilon}} \odot \mathbf{w}.$$
-In eager mode your version runs several kernels: square, mean, add, rsqrt, and two multiplies. Write it with primitive ops. Then `torch.compile` fuses them.
+The affine chain was a toy. RMSNorm is a real op of every modern block, and it's a harder case for fusion: it mixes element-wise ops with a **reduction** (the mean over each row), and the reduction must finish before any element of the row can be scaled. In eager mode your version runs several kernels (square, mean, add, rsqrt, and two multiplies), each with its own round trip to memory. Write it with primitive ops. Then `torch.compile` fuses them.
 
 %% code
 def rms_norm(x, w, eps=1e-6):
@@ -837,15 +898,19 @@ if HAVE_CC:
 print(f"roofline (read x once, write y once): {roofline_floor * 1e3:.2f} ms")
 
 %% md
-**Result.** The compiled RMSNorm is faster than the eager version of the same code. It is about as fast as the library kernel `F.rms_norm`, or faster: the compiler fused the primitive ops into one kernel. The speed-up is smaller than in the affine chain, because the reduction over each row costs time too. All three versions are above the roofline. The roofline assumes one read and one write of `x`. A fused kernel needs the sum of squares of a row before it can scale that row, so it reads each row twice. A row of 8 KiB stays in L1 between the two passes.
+**Result.** In the solution run (no C compiler), eager RMSNorm took 62 ms with 13 different aten ops, and the library kernel `F.rms_norm` took 58 ms; both are about 10 times above the 5.5 ms roofline of one read and one write of `x`. On this CPU, even the library kernel is far from the memory roof.
+
+With a compiler, you should see the compiled RMSNorm beat the eager version of the same code, and match or beat `F.rms_norm`: the compiler fused the primitive ops into one kernel. The speed-up is smaller than in the affine chain, because the reduction over each row costs time too. All versions stay above the roofline, and here's why: the roofline assumes one read and one write of `x`, but a fused kernel needs the sum of squares of a row *before* it can scale that row, so it reads each row twice. That second read is cheap only because a row of 8 KiB stays in L1 between the two passes.
 
 ### 🧭 Why this design? Fusion, and why it is the main job of an ML compiler
 
 Ansel et al. (2024, "PyTorch 2: Faster Machine Learning Through Dynamic Python Bytecode Transformation and Graph Compilation", Section 6.4) disable the optimizations of TorchInductor one at a time. They write: "The biggest speedups in TorchInductor come from combining pointwise, reduction, and scatter kernels together into a smaller number of fused kernels, which reduces memory traffic since values can be reused without requiring a round trip to memory." They also report that without fusion and inlining, TorchInductor makes models slower, not faster.
 
-The roofline explains the result. Element-wise ops and reductions are far below every ridge, so their time is their memory traffic. Fusion removes traffic. A compiler cannot fuse everything:
-* A matmul usually stays a library call (cuBLAS, or the BLAS of the CPU). A compiler can fuse an element-wise op into its output (an "epilogue").
-* Attention needs a new algorithm, not only fusion. The $T \times S$ score matrix does not fit on the chip. FlashAttention (Dao et al., 2022) computes it in tiles that stay in SRAM. The paper calls this an "IO-aware" algorithm. Notebook 12 writes it in Triton.
+The roofline explains why fusion matters so much more than anything else a compiler does. Element-wise ops and reductions are far below every ridge, so their time *is* their memory traffic, and fusion is the one optimisation that removes traffic. Making their math faster would change nothing, which fits the paper's report that TorchInductor without fusion is a net loss.
+
+But a compiler cannot fuse everything:
+* A matmul usually stays a library call (cuBLAS, or the BLAS of the CPU), because hand-tuned matmul kernels are very hard to beat. What a compiler *can* do is fuse an element-wise op into the matmul's output (an "epilogue"), so the bias add or activation happens before the result is written.
+* Attention needs a new algorithm, not only fusion. To fuse the scores, softmax, and weighted sum, the whole $T \times S$ score matrix would have to stay on the chip, and for long sequences it doesn't fit. FlashAttention (Dao et al., 2022) restructures the computation so that it works on tiles that stay in SRAM. The paper calls this an "IO-aware" algorithm. Notebook 12 writes it in Triton.
 
 %% code gpu
 # Needs: one NVIDIA GPU (L40). torch.compile writes Triton kernels on the GPU.
@@ -884,13 +949,17 @@ for label, norm_fn in [
 ---
 ## 5. Number formats
 
-A smaller number format helps in two ways. Each value uses fewer bytes, so a memory-bound op is faster. A Tensor Core or a Tensor Engine also does more multiply-adds per second with narrow inputs: the L40 does 90.5 TFLOP/s in FP32, 181 in BF16, and 362 in FP8. The cost is a larger rounding error.
+Everything so far says the same thing: bytes are the bottleneck. The most direct fix is to make each value smaller. A smaller number format helps in two ways. Each value uses fewer bytes, so a memory-bound op is faster. A Tensor Core or a Tensor Engine also does more multiply-adds per second with narrow inputs: the L40 does 90.5 TFLOP/s in FP32, 181 in BF16, and 362 in FP8. The cost is a larger rounding error, and the whole art of this section is spending that error where the model won't notice.
 
 ### 📐 Notation
 
-A floating-point format ExMy has 1 sign bit, $x$ exponent bits, and $y$ mantissa bits. A normal number is
+A floating-point number is scientific notation in base 2: a sign, a power of two, and a few significant digits. A format ExMy has 1 sign bit, $x$ exponent bits, and $y$ mantissa bits:
+
+![The sign, exponent and mantissa bits of FP32, BF16, FP16, the two FP8 formats, and FP4](figures/11/float_bits.png)
+
+Compare BF16 and FP16. They have the same 16 bits, split differently: BF16 keeps FP32's 8 exponent bits and gives up mantissa, FP16 does the reverse. That one choice is behind most of the behaviour in this section. Formally, a normal number is
 $$v = (-1)^s \cdot 2^{E - \text{bias}} \cdot (1 + M \cdot 2^{-y}), \qquad \text{bias} = 2^{x-1} - 1.$$
-If $E = 0$, the number is **subnormal**: $v = (-1)^s \cdot 2^{1 - \text{bias}} \cdot (M \cdot 2^{-y})$. The exponent bits set the **range**. The mantissa bits set the **precision**: the distance between 1 and the next value is $\epsilon = 2^{-y}$.
+If $E = 0$, the number is **subnormal**: $v = (-1)^s \cdot 2^{1 - \text{bias}} \cdot (M \cdot 2^{-y})$. Subnormals fill the gap between 0 and the smallest normal with evenly spaced values, at the cost of fewer significant digits. The exponent bits set the **range**. The mantissa bits set the **precision**: the distance between 1 and the next value is $\epsilon = 2^{-y}$.
 
 | Format | Bits | E, M | Largest value | Smallest normal | $\epsilon$ | Hardware with this format in its matmul unit |
 |---|---|---|---|---|---|---|
@@ -920,7 +989,13 @@ for name, dtype in [
 %% md
 ### ✍️ Exercise 5 ⭐⭐⭐ — round to any small float format
 
-Write `round_to_float(x, exp_bits, man_bits, max_value)`. It returns the nearest value of the format, as FP32. This is the emulation that the rest of the section uses.
+Write `round_to_float(x, exp_bits, man_bits, max_value)`. It returns the nearest value of the format, as FP32. This is the emulation that the rest of the section uses: the L40 has no FP4 unit, and even where hardware exists, an emulation lets you see exactly what the rounding does.
+
+The trick is to see the values of a format as a ruler whose tick spacing changes. Between two powers of two (a **binade**), the ticks are evenly spaced. At each power of two, the spacing doubles. Here is the whole positive half of FP4 E2M1:
+
+![The eight FP4 E2M1 magnitudes, the step of each binade, and three worked roundings](figures/11/fp4_grid.png)
+
+So rounding is "find the binade, then round to a multiple of its step". In the figure: 0.3 is below the smallest normal (1), so it uses the subnormal step 0.5 and rounds to 0.5. 2.6 is in $[2, 4)$ with step 1, so it rounds to 3. 5 is in $[4, 8)$ with step 2, exactly halfway between 4 and 6; ties go to the even multiple, $2 \cdot 2 = 4$.
 
 Method. For each $x$, find its exponent $e = \lfloor \log_2 |x| \rfloor$. Values below the smallest normal use the exponent $e_{\min} = 1 - \text{bias}$ (this gives the subnormals). The distance between two neighbors is $2^{e - y}$. Round $x$ to a multiple of that distance, with ties to even. Then clamp to $\pm$`max_value` (saturation).
 
@@ -990,9 +1065,9 @@ print("FP4 E2M1 magnitudes:", _grid)
 %% md
 ### 🔬 Test the claim: range and precision fail in different ways
 
-Two failures of 16-bit training are well known:
-* **FP16 underflow.** Micikevicius et al. (2018, "Mixed Precision Training", Section 3.1) write that "any value whose magnitude is smaller than $2^{-24}$ becomes zero in FP16". Small gradients disappear. Their fix is loss scaling (Section 3.2). BF16 has the exponent range of FP32, so it does not have this problem.
-* **Lost updates.** If an update is much smaller than the weight, the sum rounds back to the weight. BF16 has only 7 mantissa bits, so this happens already for an update of 1/256 of the weight. For this reason, mixed-precision training keeps an FP32 master copy of the weights (Section 3.1 of the same paper).
+Range and precision sound like two words for "accuracy", but they fail in completely different ways, and each 16-bit format has the failure of the bit it's short of. Two failures of 16-bit training are well known:
+* **FP16 underflow (too little range).** Micikevicius et al. (2018, "Mixed Precision Training", Section 3.1) write that "any value whose magnitude is smaller than $2^{-24}$ becomes zero in FP16". Small gradients disappear. Their fix is loss scaling (Section 3.2): multiply the loss by a constant, so that all gradients are larger, and divide again later. BF16 has the exponent range of FP32, so it does not have this problem.
+* **Lost updates (too little precision).** If an update is much smaller than the weight, the sum rounds back to the weight. BF16 has only 7 mantissa bits, so this happens already for an update of 1/256 of the weight. For this reason, mixed-precision training keeps an FP32 master copy of the weights (Section 3.1 of the same paper).
 
 %% code
 def short_list(values):
@@ -1019,15 +1094,21 @@ for name, dtype in [
     print(f"1.0 + 1000 updates of 0.001 in {name}: {weight.item():.4f}")
 
 %% md
-**Result.** FP16 sets the two smallest gradients to zero. BF16 keeps them, with 2 to 3 significant digits. A loss scale of 1024 moves the FP16 values back into range. In the update test, BF16 never moves from 1.0: each update is smaller than half the distance to the next BF16 value. FP32 gets 2.0. FP16 lands on a wrong value, because each update rounds to a multiple of its step.
+**Result.** Both failures show up, each in the format you'd expect:
+
+![Left: gradients from 1e-3 to 1e-9 and their FP16 values. Right: 1000 updates of 0.001 to a weight of 1 in FP32, FP16 and BF16](figures/11/range_precision.png)
+
+On the left, FP16 sets the two smallest gradients ($10^{-8}$ and $10^{-9}$, below $2^{-24}$) to zero, and keeps $10^{-7}$ only as a subnormal with one digit (1.2e-07). BF16 keeps all five, with 2 to 3 significant digits, and a loss scale of 1024 moves the FP16 values back into range. On the right, the roles swap. BF16 never moves from 1.0: the BF16 step at 1 is $2^{-7} \approx 0.0078$, so an update of 0.001 is less than half a step and rounds away every time. FP32 gets 2.0. FP16 ends at 1.9766, slightly wrong. Between 1 and 2 its step is $2^{-10} \approx 0.000977$, so each $w + 0.001$ rounds to $w$ plus exactly one step, and 1000 steps add $0.977$ instead of $1$.
 
 ### 🧭 Why this design? BF16 for training, two FP8 formats, and scales
 
-* **BF16.** BF16 is FP32 with 16 mantissa bits removed. It keeps the full exponent range, so training needs no loss scaling. The price is precision, and the FP32 master weights pay that price back.
-* **Two FP8 formats.** Micikevicius et al. (2022, "FP8 Formats for Deep Learning", Section 3) write: "The recommended use of FP8 encodings is E4M3 for weight and activation tensors, and E5M2 for gradient tensors." Gradients need range. Weights and activations need precision. Section 3.1 explains that E4M3 gives up infinities to get the values 256 to 448: "The maximum representable magnitude without this modification would be 240."
-* **Scales.** Even E5M2 covers fewer binades than the values of a large model. FP8 training stores one FP32 scale for each tensor and divides the tensor by it before the cast (Section 4.3 of the same paper). The matmul then works on the 8-bit values and multiplies the result by the two scales.
+* **BF16.** BF16 is FP32 with 16 mantissa bits removed: literally the top half of an FP32 number. It keeps the full exponent range, so training needs no loss scaling, which is one less thing to tune. The price is precision, and the FP32 master weights pay that price back. The bet is that individual products and activations can be sloppy as long as the accumulated weights are not.
+* **Two FP8 formats.** At 8 bits you can no longer have both range and precision, so the FP8 standard offers two splits. Micikevicius et al. (2022, "FP8 Formats for Deep Learning", Section 3) write: "The recommended use of FP8 encodings is E4M3 for weight and activation tensors, and E5M2 for gradient tensors." Gradients span many orders of magnitude and need range; weights and activations are better behaved and need precision. Section 3.1 explains that E4M3 gives up infinities to get the values 256 to 448: "The maximum representable magnitude without this modification would be 240."
+* **Scales.** Even E5M2 covers fewer binades than the values of a large model. So FP8 training doesn't try to fit raw values into the format: it stores one FP32 scale for each tensor and divides the tensor by it before the cast (Section 4.3 of the same paper), which slides the tensor's values into the format's sweet spot. The matmul then works on the 8-bit values and multiplies the result by the two scales.
 
 ### 🔬 Test the claim: an FP8 matmul is an integer-like matmul plus two scales
+
+Why can the scales come out of the matmul? Because a scale is one number for the whole tensor: $(s_A A')(s_B B')^{\top} = s_A s_B \, (A' B'^{\top})$. The hardware multiplies the 8-bit values and applies $s_A s_B$ once at the end.
 
 `torch._scaled_mm` is the FP8 matmul of PyTorch. On the L40 it runs on the FP8 Tensor Cores. It also runs on this CPU. The cell quantizes two matrices to E4M3 with one scale each, multiplies them, and compares the result with the dequantized matmul in FP32.
 
@@ -1052,11 +1133,17 @@ fp8_error = rl.relative_error(A @ B_matrix.t(), C_fp8)
 print(f"relative error of the FP8 matmul against FP32: {fp8_error:.4f}")
 
 %% md
-**Result.** The FP8 matmul equals the matmul of the dequantized values (up to the order of the additions). All of its error comes from the rounding of the inputs. A relative error of a few percent is typical for E4M3 with one scale for each tensor.
+**Result.** The FP8 inputs are a quarter of the bytes (327,680 against 1,310,720). The FP8 matmul equals the matmul of the dequantized values exactly in this run (a difference of 0; in general, up to the order of the additions). So all of its error comes from the rounding of the inputs, not from the matmul. The relative error of 3.75 % is typical for E4M3 with one scale for each tensor.
 
 ### Microscaling: one scale for each small block
 
-With 4 bits, one scale for each tensor is not enough. A single large value (an **outlier**) sets the scale, and the other values round to zero. Rouhani et al. (2023, "Microscaling Data Formats for Deep Learning", Section 1) report that tensor-level scaling is insufficient for formats below 8 bits. The OCP Microscaling (MX) specification v1.0 gives each block of $k = 32$ values its own scale.
+With 4 bits, one scale for each tensor is not enough. FP4 has only 8 magnitudes, and the scale has to map the *largest* value of the tensor to 6. A single large value (an **outlier**) then sets the scale for everyone, and the ordinary values land below the smallest FP4 step and round to zero:
+
+![16 values with one outlier of 20, quantized to FP4 with one tensor scale and with one MX scale per block of 8](figures/11/block_scales.png)
+
+The figure uses blocks of 8 so the numbers fit; the real format uses 32. With one tensor scale (middle row), 10 of the 16 values become 0, in both halves. With one scale per block (bottom row), the left block never sees the outlier: its scale of $2^{-2}$ fits its own values, and they survive with 2 significant bits. Only the outlier's own block pays.
+
+Rouhani et al. (2023, "Microscaling Data Formats for Deep Learning", Section 1) report that tensor-level scaling is insufficient for formats below 8 bits. The OCP Microscaling (MX) specification v1.0 gives each block of $k = 32$ values its own scale. The cost is one extra byte per block, which is why the blocks can't be tiny.
 
 ### 📐 Notation: the MX block (OCP MX v1.0, Section 5)
 
@@ -1068,7 +1155,9 @@ With 4 bits, one scale for each tensor is not enough. A single large value (an *
 | $v_i = X \cdot P_i$ | the value of element $i$ |
 | bits per value | $(8 + k d)/k$: 4.25 for MXFP4, 8.25 for MXFP8 |
 
-The conversion rule (Section 6.3) is: "Set $X$ to be the largest power-of-two less than or equal to $\max_i |V_i|$, divided by the largest power-of-two representable in the element data type." Then $P_i$ is $V_i / X$, rounded to the element type, with values above the max normal clamped.
+Why is the scale a power of two? Because multiplying by $2^n$ only adds $n$ to an exponent: the hardware can apply it with an integer add, and it introduces no rounding of its own. The catch, which the deep dive after Exercise 7 works through, is that a power of two can't match the block's amax closely.
+
+The conversion rule (Section 6.3) is: "Set $X$ to be the largest power-of-two less than or equal to $\max_i |V_i|$, divided by the largest power-of-two representable in the element data type." Then $P_i$ is $V_i / X$, rounded to the element type, with values above the max normal clamped. In the figure above, block 2 has amax 20: the largest power of two below it is 16, FP4's largest power of two is 4, so $X = 16/4 = 4$, and 20 becomes $20/4 = 5$, which rounds to the FP4 value 4 (a tie, to even), so it is stored as $4 \cdot 4 = 16$.
 
 ### ✍️ Exercise 6 ⭐⭐ — MX quantize and dequantize
 
@@ -1144,14 +1233,14 @@ passed(6)
 %% md
 ### NVFP4: a finer scale with a second level
 
-NVFP4 is the 4-bit format of NVIDIA Blackwell GPUs. NVIDIA (2025, "Pretraining Large Language Models with NVFP4", Section 2) lists three changes relative to MXFP4:
-1. The block has 16 values, not 32.
+MXFP4 fixed the outlier problem, but its power-of-two scale is coarse: the block's amax can land anywhere in a factor-of-2 window, so part of the FP4 grid often goes unused. NVFP4 is the 4-bit format of NVIDIA Blackwell GPUs, and it spends a little more storage to fix this. NVIDIA (2025, "Pretraining Large Language Models with NVFP4", Section 2) lists three changes relative to MXFP4:
+1. The block has 16 values, not 32, so an outlier damages fewer neighbours.
 2. The block scale is an FP8 E4M3 value, not a power of two. It can match the amax of the block much more closely.
-3. One FP32 scale for the whole tensor moves the block scales into the range of E4M3.
+3. One FP32 scale for the whole tensor moves the block scales into the range of E4M3. This second level is needed because E4M3 only spans about $2^{-9}$ to 448, far less than the values of a real tensor.
 
 The procedure (Appendix B, Equations 1 to 4):
 $$s_{enc} = \frac{6 \cdot 448}{\operatorname{amax}(x)}, \quad s_{dec} = \frac{1}{s_{enc}}, \quad s_{dec,b} = \frac{\operatorname{amax}_b}{6}, \quad \hat s_b = \operatorname{e4m3}(s_{dec,b} \cdot s_{enc}), \quad \hat x_i = q\!\left(\frac{x_i}{\hat s_b\, s_{dec}}\right).$$
-The dequantized value is $\hat x_i \cdot \hat s_b \cdot s_{dec}$. The storage is 4.5 bits per value.
+Read the equations as two nested zooms. $s_{enc}$ zooms the whole tensor so that its largest block scale becomes 448, the top of E4M3. Then each block gets its own E4M3 scale $\hat s_b$, about $\operatorname{amax}_b / 6$ in the zoomed units, so that its largest value lands near 6, the top of FP4. The dequantized value is $\hat x_i \cdot \hat s_b \cdot s_{dec}$. The storage is 4.5 bits per value: 4 for the element, plus 8 bits of block scale shared by 16 values.
 
 ### ✍️ Exercise 7 ⭐⭐⭐ — NVFP4 quantize and dequantize
 
@@ -1218,7 +1307,11 @@ passed(7)
 %% md
 <details><summary>🧮 Deep dive: why a power-of-two scale wastes part of FP4</summary>
 
-Take a block with amax $= 3 + \delta$ for a small $\delta > 0$. NVIDIA (2025, Appendix B.4) works through this case.
+Take a block with amax $= 3 + \delta$ for a small $\delta > 0$. NVIDIA (2025, Appendix B.4) works through this case. The figure shows the FP4 grid that each rule gives for $\delta = 0.1$ (amax 3.1):
+
+![The FP4 grid points of one block with amax 3.1, under the OCP MX rule, the rounded-up MX rule, and NVFP4](figures/11/scale_rules.png)
+
+Count the grid points inside the gray band, where the block's values live. The OCP rule puts all 8 inside, but its top point is 3, so the amax 3.1 is clamped to 3. The rounded-up rule never clamps, but leaves 4 and 6 outside the band: only 6 points do any work. NVFP4's scale spreads all 8 points across the band, with the top one (3.21) just above the amax. (The NVFP4 panel assumes a tensor amax of 10; the E4M3 scale is 0.536, against the exact 3.1/6 = 0.517.) In this example the three errors of the largest value are similar; the difference is how the *other* values of the block are served, and the text below goes through the general case.
 
 **MX rule of the OCP spec.** The largest power of two that is at most $3 + \delta$ is 2. FP4 has the largest power of two 4. So $X = 2/4 = 0.5$, and the amax becomes $(3 + \delta)/0.5 = 6 + 2\delta$. This saturates to 6. The error of the largest value is $2\delta \cdot X$. Many training recipes round the scale up instead, so that nothing saturates (the NVFP4 paper cites Mishra et al., 2025). `rl.mx_quantize(..., scale_rule="ceil")` does this.
 
@@ -1232,7 +1325,7 @@ Take a block with amax $= 3 + \delta$ for a small $\delta > 0$. NVIDIA (2025, Ap
 
 ### 🔬 Test the claim: block scales survive outliers, a tensor scale does not
 
-The cell measures the relative RMS error $\lVert x - \hat x \rVert / \lVert x \rVert$ of each format on a Gaussian matrix. Then it repeats the test with one large outlier.
+The figures so far used a handful of values. Now the full formats on a 256 × 1024 matrix. The cell measures the relative RMS error $\lVert x - \hat x \rVert / \lVert x \rVert$ of each format on a Gaussian matrix. Then it repeats the test with one large outlier (200, where the largest Gaussian value is about 5).
 
 %% code
 torch.manual_seed(0)
@@ -1252,11 +1345,11 @@ for name, quantize in rl.QUANTIZERS.items():
     )
 
 %% md
-**Result.** Fewer bits give a larger error. Without an outlier, FP4 with one tensor scale is only a little worse than MXFP4. With one outlier, FP4 with one tensor scale loses most of the matrix: the outlier sets the scale and most other values round to zero. MXFP4 and NVFP4 change only the block of the outlier. NVFP4 has a lower error than MXFP4 in both tests, because of its finer scale and its smaller block. The rounded-up MX scale is a little better for MXFP8 and a little worse for MXFP4 on this Gaussian data.
+**Result.** The left panel of the figure after the next cell plots this table. Fewer bits give a larger error. Without an outlier, FP4 with one tensor scale (0.130) is only a little worse than MXFP4 (0.115). With one outlier, FP4 with one tensor scale loses most of the matrix (0.93): the outlier sets the scale and most other values round to zero, just as in the 16-value figure above. MXFP4 and NVFP4 barely notice it, because only one of the 8192 blocks of 32 values sees the outlier. NVFP4 has a lower error than MXFP4 in both tests (0.095 against 0.115 without the outlier), because of its finer scale and its smaller block. The rounded-up MX scale is a little better for MXFP8 and a little worse for MXFP4 on this Gaussian data.
 
 ### 🔬 Test the claim: the error of the weights becomes perplexity
 
-The cell replaces the weight of each linear layer of SmolLM2-135M by its quantized version. The model still computes in FP32: this tests the stored weights only (**weight-only quantization**). The embedding (which the output head shares) stays in its original format. The metric is the perplexity on 2048 tokens of Tiny Shakespeare. This is a small test: notebook 17 does a real evaluation.
+A relative error is not what users care about. The real question is whether the model still works, and a model can be surprisingly tolerant of some errors and fragile to others. The cell replaces the weight of each linear layer of SmolLM2-135M by its quantized version. The model still computes in FP32: this tests the stored weights only (**weight-only quantization**). The embedding (which the output head shares) stays in its original format. The metric is the perplexity on 2048 tokens of Tiny Shakespeare. This is a small test: notebook 17 does a real evaluation.
 
 %% code
 from huggingface_hub import hf_hub_download
@@ -1293,11 +1386,15 @@ print(
 del lm, lm_tok, original
 
 %% md
-**Result.**
+**Result.** Here are both tests together, the matrix error from before and the perplexity:
+
+![Relative error of each format on a Gaussian matrix with and without an outlier, and the perplexity of SmolLM2-135M with quantized weights](figures/11/quant_results.png)
+
+The two panels mostly agree, and the one place they differ is instructive: per-tensor FP4 looked merely bad on the Gaussian matrix, but on the real model it is a catastrophe, because real weights have outliers.
 * BF16 and FP16 give exactly the FP32 perplexity. The reason is not that 16 bits are always enough: the checkpoint file stores BF16, so the weights are already BF16 values. FP16 holds most of them exactly. Its smaller range loses only the smallest weights, and the perplexity does not change.
 * FP8 E4M3 with one scale changes the perplexity only a little. E5M2 is worse, because it has one mantissa bit less. This agrees with the recommendation of Micikevicius et al. to use E4M3 for weights. MXFP8 is a little worse than E4M3 with one scale here: a power-of-two block scale can leave the largest value of a block far below 448.
-* FP4 with one tensor scale destroys the model. The weights of real models have outliers, as in the test before this one.
-* MXFP4 makes the perplexity about 60 % worse. NVFP4 makes it about 20 % worse, with 4.5 bits per value. Real 4-bit deployments add more methods, for example a few layers in higher precision and Hadamard rotations (NVIDIA 2025, Section 4). Notebook 17 covers them.
+* FP4 with one tensor scale destroys the model (perplexity 47054). The weights of real models have outliers, as in the test before this one.
+* MXFP4 makes the perplexity about 60 % worse (49.44 against 31.25). NVFP4 makes it about 20 % worse (37.53), with 4.5 bits per value. A quarter of a bit per value more storage buys most of the quality back, which is the bet that NVFP4 makes. Real 4-bit deployments add more methods, for example a few layers in higher precision and Hadamard rotations (NVIDIA 2025, Section 4). Notebook 17 covers them.
 
 %% code gpu
 # Needs: one NVIDIA GPU (L40). FP8 E4M3 weights and activations on the Ada FP8 Tensor Cores, in a full linear layer.

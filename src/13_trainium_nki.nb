@@ -1,9 +1,9 @@
 %% md
 # 13 — Trainium in depth: NKI
 
-Notebook 12 wrote three Triton kernels for an NVIDIA GPU: a tiled matmul, a fused RMSNorm, and FlashAttention. This notebook writes the **same three kernels** for AWS Trainium2 with the **Neuron Kernel Interface (NKI)**. The goal is to compare the **design**, not the syntax.
+Notebook 12 wrote three Triton kernels for an NVIDIA GPU: a tiled matmul, a fused RMSNorm, and FlashAttention. This notebook writes the **same three kernels** for AWS Trainium2 with the **Neuron Kernel Interface (NKI)**. The point isn't to learn a second syntax. It's to see how the same algorithm takes a different shape when the hardware underneath makes different promises.
 
-A GPU kernel describes the work of many threads, and the hardware schedules the threads. A Trainium kernel describes the work of a few large engines, and **you** move every tile between the memories. The same algorithm gets a different shape.
+Here is the difference in one sentence. A GPU kernel describes the work of thousands of threads, and the hardware schedules them and hides the memory latency for you. A Trainium kernel describes the work of a few very wide engines, and **you** move every tile between the memories yourself. So on a GPU you mostly think about "what does one thread do", and on Trainium you mostly think about "where does this tile live right now, and which engine touches it next".
 
 | # | Exercise | Difficulty | Runs on |
 |---|---|---|---|
@@ -15,7 +15,7 @@ A GPU kernel describes the work of many threads, and the hardware schedules the 
 | 6 | The fused RMSNorm as a real NKI kernel | ⭐⭐ | Linux CPU (NKI simulator) |
 
 ### How this notebook runs on three kinds of machines
-* **Any CPU (macOS too):** `llmlab.kernels_nki.Core` is a NumPy model of one NeuronCore. It has SBUF and PSUM tiles with 128 partitions and the engines as functions. It enforces the tile limits of the hardware and counts the work of each engine. Exercises 1 to 4 and all 🔬 cells use it.
+* **Any CPU (macOS too):** `llmlab.kernels_nki.Core` is a NumPy model of one NeuronCore. It has SBUF and PSUM tiles with 128 partitions, and the engines as functions. It enforces the tile limits of the hardware and counts the work of each engine. Exercises 1 to 4 and all 🔬 cells use it.
 * **Linux CPU:** cells with 🐧 run the real NKI kernels in the **NKI CPU simulator** (`nki.simulate`). The `nki` package exists only for Linux (x86_64 and aarch64). On macOS, run `scripts/docker_test.sh 13`.
 * **Trainium2 (`trn2.48xlarge`):** cells with 🖥️ run the kernels on the hardware and measure the time.
 
@@ -46,7 +46,7 @@ rng = np.random.default_rng(0)
 
 ### From the instance to one core
 
-All numbers in this section come from the AWS Neuron documentation for Neuron SDK 2.34.1 (December 2026). The Sources at the end name the pages.
+All numbers in this section come from the AWS Neuron documentation for Neuron SDK 2.34.1 (December 2026). The Sources at the end name the pages. Start from the big box and zoom in: a kernel in this notebook runs on **one core**, so the last row of the table is the one that matters most.
 
 | Level | What it contains |
 |---|---|
@@ -54,9 +54,15 @@ All numbers in this section come from the AWS Neuron documentation for Neuron SD
 | Trainium2 chip | 8 NeuronCore-v3, 96 GiB HBM in 4 stacks (2.9 TB/s), 4 NeuronLink-v3 links (1024 GiB/s per chip inside the instance), 128 DMA engines |
 | NeuronCore-v3 | 4 compute engines (Tensor, Vector, Scalar, GpSimd), 28 MiB SBUF, 2 MiB PSUM, 16 DMA engines |
 
-**Logical NeuronCores (LNC).** On Trn2, the default is LNC=2: the software sees two physical cores as one logical core. A `trn2.48xlarge` thus shows 64 NeuronCores with LNC=2, or 128 with LNC=1. Two physical cores share one 24 GB HBM stack. This notebook uses LNC=1, so one kernel runs on one physical core.
+**Logical NeuronCores (LNC).** On Trn2 the default is LNC=2: the software sees two physical cores as one logical core. So a `trn2.48xlarge` shows 64 NeuronCores with LNC=2, or 128 with LNC=1. Two physical cores share one 24 GB HBM stack. This notebook uses LNC=1, so one kernel runs on one physical core.
 
 ### The four compute engines
+
+Here is the picture to keep in your head for the rest of the notebook. Everything a kernel does is a trip along these arrows:
+
+![One NeuronCore-v3: HBM, the DMA engines, SBUF, the four compute engines, and PSUM](figures/13/neuroncore.png)
+
+Follow one tile through it. A DMA engine copies the tile from HBM (off the chip) into SBUF. An engine reads it from SBUF and writes a result back to SBUF; only the Tensor Engine writes into PSUM instead. Then a DMA copies the finished tile back to HBM. No engine can reach HBM directly, and nothing moves unless an instruction moves it.
 
 | Engine | Job | Width and clock (NeuronCore-v3) |
 |---|---|---|
@@ -65,7 +71,7 @@ All numbers in this section come from the AWS Neuron documentation for Neuron SD
 | **Scalar** (ScalarE) | One output element from one input element: `op(data * scale + bias)` with a hardware table for exp, gelu, rsqrt. Can add a sum over the free axis. | 128 elements per cycle, 1.2 GHz |
 | **GpSimd** | Eight general-purpose processors for what the other engines cannot do: masks, gathers, cross-partition work | 8 processors, 1.2 GHz |
 
-All engines run **at the same time**, each with its own instruction stream. The compiler inserts semaphores so that an engine waits for the data that it needs. A good kernel keeps all engines busy at once. A GPU gets parallel work from thousands of threads. A NeuronCore gets parallel work from a pipeline of tiles through four engines.
+The engines run **at the same time**, each with its own instruction stream. The compiler inserts semaphores so that an engine waits for the data that it needs. That changes what "a fast kernel" means. A GPU gets its parallel work from thousands of threads; a NeuronCore gets it from a pipeline, where the DMA loads tile 3 while the Tensor Engine multiplies tile 2 and the Vector Engine finishes tile 1. A good kernel keeps all of them busy at once, and the slowest engine sets the time.
 
 ### 📐 Notation: tiles, partitions, and the two on-chip memories
 
@@ -77,17 +83,31 @@ All engines run **at the same time**, each with its own instruction stream. The 
 | tile `(P, F)` | a 2-D block in SBUF or PSUM. `P` is the **partition** axis, `F` is the **free** axis. | `P ≤ 128` |
 | `nc_matmul(dst, stationary[K, M], moving[K, N])` | `dst[M, N] = stationary.T @ moving`, written to PSUM in float32 | `K ≤ 128`, `M ≤ 128`, `N ≤ 512` |
 
-**The rule of 128 partitions.** SBUF and PSUM have 128 physical rows, the partitions. Each engine reads all partitions in parallel, one lane for each partition. The free axis is the time axis: an engine processes `F` elements one after the other in each lane. Thus:
+**The rule of 128 partitions.** SBUF and PSUM are not one flat array of bytes. They are 128 physical rows, the **partitions**, and each engine has one lane per partition. So an engine handles all 128 partitions in the same cycle, but inside one partition it walks along the free axis one element after the other. The partition axis is space, and the free axis is time:
+
+![A tile: lanes run in parallel down the partitions; work along the free axis stays in its lane, work across partitions is expensive](figures/13/partition_axis.png)
+
+On the left, one cycle touches column 3 of every partition at once, and a sum along the free axis gives one number per row without any row talking to another. That's the cheap case. On the right, data has to move between partitions, and there is no lane for that. Three rules follow:
 * The partition axis must be the axis that you want in parallel. It is at most 128 long.
 * A tile must use a continuous range of partitions, and it cannot use a stride on the partition axis.
-* An element-wise op or a reduction along `F` stays inside one partition and is cheap. Data movement **across** partitions is expensive. The Tensor Engine is the main tool for it: a transpose is a matmul with the identity.
+* An element-wise op or a reduction along `F` stays inside one partition and is cheap. Data movement **across** partitions is expensive. The Tensor Engine is the main tool for it: a transpose is a matmul with the identity (Section 4).
 
-**The rule for matmul.** The contraction axis `K` must be on the partition axis of **both** inputs. The free axis of the stationary input becomes the partition axis of the output. This one rule decides the data layout of every kernel in this notebook.
+**The two memories side by side.** Both memories have the same 128 partitions, but they are very different in width. Drawn to scale, PSUM is a sliver next to SBUF:
 
-**PSUM.** Each partition of PSUM holds 8 banks of 512 float32 values. One `nc_matmul` writes into one bank, so `N ≤ 512`. A matmul either overwrites its bank or adds to it (`accumulate=True`). The addition happens in float32 inside the memory. This is how a long contraction `K > 128` is split into steps of 128.
+![SBUF and PSUM per partition to scale, and PSUM enlarged into its 8 banks of 512 float32](figures/13/sbuf_psum.png)
+
+SBUF is where your tiles live. PSUM is small and special: it's where the Tensor Engine writes, and it can **add** into what is already there.
+
+**PSUM.** Each partition of PSUM holds 8 banks of 512 float32 values. One `nc_matmul` writes into one bank, which is why `N ≤ 512`. A matmul either overwrites its bank or adds to it (`accumulate=True`). The addition happens in float32 inside the memory. This is how a long contraction `K > 128` is split into steps of 128 (Exercise 1), and the 8 banks are why a kernel can keep at most 8 such accumulators going at once (Section 3).
+
+**The rule for matmul.** This is the one rule that decides the data layout of every kernel in this notebook, so it's worth a picture:
+
+![nc_matmul: stationary (K, M) and moving (K, N) share K on their partitions; the output (M, N) has M on its partitions](figures/13/matmul_rule.png)
+
+Look at the highlighted entry. `dst[1, 2]` is column 1 of the stationary tile dotted with column 2 of the moving tile, and the dot product runs **down the partitions**, p0 to p3. So the contraction axis `K` must be on the partition axis of **both** inputs. And look at the output: the free axis of the stationary input (`M`, its columns) has become the partition axis of `dst`. Every layout choice later (why `a_t` is stored transposed, why attention needs $P^\top$) comes from these two facts.
 
 ### DMA: the only way between HBM and SBUF
-The compute engines cannot read HBM. A DMA engine copies each tile from HBM into SBUF and each result back. A NeuronCore-v3 has 16 DMA engines, and a DMA transfer runs at the same time as compute. In NKI, `nisa.dma_copy(dst, src)` is one transfer. The compiler spreads the transfers over the 16 engines. The NKI performance guide gives two rules for the full bandwidth. A transfer must be larger than 32 KiB. It must also use many partitions, ideally 128.
+The compute engines cannot read HBM. A DMA engine copies each tile from HBM into SBUF and each result back. A NeuronCore-v3 has 16 DMA engines, and a DMA transfer runs at the same time as compute. In NKI, `nisa.dma_copy(dst, src)` is one transfer, and the compiler spreads the transfers over the 16 engines. The NKI performance guide gives two rules for full bandwidth: a transfer must be larger than 32 KiB, and it must use many partitions, ideally 128. (The second rule is the partition picture again: a transfer into 8 partitions uses 8 of the 128 lanes.)
 
 %% code
 print("trn2.48xlarge")
@@ -121,24 +141,30 @@ print(f"  One core's share of HBM bandwidth: {core_v3['hbm_gb_s_share']:.0f} GB/
 print(f"  Ridge point of one core (BF16): {kn.ridge_point():.0f} FLOP per HBM byte")
 
 %% md
-The ridge point tells you the same thing as in notebook 11. A kernel must do about 218 FLOPs for each byte that it reads from HBM to keep the Tensor Engine busy. An RMSNorm does about 2 FLOPs per byte, so it is memory-bound by a factor of about 100. A large matmul can be compute-bound, but only if the kernel reuses each tile that it loads.
+The ridge point means the same thing as in notebook 11. To keep the Tensor Engine busy, a kernel must do about 218 FLOPs for each byte that it reads from HBM; below that, the core waits for memory. An RMSNorm does about 2 FLOPs per byte, so it's memory-bound by a factor of about 100, and no clever scheduling changes that. A large matmul *can* be compute-bound, but only if the kernel reuses each tile that it loads many times. Section 3 is about exactly that reuse.
 
 ### 🧭 Why this design? A software-managed scratchpad and a systolic array
 
-A GPU has a cache hierarchy and a large register file. Thousands of threads hide the memory latency. A NeuronCore has none of these. It has a large scratchpad (SBUF), a fixed set of wide engines, and DMA engines that software controls.
+A GPU spends a lot of its chip on making memory latency invisible: a cache hierarchy, a large register file, and thousands of threads, so that while some threads wait, others compute. A NeuronCore has none of these. It has a large scratchpad (SBUF), a fixed set of wide engines, and DMA engines that software controls. It bets that a neural network's memory traffic is predictable enough to schedule in advance, so the hardware doesn't need to guess.
 
-The same choice is in the first TPU paper (Jouppi et al., 2017, "In-Datacenter Performance Analysis of a Tensor Processing Unit", abstract and §2). The TPU had a 256 × 256 systolic array, a 24 MiB software-managed Unified Buffer, and 4 MiB of 32-bit accumulators below the array. The NeuronCore has the same three parts: the Tensor Engine, SBUF, and PSUM. The abstract gives the reason in one quoted sentence: "The TPU's deterministic execution model is a better match to the 99th-percentile response-time requirement of our NN applications than are the time-varying optimizations of CPUs and GPUs". §2 adds that "the matrix unit uses systolic execution to save energy by reducing reads and writes of the Unified Buffer".
+The Tensor Engine itself is a **systolic array**. The name says how data moves through it:
 
-The cost is the programming model. The hardware does not hide latency for you. The compiler or the kernel author must schedule every DMA and overlap it with compute. NKI exists so that you can write this schedule yourself when the compiler does not find a good one.
+![Inside the Tensor Engine: the stationary tile sits in the cells, moving columns stream through, partial sums flow down into PSUM](figures/13/systolic.png)
+
+The stationary tile is loaded into the 128 × 128 cells once. Then the moving tile streams through, one column of 128 values per cycle. Each cell multiplies its stored weight by the value passing it, adds the partial sum from the cell above, and passes the result on. One column out of the bottom per cycle is one column of the output. Nothing goes back to SBUF in between, which is the whole point: the data is reused inside the array instead of being read again. 128 × 128 cells × 2 FLOPs × 2.4 GHz is the 78.6 TFLOPS that the cell above derives.
+
+The same choice is in the first TPU paper (Jouppi et al., 2017, "In-Datacenter Performance Analysis of a Tensor Processing Unit", abstract and §2). The TPU had a 256 × 256 systolic array, a 24 MiB software-managed Unified Buffer, and 4 MiB of 32-bit accumulators below the array. The NeuronCore has the same three parts: the Tensor Engine, SBUF, and PSUM. The abstract gives the reason in one sentence: "The TPU's deterministic execution model is a better match to the 99th-percentile response-time requirement of our NN applications than are the time-varying optimizations of CPUs and GPUs". §2 adds that "the matrix unit uses systolic execution to save energy by reducing reads and writes of the Unified Buffer".
+
+**What it costs** is the programming model. The hardware doesn't hide latency for you. The compiler or the kernel author must schedule every DMA and overlap it with compute. NKI exists so that you can write this schedule yourself when the compiler doesn't find a good one.
 
 **The alternatives:**
 * **A GPU-style SIMT core** (notebook 12): flexible and easy to program, but a large part of the chip goes to caches, schedulers, and registers.
-* **One very large systolic array:** high peak FLOPS, but small or odd-shaped matmuls leave most of it idle. A matmul with $M < 128$ already leaves columns of the 128 × 128 array idle.
+* **One very large systolic array:** high peak FLOPS, but small or odd-shaped matmuls leave most of it idle. Even on the 128 × 128 array, a matmul with $M < 128$ leaves columns of the array idle.
 
 ---
 ## 2. The NeuronCore model on your CPU
 
-`kn.Core` simulates one NeuronCore with NumPy. As in the NKI simulator, a new SBUF or PSUM tile is full of NaN. Thus a read before a write gives NaN in the result. Each method checks the limits of the hardware:
+`kn.Core` simulates one NeuronCore with NumPy, so you can write kernels on a laptop and still get caught by the hardware's rules. As in the NKI simulator, a new SBUF or PSUM tile is full of NaN, so a read before a write shows up as NaN in the result instead of silently giving zeros. Each method also checks the limits of the hardware. The cell below tries three illegal things:
 
 %% code
 core = kn.Core()
@@ -157,10 +183,14 @@ for illegal_call in [too_many_partitions, too_wide_moving, too_wide_psum]:
         print("refused:", error)
 
 %% md
-The second error is the same error that the real NKI simulator gives: `Matmul moving free dimension 1024 exceeds max 512 for nc_version=nc_version.gen3`. (gen3 is NeuronCore-v3, the core of Trainium2.)
+The second error is the same error that the real NKI simulator gives: `Matmul moving free dimension 1024 exceeds max 512 for nc_version=nc_version.gen3`. (gen3 is NeuronCore-v3, the core of Trainium2.) The other two are the partition limit and the PSUM bank limit from Section 1. So the model isn't stricter than the hardware; it's as strict, which is what makes it useful to practise on.
 
 ---
 ## 3. Kernel 1: the tiled matmul
+
+### The problem
+
+You want $C = AB$ for matrices much larger than one tile. The Tensor Engine takes at most 128 rows of contraction, 128 stationary columns, and 512 moving columns per instruction. So the kernel has to cut $C$ into output tiles of 128 × 512, and for each output tile, cut the contraction $K$ into pieces of 128 and add up the pieces. The question of this section is where those partial sums live, and in what order to load the input tiles.
 
 ### 📐 Notation
 
@@ -173,12 +203,16 @@ The second error is the same error that the real NKI simulator gives: `Matmul mo
 
 $$C_{m,n} = \sum_{k} A_{m,k} B_{k,n} = \sum_k (\text{a\_t}_{k,m})^\top B_{k,n}.$$
 
-Each term of the sum is one `nc_matmul` with stationary `a_t[k, m]` (128 × 128) and moving `B[k, n]` (128 × 512). All terms add into **one PSUM tile**. Only at the end does the result go to SBUF and then to HBM.
+Read the second form with the matmul rule. Each term is one `nc_matmul` with stationary `a_t[k, m]` (128 × 128) and moving `B[k, n]` (128 × 512), and both have the `k`-th slice of $K$ on their partitions, as the rule demands. That's why `a_t` is stored transposed: in $A$ itself, $K$ is the column axis, the free axis. All the terms add into **one PSUM tile**, and only at the end does the result go to SBUF and then to HBM. Here it is for $K = 384$, the size of the check below:
+
+![Exercise 1: three k-tiles of a_t and B, three nc_matmul calls adding into one PSUM bank](figures/13/tiled_matmul.png)
+
+The first product must *overwrite* the bank and the next two must *add* to it. That one flag is the whole exercise.
 
 **Compare with notebook 12.** In Triton, each program owns one output tile, keeps the accumulator in registers, and loops over `k`. The structure is the same here. The differences:
-* The accumulator lives in PSUM, not in registers. The Tensor Engine adds into it for free.
+* The accumulator lives in PSUM, not in registers, and the Tensor Engine adds into it for free.
 * The left input must arrive transposed. A Triton kernel calls `tl.dot(a, b)` with `a` in its natural layout.
-* The loops over `m` and `n` do not become a grid of parallel programs. One core runs all tiles one after the other, and the parallelism is between the engines (DMA, Tensor, Vector at the same time).
+* The loops over `m` and `n` don't become a grid of parallel programs. One core runs all tiles one after the other, and the parallelism is between the engines (DMA, Tensor, Vector at the same time).
 
 ### ✍️ Exercise 1 ⭐⭐ — the K loop with PSUM accumulation
 
@@ -250,11 +284,17 @@ passed(1)
 %% md
 ### 🔬 Test the claim: the loop order decides the HBM traffic
 
-`matmul_kernel` loads each tile of `a_t` again for each `n`. It loads each tile of `b` again for each `m`. The NKI matmul tutorial improves this in two steps:
+Your kernel is correct, but it's wasteful. Count the loads: for each output tile `(m, n)`, it loads the full column block of `a_t` and the full row block of `B`. So each tile of `a_t` is loaded again for every `n`, and each tile of `B` again for every `m`. The FLOPs per loaded byte stay low. The NKI matmul tutorial improves this in two steps:
 1. **Hoist** the loads of `a_t` out of the `n` loop. Each `a_t` row block is then read once.
 2. **Block** the output: keep several PSUM accumulators live at the same time, so that each loaded tile feeds several matmuls. PSUM has 8 banks, so at most 8 accumulators of 128 × 512 can be live. A block of 512 × 1024 uses 4 × 2 = 8 banks.
 
-**Claim.** The FLOPs stay the same, the HBM bytes go down, and thus the arithmetic intensity (FLOP per byte) goes up. The cost model `kn.engine_times` converts the counts into a time for each engine (a lower bound: no instruction overhead, perfect overlap). Notebook 11 called this the roofline. The cell computes it for $M = N = K = 2048$ in BF16 (2 bytes per element).
+The blocked version is easiest to see as a grid. Per `k` step it loads 4 stationary tiles and 2 moving tiles, and every pair meets in its own bank:
+
+![Blocking: 4 a_t tiles and 2 B tiles feed 8 accumulators, one per PSUM bank](figures/13/blocked_reuse.png)
+
+The naive kernel loads 2 tiles to do 1 matmul. The blocked kernel loads 6 tiles to do 8. Same arithmetic, fewer bytes.
+
+**Claim.** The FLOPs stay the same, the HBM bytes go down, and so the arithmetic intensity (FLOP per byte) goes up. The cost model `kn.engine_times` converts the counts into a time for each engine. It's a lower bound: no instruction overhead, perfect overlap. Notebook 11 called this the roofline. The cell computes it for $M = N = K = 2048$ in BF16 (2 bytes per element).
 
 %% code
 M_big = N_big = K_big = 2048
@@ -289,7 +329,11 @@ print(
 )
 
 %% md
-**Result.** All three kernels give the same output and the same FLOPs. The naive kernel moves the most bytes (98 FLOP/B) and is DMA-bound in the model. Hoisting reduces the traffic a little, because only the `a_t` part goes down. Blocking with 8 live PSUM accumulators reduces the traffic of both inputs to 293 FLOP/B. This is past the ridge point of 218, so the Tensor Engine becomes the limit. The blocked kernel still moves more than twice the minimum.
+**Result.** All three kernels give the same output and the same FLOPs; only the bytes change.
+
+![Arithmetic intensity and modeled engine times of the naive, hoisted, and blocked matmul](figures/13/matmul_traffic.png)
+
+The naive kernel moves the most bytes (98 FLOP/B), and in the model its DMA time (486 us) is about twice its Tensor time (232 us): the Tensor Engine waits for memory half the time. Hoisting helps only a little, because it fixes only the `a_t` part of the traffic. Blocking with 8 live PSUM accumulators reduces the traffic of both inputs and reaches 293 FLOP/B. That's past the ridge point of 218, so on the right the bars swap: DMA drops to 162 us and the Tensor Engine becomes the limit, which is where you want a matmul to be. The blocked kernel still moves more than twice the minimum (58.7 MB against 25.2 MB), so there is room left.
 
 This is the same idea as the `GROUP_M` and the block sizes of the Triton matmul in notebook 12. On the GPU the output block lives in registers, and the register file sets its size. On Trainium it lives in PSUM, and the 8 banks set its size.
 
@@ -299,7 +343,7 @@ Let the output block be $B_M \times B_N$. Each of the $(M/B_M)(N/B_N)$ blocks re
 $$\underbrace{MK\frac{N}{B_N}}_{A} + \underbrace{KN\frac{M}{B_M}}_{B} + \underbrace{MN}_{C}.$$
 The FLOPs are $2MNK$. Divide by the traffic in BF16 bytes (2 per element):
 $$\text{FLOP/B} = \frac{1}{1/B_N + 1/B_M + 1/K}.$$
-For the naive kernel ($B_M = 128$, $B_N = 512$, $K = 2048$) this is 98. For the blocked kernel ($512 \times 1024$) it is 293, the two numbers in the table.
+For the naive kernel ($B_M = 128$, $B_N = 512$, $K = 2048$) this is 98. For the blocked kernel ($512 \times 1024$) it is 293, the two numbers in the table. The formula also tells you why the hoist barely helps: the $1/B_M = 1/128$ term (the reloads of $B$) is the largest, and the hoist doesn't touch it.
 
 The output block is limited by PSUM. 8 banks × 512 float32 in each of 128 partitions is $128 \times 4096$ values, so $B_M B_N \le 524\,288$. The $512 \times 1024$ block uses all of PSUM. To go further, a real kernel keeps a larger block of the *inputs* in SBUF (28 MiB) and reuses it for several output blocks. The NKI matmul tutorial does this in its last steps.
 
@@ -307,23 +351,27 @@ The output block is limited by PSUM. 8 banks × 512 float32 in each of 128 parti
 
 ### 🧭 Why this design? Why the left input arrives transposed
 
-The systolic array holds the **stationary** matrix in its 128 × 128 cells. The **moving** matrix streams through it, one column of 128 values per cycle. Each column flows down 128 partitions, and each cell multiplies and passes a partial sum to the next cell. The contraction runs along the partition axis, so both inputs need $K$ on the partitions.
+Go back to the systolic picture of Section 1. The array holds the **stationary** matrix in its 128 × 128 cells, and the **moving** matrix streams through it, one column of 128 values per cycle. Each column flows down 128 partitions, and each cell multiplies and passes a partial sum to the next cell. The contraction runs along the partition axis, so both inputs need $K$ on the partitions.
 
-For a row-major $A$ of shape `(M, K)`, the contraction axis is the *free* axis. A transpose is necessary, and a transpose is cross-partition data movement. You have three choices:
+For a row-major $A$ of shape `(M, K)`, the contraction axis is the *free* axis. So a transpose is necessary, and a transpose is cross-partition data movement, the expensive kind. You have three choices:
 1. Store $A$ transposed in HBM, as the NKI tutorials do (the argument is called `lhsT`).
 2. Transpose with the DMA engine. NeuronCore-v3 added a DMA transpose for 2- and 4-byte types.
 3. Transpose on the Tensor Engine: `nc_transpose` is a matmul with the identity (Exercise 2).
 
-A Triton kernel never has this problem, because `tl.dot` reads both operands from registers in the layout that the Tensor Cores want. The compiler does the shuffle.
+A Triton kernel never has this problem, because `tl.dot` reads both operands from registers in the layout that the Tensor Cores want, and the compiler does the shuffle.
 
-The NKI architecture guide (written for NeuronCore-v2) also says that LoadStationary is "up to 4x faster than a MultiplyMoving with the same free axis size". Thus the large matrix goes in the moving slot (512 columns), and the stationary tile (128 columns) changes less often.
+There is also a reason to put the *big* matrix in the moving slot. The NKI architecture guide (written for NeuronCore-v2) says that LoadStationary is "up to 4x faster than a MultiplyMoving with the same free axis size". Loading the stationary tile still costs time, and it's paid once per matmul. So you want each stationary tile to serve as many moving columns as possible: the large matrix goes in the moving slot (512 columns), and the stationary tile (128 columns) changes less often.
 
 ---
 ## 4. Kernel 1b: the transpose on the Tensor Engine
 
-The fused attention kernel (Section 6) needs $P^\top$. The contraction of $PV$ runs over the keys, and the keys are on the **free** axis of $P$. The Tensor Engine can transpose:
+The fused attention kernel (Section 6) needs $P^\top$. The contraction of $PV$ runs over the keys, and in $P$ the keys are on the **free** axis. They have to move onto the partitions, and the only fast engine that moves data across partitions is the Tensor Engine. The trick is to multiply by the identity:
 $$\text{nc\_matmul}(\text{dst}, \text{stationary}=X, \text{moving}=I) = X^\top I = X^\top.$$
-For $X$ of shape `(P, F)`, the identity has the shape `(P, P)`, and the output in PSUM has the shape `(F, P)`.
+For $X$ of shape `(P, F)`, the identity has the shape `(P, P)`, and the output in PSUM has the shape `(F, P)`. Here it is with a 2 × 3 example:
+
+![Transpose with the identity: x (2, 3) as the stationary input, I (2, 2) as the moving input, x.T (3, 2) in PSUM](figures/13/transpose_identity.png)
+
+The `nc_matmul` already transposes its stationary input (that's the `.T` in its contract), and multiplying by $I$ changes nothing else. The values 1, 2, 3 were on partition 0; now they are on partitions 0, 1, 2. The cost is real Tensor Engine time (P moving columns) for zero useful FLOPs, which Section 6 will measure.
 
 ### ✍️ Exercise 2 ⭐ — transpose with an identity matmul
 
@@ -362,6 +410,8 @@ passed(2)
 
 $$y = \frac{x}{\sqrt{\tfrac{1}{D}\sum_{j} x_j^2 + \varepsilon}} \odot w.$$
 
+The matmul was about reusing loaded tiles. RMSNorm is the opposite kind of kernel: it does about 2 FLOPs per byte, so it's memory-bound no matter what, and the only thing that matters is to touch HBM as little as possible. The ideal is one read of $x$ and one write of $y$.
+
 ### 📐 Notation
 
 | Symbol | Meaning | Shape |
@@ -371,7 +421,7 @@ $$y = \frac{x}{\sqrt{\tfrac{1}{D}\sum_{j} x_j^2 + \varepsilon}} \odot w.$$
 | `ss` | the sum of squares of each row | `(128, 1)` per tile |
 | `rs` | $1/\sqrt{\text{ss}/D + \varepsilon}$ | `(128, 1)` per tile |
 
-**The layout.** Tokens go on the partitions, and the hidden dimension $D$ goes on the free axis. Then the reduction $\sum_j x_j^2$ runs along the free axis, inside one partition, with no cross-partition movement. Each tile holds 128 tokens.
+**The layout.** The partition picture of Section 1 decides it. The sum $\sum_j x_j^2$ is within one token, so put the tokens on the partitions and the hidden dimension $D$ on the free axis. Then the reduction runs along the free axis, inside one lane, with no cross-partition movement, and 128 tokens are normalised in parallel. (The other layout, $D$ on the partitions, would make the sum a cross-partition reduction, exactly the expensive case.)
 
 **The engines.** The NKI instructions fit RMSNorm closely:
 
@@ -383,9 +433,11 @@ $$y = \frac{x}{\sqrt{\tfrac{1}{D}\sum_{j} x_j^2 + \varepsilon}} \odot w.$$
 | $x \cdot \text{rs}$ | `tensor_scalar(op0=multiply, operand0=rs)`: `rs` is a `(P, 1)` column, broadcast along the free axis | Vector |
 | $\cdot\, w$ | `tensor_tensor(op=multiply)` with `w` broadcast to all 128 partitions | Vector |
 
-The weight `w` has one value for each column. Each partition needs the full row, so the kernel loads `w` once into all 128 partitions with a broadcast DMA.
+![Fused RMSNorm on one tile: 128 tokens on the partitions, five instructions on Scalar and Vector, w broadcast to all partitions](figures/13/rmsnorm_pipeline.png)
 
-**Compare with notebook 12.** The Triton kernel gives each program one row and does the reduction with `tl.sum` across the threads of that program. Here the 128 rows of a tile go through all steps together, one row per partition. A row never needs data from another partition.
+Notice the two kinds of broadcast. `rs` has one value per token, so it's a `(128, 1)` column that each lane applies to its own row. `w` has one value per *column*, so every partition needs the full row of $D$ weights; the kernel copies `w` into all 128 partitions once, with a broadcast DMA, before the loop.
+
+**Compare with notebook 12.** The Triton kernel gives each program one row and does the reduction with `tl.sum` across the threads of that program. Here the 128 rows of a tile go through all steps together, one row per partition, and a row never needs data from another partition.
 
 ### ✍️ Exercise 3 ⭐⭐ — the body of the fused RMSNorm
 
@@ -455,7 +507,7 @@ passed(3)
 %% md
 ### 🔬 Test the claim: fusion removes the HBM round trips
 
-**Claim.** RMSNorm is memory-bound. Thus its time is the time of its HBM traffic. If each step is a separate kernel, each step reads its input from HBM and writes its output to HBM. The fused kernel reads $x$ once and writes $y$ once.
+**Claim.** RMSNorm is memory-bound, so its time is the time of its HBM traffic. If each of the five steps is a separate kernel, each step reads its input from HBM and writes its output back, and the intermediate tiles make round trips that the fused kernel never makes. The fused kernel reads $x$ once and writes $y$ once.
 
 `kn.rmsnorm_unfused` runs the same instructions as five separate kernels. The cell compares the two for $R = 4096$ tokens and $D = 4096$ (a layer of a 7B model), in BF16.
 
@@ -481,22 +533,32 @@ time_ratio = modeled_time["fused"] / modeled_time["unfused"]
 print(f"fused / unfused time in the model: {time_ratio:.2f}")
 
 %% md
-**Result.** The fused kernel moves 68.2 MB, close to the minimum of 67.1 MB. The extra 1 MB is the weight, broadcast to 128 partitions. The unfused version moves about four times more, and its modeled time is about four times longer. Both versions are DMA-bound, so the compute engines wait in both. The computations of the two are the same.
+**Result.**
 
-**A second observation.** In the fused kernel, the Scalar and Vector times are not far below the DMA time. The reason is that ScalarE processes one element of each partition per cycle, and VectorE processes two (float32) or four (BF16). On the Neuron hardware an element-wise kernel is not free even when it is memory-bound. A real NKI RMSNorm splits the element-wise work between the engines so that no engine becomes the limit. The Triton kernel of notebook 12 never has to think about this: one SM does all element-wise work.
+![HBM traffic and modeled engine times of the fused and unfused RMSNorm, 4096 x 4096 BF16](figures/13/rmsnorm_fusion.png)
+
+The fused kernel moves 68.2 MB, close to the minimum of 67.1 MB; the extra 1 MB is the weight, broadcast to 128 partitions. The unfused version moves about four times more, and its modeled time is about four times longer (the ratio is 0.25). Both are DMA-bound, so in both the compute engines spend time waiting. The computations are identical: fusion bought the whole speed-up purely by not writing intermediates to HBM.
+
+**A second observation.** Look at the green bars on the right. In the fused kernel, the Scalar time (109 us) and the Vector time (137 us) are not far below the DMA time (188 us). The reason is the width of the engines: ScalarE processes one element of each partition per cycle, and VectorE two (float32) or four (BF16). So on Neuron hardware an element-wise kernel isn't free even when it's memory-bound. Make the DMA a bit faster and the Vector Engine becomes the limit. A real NKI RMSNorm splits the element-wise work between the engines so that no engine becomes the limit. The Triton kernel of notebook 12 never has to think about this, because one SM does all the element-wise work.
 
 ### 🧭 Why this design? RMSNorm instead of LayerNorm
 
-Zhang and Sennrich argue that the re-centering of LayerNorm is not necessary (2019, "Root Mean Square Layer Normalization", abstract and §4): "we hypothesize that re-centering invariance in LayerNorm is dispensable". RMSNorm drops the mean and keeps only the re-scaling. The paper reports that it "reduces the running time by 7%∼64% on different models" with comparable quality.
+Zhang and Sennrich argue that the re-centering of LayerNorm is not necessary (2019, "Root Mean Square Layer Normalization", abstract and §4): "we hypothesize that re-centering invariance in LayerNorm is dispensable". RMSNorm drops the mean and keeps only the re-scaling. That's a hypothesis they test, not a proof: the paper reports that it "reduces the running time by 7%∼64% on different models" with comparable quality.
 
-On the NeuronCore the saving is concrete. LayerNorm needs the mean *before* it can compute the variance, or it needs `bn_stats` and `bn_aggr` on the Vector Engine. RMSNorm needs one `activation` with a built-in sum on the Scalar Engine. Notebook 06 uses RMSNorm in the modern block for the same reason.
+On the NeuronCore the saving is concrete. LayerNorm needs the mean *before* it can compute the variance, so it needs two passes over the tile, or `bn_stats` and `bn_aggr` on the Vector Engine. RMSNorm needs one `activation` with a built-in sum on the Scalar Engine. Notebook 06 uses RMSNorm in the modern block for the same reason.
 
 ---
 ## 6. Kernel 3: fused attention (FlashAttention on a NeuronCore)
 
-The online softmax of notebook 12 does not change. The kernel does this update for each query tile and each KV block $j$:
+The algorithm is the online softmax of notebook 12, unchanged. The problem it solves: the softmax of a row needs the max and the sum over **all** keys, but the kernel only ever holds one block of 512 keys. So it keeps a running max $m$, a running sum $\ell$, and an un-normalised output $O$ per query, and updates them with each KV block $j$:
 $$m' = \max(m, \max_k S_{:,k}),\quad \alpha = e^{m - m'},\quad P = e^{S - m'},\quad \ell' = \alpha\,\ell + \sum_k P_{:,k},\quad O' = \alpha\,O + P V_j.$$
 At the end, $O / \ell$ is the output. The derivation is in notebook 12 and in FlashAttention-2 (Dao, 2023, §3.1.1): the kernel keeps an "un-scaled" $O$ and divides by $\ell$ only after the last block.
+
+The only subtle part is $\alpha$. When a new block has a larger max, everything accumulated so far was computed with $e^{S - m}$ and has to be restated as $e^{S - m'}$, which is the same as multiplying by $e^{m - m'}$. Here is the update by hand, for one query row, six keys in two blocks of three, and a value of width 1:
+
+![Online softmax trace: block 0 sets m = 3, block 1 raises it to 4, alpha = 0.368 rescales l and O, and O / l equals the full softmax](figures/13/online_softmax_trace.png)
+
+In block 0 the max is 3, so $\ell = e^{-2} + 1 + e^{-3} = 1.185$ and $O = 22.85$. Block 1 contains a 4, so $\alpha = e^{3-4} = 0.368$ shrinks the old $\ell$ and $O$ before the new block's terms are added. The end result, $58.16 / 1.621 = 35.876$, equals the softmax over all six keys at once (the figure script asserts this). You never needed all six scores in memory at the same time.
 
 ### 📐 Notation and layout
 
@@ -509,11 +571,15 @@ At the end, $O / \ell$ is the output. The derivation is in notebook 12 and in Fl
 | `row_max`, `row_sum` | $m$ and $\ell$: the running max and the running sum, one per query | `(128, 1)` | SBUF |
 | `acc` | the un-scaled output | `(128, d)` | SBUF |
 
-Read the shapes with the matmul rule:
-* $S = QK^\top$ contracts over $d$. Thus $d$ must be on the partitions of both inputs: `q_t` and `k_t`. The free axis of the stationary input (the queries) becomes the partition axis of $S$. Thus the 128 queries are on the partitions and the 512 keys are on the free axis. The max and the sum over the keys are free-axis reductions, which is what the Vector and Scalar engines want.
-* $PV$ contracts over the keys. The keys are on the **free** axis of $P$, so $P$ must be transposed first. The Tensor Engine does four transposes of 128 × 128, one for each 128 keys. The four products add into one PSUM tile.
+Read the shapes with the matmul rule, and the layout explains itself:
+* $S = QK^\top$ contracts over $d$. So $d$ must be on the partitions of both inputs: `q_t` and `k_t`. The free axis of the stationary input (the queries) becomes the partition axis of $S$. So the 128 queries are on the partitions and the 512 keys are on the free axis. That's lucky: the max and the sum over the keys are free-axis reductions, which is what the Vector and Scalar engines are good at.
+* $PV$ contracts over the keys. But the keys are on the **free** axis of $P$, so $P$ must be transposed first. The Tensor Engine does four transposes of 128 × 128, one for each 128 keys, and the four products add into one PSUM tile.
 
-**The engines in one block:** TensorE computes $S$. ScalarE copies $S$ out of PSUM with the softmax scale. VectorE takes the row max. ScalarE computes $e^{S - m'}$ **and** its row sum in one instruction (the `bias` is $-m'$, a `(128, 1)` column). TensorE transposes $P$ and computes $PV$ into PSUM. VectorE rescales `acc` and adds $PV$.
+The same layout that makes the softmax cheap makes $PV$ need a transpose. You can't have both for free. Here is the whole block, with the engine of each step:
+
+![One KV block: S = QK^T on TensorE into PSUM, scale on ScalarE, max on VectorE, exp and sum on ScalarE, four transposes and four PV matmuls on TensorE, rescale on VectorE](figures/13/attention_block.png)
+
+**The engines in one block,** in the order of the figure: TensorE computes $S$. ScalarE copies $S$ out of PSUM with the softmax scale. VectorE takes the row max. ScalarE computes $e^{S - m'}$ **and** its row sum in one instruction (the `bias` is $-m'$, a `(128, 1)` column). TensorE transposes $P$ and computes $PV$ into PSUM. VectorE rescales `acc` and adds $PV$.
 
 ### ✍️ Exercise 4 ⭐⭐⭐ — the online-softmax update of one block
 
@@ -617,9 +683,9 @@ passed(4)
 %% md
 ### 🔬 Test the claim: the S × S matrix never goes to HBM
 
-**Claim.** The fused kernel needs no HBM memory for the scores. It writes only the output, $S \times d$ values. The naive way computes $S$, writes it, reads it for the softmax, writes $P$, and reads it for $PV$. It needs an $S \times S$ buffer and moves it four times.
+**Claim.** The fused kernel needs no HBM memory for the scores: it writes only the output, $S \times d$ values. The naive way computes $S$, writes it, reads it back for the softmax, writes $P$, and reads it again for $PV$. It needs an $S \times S$ buffer and moves it four times.
 
-The traffic of the fused kernel is a different question. It reads all of K and V again for each query tile of 128. The cell counts the bytes of both ways in BF16, for $d = 128$.
+How much the fused kernel *moves* is a separate question, and the answer is less flattering. It reads all of K and V again for each query tile of 128. The cell counts the bytes of both ways in BF16, for $d = 128$.
 
 %% code
 d = 128
@@ -646,19 +712,19 @@ for S in [512, 1024, 2048, 4096]:
     )
 
 %% md
-**Result.** The fused kernel needs no score buffer in HBM, and it moves about half the bytes of the naive way. Its traffic still grows as $S^2$: it is about $2Sd \cdot S/T_Q$ values for K and V. With $T_Q = d = 128$, this is two copies of the score matrix, against four for the naive way. The fused kernel wins on memory by a factor that grows with $S$, and on traffic by a constant factor of about 2.
+**Result.** The fused kernel needs no score buffer in HBM, and it moves about half the bytes of the naive way. The left panel below plots the table. Both traffic lines have the same slope on the log-log plot, so the fused traffic still grows as $S^2$: it is about $2Sd \cdot S/T_Q$ values for K and V. With $T_Q = d = 128$, that's two copies of the score matrix, against four for the naive way. So the fused kernel wins on memory by a factor that grows with $S$ (no $S \times S$ buffer at all), and on traffic by a constant factor of about 2.
 
 <details><summary>🧮 Deep dive: why a larger query tile does not help here, and where the time goes</summary>
 
-The traffic of the fused kernel is about $(S/T_Q) \cdot 2 S d$ elements for K and V. A larger $T_Q$ reduces it. But $T_Q$ is the partition axis of $S$ and of the output, so $T_Q \le 128$. The GPU version can choose a larger block in registers and shared memory. On a NeuronCore, a kernel can keep several query tiles live and reuse each loaded K and V block for all of them. This is the trick of the blocked matmul. The NKI attention tutorial (`attn_fwd_v1` to `attn_fwd_v10`) does this and more in ten steps.
+The traffic of the fused kernel is about $(S/T_Q) \cdot 2 S d$ elements for K and V, so a larger $T_Q$ would reduce it. But $T_Q$ is the partition axis of $S$ and of the output, so $T_Q \le 128$. The GPU version can choose a larger block in registers and shared memory. On a NeuronCore, a kernel can instead keep several query tiles live and reuse each loaded K and V block for all of them. That's the trick of the blocked matmul again. The NKI attention tutorial (`attn_fwd_v1` to `attn_fwd_v10`) does this and more in ten steps.
 
-The intensity of one block: $QK^\top$ is $2 \cdot 128 \cdot 512 \cdot d$ FLOPs and $PV$ is the same. For $d = 128$ that is 33.6 MFLOP for 2 × 512 × 128 × 2 B = 262 KB of K and V: 128 FLOP/B. This is below the ridge point of about 218. Thus in the next cell the DMA time (49 us) is larger than the time of the useful matmul FLOPs (27 us).
+The intensity of one block: $QK^\top$ is $2 \cdot 128 \cdot 512 \cdot d$ FLOPs and $PV$ is the same. For $d = 128$ that is 33.6 MFLOP for 2 × 512 × 128 × 2 B = 262 KB of K and V: 128 FLOP/B. This is below the ridge point of about 218. So in the next cell the DMA time (49 us) is larger than the time of the useful matmul FLOPs (27 us).
 
 </details>
 
 ### 🔬 Test the claim: in attention, the Tensor Engine is not the limit
 
-**Claim.** In notebook 12, the FlashAttention-2 paper reduces the "non-matmul FLOPs" because "modern GPUs have specialized compute units (e.g., Tensor Cores on Nvidia GPUs) that makes matmul much faster" (Dao, 2023, §3.1). The same is true on a NeuronCore. The cell counts the cycles of each engine for one attention call ($S = 2048$, $d = 128$, BF16).
+**Claim.** In notebook 12, the FlashAttention-2 paper reduces the "non-matmul FLOPs" because "modern GPUs have specialized compute units (e.g., Tensor Cores on Nvidia GPUs) that makes matmul much faster" (Dao, 2023, §3.1). The same should be true on a NeuronCore, and more so: the Scalar Engine does one element per partition per cycle, and attention computes an exponential for every score. The cell counts the cycles of each engine for one attention call ($S = 2048$, $d = 128$, BF16).
 
 %% code
 S, d = 2048, 128
@@ -690,11 +756,15 @@ print(
 )
 
 %% md
-**Result.** The Tensor Engine is not the slowest engine. ScalarE does the PSUM copy of $S$ and the exponentials, at one element per partition per cycle. It is the limit: 55 us, against 49 us for TensorE. When the kernel moves the PSUM copy to VectorE, ScalarE drops to 27 us, but VectorE rises to 62 us and becomes the limit. The work only moves between the engines.
+**Result.**
 
-A third of the Tensor Engine columns go to the transposes of $P$, which a GPU does not need. The useful FLOPs take 27 us at the peak of 79 TFLOPS. Thus even with perfect overlap, this kernel uses less than half of the Tensor Engine.
+![Fused vs naive attention traffic over S, and the modeled time of each engine at S = 2048 with the PSUM copy on Scalar or on Vector](figures/13/attention_traffic.png)
 
-The NKI attention tutorial (`attention_kernels.py` in `nki-samples`) works on this problem in ten versions. v6 combines instructions on ScalarE. v8 moves a reduction to VectorE with `tensor_scalar_reduce`. v10 adds software pipelining, so that the engines run at the same time. On Trainium, the design question is "which engine does each step". A Triton kernel does not have this question.
+The Tensor Engine is not the slowest engine. With the PSUM copy of $S$ on ScalarE (solid bars), ScalarE does that copy and all the exponentials, at one element per partition per cycle, and it's the limit: 55 us, against 49 us for TensorE. Move the copy to VectorE (hatched bars) and ScalarE drops to 27 us, but VectorE rises to 62 us and becomes the limit instead. The work only moves between the engines; it doesn't go away.
+
+A third of the Tensor Engine columns go to the transposes of $P$, which a GPU doesn't need. And the useful FLOPs take only 27 us at the peak of 79 TFLOPS (the dotted line), so even with perfect overlap this kernel uses less than half of the Tensor Engine.
+
+The NKI attention tutorial (`attention_kernels.py` in `nki-samples`) works on this problem in ten versions. v6 combines instructions on ScalarE. v8 moves a reduction to VectorE with `tensor_scalar_reduce`. v10 adds software pipelining, so that the engines run at the same time. On Trainium the design question is "which engine does each step". A Triton kernel doesn't have this question.
 
 ### 🧭 Why this design? FlashAttention on a GPU and on a NeuronCore
 
@@ -708,14 +778,16 @@ The NKI attention tutorial (`attention_kernels.py` in `nki-samples`) works on th
 | Overlap of load and compute | warps and async copies, `num_stages` | DMA engines and separate engine queues, scheduled by the compiler |
 | Block size limit | registers and shared memory | 128 partitions, 512 free in PSUM, 8 PSUM banks |
 
-The algorithm is the same: tiles, an online softmax, and no $S \times S$ matrix in HBM. The cost of each step is different, so the best schedule is different.
+The algorithm is the same on both: tiles, an online softmax, and no $S \times S$ matrix in HBM. What differs is the price of each step, and so the best schedule differs too.
 
 ---
 ## 7. The real NKI kernels in the simulator 🐧
 
+Everything so far ran on `kn.Core`, a model. This section runs the same kernels through the real NKI toolchain, to show that the rules you've been following belong to the hardware.
+
 NKI 0.8 (Neuron SDK 2.34) is a Python package called `nki`. A kernel is a Python function with `@nki.jit`. It allocates tiles with `nl.ndarray(shape, dtype, buffer=nl.sbuf | nl.psum | nl.shared_hbm)` and calls ISA instructions from `nki.isa`. Since NKI 0.7, ordinary Python loops and conditions run at trace time and are unrolled. `nl.affine_range` is now an alias of `range` and is deprecated.
 
-`nki.simulate(kernel)(*arrays)` runs a kernel on the CPU with NumPy. It checks many hardware limits, fills new tiles with NaN, and returns NumPy arrays. It does not model time: the docs call it "unsuitable for benchmarking". The small kernels of this notebook take less than a second each in the simulator.
+`nki.simulate(kernel)(*arrays)` runs a kernel on the CPU with NumPy. It checks many hardware limits, fills new tiles with NaN, and returns NumPy arrays. It doesn't model time: the docs call it "unsuitable for benchmarking". The small kernels of this notebook take less than a second each in the simulator.
 
 The cells in this section need Linux. On macOS, `scripts/docker_test.sh 13` runs them in a container. The `nki` wheel exists for x86_64 and aarch64, so the container runs natively on Apple silicon and needs no `PLATFORM=linux/amd64` emulation. `kn.ensure_nki()` installs the `nki` wheel from the Neuron pip index into `.cache/` if it is missing. It also selects the Trn2 target (`NEURON_PLATFORM_TARGET_OVERRIDE=trn2`) and LNC=1.
 
@@ -751,11 +823,11 @@ def show_tile_sizes(a):
 _ = nki.simulate(show_tile_sizes)(np.zeros((128, 4), np.float32))
 
 %% md
-These are the limits that `kn.Core` uses. `sbuf_size_bytes` is 28 MiB on the Trn2 target.
+These are the limits that `kn.Core` uses: 128 partitions, 128 stationary columns, 512 moving columns, 8 PSUM banks of 512. `sbuf_size_bytes` is 28 MiB on the Trn2 target. So the NumPy model and the real simulator agree on the rules before a single kernel runs.
 
 ### ✍️ Exercise 5 ⭐⭐ — the matmul as an NKI kernel
 
-Compare this kernel with your `matmul_kernel` from Exercise 1, line by line. `core.load` is `nisa.dma_copy` into an SBUF tile. `core.nc_matmul` is `nisa.nc_matmul`. `core.tensor_copy` is `nisa.tensor_copy`.
+Compare this kernel with your `matmul_kernel` from Exercise 1, line by line. It's the same algorithm with a different spelling: `core.load` is `nisa.dma_copy` into an SBUF tile, `core.nc_matmul` is `nisa.nc_matmul`, and `core.tensor_copy` is `nisa.tensor_copy`.
 
 The API:
 * `nisa.dma_copy(dst=sbuf_tile, src=hbm_slice)` copies an HBM slice into a tile that exists. Unlike `core.load`, it does not allocate the tile.
@@ -818,7 +890,7 @@ passed(5)
 %% md
 ### 🔬 Test the claim: the simulator finds the same mistakes as the NumPy model
 
-**Claim.** The two rules of Section 3 are rules of the hardware, not of `kn.Core`. The real simulator must refuse a moving tile wider than 512. It must give NaN if the first matmul adds to a new PSUM tile.
+**Claim.** The two rules of Section 3 are rules of the hardware, not quirks of `kn.Core`. If that's true, the real simulator must refuse a moving tile wider than 512, and it must give NaN if the first matmul adds to a new PSUM tile. The cell makes both mistakes on purpose.
 
 %% code linux
 @nki.jit
@@ -870,9 +942,11 @@ except AssertionError as error:
     print("a moving tile of 1024 columns is refused:", error)
 
 %% md
+Both mistakes show up exactly as in `kn.Core`: 100% of the output is NaN after `accumulate=True` on a new PSUM tile, and the 1024-column moving tile is refused with the gen3 limit of 512.
+
 ### ✍️ Exercise 6 ⭐⭐ — the fused RMSNorm as an NKI kernel
 
-Translate the body of Exercise 3 to NKI. The result must match `torch.nn.functional.rms_norm`. The instructions have the same names:
+Translate the body of Exercise 3 to NKI. The result must match `torch.nn.functional.rms_norm`. The instructions have the same names, because `kn.Core` was written to copy the NKI instruction set:
 * `nisa.activation(dst, op, data, bias=None, scale=1.0, reduce_op=nl.add, reduce_res=..., reduce_cmd=nisa.reduce_cmd.reset_reduce)` computes `op(data * scale + bias)` and the sum along the free axis.
 * `nisa.tensor_scalar(dst, data, op0, operand0, op1=..., operand1=...)` computes `(data op0 operand0) op1 operand1`. An operand can be a number or a `(P, 1)` tile.
 * `nisa.tensor_tensor(dst, data1, data2, op)`.
@@ -924,7 +998,7 @@ Each line of your Exercise 3 becomes one NKI instruction with the same name, bec
 The sum in the first `activation` needs two more arguments than in `kn.Core`, because the NKI instruction controls its reduction explicitly. `reduce_op=nl.add` names the reduction. `reduce_cmd=nisa.reduce_cmd.reset_reduce` starts a new sum at zero, so that each tile gets its own sum. The full signature is in the markdown cell above.
 
 %% hint
-The keyword names are `dst=`, `op=`, `data=` for `activation`, `dst=`, `data=`, `op0=`, `operand0=`, `op1=`, `operand1=` for `tensor_scalar`, and `dst=`, `data1=`, `data2=`, `op=` for `tensor_tensor`.
+The keyword names are `dst=`, `op=`, `data=` for `activation`, `dst=`, `data=`, `op0=`, `operand0=`, `op1=`, `operand1=` for `tensor_scalar`, and `dst=`, `data1=`, `data2=`, `op=` for `tensor_tensor`. These are the parameter names of the `kn.Core` methods too, in the same order, so each call of your Exercise 3 needs only a `name=` in front of each argument.
 
 %% code linux
 # ✅ Check Exercise 6 (NKI simulator)
@@ -942,12 +1016,12 @@ passed(6)
 %% md
 ### The fused attention kernel in NKI
 
-This is the NKI version of Section 6. It uses the same instructions as `kn.attn_block_update`:
+This is the NKI version of Section 6, and the attention-block figure there is a map of it. It uses the same instructions as `kn.attn_block_update`:
 * `nc_matmul` for $QK^\top$ and $PV$, and `nc_transpose` for $P^\top$.
 * `activation(exp, bias=-m, reduce_res=...)` for the exponentials and their sum.
 * Vector Engine instructions for the max and the rescale.
 
-It has no causal mask, to keep it short.
+It has no causal mask, to keep it short. The cell runs it in the simulator and compares it with NumPy and with `kn.Core`.
 
 %% code linux
 @nki.jit
@@ -1054,7 +1128,7 @@ for _S, _d in [(512, 64), (1024, 128)]:
 ---
 ## 8. On Trainium 🖥️: compile, run, time, and profile
 
-The cells in this section need a Trn2 instance (this notebook targets `trn2.48xlarge`) with the Neuron SDK 2.34. The Neuron DLAMI for Ubuntu 24.04 has `nki`, `neuronx-cc`, and `torch-neuronx`. The CPU tests skip these cells.
+The simulator checks correctness but not time. To measure time you need the hardware. The cells in this section need a Trn2 instance (this notebook targets `trn2.48xlarge`) with the Neuron SDK 2.34. The Neuron DLAMI for Ubuntu 24.04 has `nki`, `neuronx-cc`, and `torch-neuronx`. The CPU tests skip these cells.
 
 ### The tool chain in 2026
 
@@ -1188,11 +1262,11 @@ if neff_files:
     print("open the profile with: neuron-explorer view --data-path", artifacts_dir)
 
 %% md
-**What to look for in the profile.** Neuron Explorer shows one row for each engine and one for the DMA queues. For the RMSNorm kernel of this notebook, the profile can show the problem of Section 5. Each tile waits for its DMA, then ScalarE and VectorE work, then the next DMA starts. A faster kernel allocates two or three buffers for `x_tile` and loads the next tile while it computes on the current one (software pipelining). The NKI tutorials cover this in "Software pipelining".
+**What to look for in the profile.** Neuron Explorer shows one row for each engine and one for the DMA queues, which is the core figure of Section 1 laid out over time. For the RMSNorm kernel of this notebook, the profile can show the problem of Section 5: each tile waits for its DMA, then ScalarE and VectorE work, then the next DMA starts, so the rows take turns instead of overlapping. A faster kernel allocates two or three buffers for `x_tile` and loads the next tile while it computes on the current one (software pipelining). The NKI tutorials cover this in "Software pipelining".
 
 ### Serving a model with vLLM Neuron
 
-For a whole model, you do not write all kernels by hand. vLLM Neuron compiles the model with TorchNeuron. The next cell is the check run of the vLLM Neuron setup guide: a 1.1B model with tensor parallelism over two NeuronCores.
+For a whole model, you don't write all the kernels by hand; you write the few that the compiler gets wrong. vLLM Neuron compiles the model with TorchNeuron. The next cell is the check run of the vLLM Neuron setup guide: a 1.1B model with tensor parallelism over two NeuronCores.
 
 %% code gpu
 # Needs: a trn2 instance with the vLLM Neuron plugin (DLAMI venv /opt/aws_neuronx_venv_pytorch_inference_vllm_<version>,

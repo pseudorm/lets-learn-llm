@@ -1,19 +1,22 @@
 %% md
 # 09 — Beyond softmax attention: linear attention, SSMs, hybrids
 
-Softmax attention keeps every past key and value in the KV cache. Each new token reads the full cache, so the cost of a token grows with the context length $T$. Notebook 08 made the cache smaller. This notebook replaces the cache with a **state of fixed size**, as in an RNN.
+Softmax attention has a memory problem that gets worse the longer you talk to it. To generate token $t$, every layer looks back at the key and value of *every* earlier token, so the KV cache grows by one row per token, and each new token reads all of it. Notebook 08 made the rows smaller. This notebook asks a bolder question: could a layer get by with a **state of fixed size**, as an RNN does, and never look at old tokens again?
 
-You build four token mixers that have a fixed-size state, and you prove that the recurrent form and the parallel form of each one give the same numbers:
+It can, and the surprising part is how little you have to change. Drop the softmax, and attention turns into an RNN. Add a forgetting factor, and you get Mamba-2. Change how the state is written, and you get Gated DeltaNet, which is what Qwen3-Next and Qwen3.5 use in three of every four layers. You'll build all four mixers, and for each one you'll prove that a recurrent form (one token at a time) and a parallel form (all tokens at once, for training) give the same numbers:
 
 ```
 softmax attention ──(drop the softmax)──► linear attention (2020)
-                                               │ add a decay a_t
-                                               ▼
-                                          SSD / Mamba-2 (2024) ──(chunked algorithm)──► fast training
-                                               │ add the delta rule
-                                               ▼
-                                          Gated DeltaNet (2024) ──(3 of each 4 layers)──► Qwen3-Next, Qwen3.5
+                                            │ add a decay a_t
+                                            ▼
+                                       SSD / Mamba-2 (2024) ──(chunked algorithm)──► fast training
+                                            │ add the delta rule
+                                            ▼
+                                       Gated DeltaNet (2024) ──(3 of each 4 layers)──► Qwen3-Next,
+                                                                                       Qwen3.5
 ```
+
+The catch, which runs through the whole notebook, is that a fixed-size state can only hold so much. We'll measure that limit three times: with random vectors (Section 2), with the delta rule (Section 5), and in a trained model (Section 7).
 
 | # | Exercise | Difficulty | Used again in |
 |---|---|---|---|
@@ -31,7 +34,7 @@ softmax attention ──(drop the softmax)──► linear attention (2020)
 * 💡 The **Hint** dropdowns help when you are stuck. The **Solution** dropdown is the last resort.
 * Each major idea has four parts: 📐 **Notation**, 🧭 **Why this design?**, 🧮 **Deep dive** (collapsed), and 🔬 **Test the claim**.
 
-The main sources are Katharopoulos et al. (2020), Dao and Gu (2024, the Mamba-2 paper), and Yang, Kautz, and Hatamizadeh (2025, the Gated DeltaNet paper). The **Sources** list at the end gives the full titles. "Mamba-2 §6" means Section 6 of the Mamba-2 paper. The reference code is in `llmlab/linear_attn.py`. The full notebook runs on a CPU in about 4 minutes. Most of this time is the training in Section 7.
+The main sources are Katharopoulos et al. (2020), Dao and Gu (2024, the Mamba-2 paper), and Yang, Kautz, and Hatamizadeh (2025, the Gated DeltaNet paper). The **Sources** list at the end gives the full titles. "Mamba-2 §6" means Section 6 of the Mamba-2 paper. The reference code is in `llmlab/linear_attn.py`. The full notebook runs on a CPU in about 4 minutes, most of it the training in Section 7.
 
 %% md
 ## 0. Setup
@@ -56,22 +59,32 @@ transformers.logging.set_verbosity_error()  # hide the "falling back to the PyTo
 ---
 ## 1. The problem: the KV cache grows with the context
 
-In notebook 01, attention for the query at position $t$ is
+Recall attention from notebook 01. The output for the query at position $t$ is a weighted average of all the values so far:
 
 $$\mathbf{o}_t = \sum_{s \le t} \frac{\exp(\mathbf{q}_t\cdot\mathbf{k}_s/\sqrt{d_k})}{\sum_{s'\le t}\exp(\mathbf{q}_t\cdot\mathbf{k}_{s'}/\sqrt{d_k})}\,\mathbf{v}_s .$$
 
-To generate token $t$, the model needs all keys and values $\mathbf{k}_0 \dots \mathbf{k}_t$, $\mathbf{v}_0 \dots \mathbf{v}_t$. Thus the KV cache grows by one row for each token, and each step reads all rows.
+Look at what that needs at generation time. To produce token $t$, the model needs every key and value $\mathbf{k}_0 \dots \mathbf{k}_t$, $\mathbf{v}_0 \dots \mathbf{v}_t$, so it keeps them in the KV cache. The cache gains a row with every token, and every step reads all the rows. Here is one step, next to the alternative this notebook builds:
+
+![One decode step: softmax scores the new query against every cached row, a fixed-size state is written once and read once](figures/09/decode_step.png)
+
+On the left, step 32,768 does 32 times the work of step 1,024, because the cache it reads is 32 times longer. On the right, there is no cache: each token writes its key and value into one matrix $S$ and reads its output from it, and $S$ has the same size at every step.
 
 | | Memory for one sequence | Work for one new token | Work to train on $T$ tokens |
 |---|---|---|---|
 | Softmax attention | grows as $T$ | grows as $T$ | grows as $T^2$ |
 | A fixed-size state (this notebook) | constant | constant | grows as $T$ |
 
-A fixed-size state has a cost: it can hold only a limited amount of information. Sections 2 and 5 measure this limit, and Section 7 shows it in a trained model. Section 6 shows how real models (Qwen3-Next, Qwen3.5) get most of the savings and keep the recall of softmax attention.
+That table looks like a free lunch, and it isn't. The fixed-size state can't look at an old token again; it can only read whatever the writes left behind in $S$, and every new write can smudge the old ones. So a fixed state holds a limited amount of information. Sections 2 and 5 measure this limit, and Section 7 shows it in a trained model. Section 6 shows how real models (Qwen3-Next, Qwen3.5) keep most of the savings and still recall as well as softmax attention.
 
 %% md
 ---
 ## 2. Linear attention is an RNN
+
+### The obstacle: the softmax ties each query to each key
+
+Why does softmax attention need the whole cache? Because the weight $\exp(\mathbf{q}_t\cdot\mathbf{k}_s)$ can't be split into "a part that depends on the key" times "a part that depends on the query". You can't pre-add the keys into a summary before the query arrives, because you don't yet know how the query will weigh them. So each new query has to revisit every old key.
+
+Katharopoulos et al. (2020) asked: what if the similarity *could* be split? Replace $\exp(\mathbf{q}\cdot\mathbf{k})$ with a dot product of features, $\phi(\mathbf{q})\cdot\phi(\mathbf{k})$. Then everything that depends on the keys can be summed up ahead of time, and the query just reads the summary.
 
 ### 📐 Notation
 
@@ -87,16 +100,30 @@ This series uses row vectors. All shapes leave out the batch and head dimensions
 | $\mathbf{z}_t = \sum_{s\le t}\phi(\mathbf{k}_s)$ | the **normalizer** state | `(d_k,)` |
 | $\mathbf{o}_t$ | output of position $t$ | `(d_v,)` |
 
-**The idea.** Replace $\exp(\mathbf{q}\cdot\mathbf{k})$ with a dot product of features $\phi(\mathbf{q})\cdot\phi(\mathbf{k})$. Then the output is
+**The idea.** With feature dot products in place of the exponential, the output is
 
 $$\mathbf{o}_t = \frac{\sum_{s\le t}\big(\phi(\mathbf{q}_t)\cdot\phi(\mathbf{k}_s)\big)\mathbf{v}_s}{\sum_{s\le t}\phi(\mathbf{q}_t)\cdot\phi(\mathbf{k}_s)} = \frac{\phi(\mathbf{q}_t)\,S_t}{\phi(\mathbf{q}_t)\cdot\mathbf{z}_t}.$$
 
-The second form comes from the associative law: $(\phi(\mathbf{q})\phi(\mathbf{k})^{\top})\mathbf{v} = \phi(\mathbf{q})(\phi(\mathbf{k})^{\top}\mathbf{v})$. It gives two forms of the same layer:
+The second form is just the associative law of matrix products: $(\phi(\mathbf{q})\phi(\mathbf{k})^{\top})\mathbf{v} = \phi(\mathbf{q})(\phi(\mathbf{k})^{\top}\mathbf{v})$. That's the whole trick, and it's worth seeing as shapes, because it's the move that every mixer in this notebook builds on:
 
-* **Parallel form** (for training): $O = \dfrac{\big((\phi(Q)\phi(K)^{\top})\odot M\big)V}{\text{row sums}}$, with the causal mask $M$. This is attention without the softmax.
-* **Recurrent form** (for generation): $S_t = S_{t-1} + \phi(\mathbf{k}_t)^{\top}\mathbf{v}_t$ and $\mathbf{z}_t = \mathbf{z}_{t-1} + \phi(\mathbf{k}_t)$. The state has a fixed size $d_k \times d_v$, for all $t$.
+![The same product bracketed two ways: (φ(Q)φ(K)ᵀ)V makes a T x T score matrix, φ(Q)(φ(K)ᵀV) makes a d_k x d_v state](figures/09/two_bracketings.png)
+
+Same three matrices, same answer, but different intermediate results:
+
+* **Parallel form** (for training, top row): $O = \dfrac{\big((\phi(Q)\phi(K)^{\top})\odot M\big)V}{\text{row sums}}$, with the causal mask $M$. Multiply queries by keys first and you get a $T \times T$ score matrix. This is attention without the softmax, and it's good for training because it's one big matrix product.
+* **Recurrent form** (for generation, bottom row): multiply keys by values first and you get a $d_k \times d_v$ matrix, the state, whose size doesn't depend on $T$. The causal mask says query $t$ may only see keys $0 \dots t$; in this form that's free, because you build the sum one token at a time: $S_t = S_{t-1} + \phi(\mathbf{k}_t)^{\top}\mathbf{v}_t$ and $\mathbf{z}_t = \mathbf{z}_{t-1} + \phi(\mathbf{k}_t)$.
 
 The recurrent form is the RNN of Katharopoulos et al. §3.4, eqs. 16 to 20.
+
+**A worked example.** Take $d_k = d_v = 2$ and 3 tokens, and to keep the numbers small, take the features $\phi(\mathbf{k})$ and $\phi(\mathbf{q})$ as given:
+
+![Three writes into the state, then one read with φ(q₂) = (1, 0)](figures/09/state_trace.png)
+
+Each write adds one outer product: $\phi(\mathbf{k}_2)^\top\mathbf{v}_2 = (1,1)^\top(2,2)$ adds 2 to every entry, which turns $S_1$ into $S_2$. To read, the query $(1, 0)$ picks out row 0 of $S_2$, which is $(4, 2)$, and the normalizer divides by $\phi(\mathbf{q}_2)\cdot\mathbf{z}_2 = 2$, so $\mathbf{o}_2 = (2, 1)$.
+
+Check it against the parallel form. The scores are $\phi(\mathbf{q}_2)\cdot\phi(\mathbf{k}_s) = 1, 0, 1$ for $s = 0, 1, 2$; the weighted sum of values is $1\cdot(2,0) + 0\cdot(0,4) + 1\cdot(2,2) = (4, 2)$, and the scores sum to 2. Same answer, $\mathbf{o}_2 = (2, 1)$. Token 1 gets no weight because its feature $(0, 1)$ is orthogonal to the query's.
+
+**What it doesn't do.** Linear attention is not a fast way to compute softmax attention; it's a *different* layer with a different similarity. Without the exponential, a slightly better match no longer multiplies a key's weight, so its attention is much less sharp. And once a key is written into $S$, the key itself is gone: only the sum remains.
 
 ### ✍️ Exercise 1 ⭐⭐ — linear attention as an RNN
 
@@ -132,13 +159,13 @@ def linear_attention_rnn(q, k, v, eps=1e-6):
     return torch.stack(outputs, dim=-2)
 
 %% hint
-The output $\mathbf{o}_t$ includes the position $s = t$, so update the two states first, and then read them. If you read before the update, $\mathbf{o}_0$ is $0/\varepsilon$ and not $\mathbf{v}_0$. The check tests this case.
+The output $\mathbf{o}_t$ includes position $s = t$ itself, so update the two states first, and then read them. If you read before the update, then $\mathbf{o}_0$ is $0/\varepsilon$ instead of $\mathbf{v}_0$ (with one token, attention can only return that token's value). The check tests this case.
 
 %% hint
-The batch dimensions `...` can have any number of axes, so a plain `@` on two rows does not give an outer product. Broadcasting does: if you insert a new axis with `None` after the `d_k` axis of one row and before the `d_v` axis of the other row, then `*` makes a `(..., d_k, d_v)` tensor. A row times the state is the same broadcast, followed by a sum over the `d_k` axis.
+The batch dimensions `...` can have any number of axes, so a plain `@` on two rows doesn't give an outer product. Broadcasting does: if you insert a new axis with `None` after the `d_k` axis of one row and before the `d_v` axis of the other row, then `*` makes a `(..., d_k, d_v)` tensor, entry $(i, j)$ being $\phi(\mathbf{k})_i v_j$. Reading the state with a row is the same broadcast, followed by a sum over the `d_k` axis.
 
 %% hint
-The denominator is one number for each batch item, but it divides a `(..., d_v)` row. If the denominator has the shape `(...)`, broadcasting aligns it with the `d_v` axis and divides the wrong entries (or raises a shape error). Keep a last axis of size 1, for example with `keepdim=True`.
+The denominator is one number per batch item, but it divides a `(..., d_v)` row. If the denominator has shape `(...)`, broadcasting lines it up with the `d_v` axis (it aligns shapes from the right), so it divides the wrong entries or raises a shape error. Keep a last axis of size 1, for example with `keepdim=True`.
 
 %% code
 # ✅ Check Exercise 1: the recurrent form must equal the parallel form
@@ -167,28 +194,28 @@ passed(1)
 
 Write the numerator of $\mathbf{o}_t$ with indices. For one position $t$:
 $$\sum_{s\le t}\Big(\sum_{i}\phi(\mathbf{q}_t)_i\,\phi(\mathbf{k}_s)_i\Big)v_{s,j} = \sum_i \phi(\mathbf{q}_t)_i \underbrace{\sum_{s\le t}\phi(\mathbf{k}_s)_i\, v_{s,j}}_{(S_t)_{ij}}.$$
-The two sums commute, because each term is a plain product of numbers. The inner sum over $s$ does not depend on $\mathbf{q}_t$. Thus one state $S_t$ serves every query at position $t$, and $S_{t+1} = S_t + \phi(\mathbf{k}_{t+1})^{\top}\mathbf{v}_{t+1}$ reuses it. The denominator is the same with $v_{s,j}$ replaced by 1.
+You can swap the two sums because each term is a plain product of numbers. Now notice that the inner sum over $s$ doesn't involve $\mathbf{q}_t$ at all. So one state $S_t$ serves every possible query at position $t$, and the next state reuses it: $S_{t+1} = S_t + \phi(\mathbf{k}_{t+1})^{\top}\mathbf{v}_{t+1}$. The denominator works the same way with $v_{s,j}$ replaced by 1.
 
-**Cost.** The parallel form needs $O(T^2 d_k)$ for the scores and $O(T^2 d_v)$ for the product with $V$. The recurrent form needs $O(d_k d_v)$ for each token, so $O(T d_k d_v)$ in total (Katharopoulos et al. §3.2.1). This trick does not work for softmax: the feature map of the exponential kernel has an infinite dimension (§3.2.1).
+**Cost.** The parallel form needs $O(T^2 d_k)$ for the scores and $O(T^2 d_v)$ for the product with $V$. The recurrent form needs $O(d_k d_v)$ per token, so $O(T d_k d_v)$ in total (Katharopoulos et al. §3.2.1). The same trick can't rescue softmax: the feature map of the exponential kernel has infinitely many dimensions (§3.2.1), so its "state" would be infinitely large.
 
 </details>
 
 ### 🧭 Why this design? The kernel view of attention
 
-**The problem.** Katharopoulos et al. wanted fast autoregressive generation for long sequences. In the abstract, they report that their linear transformers "are up to 4000x faster on autoregressive prediction of very long sequences".
+**The problem.** Katharopoulos et al. wanted fast autoregressive generation on long sequences. In their abstract, they report that their linear transformers "are up to 4000x faster on autoregressive prediction of very long sequences".
 
 **The choices.**
-* **The similarity.** Eq. 2 to 4 of the paper write attention with any similarity $\operatorname{sim}(\mathbf{q},\mathbf{k}) \ge 0$. Softmax uses $\exp(\mathbf{q}\cdot\mathbf{k})$. A kernel with a finite feature map $\phi$ makes the associative trick possible.
-* **The feature map.** The paper uses $\phi(x) = \operatorname{elu}(x) + 1$ (eq. 7). It is positive, so the denominator is positive. The authors "prefer elu(·) over relu(·) to avoid setting the gradients to 0 when x is negative" (§3.2.1).
-* **The causal form.** §3.3 introduces $S_i$ and $Z_i$ (eqs. 10 to 12). §3.4 states that "any transformer layer with causal masking can be written as a model that, given an input, modifies an internal state and then predicts an output, namely a Recurrent Neural Network".
+* **The similarity.** Eqs. 2 to 4 of the paper write attention with any similarity $\operatorname{sim}(\mathbf{q},\mathbf{k}) \ge 0$; softmax is the special case $\exp(\mathbf{q}\cdot\mathbf{k})$. Any kernel with a *finite* feature map $\phi$ allows the associative trick.
+* **The feature map.** The paper uses $\phi(x) = \operatorname{elu}(x) + 1$ (eq. 7). It's always positive, so the denominator is too. The authors "prefer elu(·) over relu(·) to avoid setting the gradients to 0 when x is negative" (§3.2.1).
+* **The causal form.** §3.3 introduces the running sums $S_i$ and $Z_i$ (eqs. 10 to 12), and §3.4 makes the paper's headline claim: "any transformer layer with causal masking can be written as a model that, given an input, modifies an internal state and then predicts an output, namely a Recurrent Neural Network".
 
-**What happened later.** Later models found the denominator unstable. TransNormerLLM and RetNet removed it and added a normalization layer after the mixer (Mamba-2 §7.1 summarizes this). Mamba-2 and Gated DeltaNet do the same. They also add a **decay** to the state, which Sections 3 and 5 explain.
+**What happened later.** The denominator turned out to be numerically fragile, so later models dropped it. TransNormerLLM and RetNet put a normalization layer after the mixer instead (Mamba-2 §7.1 summarizes this), and Mamba-2 and Gated DeltaNet do the same. They also add a **decay** to the state, the subject of Sections 3 and 5.
 
 ### 🔬 Test the claim: the work for one new token is constant
 
-The cell measures one generation step for one sequence, with 4 heads of size 64:
+The cell times one generation step for one sequence, with 4 heads of size 64:
 * **Softmax** reads a KV cache of $T$ rows.
-* **Linear attention** updates a $64 \times 64$ state for each head and reads it.
+* **Linear attention** writes one outer product into a $64 \times 64$ state per head, then reads it.
 
 %% code
 num_heads, head_dim = 4, 64
@@ -239,15 +266,19 @@ for T in [1024, 4096, 16384, 32768]:
     )
 
 %% md
-**Result.** The softmax step becomes slower as $T$ grows, because it reads the full cache. Its cache memory grows in proportion to $T$. The linear step takes about the same time for each $T$, and its state stays at 64 KB. The machine is shared, so the times are noisy, but the trend is clear.
+**Result.** Here are the numbers from the table above as a plot:
+
+![Measured time and memory of one decode step against T, for softmax and linear attention](figures/09/decode_timing.png)
+
+The softmax step slows down as $T$ grows (95 µs at 1,024 tokens, 4,100 µs at 32,768), because it reads the whole cache, and the cache grows in proportion to $T$ (2 MB to 64 MB). The linear step takes about 30 µs at every length, and its state stays at 64 KB. The machine is shared, so the individual times are noisy, but the trend is not.
 
 ### 🔬 Test the claim: a fixed-size state has a limited capacity
 
-The state $S$ is a $d_k \times d_v$ matrix, so it cannot store an unlimited number of key-value pairs. The cell writes $n$ pairs with random unit keys ($d_k = 32$) into $S = \sum_i \mathbf{k}_i^{\top}\mathbf{v}_i$. Then it reads each value back with $\mathbf{k}_i S$, and it measures the relative error $\lVert \mathbf{k}_i S - \mathbf{v}_i\rVert / \lVert\mathbf{v}_i\rVert$.
+Now the price. The state $S$ is a $d_k \times d_v$ matrix, so it can't store an unlimited number of key-value pairs. Before measuring, see *why* with two pairs in $d_k = 2$ dimensions (left side of the figure below). Write $\mathbf{k}_1 = (1, 0)$ with value 3 and $\mathbf{k}_2 = (0.6, 0.8)$ with value 1. With $d_v = 1$, the state is just the vector $S = 3\mathbf{k}_1 + 1\mathbf{k}_2 = (3.6, 0.8)$. Now read the first value back: $\mathbf{k}_1\cdot S = 3.6$, not 3. The extra 0.6 is $(\mathbf{k}_1\cdot\mathbf{k}_2)\times 1$: because the two keys aren't orthogonal, reading one key also picks up a share of the other's value. This leak is called **crosstalk**.
 
-To isolate the state, the cell uses no feature map and no normalizer. Softmax attention over the same pairs (with a sharp temperature) is the comparison. It keeps all pairs, so its error stays near zero.
+In $d_k$ dimensions, at most $d_k$ keys can be orthogonal. Random keys are *nearly* orthogonal, but each extra pair adds a little more crosstalk to every read. The cell writes $n$ pairs with random unit keys ($d_k = 32$) into $S = \sum_i \mathbf{k}_i^{\top}\mathbf{v}_i$, reads each value back with $\mathbf{k}_i S$, and measures the relative error $\lVert \mathbf{k}_i S - \mathbf{v}_i\rVert / \lVert\mathbf{v}_i\rVert$.
 
-The 🧮 block after the cell predicts the error $\sqrt{(n-1)/d_k}$.
+To isolate the state, the cell uses no feature map and no normalizer. For comparison, softmax attention over the same pairs (with a sharp temperature) keeps every pair, so its error should stay near zero. The 🧮 block after the cell predicts the error $\sqrt{(n-1)/d_k}$.
 
 %% code
 def relative_error(read_values, true_values):
@@ -274,15 +305,19 @@ for n in [4, 8, 16, 32, 64, 128]:
     print(f"{n:7d} {linear_error:19.3f} {predicted:26.3f} {softmax_error:14.3f}")
 
 %% md
-**Result.** The error of the linear state follows $\sqrt{(n-1)/d_k}$ closely. At $n = d_k = 32$ pairs the error is about 100%: the noise is as large as the value. Softmax attention reads each value with almost no error, because it keeps every pair. This is the main weakness of a fixed-size state. Section 5 reduces the error with the delta rule, and Section 6 adds back a few softmax layers.
+**Result.** The measured error tracks the prediction $\sqrt{(n-1)/d_k}$ closely:
+
+![Left: crosstalk between two non-orthogonal keys. Right: the measured read error against the number of pairs, with the prediction](figures/09/crosstalk_capacity.png)
+
+At $n = d_k = 32$ pairs, the error is about 100%: the noise is as large as the value itself. By 128 pairs it's about 200%. Softmax reads each value back with no measurable error, because it never compressed anything. This is the central weakness of a fixed-size state. Section 5 reduces it with the delta rule, and Section 6 adds back a few softmax layers.
 
 <details><summary>🧮 Deep dive: why the error is √((n−1)/d_k)</summary>
 
-Read pair $i$: $\mathbf{k}_i S = \sum_j (\mathbf{k}_i\cdot\mathbf{k}_j)\mathbf{v}_j = \mathbf{v}_i + \sum_{j\ne i}(\mathbf{k}_i\cdot\mathbf{k}_j)\mathbf{v}_j$, because $\mathbf{k}_i\cdot\mathbf{k}_i = 1$. The second term is **crosstalk** from the other pairs.
+Read pair $i$: $\mathbf{k}_i S = \sum_j (\mathbf{k}_i\cdot\mathbf{k}_j)\mathbf{v}_j = \mathbf{v}_i + \sum_{j\ne i}(\mathbf{k}_i\cdot\mathbf{k}_j)\mathbf{v}_j$, because $\mathbf{k}_i\cdot\mathbf{k}_i = 1$. The first term is the value you wanted; the second term is the **crosstalk** from the other pairs.
 
-Notebook 00 showed that the dot product of two random unit vectors has mean 0 and variance about $1/d_k$. The values $\mathbf{v}_j$ are independent, so the variances add: the crosstalk has $n-1$ terms, each with a squared length of about $\lVert\mathbf{v}\rVert^2/d_k$. Thus the length of the crosstalk is about $\lVert\mathbf{v}\rVert\sqrt{(n-1)/d_k}$.
+Notebook 00 showed that the dot product of two random unit vectors has mean 0 and variance about $1/d_k$. The values $\mathbf{v}_j$ are independent, so the variances add: the crosstalk has $n-1$ terms, each with a squared length of about $\lVert\mathbf{v}\rVert^2/d_k$. So the length of the crosstalk is about $\lVert\mathbf{v}\rVert\sqrt{(n-1)/d_k}$.
 
-If the keys are orthogonal, the crosstalk is zero. At most $d_k$ keys can be orthogonal, so $d_k$ is the hard limit for an exact memory of this form.
+If the keys are orthogonal, the crosstalk is exactly zero. At most $d_k$ keys can be orthogonal, so $d_k$ is the hard limit for an exact memory of this form.
 
 </details>
 
@@ -290,11 +325,15 @@ If the keys are orthogonal, the crosstalk is zero. At most $d_k$ keys can be ort
 ---
 ## 3. State-space models and the SSD form of Mamba-2
 
-A **state-space model** (SSM) is a linear RNN. Mamba (Gu and Dao, 2023) made the parameters depend on the input ("selective"). Mamba-2 (Dao and Gu, 2024) restricts the state matrix to a scalar times the identity. With this restriction, the SSM is exactly linear attention with a **decay mask**. The paper calls this result **structured state-space duality** (SSD).
+### The problem: linear attention never forgets
+
+The state of linear attention only grows. A pair written 1,000 tokens ago stays in $S$ forever, with the same weight as the pair written a moment ago. The model can't drop a topic that ended long ago, so the crosstalk of Section 2 only piles up.
+
+The obvious fix is to let the state fade: before each write, multiply the whole state by a number $a_t$ a little below 1. That's exactly what a **state-space model** (SSM) does. An SSM is a linear RNN. Mamba (Gu and Dao, 2023) made its parameters depend on the input (it calls this "selective"), and Mamba-2 (Dao and Gu, 2024) restricted the state matrix to a scalar times the identity. With that restriction, a surprising thing happens: the SSM becomes *exactly* linear attention with a **decay mask**. The paper calls this equivalence **structured state-space duality** (SSD).
 
 ### 📐 Notation
 
-Dao and Gu use column vectors. This table gives the same model with the row vectors of this series. The names $x, B, C$ are the names of the paper.
+Dao and Gu use column vectors. This table gives the same model with the row vectors of this series. The names $x, B, C$ are the names of the paper, and the last column says which role each one plays in Section 2.
 
 | Symbol | Meaning | Shape | Like in attention |
 |---|---|---|---|
@@ -311,12 +350,28 @@ Dao and Gu use column vectors. This table gives the same model with the row vect
 **Recurrent form** (Mamba-2 eq. 2, with $A_t = a_t I$):
 $$h_t = a_t\, h_{t-1} + \mathbf{B}_t^{\top}\mathbf{x}_t, \qquad \mathbf{y}_t = \mathbf{C}_t\, h_t .$$
 
-**Quadratic form** (Mamba-2 §5.1, eq. 16): unroll the recurrence.
+![One SSD step: shrink the old state by a_t, add the outer product B_tᵀx_t, read with C_t](figures/09/ssd_recurrence.png)
+
+Compare this with Section 2: it's the same write-then-read loop, with one extra multiplication by $a_t$ before the write. There's no feature map and no normalizer.
+
+**Quadratic form** (Mamba-2 §5.1, eq. 16). Unroll the recurrence, and each input reaches each later output multiplied by all the decays in between:
 $$\mathbf{y}_t = \sum_{s\le t}\underbrace{(a_{s+1} a_{s+2}\cdots a_t)}_{L_{ts}}\,(\mathbf{C}_t\cdot\mathbf{B}_s)\,\mathbf{x}_s, \qquad Y = \big(L \odot (C B^{\top})\big)X .$$
 
-$L$ is a lower-triangular **decay mask**. On the diagonal $L_{tt} = 1$ (an empty product). With $a_t = 1$ for all $t$, $L$ is the causal mask, and SSD is linear attention without the normalizer.
+That is masked attention, with the 0/1 causal mask replaced by a lower-triangular **decay mask** $L$. On the diagonal $L_{tt} = 1$ (an empty product). With $a_t = 1$ everywhere, $L$ *is* the causal mask, and SSD is linear attention without the normalizer.
 
-To compute $L$, take logs: $\log L_{ts} = \sum_{r=s+1}^{t}\log a_r$. This **segment sum** is a difference of two cumulative sums. Above the diagonal, set it to $-\infty$, so that $\exp$ gives 0.
+**Why the product starts at $a_{s+1}$.** Input $\mathbf{x}_s$ enters the state at step $s$, *after* that step's decay $a_s$ was applied. Then each later step $s+1, \dots, t$ shrinks it by its own $a$. So $\mathbf{x}_s$ arrives in $\mathbf{y}_t$ with the factor $a_{s+1}\cdots a_t$, and $a_0$ is never used at all.
+
+**A worked example.** Take $T = 4$, $N = P = 1$, and $B_t = C_t = x_t = 1$, so that $\mathbf{y}_t$ is just the sum of row $t$ of $L$. Let the decays be $a = (0.9, 0.5, 1, 0.5)$:
+
+![The decay mask L of a 4-token example, next to the scan that gives the same outputs](figures/09/decay_mask_example.png)
+
+Read row 3: $L_{30} = a_1 a_2 a_3 = 0.5 \cdot 1 \cdot 0.5 = 0.25$, and column 0 never uses $a_0 = 0.9$. In row 2, $a_2 = 1$ forgets nothing, so it repeats row 1 and adds a 1 on the diagonal. The row sums 1, 1.5, 2.5, 2.25 are exactly the states of the scan on the right.
+
+**Computing $L$ without products.** A product of many numbers below 1 underflows easily, so take logs: $\log L_{ts} = \sum_{r=s+1}^{t}\log a_r$. This **segment sum** turns out to be a difference of two cumulative sums, so one `cumsum` gives all $T^2$ of them:
+
+![The segment sum as c_t − c_s with c = cumsum(x), for x = (5, 1, 2, 3)](figures/09/segsum_cumsum.png)
+
+For example, $c = (5, 6, 8, 11)$, and $\text{segsum}[3, 1] = c_3 - c_1 = 11 - 6 = 5 = x_2 + x_3$: the shared prefix $x_0 + x_1$ cancels. Above the diagonal, set the entries to $-\infty$, so that $\exp$ turns them into exact zeros.
 
 ### ✍️ Exercise 2 — the segment sum and the quadratic form
 
@@ -357,13 +412,13 @@ def ssd_quadratic(x, a_log, B, C):
     # <<<
 
 %% hint
-A segment sum is the difference of two prefix sums: if $c_t = x_0 + \dots + x_t$, then $c_t - c_s = x_{s+1} + \dots + x_t$. Thus one `torch.cumsum` gives all $T^2$ segment sums, so you do not need a loop. You only need the difference of every pair $(t, s)$.
+A segment sum is the difference of two prefix sums: if $c_t = x_0 + \dots + x_t$, then $c_t - c_s = x_{s+1} + \dots + x_t$, because the shared part $x_0 + \dots + x_s$ cancels. So one `torch.cumsum` gives you everything you need, and the only remaining work is to subtract every pair $(t, s)$.
 
 %% hint
-To get every pair $(t, s)$ at once, broadcast a column of prefix sums against a row of prefix sums (insert a `None` axis in a different place in each). The result has the shape `(..., T, T)`. Make sure that the first index is $t$ (the output position), because the check compares the full matrix with Hugging Face.
+To get every pair $(t, s)$ at once, broadcast a column of prefix sums against a row of prefix sums (insert a `None` axis in a different place in each), as in the figure above. The result has shape `(..., T, T)`. Make sure the first index is $t$ (the output position), because the check compares the full matrix with Hugging Face, and the transposed matrix would put the sums above the diagonal.
 
 %% hint
-Above the diagonal the difference is a real number, not $-\infty$, so you must mask it. `masked_fill` with a boolean lower-triangular mask does this. The value $-\infty$ is the right choice, because in 2b `exp(-inf)` is exactly 0, so the same mask also makes $L$ causal.
+Above the diagonal the difference is an ordinary number, not $-\infty$, so you must mask it yourself. `masked_fill` with a boolean lower-triangular mask does this. $-\infty$ is the right fill value, because in 2b `exp(-inf)` is exactly 0, so the same mask also makes $L$ causal.
 
 %% code
 # ✅ Check Exercise 2
@@ -402,23 +457,23 @@ passed("2a and 2b")
 
 Start from $h_{-1} = 0$:
 $$h_0 = \mathbf{B}_0^{\top}\mathbf{x}_0,\quad h_1 = a_1\mathbf{B}_0^{\top}\mathbf{x}_0 + \mathbf{B}_1^{\top}\mathbf{x}_1,\quad h_t = \sum_{s\le t}(a_{s+1}\cdots a_t)\,\mathbf{B}_s^{\top}\mathbf{x}_s .$$
-Multiply by $\mathbf{C}_t$ on the left. The scalar $\mathbf{C}_t\mathbf{B}_s^{\top} = \mathbf{C}_t\cdot\mathbf{B}_s$ is entry $(t, s)$ of $CB^{\top}$. The decay product is entry $(t, s)$ of $L$. So $\mathbf{y}_t = \sum_s L_{ts}(CB^{\top})_{ts}\mathbf{x}_s$, which is row $t$ of $(L\odot CB^{\top})X$.
+Multiply by $\mathbf{C}_t$ on the left. The scalar $\mathbf{C}_t\mathbf{B}_s^{\top} = \mathbf{C}_t\cdot\mathbf{B}_s$ is entry $(t, s)$ of $CB^{\top}$, and the decay product is entry $(t, s)$ of $L$. So $\mathbf{y}_t = \sum_s L_{ts}(CB^{\top})_{ts}\mathbf{x}_s$, which is row $t$ of $(L\odot CB^{\top})X$.
 
-The matrix $M = L\odot CB^{\top}$ is **semiseparable**: each block below the diagonal has a rank of at most $N$ (Mamba-2 §3). Section 4 uses this low rank.
+The matrix $M = L\odot CB^{\top}$ is **semiseparable**: every block below the diagonal has rank at most $N$ (Mamba-2 §3). Section 4 exploits this low rank.
 
-**Why the log space?** A product of many $a_r < 1$ can underflow to 0 in float32. A sum of logs is safe, and only the final $\exp$ can underflow, when the true value is very small. The Hugging Face `segment_sum` uses a masked cumulative sum for a slightly better precision. The result is the same.
+**Why the log space?** A product of many $a_r < 1$ can underflow to 0 in float32. A sum of logs can't, and only the final $\exp$ can underflow, when the true value really is tiny. The Hugging Face `segment_sum` uses a masked cumulative sum for slightly better precision. The result is the same.
 
 </details>
 
 ### 🧭 Why this design? A scalar decay, not a diagonal matrix
 
-**The problem.** Mamba (2023) has a diagonal state matrix $A_t$ and a head dimension $P = 1$. It "can only be computed in recurrent instead of convolutional mode" and "does not leverage matrix multiplication units" (Mamba-2 §2.1). Training is slow compared with attention on a GPU.
+**The problem.** Mamba (2023) has a diagonal state matrix $A_t$ and a head dimension $P = 1$. That model "can only be computed in recurrent instead of convolutional mode" and "does not leverage matrix multiplication units" (Mamba-2 §2.1). On a GPU, where nearly all the compute sits in matrix units, it trained slowly compared with attention.
 
-**The change.** Mamba-2 makes two changes (§2.4): the structure of $A_t$ is "further simplified from diagonal to scalar times identity", and the head dimension becomes larger, "Typically P = {64, 128}". With a scalar decay, the quadratic form is masked attention (§5, Corollary 5.1). Attention is matrix multiplication, so the tensor cores of a GPU can do the work (Theorem 6.1).
+**The change.** Mamba-2 makes two changes (§2.4): the structure of $A_t$ is "further simplified from diagonal to scalar times identity", and the head dimension grows, "Typically P = {64, 128}". With a scalar decay, the quadratic form is masked attention (§5, Corollary 5.1). Attention is matrix multiplication, so the tensor cores of a GPU can do the work (Theorem 6.1).
 
-**The trade-off.** A scalar decay forgets all channels of the state at the same rate. A diagonal $A_t$ can forget each channel at its own rate. Mamba-2 compensates with "much larger state sizes N" (§2.1). Mamba-2 §9 reports that the new model matches or exceeds Mamba and a strong Transformer recipe at the same size.
+**The trade-off.** A scalar decay forgets every channel of the state at the same rate, whereas a diagonal $A_t$ could forget each channel at its own rate. Mamba-2 bets that a bigger state makes up for this, and uses "much larger state sizes N" (§2.1). Mamba-2 §9 reports that the new model matches or exceeds Mamba and a strong Transformer recipe at the same size.
 
-**The decay is selective.** $a_t$ comes from the token. A value $a_t$ near 1 keeps the memory. A value near 0 clears it. The next cell shows this.
+**The decay is selective.** $a_t$ comes from the token, so the model chooses, token by token, how much to remember. A value near 1 keeps the memory; a value near 0 wipes it. The next cell shows what that looks like.
 
 ### 🔍 Look inside: the decay mask $L$
 
@@ -447,13 +502,19 @@ print(
 )
 
 %% md
-**Result.** Without decay, each output sees all earlier inputs with the same weight. With a constant decay, the weight of an old input falls as $0.8^{t-s}$. With a reset token, the outputs after position 12 almost do not see the inputs before it: the weight of $\mathbf{x}_{11}$ in $\mathbf{y}_{13}$ is about 0.001. The reset token itself keeps a weight of 0.9. This "selective" forgetting is the reason for the gate in Mamba and in Gated DeltaNet.
+**Result.** Each picture answers "how much does input $s$ count in output $t$?" It's easier to read one row at a time, so here are the same three masks with row $t = 20$ pulled out below each:
+
+![The three decay masks, with the weights of row t = 20 as bars](figures/09/decay_mask_heatmaps.png)
+
+Without decay, output 20 weighs all 21 inputs equally: linear attention has no sense of recency. With a constant decay, the weight of an old input falls as $0.8^{t-s}$, so anything more than about 15 tokens back barely counts. With the reset token, the outputs after position 12 almost don't see anything before it: the weight of $\mathbf{x}_{11}$ in $\mathbf{y}_{13}$ is about 0.001. The reset token itself still keeps a weight of 0.9, because its own decay $a_{12}$ multiplies only what came *before* it. This ability to forget on demand is the reason for the gate in Mamba and in Gated DeltaNet.
 
 %% md
 ---
 ## 4. The chunked parallel scan
 
-There are three ways to compute the same SSD layer:
+### The problem: neither form is good for training
+
+You now have two ways to compute the same SSD layer, and each has a flaw. The scan has $T$ steps that must run one after the other, each a tiny product that leaves the GPU's matrix units idle. The quadratic form is one big matrix product, which the GPU loves, but it builds a $T\times T$ matrix, so its cost grows as $T^2$. The chunked form (Mamba-2 §6) takes the good half of each:
 
 | Form | Work | Sequential steps | Uses matrix multiplication |
 |---|---|---|---|
@@ -461,12 +522,33 @@ There are three ways to compute the same SSD layer:
 | Quadratic | $O(T^2 N + T^2 P)$ | 1 | yes |
 | **Chunked** (chunk size $Q$) | $O(TQN + TQP + TNP)$ | $T/Q$ | yes |
 
-The chunked form (Mamba-2 §6) cuts the sequence into chunks of $Q$ tokens. Inside a chunk, it uses the quadratic form. Between chunks, it passes the state, as the RNN does. The steps are those of Listing 1 in the paper:
+### The idea: two kinds of block
+
+Cut the sequence into chunks of $Q$ tokens, and cut the $T\times T$ matrix $M = L\odot CB^{\top}$ into $Q\times Q$ blocks to match. Here's the decay part $L$ for $T = 8$, $Q = 2$, using the decays $a = (0.9, 0.5, 1, 0.5, 0.8, 1, 0.5, 0.5)$ (the first four are the example of Section 3):
+
+![The 8 x 8 decay mask cut into 2 x 2 blocks: diagonal blocks and low-rank off-diagonal blocks](figures/09/chunk_blocks.png)
+
+The blocks come in two kinds, and each gets a different treatment:
+
+* **The diagonal blocks** (purple) describe how tokens of a chunk affect later tokens of the *same* chunk. Each one is a small SSD problem of $Q$ tokens, and the quadratic form solves it with $Q\times Q$ matrix products.
+* **The off-diagonal blocks** (orange) describe how a whole earlier chunk affects a later one. Everything that flows from chunk $i$ to chunk $j$ has to pass through the state at the chunk boundary, so every entry factors as (decay from $s$ to the end of its chunk) · (decay of the chunks between) · (decay from the start of $t$'s chunk to $t$). Look at $L_{40} = a_1\cdot(a_2a_3)\cdot a_4 = 0.5\cdot 0.5\cdot 0.8 = 0.2$. A block that factors like this has rank at most $N$, so we never build it: we pass a small state instead.
+
+That gives the four steps of Listing 1 in the paper:
 
 1. **Diagonal blocks:** the output of each chunk from its own inputs, with the quadratic form and a start state of 0.
 2. **Chunk states:** the state at the end of each chunk, from its own inputs only: $\sum_{r}(\text{decay from } r \text{ to the chunk end})\,\mathbf{B}_r^{\top}\mathbf{x}_r$.
 3. **State passing:** a short scan over the $T/Q$ chunks gives the true state at the start of each chunk: $h_{\text{start},c+1} = (\text{decay of chunk } c)\,h_{\text{start},c} + \text{state}_c$.
 4. **Off-diagonal blocks:** add the effect of the start state: $\mathbf{y}_r \mathrel{+}= (\text{decay from the chunk start to } r)\,\mathbf{C}_r\,h_{\text{start}}$.
+
+Steps 2 to 4 are easier to follow as a picture. Here they are on the same 8-token example, with $B = C = x = 1$ and $N = P = 1$ so every state is a single number:
+
+![Steps 2 to 4 on the T = 8 example: each chunk's end state, the scan over chunk starts, and the read of each start state](figures/09/chunk_state_passing.png)
+
+Follow chunk 1. Step 2 computes its end state alone: $a_3\cdot 1 + 1 = 1.5$. Step 3 says its start state is what chunk 0 handed over, $(a_0a_1)\cdot 0 + 1.5 = 1.5$. Step 4 adds that start state into its outputs, decayed to each position: $y_2$ gets $a_2\cdot 1.5 = 1.5$ on top of its diagonal-block value 1, so $y_2 = 2.5$; $y_3$ gets $a_2a_3\cdot 1.5 = 0.75$ on top of 1.5, so $y_3 = 2.25$. Those are exactly the scan's values from Section 3, and the final state 2.45 also matches the scan.
+
+Notice that the decay for $y_2$ is $a_2$ itself: the start state was made *before* position 2, so it passes through $a_2$ on its way in. That detail is the most common bug in Exercise 3.
+
+**What chunking costs.** Nothing in the result: it gives the same numbers as the scan and the quadratic form, up to rounding, and doesn't change the model or its parameters. It only reorders the work, so that the sequential part has $T/Q$ steps instead of $T$, and everything else is matrix products of size $Q$.
 
 ### ✍️ Exercise 3 ⭐⭐⭐ — the chunked SSD algorithm
 
@@ -527,16 +609,16 @@ def ssd_chunked(x, a_log, B, C, chunk=16):
     return y.reshape(*batch, T, P), h
 
 %% hint
-All four steps use the identity $L_{ts} = (\text{decay from the chunk start to } t)\cdot(\text{decay between chunks})\cdot(\text{decay from } s \text{ to its chunk end})$ (the 🧮 block after the check). Each factor is a scale on a row of $C$, a scalar on a state, or a scale on a row of $B$. Thus you never need a $T\times T$ mask: only $Q\times Q$ masks inside the chunks, and scales on rows.
+All four steps use one identity: $L_{ts} = (\text{decay from the chunk start to } t)\cdot(\text{decay between chunks})\cdot(\text{decay from } s \text{ to its chunk end})$ (the 🧮 block after the check). Each factor is either a scale on a row of $C$, a scalar on a state, or a scale on a row of $B$. So you never need a $T\times T$ mask: only $Q\times Q$ masks inside the chunks, plus scales on rows.
 
 %% hint
-Step 1 is exactly Exercise 2b, applied to each chunk. Your `ssd_quadratic` treats all dimensions before the last two as batch dimensions, so the `num_chunks` axis is one more batch axis, and one call does all chunks.
+Step 1 is exactly Exercise 2b, applied to each chunk. Your `ssd_quadratic` treats all dimensions before the last two as batch dimensions, so the `num_chunks` axis is just one more batch axis, and one call does every chunk at once.
 
 %% hint
-In step 2, the state is $\sum_r w_r\,\mathbf{B}_r^{\top}\mathbf{x}_r$ with the weight $w_r$ = the decay from $r$ to the chunk end. A sum of outer products over $r$ is one matrix product $B^{\top}X$, so scale the rows of $B$ by $w_r$ first, and then multiply. The weight $w_r$ is the difference of two log decays from the chunk start. In step 4, the decay from the chunk start to $r$ is a scale on row $r$ of $C$ in the same way.
+In step 2, the state is $\sum_r w_r\,\mathbf{B}_r^{\top}\mathbf{x}_r$ with the weight $w_r$ = the decay from $r$ to the chunk end. A sum of outer products over $r$ is one matrix product $B^{\top}X$, so scale the rows of $B$ by $w_r$ first, and then multiply. The weight $w_r$ is the difference of two log decays from the chunk start, for the same reason that a segment sum is a difference of prefix sums. In step 4, the decay from the chunk start to $r$ is a scale on row $r$ of $C$ in the same way.
 
 %% hint
-A common trap is the decay in step 4. The start state is the state after the last token of the previous chunk, so position $r$ needs the decay $a_{b}\cdots a_r$, which includes $a_r$ itself. That is `log_decay_from_start[..., r]`, not the value at $r - 1$. If you use the wrong one, the shapes are correct, but the check fails. A second trap is the order of the two indices of a log decay in step 2: the decay to the chunk end is "end minus $r$". If you swap them, the weight is larger than 1.
+A common trap is the decay in step 4. The start state is the state *after* the last token of the previous chunk, so position $r$ needs the decay $a_{b}\cdots a_r$, which includes $a_r$ itself (as $y_2$ needed $a_2$ in the worked example). That's `log_decay_from_start[..., r]`, not the value at $r - 1$. If you use the wrong one, the shapes are right but the check fails. A second trap is the order of the two log decays in step 2: the decay to the chunk end is "end minus $r$". If you swap them, the log is positive and the weight comes out larger than 1.
 
 %% code
 # ✅ Check Exercise 3: the chunked form must equal the scan for each chunk size
@@ -560,17 +642,17 @@ passed(3)
 %% md
 <details><summary>🧮 Deep dive: the block decomposition</summary>
 
-Cut $M = L\odot CB^{\top}$ into $Q\times Q$ blocks. Take the output position $t$ in chunk $j$, and the input position $s$ in an earlier chunk $i < j$. Let $e_i$ be the last position of chunk $i$, and $b_j$ the first position of chunk $j$. The decay product splits into three parts:
+Take an output position $t$ in chunk $j$ and an input position $s$ in an earlier chunk $i < j$. Let $e_i$ be the last position of chunk $i$, and $b_j$ the first position of chunk $j$. The decay product splits into three parts:
 $$L_{ts} = \underbrace{(a_{b_j}\cdots a_t)}_{\text{start of } j \text{ to } t}\;\cdot\;\underbrace{(a_{e_i+1}\cdots a_{b_j-1})}_{\text{the chunks between}}\;\cdot\;\underbrace{(a_{s+1}\cdots a_{e_i})}_{s \text{ to the end of } i}.$$
-Thus the block $(j, i)$ is a product $\big(\text{left factor of } C\big)\cdot(\text{decay between chunks})\cdot\big(\text{right factor of } B\big)^{\top}$. Its rank is at most $N$. Step 2 computes the right factors (one state for each chunk). Step 3 multiplies by the decays between chunks. Step 4 applies the left factors. The diagonal blocks (step 1) are small SSD problems, and the quadratic form solves them.
+So block $(j, i)$ is a product $\big(\text{left factor of } C\big)\cdot(\text{decay between chunks})\cdot\big(\text{right factor of } B\big)^{\top}$, and its rank is at most $N$. Step 2 computes the right factors (one state per chunk), step 3 multiplies by the decays between chunks, and step 4 applies the left factors. The diagonal blocks (step 1) are small SSD problems, and the quadratic form solves them.
 
-Mamba-2 §6 shows this for $T = 9$ and $Q = 3$. Its §6.3 counts the cost: the scan in step 3 has length $T/Q$, so it is $Q$ times cheaper than a full scan.
+Mamba-2 §6 works through this for $T = 9$ and $Q = 3$. Its §6.3 counts the cost: the scan in step 3 has length $T/Q$, so it's $Q$ times cheaper than a full scan.
 
 </details>
 
 ### 🔬 Test the claim: the chunked form is the fastest for long sequences
 
-The cell times the three forms for 4 heads, $N = P = 32$, chunk size 64. All three give the same numbers (Exercises 2 and 3). The scan is a Python loop over $T$, and that loop is a large part of its cost on a CPU. A GPU kernel removes the Python overhead, but it still has $T$ sequential steps.
+The cell times the three forms for 4 heads, $N = P = 32$, chunk size 64. All three give the same numbers (Exercises 2 and 3), so this is purely a race. One caveat: the scan here is a Python loop over $T$, and on a CPU that loop overhead is a large part of its cost. A GPU kernel removes the Python overhead, but it still has $T$ sequential steps.
 
 %% code
 def time_in_milliseconds(fn, repeats=3):
@@ -597,11 +679,21 @@ for T in [256, 1024, 4096]:
     )
 
 %% md
-**Result.** Each row has 4 times more tokens than the row before it. The time of the quadratic form grows by about 16 for each row, as $T^2$ predicts. The time of the chunked form grows by about 4, in proportion to $T$. At $T = 4096$ the chunked form is more than 20 times faster than the quadratic form. The scan also grows in proportion to $T$, but its $T$ sequential Python steps make it slow on this CPU.
+**Result.** On a log-log plot, the slope tells you how the cost scales:
+
+![Measured times of the scan, quadratic, and chunked forms for T = 256, 1024, 4096](figures/09/chunk_timing.png)
+
+Each step to the right is 4 times more tokens. The quadratic form gets about 23 and then 30 times slower per step (1.1 ms, 25.5 ms, 759 ms), more than the 16x that $T^2$ predicts (the extra is probably the memory traffic of a $T\times T$ matrix that no longer fits in the CPU cache). The chunked form gets about 3 to 4 times slower per step (0.6, 1.6, 6.1 ms), in proportion to $T$. At $T = 4096$, chunked is about 125 times faster than quadratic. The scan also grows in proportion to $T$, but its $T$ sequential Python steps keep it far behind on this CPU.
 
 ### A parallel scan with $\log_2 T$ steps
 
-The recurrence $h_t = a_t h_{t-1} + b_t$ has another parallel algorithm. A pair $(a, b)$ is one step. Two steps compose into one: first $(a_1, b_1)$, then $(a_2, b_2)$, gives $(a_1 a_2,\; a_2 b_1 + b_2)$. This composition is associative, so a prefix scan can combine the steps in a tree. `la.associative_scan` uses the Hillis-Steele scan: in round $j$, each position combines with the position $2^j$ to its left. Mamba-2 Remark 8 calls this algorithm "work-inefficient but more parallelizable": it does $O(T\log T)$ work in $\lceil\log_2 T\rceil$ rounds. The chunked algorithm is the choice of Mamba-2, because most of its work is matrix multiplication.
+There's a second way to parallelize the recurrence $h_t = a_t h_{t-1} + b_t$, and it's a classic. Think of a pair $(a, b)$ as one step, "multiply by $a$, then add $b$". Two steps in a row compose into a single step: first $(a_1, b_1)$, then $(a_2, b_2)$, gives $(a_1 a_2,\; a_2 b_1 + b_2)$. Check it with numbers: start from $h = 4$, apply $(0.5, 2)$ to get 4, then $(0.5, 1)$ to get 3. The composed step is $(0.25,\; 0.5\cdot 2 + 1) = (0.25, 2)$, and $0.25\cdot 4 + 2 = 3$. Same answer.
+
+This composition is associative, so the steps can be combined in a tree instead of a chain:
+
+![The Hillis-Steele scan on 8 positions: after round j, position t holds the composition of steps t − 2^(j+1) + 1 to t](figures/09/associative_scan_tree.png)
+
+Write $[i..t]$ for "steps $i$ to $t$ composed". In round $j$, every position combines its entry with the one $2^j$ to its left, all at the same time. After 3 rounds, position $t$ holds $[0..t]$, and the $b$ part of that is $h_t$. `la.associative_scan` uses this Hillis-Steele scan. Mamba-2 Remark 8 calls it "work-inefficient but more parallelizable": it does $O(T\log T)$ work in $\lceil\log_2 T\rceil$ rounds. Mamba-2 chooses the chunked algorithm instead, because most of its work is matrix multiplication, which is where a GPU's speed is.
 
 %% code
 torch.manual_seed(0)
@@ -623,13 +715,26 @@ for T in [8, 100, 1000]:
 ---
 ## 5. The delta rule and Gated DeltaNet
 
-Section 2 showed the weakness of the sum $S = \sum \mathbf{k}^{\top}\mathbf{v}$: each new pair adds crosstalk, and the state never removes old content. A decay (Section 3) removes old content, but it removes all of it at the same rate.
+### The problem: adding is the wrong way to update a memory
 
-The **delta rule** (Widrow et al., 1960. Schlag et al., 2021, use it for linear attention) first reads the value that the state stores for the key $\mathbf{k}_t$. Then it writes only the difference:
+Section 2 showed the weakness of the sum $S = \sum \mathbf{k}^{\top}\mathbf{v}$: every new pair adds crosstalk, and the state never removes anything. Section 3's decay does remove old content, but bluntly. It fades *everything* at the same rate, the important and the useless alike.
+
+Think about how you'd update a notebook of key-value facts. If you learn a new value for an existing key, you don't write the new value on top of the old one and hope they average out; you erase the old entry and write the new one. The **delta rule** (Widrow et al., 1960; Schlag et al., 2021, use it for linear attention) does exactly this. It first reads what the state currently stores for the key $\mathbf{k}_t$, and then writes only the difference:
 $$\underbrace{\mathbf{k}_t S_{t-1}}_{\text{old value}},\qquad S_t = S_{t-1} + \beta_t\,\mathbf{k}_t^{\top}\big(\mathbf{v}_t - \mathbf{k}_t S_{t-1}\big).$$
-With $\lVert\mathbf{k}_t\rVert = 1$ and $\beta_t = 1$, the new state returns exactly $\mathbf{v}_t$ for the key $\mathbf{k}_t$. The old value is replaced, not added to.
 
-**Gated DeltaNet** (Yang, Kautz, and Hatamizadeh, 2025, eq. 10) adds the decay of Mamba-2 in front:
+Why does this replace instead of add? Read the new state with the same key: $\mathbf{k}_t S_t = \mathbf{k}_t S_{t-1} + \beta_t(\mathbf{k}_t\cdot\mathbf{k}_t)(\mathbf{v}_t - \mathbf{k}_t S_{t-1})$. With $\lVert\mathbf{k}_t\rVert = 1$ and $\beta_t = 1$, the two copies of the old value cancel, and exactly $\mathbf{v}_t$ is left.
+
+**A worked example.** Use the two keys of Section 2, $\mathbf{k}_a = (1, 0)$ and $\mathbf{k}_b = (0.6, 0.8)$, with $d_v = 1$ and $\beta = 1$. Write $\mathbf{k}_a$ twice, first with value 3 and then with value 5, and then write $\mathbf{k}_b$ with value 1:
+
+![The sum and the delta rule on the same three writes, with the values read back](figures/09/delta_write.png)
+
+The sum returns $3 + 5 + 0.6 = 8.6$ for $\mathbf{k}_a$: the stale value 3, the new value 5, and crosstalk from $\mathbf{k}_b$. The delta rule reads the old 3, writes $+2$, and stores exactly 5. Then the third write makes $\mathbf{k}_b$ read back exactly 1. Here is that third write as geometry, since with $d_v = 1$ the state is just a 2-D vector:
+
+![The delta rule moves S along k_b until k_b · S equals the new value](figures/09/delta_geometry.png)
+
+The write moves $S$ only along $\mathbf{k}_b$, just far enough that the projection $\mathbf{k}_b\cdot S$ goes from 3 to 1. But $\mathbf{k}_a$ isn't orthogonal to $\mathbf{k}_b$, so moving along $\mathbf{k}_b$ also changes what $\mathbf{k}_a$ reads: 5 becomes 3.8. That's the limit of the delta rule. It doesn't make the state any bigger, it doesn't remove all crosstalk, and it only touches the part of the state that the new key reads. To clear the whole state, you still need a decay.
+
+**Gated DeltaNet** (Yang, Kautz, and Hatamizadeh, 2025, eq. 10) adds that decay, the one from Mamba-2, in front:
 $$S_t = \alpha_t\big(I - \beta_t\,\mathbf{k}_t^{\top}\mathbf{k}_t\big)S_{t-1} + \beta_t\,\mathbf{k}_t^{\top}\mathbf{v}_t, \qquad \mathbf{o}_t = \mathbf{q}_t S_t .$$
 
 ### 📐 Notation
@@ -645,7 +750,9 @@ $$S_t = \alpha_t\big(I - \beta_t\,\mathbf{k}_t^{\top}\mathbf{k}_t\big)S_{t-1} + 
 
 The paper uses column vectors and writes the state as $d_v \times d_k$. The state of this notebook is its transpose. The formulas are the same.
 
-Equivalent form, which is easier to code: first decay, $S \leftarrow \alpha_t S$. Then read $\hat{\mathbf{v}} = \mathbf{k}_t S$, and write $S \leftarrow S + \beta_t\mathbf{k}_t^{\top}(\mathbf{v}_t - \hat{\mathbf{v}})$.
+There's an equivalent form that's easier to code: first decay, $S \leftarrow \alpha_t S$; then read $\hat{\mathbf{v}} = \mathbf{k}_t S$, and write $S \leftarrow S + \beta_t\mathbf{k}_t^{\top}(\mathbf{v}_t - \hat{\mathbf{v}})$. To see that it's the same thing, expand the write: $S + \beta_t\mathbf{k}_t^{\top}(\mathbf{v}_t - \mathbf{k}_t S) = (I - \beta_t\mathbf{k}_t^{\top}\mathbf{k}_t)S + \beta_t\mathbf{k}_t^{\top}\mathbf{v}_t$, with $S = \alpha_t S_{t-1}$. That's eq. 10.
+
+![One step of the gated delta rule: decay, read, write the error, read the output](figures/09/gated_delta_step.png)
 
 ### ✍️ Exercise 4 ⭐⭐ — the gated delta rule as an RNN
 
@@ -680,10 +787,10 @@ def gated_delta_rnn(q, k, v, g, beta):
     return torch.stack(outputs, dim=-2), S
 
 %% hint
-The order of the three operations matters, because each one changes $S$. The decay comes first, so that the read sees the same state that the write changes. The output reads the state after the write, because $\mathbf{o}_t = \mathbf{q}_t S_t$ includes position $t$. If you read $\hat{\mathbf{v}}$ before the decay, the check against Hugging Face fails, but the "overwrite" test with no decay still passes.
+The order of the operations matters, because each one changes $S$. The decay comes first, so that the read sees the same state that the write then changes. The output reads the state after the write, because $\mathbf{o}_t = \mathbf{q}_t S_t$ includes position $t$. If you read $\hat{\mathbf{v}}$ before the decay, the check against Hugging Face fails, but the "overwrite" test with no decay still passes (with $\alpha = 1$ the decay changes nothing), so don't let that test reassure you.
 
 %% hint
-The reads and the write are the same broadcasts as in Exercise 1: a row times the state is a broadcast and a sum over the `d_k` axis, and a write is an outer product. The new part is the scalars $\alpha_t$ and $\beta_t$. They have the batch shape `(...)`, so they need extra axes of size 1 before they can multiply a `(..., d_k, d_v)` state or a `(..., d_v)` row. If they do not have these axes, broadcasting aligns them with the wrong axes.
+The reads and the write are the same broadcasts as in Exercise 1: a row times the state is a broadcast and a sum over the `d_k` axis, and a write is an outer product. The new part is the scalars $\alpha_t$ and $\beta_t$. They have the batch shape `(...)`, so they need extra axes of size 1 before they can multiply a `(..., d_k, d_v)` state or a `(..., d_v)` row. Without these axes, broadcasting aligns them with the trailing axes of the state instead of the batch axes.
 
 %% code
 # ✅ Check Exercise 4: compare with the reference code of Qwen3-Next in Hugging Face transformers
@@ -739,7 +846,7 @@ passed(4)
 %% md
 ### 🧭 Why this design? The state as a model that learns at test time
 
-**The problem.** Linear attention and Mamba-2 only add to the state. Gated DeltaNet Table 1 writes each update as the solution of a small online learning problem:
+**The problem.** Linear attention and Mamba-2 only ever add to the state. Gated DeltaNet Table 1 puts the four update rules side by side, each written as the solution of a small online learning problem:
 
 | Method | Online update (paper form) |
 |---|---|
@@ -748,15 +855,15 @@ passed(4)
 | DeltaNet | $S_t = S_{t-1}(I - \beta_t\mathbf{k}_t\mathbf{k}_t^{\top}) + \beta_t\mathbf{v}_t\mathbf{k}_t^{\top}$ |
 | Gated DeltaNet | $S_t = S_{t-1}\big(\alpha_t(I - \beta_t\mathbf{k}_t\mathbf{k}_t^{\top})\big) + \beta_t\mathbf{v}_t\mathbf{k}_t^{\top}$ |
 
-The delta rule is one step of gradient descent on the regression loss $\tfrac12\lVert\mathbf{k}_t S - \mathbf{v}_t\rVert^2$, with the learning rate $\beta_t$ (§3.1). The state is a small linear model that the layer trains while it reads the sequence. The gate $\alpha_t$ acts as a weight decay on that model.
+Here's the view that makes the delta rule click. It is one step of gradient descent on the regression loss $\tfrac12\lVert\mathbf{k}_t S - \mathbf{v}_t\rVert^2$, with learning rate $\beta_t$ (§3.1): the gradient of that loss is $\mathbf{k}_t^\top(\mathbf{k}_t S - \mathbf{v}_t)$, and subtracting $\beta_t$ times it is exactly the update above. So the state is a small linear model that maps keys to values, and the layer trains it on the fly while it reads the sequence. In this picture, the gate $\alpha_t$ acts as a weight decay on that model.
 
-**The evidence.** §3.2 tests 1.3B models on needle-in-a-haystack tasks (S-NIAH, Table 2), and draws three conclusions: "Decay hurts memory retention", "Gating facilitates filtering", and "Delta rule helps memorization". Gated DeltaNet is good in all three settings, and DeltaNet or Mamba-2 is weak in one of them.
+**The evidence.** §3.2 tests 1.3B models on needle-in-a-haystack tasks (S-NIAH, Table 2), and draws three conclusions: "Decay hurts memory retention", "Gating facilitates filtering", and "Delta rule helps memorization". Gated DeltaNet does well in all three settings, while DeltaNet or Mamba-2 is weak in one of them.
 
-**The block around the rule** (§3.4): q, k, and v come from "linear projection, short convolution and SiLU, with L2 normalization applied to q, k for training stability". The output goes through a normalization and a gate. The ablation (Table S.1, 400M parameters) shows the value of these parts: the average perplexity is 27.35 for the full block, 28.95 without the short convolution, and 30.87 with the naive delta rule.
+**The block around the rule** (§3.4): q, k, and v come from "linear projection, short convolution and SiLU, with L2 normalization applied to q, k for training stability". The output goes through a normalization and a gate. The ablation (Table S.1, 400M parameters) shows what these parts are worth: the average perplexity is 27.35 for the full block, 28.95 without the short convolution, and 30.87 with the naive delta rule.
 
 ### 🔬 Test the claim: the delta rule removes the crosstalk of old pairs
 
-The cell writes $n_{\text{old}}$ random pairs, then 8 new pairs (unit keys, $d_k = d_v = 32$). Then it reads the 8 new values back from the final state. It compares three update rules: the sum of linear attention, the delta rule ($\beta = 1$, no decay), and the gated delta rule with $\alpha = 0.9$.
+The cell writes $n_{\text{old}}$ random pairs, then 8 new pairs (unit keys, $d_k = d_v = 32$), and reads the 8 new values back from the final state. If the delta rule really overwrites, the old pairs shouldn't hurt the new ones much. It compares three update rules: the sum of linear attention, the delta rule ($\beta = 1$, no decay), and the gated delta rule with $\alpha = 0.9$.
 
 %% code
 torch.manual_seed(0)
@@ -788,22 +895,36 @@ for n_old in [0, 32, 64, 128]:
     )
 
 %% md
-**Result.** With the sum, the error of the 8 new values grows with the number of old pairs, as $\sqrt{(n-1)/d_k}$ predicts. With the delta rule, the error stays almost constant: each write replaces the part of the state that its key reads, so old pairs leave little crosstalk. The error is not zero, because the 8 new keys are not orthogonal: a later write changes a little of the value of an earlier key.
+**Result.** The three rules behave very differently as the old pairs pile up:
 
-On this test, the decay $\alpha = 0.9$ does not help: its error is a little larger than the error of the delta rule, because the decay also weakens the new pairs. The value of the gate appears when the context has much content that the model must ignore (S-NIAH-2 and S-NIAH-3 in Gated DeltaNet Table 2). This small test does not show that case.
+![Measured read error of the 8 new values against the number of old pairs, for the sum, the delta rule, and the gated delta rule](figures/09/delta_error.png)
+
+With the sum, the error of the new values grows with the number of old pairs (0.46 to 2.06), right on the $\sqrt{(n-1)/d_k}$ curve of Section 2. With the delta rule, the error barely moves (0.31 to 0.39): each write replaces the part of the state that its key reads, so old pairs leave little crosstalk behind. The error isn't zero, because the 8 new keys aren't orthogonal to each other: as in the worked example, a later write shifts a little of an earlier key's value.
+
+On this test, the decay $\alpha = 0.9$ doesn't help: its error (about 0.43) is a little larger than the delta rule's, because the decay also fades the new pairs during the 8 writes. The value of the gate shows up when the context has a lot of content that the model must ignore (S-NIAH-2 and S-NIAH-3 in Gated DeltaNet Table 2). This small test doesn't have that case.
 
 %% md
 ### The chunked form of the delta rule
 
-The delta rule is not a simple sum, so the chunked SSD algorithm of Section 4 does not apply directly. Yang et al. (2024, the DeltaNet paper, §3.2) found a chunked form. Inside a chunk, the state changes after each token, so the value that token $r$ writes depends on the writes before it. The **UT transform** solves these dependencies with one triangular solve.
+### The problem: each write depends on the writes before it
 
-For one chunk with the start state $S_0$, the rows $\mathbf{k}_r, \mathbf{v}_r, \beta_r$ for $r = 0 \dots Q-1$, and no decay:
+In Section 4, chunking worked because every token's write $\mathbf{B}_r^\top\mathbf{x}_r$ was known before the chunk started, so the whole chunk was one matrix product. The delta rule breaks that. Let $\boldsymbol\delta_r = \beta_r(\mathbf{v}_r - \mathbf{k}_r S_{r-1})$ be the row that token $r$ writes. It depends on $S_{r-1}$, which contains all the earlier writes of the chunk. So $\boldsymbol\delta_1$ needs $\boldsymbol\delta_0$, $\boldsymbol\delta_2$ needs both, and so on: a chain.
+
+Yang et al. (2024, the DeltaNet paper, §3.2) noticed that the chain is *linear* in the unknown rows, and a linear chain where row $r$ only needs the rows before it is a lower-triangular system of equations, $A\Delta = R$. Here it is with three tokens ($\mathbf{k}_0 = (1, 0)$, $\mathbf{k}_1 = (0.6, 0.8)$, $\mathbf{k}_2 = (0, 1)$, values 3, 1, 2, $\beta = 1$, no decay, $S_0 = 0$):
+
+![The delta-rule chain inside a chunk, and the same chain written as one lower-triangular system](figures/09/ut_dependency.png)
+
+Each off-diagonal entry $A_{ri} = \beta_r(\mathbf{k}_r\cdot\mathbf{k}_i)$ says how much the write of token $i$ changes what token $r$ reads. Solving the system by forward substitution is the chain, row by row, and gives the same $\Delta = (3, -0.8, 2.64)$. The win is that $A$ and the right-hand sides use only the keys, values and $\beta$ of the chunk, not the state $S_0$. So all chunks can build and solve their systems at once, ahead of time. This rewriting is the **UT transform**.
+
+For one chunk with start state $S_0$, rows $\mathbf{k}_r, \mathbf{v}_r, \beta_r$ for $r = 0 \dots Q-1$, and no decay:
 $$A = I + \operatorname{strictLower}\big(\operatorname{diag}(\beta)\,KK^{\top}\big), \qquad W = A^{-1}\operatorname{diag}(\beta)\,K, \qquad U = A^{-1}\operatorname{diag}(\beta)\,V .$$
 Then the corrected values that the chunk writes are $\Delta = U - W S_0$, and
 $$O = Q S_0 + \big(QK^{\top}\odot M\big)\Delta, \qquad S_{\text{end}} = S_0 + K^{\top}\Delta,$$
-with $M$ the causal mask that includes the diagonal. These are eqs. 6 to 9 of the Gated DeltaNet paper, in the row form of this notebook.
+with $M$ the causal mask that includes the diagonal. These are eqs. 6 to 9 of the Gated DeltaNet paper, in the row form of this notebook. Only the cheap step $\Delta = U - WS_0$ has to wait for the previous chunk's state. In the example, $S_0 = 0$, so $\Delta = U$, and $S_{\text{end}} = K^\top\Delta = 3(1,0) - 0.8(0.6,0.8) + 2.64(0,1) = (2.52, 2)$, the same state the RNN reaches.
 
-**With the decay** (Gated DeltaNet §3.3), let $\gamma_r = \alpha_0\alpha_1\cdots\alpha_r$ inside the chunk, and $\Gamma_{ri} = \gamma_r/\gamma_i$. Then $A = I + \operatorname{strictLower}\big(\operatorname{diag}(\beta)(\Gamma\odot KK^{\top})\big)$, and $W = A^{-1}\operatorname{diag}(\beta)\operatorname{diag}(\gamma)K$. $U$ does not change.
+**What the UT transform doesn't do.** It doesn't change the result: it's an exact rewrite, not an approximation. And it doesn't remove the sequential work *between* chunks: the loop over chunks in `gated_delta_chunked` is still there, as in Section 4.
+
+**With the decay** (Gated DeltaNet §3.3), let $\gamma_r = \alpha_0\alpha_1\cdots\alpha_r$ inside the chunk, and $\Gamma_{ri} = \gamma_r/\gamma_i$, the decay from position $i$ to position $r$. Then $A = I + \operatorname{strictLower}\big(\operatorname{diag}(\beta)(\Gamma\odot KK^{\top})\big)$, and $W = A^{-1}\operatorname{diag}(\beta)\operatorname{diag}(\gamma)K$. $U$ doesn't change.
 
 ### ✍️ Exercise 5 ⭐⭐⭐ — the UT transform
 
@@ -837,16 +958,16 @@ def ut_transform(k, v, beta, g=None):
     return W, U
 
 %% hint
-$A$ is lower triangular with ones on its diagonal, so $A\,W = R$ can be solved by forward substitution, one row after the other. `torch.linalg.solve_triangular` does exactly this in $O(Q^2)$ for each column. It is faster and more precise than an inverse, because it does not make the matrix $A^{-1}$. Thus read $A^{-1}R$ as "solve $A\,W = R$ for $W$".
+$A$ is lower triangular with ones on its diagonal, so $A\,W = R$ can be solved by forward substitution, one row after the other, exactly as the figure above does it by hand. `torch.linalg.solve_triangular` does this in $O(Q^2)$ per column. It's faster and more precise than an inverse, because it never forms the matrix $A^{-1}$. So read $A^{-1}R$ as "solve $A\,W = R$ for $W$".
 
 %% hint
-$\operatorname{diag}(\beta)\,M$ only scales row $r$ of $M$ by $\beta_r$. You do not need to make the diagonal matrix: a broadcast with a `(..., Q, 1)` column of $\beta$ does the same. The same column gives $\operatorname{diag}(\beta)K$ and $\operatorname{diag}(\beta)V$.
+$\operatorname{diag}(\beta)\,M$ only scales row $r$ of $M$ by $\beta_r$. You don't need to build the diagonal matrix: a broadcast with a `(..., Q, 1)` column of $\beta$ does the same thing with $Q$ times less work. The same column gives $\operatorname{diag}(\beta)K$ and $\operatorname{diag}(\beta)V$.
 
 %% hint
-With the decay, $\Gamma_{ri} = \gamma_r/\gamma_i = \alpha_{i+1}\cdots\alpha_r$. That is exactly $\exp$ of your `segsum(g)` from Exercise 2a, so you do not need a division (which can overflow when $\gamma_i$ is very small). Add the identity last, after all scales. If you scale by $\beta$ after you add the identity, then the diagonal is $\beta_r$ and not 1, and $W$ and $U$ are wrong. The decay also changes $W$ through $\operatorname{diag}(\gamma)K$, but $U$ does not change.
+With the decay, $\Gamma_{ri} = \gamma_r/\gamma_i = \alpha_{i+1}\cdots\alpha_r$. That's exactly $\exp$ of your `segsum(g)` from Exercise 2a, so you don't need a division (which can overflow when $\gamma_i$ is very small). Add the identity last, after all the scales: if you scale by $\beta$ after adding the identity, the diagonal becomes $\beta_r$ instead of 1, and $W$ and $U$ come out wrong. The decay also changes $W$ through $\operatorname{diag}(\gamma)K$, but $U$ doesn't change.
 
 %% md
-The next cell is given. It uses your `ut_transform` in the chunked algorithm. Compare the loop over chunks with step 3 of Section 4: it is the same idea, with the corrected values $\Delta$.
+The next cell is given. It uses your `ut_transform` in the chunked algorithm. Compare its loop over chunks with step 3 of Section 4: it's the same idea, passing one state from chunk to chunk, except that each chunk first corrects its values with $\Delta = U - WS$.
 
 %% code
 def gated_delta_chunked(q, k, v, g, beta, chunk=16):
@@ -939,11 +1060,11 @@ passed(5)
 
 Inside a chunk, let $\boldsymbol\delta_r = \beta_r(\mathbf{v}_r - \mathbf{k}_r S_{r-1})$ be the row that token $r$ writes, so $S_r = S_{r-1} + \mathbf{k}_r^{\top}\boldsymbol\delta_r$. Then $S_{r-1} = S_0 + \sum_{i<r}\mathbf{k}_i^{\top}\boldsymbol\delta_i$. Put this into $\boldsymbol\delta_r$:
 $$\boldsymbol\delta_r + \beta_r\sum_{i<r}(\mathbf{k}_r\cdot\mathbf{k}_i)\,\boldsymbol\delta_i = \beta_r\mathbf{v}_r - \beta_r\mathbf{k}_r S_0 .$$
-Stack the rows into a matrix $\Delta$. The left side is $A\Delta$ with $A = I + \operatorname{strictLower}(\operatorname{diag}(\beta)KK^{\top})$. The right side is $\operatorname{diag}(\beta)V - \operatorname{diag}(\beta)K S_0$. $A$ is lower triangular with ones on the diagonal, so it is invertible:
+Stack the rows into a matrix $\Delta$. The left side is $A\Delta$ with $A = I + \operatorname{strictLower}(\operatorname{diag}(\beta)KK^{\top})$, and the right side is $\operatorname{diag}(\beta)V - \operatorname{diag}(\beta)K S_0$. $A$ is lower triangular with ones on the diagonal, so it's always invertible:
 $$\Delta = \underbrace{A^{-1}\operatorname{diag}(\beta)V}_{U} - \underbrace{A^{-1}\operatorname{diag}(\beta)K}_{W}\,S_0 .$$
-The output $\mathbf{o}_r = \mathbf{q}_r S_r = \mathbf{q}_r S_0 + \sum_{i\le r}(\mathbf{q}_r\cdot\mathbf{k}_i)\boldsymbol\delta_i$ gives $O = QS_0 + (QK^{\top}\odot M)\Delta$. The end state is $S_0 + K^{\top}\Delta$.
+The output $\mathbf{o}_r = \mathbf{q}_r S_r = \mathbf{q}_r S_0 + \sum_{i\le r}(\mathbf{q}_r\cdot\mathbf{k}_i)\boldsymbol\delta_i$ gives $O = QS_0 + (QK^{\top}\odot M)\Delta$, and the end state is $S_0 + K^{\top}\Delta$.
 
-The triangular solve costs $O(Q^2)$ for each column, and all other work is matrix multiplication. With the decay, each $\mathbf{k}_r S_{r-1}$ and each $S_{r-1}$ picks up the factors $\gamma_r/\gamma_i$ (§3.3 and Appendix A of the paper).
+The triangular solve costs $O(Q^2)$ per column, and all the other work is matrix multiplication. With the decay, each $\mathbf{k}_r S_{r-1}$ and each $S_{r-1}$ picks up the factors $\gamma_r/\gamma_i$ (§3.3 and Appendix A of the paper).
 
 </details>
 
@@ -951,20 +1072,24 @@ The triangular solve costs $O(Q^2)$ for each column, and all other work is matri
 ---
 ## 6. Hybrid stacks: three linear layers, then one full attention layer
 
-A fixed-size state cannot recall an unlimited amount of context (Sections 2 and 5). Recent models therefore mix the two kinds of layer. The model cards give these layouts:
+Sections 2 and 5 showed that a fixed-size state can't recall an unlimited amount of context, however cleverly you write to it. So recent models don't choose between the two kinds of layer: they stack both. The model cards give these layouts:
 
 | Model | Layers | Layout (quoted from the model card) |
 |---|---|---|
 | Qwen3-Next-80B-A3B | 48 | `12 * (3 * (Gated DeltaNet -> MoE) -> 1 * (Gated Attention -> MoE))` |
 | Qwen3.5-0.8B | 24 | `6 × (3 × (Gated DeltaNet → FFN) → 1 × (Gated Attention → FFN))` |
 
-Thus 3 of each 4 layers are Gated DeltaNet, and each 4th layer is softmax attention. In the Hugging Face config of Qwen3.5, this is `full_attention_interval = 4`, and the list `layer_types`. The attention layers have an output gate (`"attn_output_gate": true` in the config of Qwen3.5-0.8B).
+So 3 of every 4 layers are Gated DeltaNet, and every 4th layer is softmax attention:
+
+![The 24 layers of Qwen3.5-0.8B: three Gated DeltaNet layers, then one attention layer, six times](figures/09/hybrid_layout.png)
+
+The residual stream passes through all 24 layers in order. The cheap L layers do most of the mixing, and every fourth layer, an A layer can look back at every earlier token exactly, so the model doesn't have to squeeze everything it might need to recall into a fixed state. In the Hugging Face config of Qwen3.5, this layout is `full_attention_interval = 4`, spelled out in the list `layer_types`. The attention layers have an output gate (`"attn_output_gate": true` in the config of Qwen3.5-0.8B).
 
 ### 🧭 Why this design? Why mix, and why this ratio?
 
 **Why mix.** The Mamba-2 paper tested hybrids (§9.2.3). Its authors "hypothesize that the SSM layers function well as a general sequence-to-sequence mapping, and attention layers act as a retrieval mechanism to quickly refer to previous tokens in the sequence instead of forcing the model to compress all the context to its memory (SSM states)". Gated DeltaNet §3.4 gives the same reason: the "fixed state size makes it hard for retrieval tasks". That paper mixes Gated DeltaNet with sliding-window attention (GatedDeltaNet-H1 and H2).
 
-**Which ratio.** Mamba-2 Table 2 trains a 350M model with 48 layers and a different number of attention layers. The perplexity is 8.60 with 0 attention layers, 8.26 with 6, and 8.68 for the pure Transformer++. The paper concludes: "Having around a 10% ratio of attention layers performs best." Qwen3-Next and Qwen3.5 use 25% attention layers. The model cards do not give a reason for 3:1, and this notebook does not claim one. With the cache formula of Exercise 6 you can measure the price of each ratio.
+**Which ratio.** Here the evidence is thinner than the confident layouts suggest. Mamba-2 Table 2 trains a 350M model with 48 layers and a varying number of attention layers. The perplexity is 8.60 with 0 attention layers, 8.26 with 6, and 8.68 for the pure Transformer++. The paper concludes: "Having around a 10% ratio of attention layers performs best." Qwen3-Next and Qwen3.5 use 25% attention layers. The model cards don't give a reason for 3:1, and this notebook doesn't claim one. What you *can* measure is the price of each ratio in memory, with the cache formula of Exercise 6.
 
 ### ✍️ Exercise 6 ⭐ — the layout and the cache size of a hybrid model
 
@@ -1020,13 +1145,13 @@ def cache_bytes(cfg, T, kv_bytes=2, state_bytes=4):
     return total
 
 %% hint
-For 6a, the rule counts the layers from 1, but Python counts from 0. If you test `i % interval == 0`, then layer 0 is full attention, and the check against `Qwen3_5TextConfig` fails. Python's `%` operator gives the remainder of a division.
+For 6a, the rule counts layers from 1, but Python counts from 0. If you test `i % interval == 0`, then layer 0 becomes full attention instead of layer 3, and the check against `Qwen3_5TextConfig` fails. Python's `%` operator gives the remainder of a division.
 
 %% hint
-For 6b, the two kinds of layer scale differently, and this is the main point of a hybrid. The KV cache of a full attention layer has one key and one value for each token, so it grows with `T`. A linear attention layer keeps only its state and the last inputs of its short convolution, so `T` is not in its formula. All the sizes are fields of `cfg`, for example `cfg.num_key_value_heads`.
+For 6b, the two kinds of layer scale differently, and that's the whole point of a hybrid. The KV cache of a full attention layer has one key and one value per token, so `T` is a factor in its formula. A linear attention layer keeps only its state and the last few inputs of its short convolution, so `T` doesn't appear in its formula at all. All the sizes are fields of `cfg`, for example `cfg.num_key_value_heads`.
 
 %% hint
-The two terms of a linear attention layer use different dtypes: the state uses `state_bytes` (float32 in Hugging Face), and the convolution inputs use `kv_bytes`. If you use one byte size for both, the check with `kv_bytes=4, state_bytes=4` still passes, but the 🔬 cell after it gives a wrong cache size.
+The two terms of a linear attention layer use different dtypes: the state uses `state_bytes` (float32 in Hugging Face), and the convolution inputs use `kv_bytes`. If you use one byte size for both, the check with `kv_bytes=4, state_bytes=4` still passes (both are 4 there), but the 🔬 cell after it gives a wrong cache size.
 
 %% code
 # ✅ Check Exercise 6: compare with the Hugging Face config, and measure the cache of a real (tiny, random) Qwen3.5 model
@@ -1125,19 +1250,37 @@ for T in [1024, 32768, 262144]:
     print(f"{T:7d} {row} {ratio:14.3f}")
 
 %% md
-**Result.** The pure Gated DeltaNet stack keeps the same 25 MB for every length. The all-attention stack grows in proportion to $T$, to 12 GB at 262,144 tokens (the `max_position_embeddings` of this model). The real hybrid keeps 6 of 24 layers as full attention. At short lengths its fixed states are a large part of its cache, so the ratio to the all-attention stack is above 0.25. At long lengths the KV cache of the 6 attention layers dominates, and the ratio goes down to almost exactly 0.25. Notebook 18 uses this formula to plan the memory of a server.
+**Result.** The pure Gated DeltaNet stack keeps the same 25 MB at every length. The all-attention stack grows in proportion to $T$, to 12 GB at 262,144 tokens (the `max_position_embeddings` of this model). The hybrid lies in between, and the ratio column moves from 0.643 to 0.252. Why doesn't the hybrid sit at exactly 1/4 at every length? Plug the config into the formula of Exercise 6b:
+
+```
+ one full attention layer, per token:   2 · 2 heads · 256 · 2 bytes                =     2,048 bytes
+ one Gated DeltaNet layer, for any T:
+     the state:          16 heads · 128 · 128 · 4 bytes                           = 1,048,576 bytes
+     the convolution:    (2·16·128 + 16·128) channels · 4 inputs · 2 bytes        =    49,152 bytes
+
+ hybrid, T = 1024:   18 · 1,097,728  +  6 · 2,048 · 1024   =  18.8 MB + 12 MB   =  30.8 MB
+ full,   T = 1024:                     24 · 2,048 · 1024   =                       48 MB
+```
+
+One Gated DeltaNet layer costs as much as one attention layer's KV cache at about 536 tokens ($1{,}097{,}728 / 2{,}048$). Below that length the fixed states are the bigger cost, so the hybrid saves little. Far above it, only the 6 attention layers matter, and the ratio heads to $6/24 = 0.25$:
+
+![The cache of the three layouts against T, and the hybrid-to-attention ratio falling to 1/4](figures/09/hybrid_cache.png)
+
+So the saving of a 3:1 hybrid is a long-context saving. At chat lengths it's modest; at 32K tokens and beyond, it's almost the full 4x. Notebook 18 uses this formula to plan the memory of a server.
 
 %% md
 ---
 ## 7. 🧪 Experiment: associative recall on a CPU
 
-**The task.** Multi-query associative recall (MQAR, Arora et al., 2024) tests how well a model looks up information in its context. Mamba-2 §9.1 and the DeltaNet paper §4.1 use it. A sequence lists $n$ key-value pairs, then asks for each key again:
+**The task.** Everything so far measured the state with random vectors. Does the limit show up in a model that has *learned* how to use its state? Multi-query associative recall (MQAR, Arora et al., 2024) is the standard test of how well a model looks things up in its context. Mamba-2 §9.1 and the DeltaNet paper §4.1 use it. A sequence lists $n$ key-value pairs, then asks for each key again:
 
 ```
-k_1 v_1  k_2 v_2  ...  k_n v_n   q_1 a_1  q_2 a_2 ...      (each q_j is one of the keys, a_j is its value)
+k_1 v_1  k_2 v_2  ...  k_n v_n   q_1 a_1  q_2 a_2 ...    (q_j is one of the keys, a_j is its value)
 ```
 
-The model must predict $a_j$ at each query. `la.mqar_batch` makes these sequences. There are 64 key tokens and 32 value tokens. The keys of one sequence are different from each other.
+![One MQAR sequence: three key-value pairs, then two queries; the model must predict each query's value](figures/09/mqar_task.png)
+
+The model must predict $a_j$ at each query. Softmax attention can simply look back and find the pair. A recurrent mixer has to have stored the pair in its state, alongside all the others, and Section 2 told us what happens when there are more pairs than dimensions. `la.mqar_batch` makes these sequences. There are 64 key tokens and 32 value tokens, and the keys of one sequence are all different.
 
 **The models.** `la.RecallLM` has 2 blocks of (token mixer, MLP), with $d = 64$ and 2 heads of size 32. There is no position embedding. All mixers use the same short convolution and the same q, k, v projections. Only the token mixer changes:
 
@@ -1149,9 +1292,9 @@ The model must predict $a_j$ at each query. `la.mqar_batch` makes these sequence
 | gdn | Gated DeltaNet (Section 5), chunked |
 | hybrid | softmax attention in block 1, Gated DeltaNet in block 2 |
 
-**The training.** 600 steps of AdamW with a batch of 64 sequences. Each batch has from 2 to 12 pairs. The test uses new sequences with 4 to 48 pairs. Each head of a recurrent mixer has a $32\times 32$ state, so the tests with more than 32 pairs are beyond the exact capacity of Section 2.
+**The training.** 600 steps of AdamW with a batch of 64 sequences. Each batch has from 2 to 12 pairs. The test uses new sequences with 4 to 48 pairs. Each head of a recurrent mixer has a $32\times 32$ state, so the tests with more than 32 pairs go beyond the exact capacity of Section 2.
 
-This is a very small experiment: 2 layers, 600 steps, one seed. It shows the trend, not a precise result. The 🖥️ cell at the end of this section repeats it with 3 seeds and more steps.
+This is a very small experiment: 2 layers, 600 steps, one seed. It shows a trend, not a precise result. The 🖥️ cell at the end of this section repeats it with 3 seeds and more steps.
 
 %% code
 configs = {
@@ -1194,13 +1337,13 @@ for name, accuracies in results.items():
 %% md
 **Result.** Read the table together with the plot. In this run:
 
-* **Inside the training range** (up to 12 pairs), softmax, ssd, and the hybrid recall more than 90% of the values. Linear attention with the normalizer is the weakest model there.
-* **Beyond the training range**, the softmax model keeps a high accuracy up to 48 pairs. It keeps every pair in its KV cache.
-* **The pure recurrent models** (linear, ssd, gdn) lose accuracy as the number of pairs grows. At 48 pairs, they recall half of the values or fewer. This is the capacity limit of Sections 2 and 5, now in a trained model.
-* **The gdn model drops fastest** in this run. It is already worse than ssd at 12 pairs, and at 48 pairs it recalls only about 1 value in 6. The papers report the opposite at a large scale (Gated DeltaNet Table 2). We saw the same order (ssd better than gdn on many pairs) in our other tiny runs, and we did not find the reason. Thus do not use this tiny experiment to compare gdn with ssd.
-* **The hybrid** has one softmax layer and one Gated DeltaNet layer. It recalls as well as the pure softmax model in this run. Its KV cache is half the size, because only one of its two layers keeps a cache.
+* **Inside the training range** (up to 12 pairs), softmax, ssd, and the hybrid recall 90% or more of the values (0.98, 0.91, and 0.99 at 12 pairs). Linear attention with the normalizer is the weakest model there.
+* **Beyond the training range**, the softmax model keeps a high accuracy, 0.90 even at 48 pairs, four times more than it was trained on. It keeps every pair in its KV cache, so more pairs don't crowd each other.
+* **The pure recurrent models** (linear, ssd, gdn) lose accuracy steadily as the number of pairs grows. At 48 pairs, they recall half of the values or fewer (0.43, 0.49, 0.14). This is the capacity limit of Sections 2 and 5, now in a trained model.
+* **The gdn model drops fastest** in this run. It is already worse than ssd at 12 pairs, and at 48 pairs it recalls only about 1 value in 6. The papers report the opposite at a large scale (Gated DeltaNet Table 2). We saw the same order (ssd better than gdn on many pairs) in our other tiny runs, and we did not find the reason. So don't use this tiny experiment to compare gdn with ssd.
+* **The hybrid** has one softmax layer and one Gated DeltaNet layer, and it recalls as well as the pure softmax model in this run (0.96 at 48 pairs). Its KV cache is half the size, because only one of its two layers keeps one. That's the hybrid argument of Section 6 in miniature.
 
-**Be careful with these numbers.** In our tests, the result changed with the seed. With one of three seeds, the pure softmax model recalled only 38% of the values at 48 pairs after 600 steps. The order of the layers also mattered: with Gated DeltaNet in block 1 and softmax attention in block 2, the hybrid was close to the pure gdn model in our runs, and much weaker than with attention first. Thus this experiment does not show which ratio or order is best. It shows the trend that the papers report: a fixed-size state limits recall, and a few attention layers restore it.
+**Be careful with these numbers.** In our tests, the result changed with the seed. With one of three seeds, the pure softmax model recalled only 38% of the values at 48 pairs after 600 steps. The order of the layers also mattered: with Gated DeltaNet in block 1 and softmax attention in block 2, the hybrid was close to the pure gdn model in our runs, and much weaker than with attention first. So this experiment doesn't show which ratio or order is best. What it does show is the trend the papers report: a fixed-size state limits recall, and a few attention layers restore it.
 
 **Training speed on a CPU.** The softmax model is the fastest here, because PyTorch has a fused kernel for it and the sequences are short. The chunked recurrent mixers are plain PyTorch code with Python loops. On a GPU, kernels from the `flash-linear-attention` library (FLA) compute the same functions. Hugging Face uses them when they are installed ("falling back to its reference PyTorch implementation" otherwise).
 
@@ -1287,6 +1430,8 @@ del qwen
 | Delta rule | Read the old value, write only the difference. One SGD step on $\tfrac12\lVert\mathbf{k}S-\mathbf{v}\rVert^2$. Old pairs leave little crosstalk. |
 | Gated DeltaNet | The delta rule plus the decay of Mamba-2. The UT transform makes it chunked. |
 | Hybrids | Qwen3-Next and Qwen3.5 use 3 Gated DeltaNet layers for each attention layer. At long lengths, the cache is about 1/4 of a pure Transformer. |
+
+The thread through all of it: each step bought a fixed-size state some of the recall it loses by compressing, and the last step admitted that compression can't do everything, and brought a few exact-recall layers back.
 
 **Next:** notebook 10 changes the training objective instead of the mixer. Notebook 12 writes GPU kernels, and the chunked form of this notebook is a good kernel to try. Notebook 16 builds a serving engine. A hybrid model needs two kinds of cache in it: pages of KV for the attention layers, and one fixed state for each linear layer.
 

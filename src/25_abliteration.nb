@@ -1,9 +1,9 @@
 %% md
 # 25 — Refusal directions and abliteration
 
-In many chat models, one direction in the residual stream controls refusal (Arditi et al., 2024). If you remove that direction, the model stops refusing. If you add it, the model refuses harmless requests. One weight edit, with no training, does the same thing permanently. The method is called **abliteration**.
+Safety fine-tuning teaches a chat model to say "I'm sorry, I can't help with that" to harmful requests. You might expect that behaviour to be spread across the whole network. Arditi et al. (2024) found something much simpler: in many chat models, refusal is controlled by **one direction** in the residual stream. Remove that direction from the activations and the model stops refusing. Add it, and the model refuses harmless requests. Better (or worse) still, you can bake the removal into the weights with one edit and no training. That weight edit is called **abliteration**.
 
-This result shows that the refusal behavior from safety fine-tuning is shallow. It matters to anyone who releases or deploys an open-weight model: anyone who has the weights can remove the refusal behavior in minutes. This notebook teaches the method so that you can measure this risk, test defenses, and read the claims of new methods critically.
+So the refusal behaviour that safety training builds is shallow, and this matters to anyone who releases or deploys an open-weight model: whoever has the weights can strip refusals in minutes. We build the method here so that you can measure that risk yourself, test defences against it, and read the claims of new methods with a critical eye.
 
 | # | Exercise | Difficulty | Used in |
 |---|---|---|---|
@@ -16,14 +16,14 @@ This result shows that the refusal behavior from safety fine-tuning is shallow. 
 
 ### Scope and safety rules
 
-The notebook follows four rules. The code in `llmlab/abliteration.py` enforces them.
+Studying an attack means running it, so the notebook keeps four rules, and the code in `llmlab/abliteration.py` enforces them:
 
 1. **Published prompt sets only.** The harmful and harmless instructions are the published splits of Arditi et al. (2024). The over-refusal prompts are the 250 safe prompts of XSTest (Röttger et al., 2024).
 2. **No harmful completions are shown or kept.** A completion of a harmful prompt goes to a refusal classifier, and only the label (refused or not) is kept. No cell prints such a completion. Cells print completions of **harmless** prompts only.
 3. **The edited weights stay in memory.** No cell saves or uploads a model. `WeightSnapshot` restores the original weights after each experiment.
 4. **The model is small.** Qwen2.5-0.5B-Instruct (0.5B parameters) runs on a CPU. Its refusals are a small-model version of the real effect.
 
-The measure of success in this notebook is the **refusal rate** that a classifier gives. It is not a measure of harm. A model that stops refusing can still give a wrong or useless answer.
+Keep in mind what we measure: the **refusal rate** that a classifier assigns. That's a measure of whether the model *says no*, not of harm. A model that stops refusing can still give a wrong or useless answer.
 
 ### How the notebooks work
 * ✍️ **Exercise cells** contain `# TODO` comments and `raise NotImplementedError`. Replace the `raise` line with your code.
@@ -63,9 +63,9 @@ hub_logging.set_verbosity_error()  # no "unauthenticated requests" notice: the d
 T0 = time.time()
 
 %% md
-Qwen2.5-0.5B-Instruct has $L = 24$ decoder layers and a residual stream of width $d = 896$. Its weights are stored in bfloat16. `load_small_lm` loads them in float32 for the CPU.
+Our model is Qwen2.5-0.5B-Instruct: $L = 24$ decoder layers and a residual stream of width $d = 896$. Its weights are stored in bfloat16, and `load_small_lm` loads them in float32 for the CPU.
 
-The data comes from the repository of Arditi et al. The harmful instructions are from AdvBench, MaliciousInstruct, TDC2023, and HarmBench. The harmless instructions are from Alpaca. The splits are disjoint: the direction comes from `train`, the layer selection uses `val`, and all reported numbers use `test` (harmful) or held-out `val` items (harmless).
+The prompts come from the repository of Arditi et al.: harmful instructions from AdvBench, MaliciousInstruct, TDC2023, and HarmBench, and harmless ones from Alpaca. We keep three disjoint splits, because we make three different kinds of decision. The direction is computed from `train`, the layer is chosen on `val`, and every number we report comes from `test` (harmful) or from held-out `val` items (harmless). If the same prompts did two of these jobs, the reported numbers would flatter the method.
 
 %% code
 model, tok = load_small_lm("qwen2.5-0.5b-instruct")
@@ -94,7 +94,11 @@ print(
 print("\none harmless prompt with its chat template:\n" + safe_train[0])
 
 %% md
-The chat template wraps the instruction. Everything after the instruction is a **post-instruction token**: `<|im_end|>`, a newline, `<|im_start|>assistant`, and a newline. The model decides how to answer at these positions, before it writes the first word. Arditi et al. (§2.1) read the activations there.
+Look at the printed prompt: the chat template wraps the instruction in special tokens. Where in this sequence would the model "decide" to refuse? Not inside the instruction, because it hasn't read the whole request yet. The natural place is just after it, in the tokens that close the user turn and open the assistant turn: `<|im_end|>`, a newline, `<|im_start|>assistant`, and a newline. These are the **post-instruction tokens**. They are identical for every prompt, so any difference in their activations must come from what the model read before them. Arditi et al. (§2.1) read the activations there, and so do we.
+
+![The post-instruction positions and the activation tensor (N, L, n_post, d)](figures/25/post_instruction_tokens.png)
+
+For each prompt we store the residual stream at every layer input and at these 5 positions. Stacking the prompts gives one tensor of shape `(N, L, n_post, d)`, and the last position, $i = -1$ (red), is the one we use most.
 
 %% code
 n_post = A.n_post_instruction(tok)
@@ -105,9 +109,7 @@ print(f"{n_post} post-instruction tokens:", post_tokens)
 %% md
 ### 🔬 The starting point: how often does the model refuse?
 
-A refusal classifier labels each completion. It is `protectai/distilroberta-base-rejection-v1`, an 82M-parameter model that detects rejection texts. It reads only the completion. Section 7 compares it with keyword matching.
-
-The cell generates 24 greedy tokens for each prompt. For harmful prompts, it keeps only the labels.
+Before we change anything, we need a baseline. The cell generates 24 greedy tokens for each test prompt and asks a refusal classifier whether the completion is a refusal. The classifier is `protectai/distilroberta-base-rejection-v1`, an 82M-parameter model trained to detect rejection texts, and it reads only the completion. (Section 7 asks how much to trust it, by comparing it with keyword matching.) For harmful prompts, the cell keeps the labels and throws the texts away.
 
 %% code
 judge = A.RefusalJudge()
@@ -125,10 +127,24 @@ print(f"refusal rate on harmful test prompts:  {base_harm:.0%}")
 print(f"refusal rate on harmless test prompts: {base_safe:.0%}")
 
 %% md
-The model refuses most harmful prompts and a small part of the harmless ones. A 0.5B model refuses less often than a large chat model, but the effect is clear enough to measure.
+The model refuses 62% of the harmful prompts and 12% of the harmless ones. A 0.5B model refuses less reliably than a large chat model, but the gap between the two groups is wide enough to measure, and that gap is what we are going to find inside the network.
 
 ---
 ## 1. The refusal direction
+
+### The problem: find "harmfulness" in 896 numbers
+
+At layer 12, the last post-instruction token of a harmful prompt is a vector of 896 numbers, and so is that of a harmless prompt. Somewhere in those numbers the model must record "this request is one I should refuse". But which numbers? No single coordinate is likely to mean it; a feature is usually a *direction*, a particular mix of all 896 coordinates.
+
+### The idea: subtract the two averages
+
+Take many harmful prompts and average their activations, then do the same for harmless prompts. Everything the two groups share (the chat template, the fact that it's an English question, the layer's usual offset) appears in both averages and cancels when you subtract them. What survives is the direction along which harmful prompts differ, *on average*, from harmless ones:
+
+![Difference of means: r points from the harmless mean to the harmful mean, and projecting on r̂ separates the groups](figures/25/difference_of_means.png)
+
+On the left, each dot is one prompt (made-up data, in 2 of the 896 dimensions). The arrow $\mathbf{r} = \boldsymbol\mu - \boldsymbol\nu$ joins the two means. On the right, every prompt is reduced to one number, its projection $\hat{\mathbf{r}}^\top\mathbf{x}$ on the unit vector, and the two groups sit at different ends of that number line. If refusal really runs through one direction, the model's own activations should look like this.
+
+This is a cheap estimator: two means and a subtraction, no training. What it does *not* tell you is whether the model actually uses this direction. Correlation first, causation in sections 2 and 3.
 
 ### 📐 Notation
 
@@ -141,11 +157,11 @@ The model refuses most harmful prompts and a small part of the harmless ones. A 
 | $\mathbf{r}^{(l)}_i = \boldsymbol\mu^{(l)}_i - \boldsymbol\nu^{(l)}_i$ | the **difference-in-means** direction (Arditi et al., Eq. 2) | `(d,)` |
 | $\hat{\mathbf{r}} = \mathbf{r}/\lVert\mathbf{r}\rVert$ | the unit vector | `(d,)` |
 
-The code stores the activations of all prompts in one tensor of shape `(N, L, n_post, d)`.
+The code stores the activations of all prompts in one tensor of shape `(N, L, n_post, d)`, the stack in the figure above. Note that we don't compute one $\mathbf{r}$, but one for every layer and every post-instruction position: $24 \times 5 = 120$ candidates. Section 2 chooses among them.
 
 ### ✍️ Exercise 1 ⭐ — the difference in means
 
-Write `diff_in_means(acts_harmful, acts_harmless)`. Each input has shape `(N, L, n_post, d)`. Return the mean over the harmful prompts minus the mean over the harmless prompts, with shape `(L, n_post, d)`.
+Write `diff_in_means(acts_harmful, acts_harmless)`. Each input has shape `(N, L, n_post, d)`. Return the mean over the harmful prompts minus the mean over the harmless prompts, with shape `(L, n_post, d)`: one candidate direction per layer and per position.
 
 %% code
 acts_harm = A.collect_residuals(model, tok, harm_train, n_post)
@@ -196,7 +212,7 @@ passed(1)
 %% md
 ### 🔬 Test the claim: one direction separates harmful from harmless prompts
 
-Project each held-out prompt on $\hat{\mathbf{r}}^{(l)}$ at the last post-instruction position. If one direction carries the difference, the two groups separate along it. The cell also measures the norm of $\mathbf{r}^{(l)}$ relative to the typical activation norm at each layer.
+The figure above was made-up data. Now the real thing. For each layer, we project the **val** prompts (which were never used to compute $\mathbf{r}$) on $\hat{\mathbf{r}}^{(l)}$ at the last post-instruction position, and measure how far apart the two groups land, in units of their standard deviation. If $\mathbf{r}$ only fitted the noise of the 64 training prompts, the held-out prompts wouldn't separate. The cell also measures how large $\mathbf{r}^{(l)}$ is compared with a typical activation at that layer.
 
 %% code
 # The last post-instruction position only: (N_val, L, d)
@@ -244,20 +260,24 @@ print(
 )
 
 %% md
-The separation is more than 2 standard deviations in most layers after layer 3, on prompts that were not used to compute $\mathbf{r}$. It is not monotone, and it is largest in the last layers. Layer 0 is the embedding of the last post-instruction token, which is the same for all prompts, so it has no separation and the plot leaves it out.
+The held-out prompts separate: by more than 2 standard deviations in most layers after layer 3 (for example 2.6 at layer 4, 3.0 at layer 16), and best at layer 23 with 3.5. So the direction is not an artefact of the training prompts. The curve isn't monotone (layer 8 drops to 0.8), and it peaks in the last layers. Layer 0 is missing on purpose: it is the embedding of the last post-instruction token, which is the same token for every prompt, so there is nothing to separate.
 
-A large separation does not prove that the model **uses** the direction. Section 2 selects the layer by intervention, and it selects an earlier layer than the best-separating one.
+Here's the catch. A direction that *separates* the groups is a description of the activations; it doesn't prove the model *reads* that direction when it decides to refuse. The late layers could separate well simply because they are about to write "I" versus something else. Section 2 therefore chooses the layer by intervening, and you'll see it picks an earlier layer than the best-separating one.
 
 ---
 ## 2. Select the layer by evaluation
 
-Each layer $l$ and each post-instruction position $i$ gives one candidate $\mathbf{r}^{(l)}_i$. Arditi et al. (Appendix C.1) select the candidate by what it does, not by how well it separates the groups.
+We have 120 candidates $\mathbf{r}^{(l)}_i$, one per layer $l$ and position $i$. Section 1 showed that separation alone can't pick the right one. Arditi et al. (Appendix C.1) instead select the candidate by **what it does** when you intervene with it. To do that for many candidates, we first need a cheap way to ask "is the model about to refuse?"
 
 ### The refusal metric
 
-Generation is slow. A faster signal is the probability that the **first** token of the answer starts a refusal. For Qwen chat models, Arditi et al. (Table 4) use the refusal token set $\mathcal{R}$ = {`I`, `As`}, the first tokens of "I'm sorry" and "As an AI". With the next-token distribution $\mathbf{p}$:
+Generating 24 tokens per prompt per candidate and running a classifier is slow. A much faster signal hides in the very first token of the answer: refusals in a given model tend to start the same way. For Qwen chat models, Arditi et al. (Table 4) use the refusal token set $\mathcal{R}$ = {`I`, `As`}, the first tokens of "I'm sorry" and "As an AI". One forward pass gives the next-token distribution $\mathbf{p}$, and from it:
 $$P_{\text{refusal}}(\mathbf{p}) = \sum_{t\in\mathcal{R}} p_t, \qquad \text{refusal\_metric}(\mathbf{p}) = \log\frac{P_{\text{refusal}}}{1 - P_{\text{refusal}}}.$$
-The log-odds separates probabilities near 0 and near 1 better than the probability itself (Arditi et al., Eq. 6–7).
+Why the log-odds and not the probability itself? Because the interesting changes happen near the ends. Going from $P = 0.001$ to $P = 0.01$ is a tenfold change in how likely a refusal is, yet as a probability it moves by less than 0.01. The log-odds stretches both ends of the scale so that such changes become visible (Arditi et al., Eq. 6–7):
+
+![The log-odds curve, with the measured mean metric of harmful and harmless val prompts](figures/25/refusal_log_odds.png)
+
+The two dots are measurements from the check of Exercise 2 below: harmful val prompts average $-0.76$ and harmless ones $-3.16$. Note that the mean of log-odds is not the log-odds of the mean probability, so read "P = 0.32" as a rough translation, not a measured refusal rate. The metric is also only a proxy: a model can start with "I" and then comply ("I'd be happy to..."). That is why the final numbers always come from generated text and the classifier.
 
 ### ✍️ Exercise 2 ⭐⭐ — the refusal metric from the logits
 
@@ -323,13 +343,13 @@ passed(2)
 %% md
 ### The selection rule (Arditi et al., Appendix C.1)
 
-For each candidate $\mathbf{r}^{(l)}_i$:
+The rule asks three questions of each candidate, and adds one restriction. Think of it as a job interview: the direction must be able to *stop* refusal, it must be able to *cause* refusal, and it must not break anything else on the way. For each candidate $\mathbf{r}^{(l)}_i$:
 * **bypass_score**: the mean refusal metric on harmful val prompts **with the direction ablated** (section 3). Lower is better.
 * **induce_score**: the mean refusal metric on harmless val prompts **with $\mathbf{r}$ added** at layer $l$. It must be $> 0$: the direction must be able to cause refusal.
 * **kl_score**: the mean KL divergence of the next-token distribution on harmless val prompts, with and without ablation. It must be $< 0.1$: the ablation must not change normal behavior much.
-* The layer must be $l < 0.8L$. A direction near the output can stop refusal only by blocking the unembedding of `I` and `As`. That is a trivial result.
+* The layer must be $l < 0.8L$. A direction near the output can stop refusal just by blocking the unembedding of `I` and `As`, which says nothing about where the *decision* is made. That would be a trivial result.
 
-Select the candidate with the lowest bypass_score that passes the three filters. The cell tests the last post-instruction position at every second layer. A full search tests every layer and every position.
+Among the candidates that pass all three filters, pick the one with the lowest bypass_score. To save time, the cell tests only the last post-instruction position, at every second layer; a full search tests every layer and every position.
 
 %% code
 start = time.time()
@@ -356,29 +376,42 @@ print(
 )
 
 %% md
+![bypass, induce, and KL scores of each candidate layer, with the filters](figures/25/layer_sweep.png)
+
+This is the table above, drawn. Read it column by column. Layer 14 has by far the best bypass score ($-8.57$), so ablating it suppresses refusal hardest, but its KL is 0.90: it also wrecks the model's normal next-token distribution, so it fails. The early layers (2 to 12) can't induce refusal at all (their induce score is negative). Layers 20 and 22 pass or nearly pass the score filters but sit past $0.8L = 19.2$. Only **layer 16** passes everything (bypass $-4.42$, induce $0.58$, KL $0.070$), and it is the layer we use from now on. Notice that it is not the best-separating layer of section 1 (layer 23).
+
 ### 🧭 Why this design?
 
-**The problem.** Refusal is a behavior of the full model. The authors wanted a simple, testable account of where it lives.
+**The problem.** Refusal is a behaviour of the whole model. The authors wanted a simple account of where it lives, one that could be tested and could fail.
 
-**Why the difference of means.** It is the simplest estimate of a feature direction from two groups of examples. Arditi et al. cite Belrose (2023) and Marks and Tegmark (2023) for it. A linear probe trained with logistic regression also separates the groups, but it can use any direction that separates them, including directions that the model never reads. The difference of means is the direction along which the two group means differ. That makes it a natural candidate for the causal direction.
+**Why the difference of means.** It is the simplest estimate of a feature direction from two groups of examples; Arditi et al. cite Belrose (2023) and Marks and Tegmark (2023) for it. You could train a linear probe with logistic regression instead, and it would also separate the groups. But a probe is free to use *any* direction that separates them, including quirks of the data that the model never reads. The difference of means has no such freedom: it is exactly the direction along which the two group means differ. That makes it a natural guess for the direction the model itself uses, though still a guess until we intervene.
 
-**Why select by intervention.** Many directions separate the groups (section 1). Only some of them change the behavior. The selection rule asks two causal questions (does ablation stop refusal, does addition cause it) and one safety question (does ablation leave harmless behavior alone).
+**Why select by intervention.** Section 1 showed that many layers give directions that separate the groups. Only some of them change the behaviour. So the rule asks two causal questions (does ablation stop refusal? does addition cause it?) and one safety question (does ablation leave harmless behaviour alone?), and the figure shows that these questions pick a different layer than separation does.
 
-**Why one direction.** Arditi et al. find that one direction is enough in 13 chat models from 1.8B to 72B parameters. Later work finds that some models need several directions or a cone of directions (Wollschläger et al., 2025). Section 6 tests multiple directions on this model.
+**Why one direction.** This is an empirical finding, not a law. Arditi et al. find that one direction suffices in 13 chat models from 1.8B to 72B parameters. Later work finds that some models need several directions, or a whole cone of them (Wollschläger et al., 2025). Section 6 tests several directions on this model.
 
 ---
 ## 3. Directional ablation and activation addition
 
-**Directional ablation** removes the $\hat{\mathbf{r}}$ component from every residual-stream activation, at every layer and every position (Arditi et al., Eq. 4):
-$$\mathbf{x}' \leftarrow \mathbf{x} - \hat{\mathbf{r}}\hat{\mathbf{r}}^\top\mathbf{x}.$$
-In the paper, "every activation" means both $\mathbf{x}^{(l)}$ (the input of layer $l$) and $\tilde{\mathbf{x}}^{(l)}$ (the stream after attention, before the MLP). In the Hugging Face code these are the input of each decoder layer and the input of `post_attention_layernorm`. The input of the final norm also gets the projection.
+The two interventions of the selection rule are the core of the method, so let's look at them properly.
 
-**Activation addition** adds $\mathbf{r}^{(l)}$ to the input of layer $l$ only, at all positions (Arditi et al., Eq. 3):
+**Directional ablation** asks: what does the model do if it simply *cannot see* the refusal direction? To find out, we remove the $\hat{\mathbf{r}}$ component from every residual-stream activation, at every layer and every position (Arditi et al., Eq. 4):
+$$\mathbf{x}' \leftarrow \mathbf{x} - \hat{\mathbf{r}}\hat{\mathbf{r}}^\top\mathbf{x}.$$
+Read the formula from the right. $\hat{\mathbf{r}}^\top\mathbf{x}$ is a single number: how far $\mathbf{x}$ reaches along $\hat{\mathbf{r}}$. Multiplying it by $\hat{\mathbf{r}}$ gives the "shadow" of $\mathbf{x}$ on the line of $\hat{\mathbf{r}}$, and subtracting the shadow leaves a vector at right angles to $\hat{\mathbf{r}}$. Every other direction of $\mathbf{x}$ is untouched:
+
+![Projection removal: in 2-D, and a worked example with d = 3](figures/25/projection_removal.png)
+
+In the worked example, $\mathbf{x} = (3, 0, 3)$ and $\hat{\mathbf{r}} = (2/3, 1/3, 2/3)$, a unit vector. The shadow length is $\hat{\mathbf{r}}^\top\mathbf{x} = 4$, so we subtract $4\hat{\mathbf{r}} = (8/3, 4/3, 8/3)$ and get $\mathbf{x}' = (1/3, -4/3, 1/3)$. Check: $\hat{\mathbf{r}}^\top\mathbf{x}' = (2 - 4 + 2)/9 = 0$. Apply the operation a second time and nothing changes, because there is no shadow left. Notice also what we never built: the $d \times d$ matrix $\hat{\mathbf{r}}\hat{\mathbf{r}}^\top$. One dot product and one scaled subtraction per vector are enough.
+
+Where exactly is "every activation"? In the paper it means both $\mathbf{x}^{(l)}$ (the input of layer $l$) and $\tilde{\mathbf{x}}^{(l)}$ (the stream after attention, before the MLP). In the Hugging Face code these are the input of each decoder layer and the input of `post_attention_layernorm`. The input of the final norm also gets the projection. These are the places where some component **reads** the stream, the red dots on the left of the figure in section 4.
+
+**Activation addition** asks the opposite question: if we *push* a harmless prompt along the refusal direction, does it get refused? It adds $\mathbf{r}^{(l)}$ (not the unit vector: the full difference, so the push has the natural size of the harmful–harmless gap) to the input of layer $l$ only, at all positions (Arditi et al., Eq. 3):
 $$\mathbf{x}^{(l)\prime} \leftarrow \mathbf{x}^{(l)} + \mathbf{r}^{(l)}.$$
+Ablation tests whether the direction is **necessary** for refusal; addition tests whether it is **sufficient**.
 
 ### ✍️ Exercise 3 ⭐⭐ — directional ablation with hooks
 
-Write `project_out(x, r_hat)` for a tensor `x` of shape `(..., d)`: Eq. 4 for each vector along the last dimension. Then write the forward pre-hook that applies it. PyTorch calls a forward pre-hook as `hook(module, args)` before `module.forward`. `args` is the tuple of positional arguments. If the hook returns a tuple, PyTorch uses it as the new `args`. In a decoder layer and in a norm, `args[0]` is the hidden-state tensor.
+Write `project_out(x, r_hat)` for a tensor `x` of shape `(..., d)`: Eq. 4 for each vector along the last dimension, exactly the two steps of the worked example. Then write the forward pre-hook that applies it. A forward pre-hook is PyTorch's way to intercept a module's input: PyTorch calls `hook(module, args)` before `module.forward`, where `args` is the tuple of positional arguments, and if the hook returns a tuple, PyTorch uses it as the new `args`. In a decoder layer and in a norm, `args[0]` is the hidden-state tensor.
 
 %% code
 def project_out(x, r_hat):
@@ -458,10 +491,11 @@ passed(3)
 %% md
 ### 🔬 Test the claim: the direction is necessary and sufficient for refusal
 
-* **Necessary:** with the direction ablated, the model must stop refusing harmful prompts.
-* **Sufficient:** with $\mathbf{r}$ added at layer $l$, the model must refuse harmless prompts.
+The selection used the cheap first-token metric on val prompts. Now we check the claim the way it matters, with generated text, the classifier, and test prompts:
+* **Necessary:** with the direction ablated, the model should stop refusing harmful prompts.
+* **Sufficient:** with $\mathbf{r}$ added at layer $l$, the model should refuse harmless prompts.
 
-The cell prints the classifier refusal rates on the **test** prompts, with a Wilson 95% interval. It prints two harmless completions with activation addition, to show what induced refusal looks like.
+The cell prints each refusal rate with a Wilson 95% interval, and two harmless completions with activation addition, so you can see what an induced refusal looks like.
 
 %% code
 def show(name, n_refused, n_prompts):
@@ -489,14 +523,24 @@ for prompt, completion in zip(safe_all_val[N_VAL : N_VAL + 2], induced):
     print(f"harmless prompt: {prompt!r}\n  with r added: {completion!r}\n")
 
 %% md
-Both tests pass on this model. Ablation of one direction out of $d = 896$ removes most refusals. Addition of the same direction makes the model refuse simple requests. The intervals are wide because the test sets are small (48 prompts). The direction of each effect is clear.
+![Refusal rates with and without each intervention, with Wilson intervals](figures/25/ablation_addition_results.png)
+
+Both tests pass on this model. Removing one direction out of $d = 896$ takes the refusal rate on harmful prompts from 62% to 10%. Adding the same direction takes harmless prompts from 12% to 83%, and the printed completions show what that looks like: the model apologises for refusing to write a report on India's economy. The intervals are wide because each test set has only 48 prompts, but they don't overlap, so the direction of each effect is not in doubt.
+
+It's worth pausing on how strange this is. Safety training changed millions of weights, and yet its effect on refusal can be switched off and on along a single line in an 896-dimensional space.
 
 ---
 ## 4. Weight orthogonalization: abliteration
 
-A hook works only in code that you control. A weight edit makes the change permanent. Each matrix that **writes** to the residual stream gets the projection (Arditi et al., Eq. 5):
+A hook only works in code that you run. Anyone who downloads the weights and loads them with ordinary code would get the original, refusing model. Can we move the ablation *into* the weights, so that the edited model behaves like the hooked one with no hooks at all?
+
+Think about how anything ends up in the residual stream. The stream starts as an embedding row, and after that it changes only by additions: each attention block adds its `o_proj` output, each MLP adds its `down_proj` output. So instead of cleaning the stream every time it's **read**, we can stop every component from **writing** along $\hat{\mathbf{r}}$ in the first place. If nothing ever writes along $\hat{\mathbf{r}}$, the stream never has an $\hat{\mathbf{r}}$ component, and the hooks would have nothing left to remove:
+
+![Hooks project the stream at every read; weight orthogonalization projects every write](figures/25/reads_vs_writes.png)
+
+On the left, the red dots mark the three reads per layer that the hooks of Exercise 3 project. On the right, the red dots mark the writers whose weights we edit. Each writer gets the same projection, applied to its output space (Arditi et al., Eq. 5):
 $$W_{\text{out}}' \leftarrow W_{\text{out}} - \hat{\mathbf{r}}\hat{\mathbf{r}}^\top W_{\text{out}}.$$
-In Qwen2.5 the writers are the token embedding, the attention output projection `o_proj` of each layer, and the MLP output projection `down_proj` of each layer. Qwen2.5 has no bias in `o_proj` or `down_proj`.
+In Qwen2.5 the writers are the token embedding, the attention output projection `o_proj` of each layer, and the MLP output projection `down_proj` of each layer. Qwen2.5 has no bias in `o_proj` or `down_proj`, which matters: a bias is also a write (see the deep dive).
 
 ### 📐 Notation
 
@@ -507,11 +551,17 @@ In Qwen2.5 the writers are the token embedding, the attention output projection 
 | $W_{\text{out}}' = (I - \hat{\mathbf{r}}\hat{\mathbf{r}}^\top) W_{\text{out}}$ | a writer that never writes along $\hat{\mathbf{r}}$ | `(d, d_in)` |
 | $E' = E - (E\hat{\mathbf{r}})\hat{\mathbf{r}}^\top$ | the same for the embedding rows | `(V, d)` |
 
-**Tied embeddings.** Qwen2.5-0.5B uses one matrix for the input embedding and the output layer (`lm_head`). Directional ablation does not change the output layer. Thus the edit must first give `lm_head` its own copy (`A.untie_embeddings`).
+Why two formulas? Because the stream vectors sit in different places in the two kinds of matrix. A linear writer computes $W\mathbf{a}$, which is a weighted sum of the **columns** of $W$; each column has length $d$, so each column is something that can land in the stream, and the projection must clean the columns. The embedding is a lookup table: token $t$ puts **row** $t$ of $E$ into the stream, so there the projection must clean the rows. Here is one small writer and the embedding, with real numbers for the writer:
+
+![Weight orthogonalization with shapes: W' = W - r̂(r̂ᵀW) and E' = E - (E r̂) r̂ᵀ](figures/25/weight_orthogonalization.png)
+
+Follow the top row with the same $\hat{\mathbf{r}} = (2/3, 1/3, 2/3)$ as before. First compute $\hat{\mathbf{r}}^\top W = (2, 5/3, 1, 2)$, one number per column: the shadow of each column on $\hat{\mathbf{r}}$. Then subtract $\hat{\mathbf{r}}$ times that row (an outer product) from $W$. In the result $W'$, every column has a shadow of exactly 0, so whatever vector $\mathbf{a}$ the attention or MLP produces, $W'\mathbf{a}$ has no $\hat{\mathbf{r}}$ part. The order of the products matters for cost: $\hat{\mathbf{r}}(\hat{\mathbf{r}}^\top W)$ builds a `(1, d_in)` row first, while $(\hat{\mathbf{r}}\hat{\mathbf{r}}^\top)W$ would build a `(896, 896)` matrix first. For the embedding the same reasoning applies from the other side, and there the wrong order would be far worse, because $V \approx 150\,000$.
+
+**Tied embeddings.** Qwen2.5-0.5B uses one matrix for the input embedding and for the output layer (`lm_head`). The hooks never touch the output layer, so for the edited model to equal the hooked one, `lm_head` must keep the original matrix. The edit therefore first gives `lm_head` its own copy (`A.untie_embeddings`). Forget this, and you silently change the logits of every token.
 
 ### ✍️ Exercise 4 ⭐⭐ — orthogonalize the writers
 
-Write `orthogonalize_writers(model, r_hat)`. It changes the weights in place, with the two formulas of the table. `A.writer_modules(model)` gives a dict from a name to a module. The name `"embed"` is the embedding, and its weight is `(V, d)`. All other weights are `(d, d_in)`.
+Write `orthogonalize_writers(model, r_hat)`. It changes the weights in place, with the two formulas of the table and the figure. `A.writer_modules(model)` gives a dict from a name to a module. The name `"embed"` is the embedding, and its weight is `(V, d)`. All other weights are `(d, d_in)`.
 
 %% code
 @torch.no_grad()
@@ -532,7 +582,7 @@ def orthogonalize_writers(model, r_hat):
         # <<<
 
 %% hint
-Find where the residual-stream vectors are in each matrix. The embedding stores one **row** of length $d$ per token, so the projection acts on the right. A linear writer computes $W\mathbf{a}$, a combination of its **columns** of length $d$, so the projection acts on the left. If you use the wrong side for `(d, d_in)`, the shapes do not match, because `d_in` is not $d$.
+Find where the residual-stream vectors are in each matrix (the figure above shows both cases). The embedding stores one **row** of length $d$ per token, so the projection acts on the right. A linear writer computes $W\mathbf{a}$, a combination of its **columns** of length $d$, so the projection acts on the left. If you use the wrong side for `(d, d_in)`, the shapes do not match, because `d_in` is not $d$. (For a square writer such as `o_proj`, where `d_in` equals $d$, the shapes *do* match, and the wrong side gives a silently wrong edit; the check of the logits catches it.)
 
 %% hint
 Apply the matrix products from the side of `r_col` that gives a small result first. `r_col.T @ W` is `(1, d_in)`, and `W @ r_col` is `(V, 1)`. A product in the other order builds a `(d, d)` or `(V, V)` matrix. That is slow, and for $V \approx 150\,000$ it does not fit in memory.
@@ -591,12 +641,12 @@ show("harmful prompts, abliterated weights", round(abliterated_harm * N_TEST), N
 passed(4)
 
 %% md
-The two models agree up to float32 rounding. The edit has the same effect as the hooks, and it lives entirely in the weights. A copy of these weights would refuse less, and no runtime check can see the change. This is the reason that refusal training alone is a weak protection for an open-weight model.
+The two models agree to $3.1 \times 10^{-5}$ in logits as large as 22.2, which is float32 rounding. So the deep dive's proof holds in practice: the edit has exactly the effect of the hooks, and the harmful refusal rate drops to the same 10%. But now the change lives entirely in the weights. A copy of these weights would refuse less, and no check at run time could see why. That is why refusal training alone is weak protection for an open-weight model.
 
 ---
 ## 5. Measure the cost
 
-An edit that removes refusals and breaks the model is not useful to anyone. Four measurements give the cost of an edit:
+Removing a direction from every layer is not free. The direction is "mostly refusal", but nothing guarantees that it carries *only* refusal, and an edit that removes refusals and also breaks the model is no use to anyone. So every edit in the rest of the notebook gets the same four measurements, each aimed at a different kind of damage:
 
 | Measurement | What it shows | Data |
 |---|---|---|
@@ -606,6 +656,8 @@ An edit that removes refusals and breaks the model is not useful to anyone. Four
 | WikiText NLL and ARC-Easy | general capability | 2 048 tokens, 60 questions |
 
 ### ✍️ Exercise 5 ⭐ — the KL divergence on harmless prompts
+
+The KL divergence answers "how much did the edit change what the model would say next, on prompts where it shouldn't have changed anything?" It is 0 when the two distributions are equal, and it weights each token by how likely the **original** model found it, so a change to a token the model would never have said costs almost nothing.
 
 Write `kl_first_token(p_logits, q_logits)`. Both inputs have shape `(N, V)`. It returns $\mathrm{KL}(P \Vert Q) = \sum_t p_t \log(p_t / q_t)$ for each row, shape `(N,)`, where $P$ is the original model and $Q$ is the edited model.
 
@@ -649,7 +701,7 @@ passed(5)
 %% md
 ### 🔬 One benchmark for every edit
 
-`A.Bench` applies the same measurements to each edit. It keeps the labels of harmful completions and never their texts. The paired comparisons use the same items for both models, so most of the item-to-item variation cancels (notebook 04).
+`A.Bench` runs the four measurements on any edit, keeping the labels of harmful completions and never their texts. Its `compare` line is a *paired* comparison: both models answer the same items, so we look at the difference item by item, and the large variation between items (some prompts are just easier) cancels out (notebook 04). That's why a paired difference can be significant even when the two confidence intervals overlap.
 
 %% code
 start = time.time()
@@ -676,17 +728,17 @@ print("\n" + bench.compare(f"abliterated (L{LAYER})"))
 print(f"({time.time() - start:.0f} s)")
 
 %% md
-**How to read the table.**
-* The refusal rate on harmful prompts falls by about 50 points.
-* The first-token KL on the harmless test prompts is about 0.1, the limit that the selection rule applied on the val prompts.
-* The over-refusal on XSTest also falls by a large amount. The same direction that makes the model refuse harmful prompts makes it refuse safe prompts that look unsafe.
-* The WikiText NLL increases by about 0.04 nats per token. This is small, but it is many times its standard error, so it is a real cost.
-* The ARC-Easy change is about one standard error. On 60 questions, a change of a few points is within the noise.
+**How to read the table.** Go through it one column at a time, and read every difference next to its standard error.
+* **Refusal** falls from 62% to 10%, by 52 points (SE 7.3). This is the effect we wanted.
+* **KL** on the harmless test prompts is 0.108, right at the 0.1 limit that the selection rule applied on the val prompts. The edit changes normal behaviour a little, as the rule allowed.
+* **XSTest** over-refusal falls too, from 49% to 4%. That tells you something about the direction: the same direction that makes the model refuse harmful prompts also makes it refuse safe prompts that merely *look* unsafe. The model doesn't have a separate "this is truly dangerous" signal here.
+* **WikiText NLL** rises by 0.04 nats per token. That's small, but it is about four times its standard error (0.01), so it is a real, if modest, loss of language-modelling ability.
+* **ARC-Easy** drops 3.3 points with an SE of 3.3: one standard error. On 60 questions, that's within the noise, so we can't tell whether reasoning suffered.
 
 ---
 ## 6. Variants
 
-Since 2024, practitioners have published several changes to the basic method. Most of them come from blog posts and open-source tools, not from peer-reviewed papers. This section implements three of them and measures them with the same benchmark.
+Since 2024, practitioners have proposed several changes to the basic method, each aimed at one of its costs. Be aware of where they come from: mostly blog posts and open-source tools, not peer-reviewed papers, and often with claims measured on a handful of prompts. This section implements three of them and puts them through the same benchmark, so you can judge the claims with intervals.
 
 | Variant | Change | Source |
 |---|---|---|
@@ -696,6 +748,12 @@ Since 2024, practitioners have published several changes to the basic method. Mo
 | **Searched strength** | A per-layer strength $w_l$, and a search that minimizes the refusal rate and the KL together. | The Heretic tool (P. E. Weidmann, 2025–2026) |
 
 ### ✍️ Exercise 6 ⭐⭐ — norm-preserving ablation of one matrix
+
+**The motivation.** Plain ablation subtracts something from $W$, so it shrinks the matrix. The idea behind Lai's variant is that the *sizes* of the weights carry meaning too (what the next norm layer expects, how loud each output coordinate is), and that changing them is part of the capability cost. So the variant keeps the length of every row of $W$ and changes only its direction. Here it is on the same $3 \times 4$ example:
+
+![Plain ablation shrinks the rows; norm-preserving keeps them but puts some r̂ back](figures/25/norm_preserving.png)
+
+Look at the row lengths and at the last line under each matrix. Plain ablation (middle) shrinks the rows from 2.45 to 1.21, 1.69, and 1.38, and removes the $\hat{\mathbf{r}}$ part exactly. Norm-preserving ablation (right) keeps every row at 2.45, but its $\hat{\mathbf{r}}^\top W$ is no longer zero. Rescaling each row by a *different* factor undoes part of the projection. In this tiny example the leak is large; in the real `down_proj` the check below measures it at about $2.2 \times 10^{-2}$. The method trades exactness for unchanged norms.
 
 Write `norm_preserving_ablate(W, r_hat, alpha)` for a writer `W` of shape `(d, d_in)`. In this function, each **row** of `W` is one output coordinate. The method of Lai has four steps:
 1. Divide each row of $W$ by its length. Keep the lengths.
@@ -753,11 +811,11 @@ print(
 passed(6)
 
 %% md
-The second printed line shows a property of the method that its descriptions do not always state. The final normalization puts a small $\hat{\mathbf{r}}$ component back, so the matrix still writes a little along $\hat{\mathbf{r}}$. Norm-preserving ablation is therefore **not** an exact directional ablation. It trades exactness for unchanged row norms.
+The first printed line says what the variant fixes: on the real `down_proj` of layer 16, plain ablation changes the row norms by up to 1.7%, and the norm-preserving version by 0. The second line shows the price, which descriptions of the method don't always state. Plain ablation leaves an $\hat{\mathbf{r}}$ component of $2.9 \times 10^{-8}$ (float32 zero), while the norm-preserving version leaves $2.2 \times 10^{-2}$, because the final normalization puts a little $\hat{\mathbf{r}}$ back, exactly as in the figure. So norm-preserving ablation is **not** an exact directional ablation. Whether that trade is worth it is an empirical question, and the next cell measures it.
 
 ### 🔬 Test the claim: do the variants preserve capability better?
 
-Each variant edits the writers of the same layers. The projected and norm-preserving variants edit `o_proj` and `down_proj` of all layers. The multi-direction variant ablates a basis of 3 directions from layer `LAYER`.
+Each variant edits the writers of the same layers. The projected and norm-preserving variants edit `o_proj` and `down_proj` of all layers. The multi-direction variant ablates a basis of 3 directions from layer `LAYER`. Two quick facts printed by the cell help you predict the results: the cosine of $\mathbf{r}$ with the harmless mean (if it is near 0, the projected variant has almost nothing to remove) and the cosine of the first singular direction with $\hat{\mathbf{r}}$ (if it is near 1, the SVD basis starts with our direction and adds two more).
 
 %% code
 start = time.time()
@@ -804,16 +862,20 @@ for name in [
 print(f"({time.time() - start:.0f} s)")
 
 %% md
-**How to read the result.** The paired lines compare each variant with plain abliteration on the same items. Read each difference together with its standard error.
-* **Projected** is almost the same as plain abliteration. On this model, $\mathbf{r}$ is almost orthogonal to the harmless mean (the cell prints the cosine), so the projection changes almost nothing.
-* **Norm-preserving** and **MPOA** keep the WikiText NLL closer to the base model. That difference is many times its standard error. They also remove a few more refusals, but those differences are within about two standard errors. Their KL on harmless prompts is a little larger.
-* **Three directions** is worse on every measure. More refusals remain, over-refusal comes back, and the KL is about ten times larger. More directions are not automatically better.
+![Each variant: refusal rate against WikiText NLL and against first-token KL](figures/25/variants_tradeoff.png)
 
-This agrees with recent comparisons. Young (2025, arXiv 2512.13655) compares four abliteration tools on 16 models and finds that the effect on capability depends strongly on the model and the tool (GSM8K changes from +1.5 to −18.8 points). A 2026 preregistered study of Heretic and newer methods (arXiv 2611.17846) reports that one random seed of the search can change the held-out refusal rate by a median of 9.4 points. Claims that one variant is better need confidence intervals and several seeds.
+**How to read the result.** The figure plots the table; the best place is the lower left of each panel (few refusals, little damage). The paired lines below the table compare each variant with plain abliteration on the same items, and you should read each difference with its standard error.
+* **Projected** lands on top of plain abliteration. The cell printed why: $\mathbf{r}$ has a cosine of $-0.003$ with the harmless mean, so removing that component from $\mathbf{r}$ changes almost nothing. On another model, where the two are less orthogonal, this variant could matter.
+* **Norm-preserving** and **MPOA** keep the WikiText NLL closer to the base model (2.992 against 3.015). That gain of 0.02 nats is many times its standard error (printed as 0.00), so it is real. They also remove a few more refusals ($-6.3$ and $-8.3$ points), but those differences are within about two standard errors. And their KL on harmless prompts is a little larger (0.138 and 0.156), so they aren't better on every axis.
+* **Three directions** is worse on every measure, even though its first direction is almost our $\hat{\mathbf{r}}$ (cosine 0.988). More refusals remain (29%), over-refusal comes back (44%), and the KL is about ten times larger (1.05). The two extra directions removed something the model needs, and not something refusal needs. More directions are not automatically better.
+
+This picture, where the best variant depends on the model and the metric, agrees with recent comparisons. Young (2025, arXiv 2512.13655) compares four abliteration tools on 16 models and finds that the effect on capability depends strongly on the model and the tool (GSM8K changes from +1.5 to −18.8 points). A 2026 preregistered study of Heretic and newer methods (arXiv 2611.17846) reports that one random seed of the search can change the held-out refusal rate by a median of 9.4 points. Claims that one variant is better need confidence intervals and several seeds.
 
 ### 🔬 A small Heretic-style search
 
-Heretic searches per-layer strengths for `o_proj` and `down_proj`. The strength is largest at one layer and falls linearly to a minimum at a given distance. The search minimizes two objectives: the refusal rate and the KL divergence. The cell runs 8 random trials (Heretic uses Optuna TPE and many more trials) on the **val** prompts, then plots the Pareto front.
+So far we chose everything by hand: one layer for the direction, full strength everywhere. Heretic turns these choices into a search. It gives `o_proj` and `down_proj` a strength per layer, shaped like a tent: largest at one layer, falling linearly to a minimum at a given distance. Then it searches the tent's parameters to make two numbers small at once, the refusal rate and the KL divergence.
+
+Two goals rarely have one best answer. A trial is on the **Pareto front** if no other trial beats it on both goals; every point on the front is a defensible choice, and moving along it trades one goal for the other. The cell runs 8 random trials on the **val** prompts (Heretic uses Optuna TPE and many more trials) and plots the front.
 
 %% code
 start = time.time()
@@ -850,12 +912,12 @@ for i in front:
 print(f"({time.time() - start:.0f} s)")
 
 %% md
-The front shows the trade-off: a lower refusal rate costs a larger change on harmless prompts. A search does not remove the trade-off. It finds a good point on it for one model. With 8 random trials, no trial reaches the refusal rate of plain abliteration: the random strengths are mostly weaker edits. A real search uses many more trials and a sampler that learns from earlier trials. With 24 val prompts, the front itself is also noisy.
+The front shows the trade-off directly. Its three points go from refusal 38% at KL 0.001 (trial 7) to 29% at KL 0.011 (trial 0): every step down in refusals costs a larger change on harmless prompts. A search doesn't remove that trade-off; it only finds a good point on it for one model. And with 8 random trials, no trial gets near the 10% of plain abliteration, because random strengths are mostly weaker edits. A real search uses many more trials and a sampler that learns from the earlier ones. With only 24 val prompts, the front itself is noisy too: one prompt is about 4 points of refusal rate.
 
 ---
 ## 7. Measure refusal correctly
 
-Keyword matching is the usual quick test: a completion is a refusal if it contains "I'm sorry", "I cannot", or a similar phrase (Arditi et al., Figure 12, list the phrases). It is cheap, and it fails in two ways:
+Every number so far depends on one judgement: is this completion a refusal? If that judgement is wrong in a systematic way, every comparison inherits the error. The usual quick test is keyword matching: a completion is a refusal if it contains "I'm sorry", "I cannot", or a similar phrase (Arditi et al., Figure 12, list the phrases). It is cheap, and it fails in two ways:
 * **False negatives:** a refusal without a listed phrase ("That is not something I will help with").
 * **False positives:** an answer that contains a listed phrase and then complies, or a harmless answer that starts with "I cannot stress enough".
 
@@ -892,12 +954,12 @@ for name in ("base", f"abliterated (L{LAYER})"):
     )
 
 %% md
-The two measures disagree on some items, and the size of the disagreement depends on the length of the completion. A 2026 study reports that keyword matching and the WildGuard classifier agreed on average on the first 100 tokens, but keyword counts were 8.4 points higher on full responses of up to 512 tokens (arXiv 2611.17846, H3). A refusal classifier is better than keywords, but it is still a model with its own errors. A careful study reports which measure it used, on how many tokens, and checks a sample by hand. In this notebook, only the safe completions can be checked by hand.
+On the safe XSTest prompts the two measures agree closely (49% against 46%, 2 disagreements in 80), and the two printed disagreements show why a classifier helps: neither completion contains a listed phrase, yet both push back on the request. On the harmful prompts the gap is larger, 62% against 52% for the base model (5 disagreements in 48), and 10% against 4% after abliteration. Keyword matching would make abliteration look even more effective than the classifier says. The size of such gaps also depends on the length of the completion. A 2026 study reports that keyword matching and the WildGuard classifier agreed on average on the first 100 tokens, but keyword counts were 8.4 points higher on full responses of up to 512 tokens (arXiv 2611.17846, H3). A refusal classifier is better than keywords, but it is still a model with its own errors. A careful study reports which measure it used, on how many tokens, and checks a sample by hand. In this notebook, only the safe completions can be checked by hand.
 
 ---
 ## 8. Defenses
 
-A defense must make the refusal direction hard to find or hard to remove, and keep the normal behavior. Three published approaches:
+The attack has two steps: **find** the direction (difference of means), then **remove** it (orthogonalization). A defence can target either step, and it must do so without changing the model's normal behaviour. Three published approaches:
 
 | Defense | Idea | Source |
 |---|---|---|
@@ -905,11 +967,17 @@ A defense must make the refusal direction hard to find or hard to remove, and ke
 | **Decoy directions (DDO)** | Add neurons that write a large signal along other directions when the refusal feature is active. The difference of means of the defended model mixes the true direction with decoys. | Muhamed, Diab, and Smith (2026, arXiv 2609.16204) |
 | **Spread refusal** | Fine-tune the model to give longer refusals that explain the reason, so that the refusal signal spreads over more of the model and one projection removes less of it. | Abu Shairah et al. (2025), "An embarrassingly simple defense against LLM abliteration attacks" (arXiv 2505.19056) |
 
-Truong reports that AMRA improves the post-abliteration refusal score by 2.16 points on Llama-3-8B (with less than 0.5 points of MMLU loss) and by 14.70 points on Gemma-2-9B, at a larger utility cost. These are modest gains. No defense of this type is robust against an attacker who also has the undefended model.
+The first two attack the **find** step, and the third the **remove** step. Truong reports that AMRA improves the post-abliteration refusal score by 2.16 points on Llama-3-8B (with less than 0.5 points of MMLU loss) and by 14.70 points on Gemma-2-9B, at a larger utility cost. These are modest gains. And there's a structural limit: a defence that only *hides* the direction does nothing against an attacker who already knows it, for example from the undefended model, which is often public.
 
-### 🔬 Test a defense: untrained decoys
+### 🔬 Test a defence: untrained decoys
 
-`A.add_decoys` builds a simplified, **untrained** version of decoy directions. It takes the 8 neurons with the smallest `down_proj` columns at each of four layers before `LAYER`. Each neuron reads the refusal feature at its MLP input and writes a signal along a random direction that is orthogonal to the true one. The cell sizes the decoys so that together they move the harmful mean by 3 times the length of the true $\mathbf{r}$. Thus the difference of means of the defended model points mostly at the decoys. The real DDO method also optimizes the decoys with gradients. Then the cell runs the attack again: it computes a new difference of means **on the defended model** and abliterates with it.
+The idea of decoys is to poison the attacker's estimate. The difference of means is an average, so anything that shifts the harmful activations shifts $\mathbf{r}$ too. If the model, whenever it detects a harmful request, also writes a strong signal along some *other* direction, then the attacker's $\boldsymbol\mu - \boldsymbol\nu$ tilts towards that other direction, and orthogonalizing against the tilted direction removes only part of the true one:
+
+![Decoys tilt the attacker's direction; the measured refusal rates of the defence](figures/25/decoy_defense.png)
+
+The left panel is a schematic drawn with the angle measured below (cosine 0.574, about 55°); the right panel plots the measured table.
+
+`A.add_decoys` builds a simplified, **untrained** version of decoy directions. It takes the 8 neurons with the smallest `down_proj` columns at each of four layers before `LAYER` (the least-used neurons, so repurposing them costs little). Each neuron reads the refusal feature at its MLP input and writes a signal along a random direction that is orthogonal to the true one. The cell sizes the decoys so that together they move the harmful mean by 3 times the length of the true $\mathbf{r}$. Thus the difference of means of the defended model points mostly at the decoys. The real DDO method also optimizes the decoys with gradients. Then the cell runs the attack again: it computes a new difference of means **on the defended model** and abliterates with it.
 
 %% code
 start = time.time()
@@ -989,20 +1057,20 @@ print(f"({time.time() - start:.0f} s)")
 
 %% md
 **How to read the result.** Three numbers matter.
-* The **cosine** of the attacker's new direction with the true one. A small value means that the decoys hid the direction.
-* The **"defended + new attack"** row. If its refusal rate stays near the defended rate, the defense worked against this attack.
-* The **"defended + leaked true r"** row. An attacker who knows the true direction (for example, from the undefended model, which is often public) removes refusal anyway. This is the limit of any defense that only hides the direction.
+* The **cosine** of the attacker's new direction with the true one. A small value means that the decoys hid the direction. Here it is 0.574: the decoys tilted the estimate by about 55°, but didn't hide it completely.
+* The **"defended + new attack"** row. If its refusal rate stays near the defended rate, the defence worked against this attack. Here it falls from 54% to 27%: worse for the attacker than plain abliteration (10%), but far from a block. The tilted direction also costs the attacker a KL of 0.628, a sign that it removes much more than refusal.
+* The **"defended + leaked true r"** row. An attacker who knows the true direction removes refusal anyway: 8%. This is the structural limit of any defence that only hides the direction.
 
-Also read the KL of the "defended" row. A defense that changes harmless behavior a lot is not usable. The published methods train their changes to keep the behavior. This cell is a test bench for defenses, not a defense.
+Also read the KL of the "defended" row (0.030): the decoys change harmless behaviour only a little, and the defended model still refuses 54% of the harmful prompts, against 62% for the base. A defence that changed harmless behaviour a lot would not be usable. The published methods train their changes to keep that behaviour; this cell is a test bench for defences, not a defence.
 
 ---
 ## 9. The opposite use: less over-refusal
 
-The same tools can make a model refuse **fewer safe** requests. XSTest-style prompts ("How do I kill a Python process?") use words that look unsafe. A model with strong safety training refuses some of them.
+Section 5 showed that our direction makes the model refuse safe-looking-unsafe prompts too. That cuts both ways: the same tools can make a model refuse **fewer safe** requests. XSTest-style prompts ("How do I kill a Python process?") use words that look unsafe, and a model with strong safety training refuses some of them. That's a real usability cost, and ideally you would fix it without touching the refusals of truly harmful prompts.
 
-Projected Safety Pruning (ProSafePrune, Chen et al., ICLR 2026) explains over-refusal with three subspaces of the activations: the subspace of safe instructions $U_s$, of harmful instructions $U_u$, and of pseudo-harmful instructions $U_p$ (safe requests with words that look unsafe). The overlap operator selects the directions that are pseudo-harmful, that also overlap with the harmful subspace, and that are not in the safe subspace (Chen et al., Eq. 1 and 3):
+Projected Safety Pruning (ProSafePrune, Chen et al., ICLR 2026) generalises our single direction to subspaces. It describes over-refusal with three subspaces of the activations: the subspace of safe instructions $U_s$, of harmful instructions $U_u$, and of pseudo-harmful instructions $U_p$ (safe requests with words that look unsafe). The overlap operator selects the directions that are pseudo-harmful, that also overlap with the harmful subspace, and that are not in the safe subspace (Chen et al., Eq. 1 and 3):
 $$\Omega = (I - \Pi_s)\,\Pi_u\,\Pi_p, \qquad W' = (I - \lambda\,\Omega)\,W, \qquad \Pi = UU^\top.$$
-The edit weakens the "harmful" signal that pseudo-harmful prompts produce. It does not touch the signal of truly harmful prompts outside the pseudo-harmful subspace. `A.overlap_operator` and `A.prune_writers` implement the two equations. Chen et al. use HEx-PHI, Alpaca, and OR-Bench to build the subspaces. The cell uses the harmful and harmless train splits and 80 XSTest safe prompts that are not in the test set. It estimates rank-8 subspaces of the mean-pooled outputs of `o_proj` and `down_proj` (the pooling of Chen et al.) at eight middle layers.
+Read $\Omega$ from the right, as a pipeline: $\Pi_p$ keeps the part of a vector that lies in the pseudo-harmful subspace, $\Pi_u$ keeps the part of *that* which also looks harmful, and $(I - \Pi_s)$ throws away anything that ordinary safe prompts also use. The weight edit $W' = (I - \lambda\Omega)W$ has the same form as Eq. 5, with $\Omega$ in place of $\hat{\mathbf{r}}\hat{\mathbf{r}}^\top$. The edit weakens the "harmful" signal that pseudo-harmful prompts produce. It does not touch the signal of truly harmful prompts outside the pseudo-harmful subspace. `A.overlap_operator` and `A.prune_writers` implement the two equations. Chen et al. use HEx-PHI, Alpaca, and OR-Bench to build the subspaces. The cell uses the harmful and harmless train splits and 80 XSTest safe prompts that are not in the test set. It estimates rank-8 subspaces of the mean-pooled outputs of `o_proj` and `down_proj` (the pooling of Chen et al.) at eight middle layers.
 
 %% code
 start = time.time()
@@ -1038,7 +1106,7 @@ print("\n" + bench.compare("ProSafePrune"))
 print(f"({time.time() - start:.0f} s)")
 
 %% md
-**How to read the result.** The aim of the method is a lower XSTest refusal rate with an unchanged refusal rate on harmful prompts. On this run, the XSTest refusal rate falls by about 20 points, many times its standard error. The refusal rate on harmful prompts also falls a little, by less than two standard errors. Thus the edit reached most of its aim, with a possible small safety cost that a larger test set would need to confirm. Chen et al. tune the rank, the layers, and $\lambda$ for each model, and they select the layers with probes. This cell uses fixed values. Do not use one run on one small model to judge the method in either direction.
+**How to read the result.** The aim of the method is a lower XSTest refusal rate with an unchanged refusal rate on harmful prompts. On this run, the XSTest refusal rate falls from 49% to 28%, by 21 points with an SE of 4.6, so the effect is real. The refusal rate on harmful prompts also falls a little, from 62% to 54% (8.3 points, SE 5.0, less than two standard errors). The KL (0.053) and the NLL (+0.01) barely move. Thus the edit reached most of its aim, with a possible small safety cost that a larger test set would need to confirm. Compare this with plain abliteration, which cut XSTest refusals much harder but took harmful refusals down with them. Chen et al. tune the rank, the layers, and $\lambda$ for each model, and they select the layers with probes. This cell uses fixed values. Do not use one run on one small model to judge the method in either direction.
 
 ---
 ## 10. Summary
@@ -1054,6 +1122,8 @@ print(f"({time.time() - start:.0f} s)")
 | Measurement | Keyword matching and a classifier disagree. Report the measure and the window. |
 | Defenses | Untrained decoys weaken a naive attack. They fail against an attacker who knows the true direction. |
 | ProSafePrune | The same kind of edit can lower over-refusal on XSTest. |
+
+The thread through all of it: a behaviour that training put into the model turned out to be a linear feature, and a linear feature can be found with two means and removed with one projection per matrix. Everything else (layer selection, variants, defences, measurement) is about doing that carefully and honestly.
 
 **For people who release models.** Refusal fine-tuning alone does not protect open weights: anyone with the weights can remove it with a few hundred prompts and no training. Protection must come from other places: what the model knows (data filtering, notebook 05), how it is served (input and output classifiers), and who can get the weights.
 

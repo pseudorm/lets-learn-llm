@@ -1,7 +1,9 @@
 %% md
 # 21 — SFT and LoRA
 
-A pretrained model continues text. A chat model answers a user and then stops. Supervised fine-tuning (SFT) turns the first kind of model into the second kind. In this notebook you build each part of SFT yourself. The parts are the chat template, the loss mask, the data filters, LoRA, and the 4-bit storage of QLoRA. At the end you fine-tune the base model `SmolLM2-135M` with your own LoRA on a CPU.
+Give a pretrained model the text "What is 2 + 2?" and it will happily continue it: maybe with another question, maybe with a list of quiz items. It has no idea that someone asked it something, and no idea when to stop. A chat model answers the question and then ends its turn. Supervised fine-tuning (SFT) is the step that turns the first kind of model into the second.
+
+SFT is "just" next-token training on conversations, but five details decide whether it works, and you build each one yourself here: the **chat template** (how a conversation becomes one token sequence), the **loss mask** (which tokens the model is graded on), the **data filters** (which conversations are worth training on), **LoRA** (how to train a few million numbers instead of all of them), and the 4-bit storage of **QLoRA** (how to fit the frozen model in a quarter of the memory). At the end you fine-tune the base model `SmolLM2-135M` with your own LoRA on a CPU, and measure honestly how far 40 steps get you.
 
 | # | Exercise | Difficulty | Used again in |
 |---|---|---|---|
@@ -63,12 +65,12 @@ print("chat template of the base model:", tok.chat_template is not None)
 print("chat template of the instruct model:", itok.chat_template is not None)
 
 %% md
-The two models share one tokenizer. The base tokenizer already has the tokens `<|im_start|>` (id 1) and `<|im_end|>` (id 2). Only the instruct tokenizer has a **chat template** that uses them.
+The two models share one tokenizer, and that tells you something: the base tokenizer already has the tokens `<|im_start|>` (id 1) and `<|im_end|>` (id 2), reserved from the start. What the base model lacks is a **chat template** that uses them, and the training that teaches it what they mean.
 
 ---
 ## 1. Chat templates
 
-A chat model sees a list of messages. A Transformer sees one sequence of tokens. A **chat template** turns the list into the sequence. SmolLM2 and Qwen use the ChatML format:
+Here's the mismatch to solve. A chat app holds a *list* of messages, each with a role. A Transformer reads *one* flat sequence of tokens and has no notion of "messages" at all. Something has to flatten the list into the sequence, and do it in a way that the model can later read back: who said what, and where each turn ends. That something is the **chat template**. SmolLM2 and Qwen use the ChatML format:
 
 ```
 <|im_start|>system
@@ -79,10 +81,12 @@ What is 2 + 2?<|im_end|>
 4<|im_end|>
 ```
 
-Three facts make the format work:
-* `<|im_start|>` and `<|im_end|>` are **special tokens**: each one is a single id (1 and 2) that the pretraining text did not contain.
-* The tokenizer stores the template as **code**, a Jinja program, in `tokenizer_config.json`. `apply_chat_template` runs this program.
-* At inference, you stop the text after `<|im_start|>assistant\n` (`add_generation_prompt=True`). The model writes the answer, then `<|im_end|>`. The generation loop stops at `<|im_end|>`.
+![Three messages become three pieces of ChatML text, each wrapped in the special tokens](figures/21/chat_template.png)
+
+Look at the red boxes in the figure: every message is wrapped the same way, `<|im_start|>` + role + newline, then the content, then `<|im_end|>`. Three facts make this work:
+* `<|im_start|>` and `<|im_end|>` are **special tokens**. Each one is a single id (1 and 2) that the pretraining text never contained, so they can't be confused with ordinary text. They're the punctuation of the conversation.
+* The template isn't a fixed rule baked into the library. The tokenizer stores it as **code**, a small Jinja program in `tokenizer_config.json`, and `apply_chat_template` runs that program. Each model family ships its own.
+* At inference, you stop the text right after `<|im_start|>assistant\n` (`add_generation_prompt=True`). That's an open invitation: the model writes the answer, then `<|im_end|>`, and the generation loop stops when it sees `<|im_end|>`. So "knowing when to stop" is literally "learning to predict token 2".
 
 %% code
 msgs = [
@@ -105,13 +109,17 @@ print("default encode     :", itok.encode(user_text))
 print("split_special_tokens:", itok.encode(user_text, split_special_tokens=True))
 
 %% md
-By default, the Hugging Face tokenizer turns the **typed** text `<|im_end|>` into the special token 2. Thus a user message can end its own turn and start a fake assistant turn. A serving stack must tokenize user content with `split_special_tokens=True` (or remove the markers). Then the typed text becomes 8 normal tokens.
+The last two lines of the output hold a surprise. By default, the Hugging Face tokenizer turns the **typed** characters `<|im_end|>` into the real special token 2. So a user who types those characters can end their own turn, and whatever they write after it looks to the model like the start of a new turn, perhaps a fake assistant turn. It's the chat version of SQL injection.
 
-Qwen2.5 uses the same ChatML markers, but with a different default system message. The two templates give different token sequences for the same conversation. A model sees the format of its own template during SFT, so a different template at test time gives text that the model never saw. Notebook 04 measured this effect on a benchmark score.
+![The typed text becomes the special token by default, and 8 ordinary tokens with split_special_tokens](figures/21/special_token_injection.png)
+
+The fix is on the serving side: tokenize user content with `split_special_tokens=True` (or strip the markers). Then the typed text is just 8 ordinary tokens, as the bottom row of the figure shows, and only the template itself can create a role boundary.
+
+The Qwen2.5 line shows a quieter problem. Qwen uses the same ChatML markers, but a different default system message, so the same conversation becomes a different token sequence. A model only ever saw its own template during SFT, so a different template at test time hands it text it has never seen. It still answers, just worse. Notebook 04 measured this effect on a benchmark score.
 
 ### ✍️ Exercise 1 ⭐ — write the template by hand
 
-Write `render_chatml(messages, add_generation_prompt)`. It must give exactly the string of `itok.apply_chat_template(..., tokenize=False)`:
+The template is a short program, and writing it yourself is the best way to see that there's no magic in it. Write `render_chatml(messages, add_generation_prompt)`. It must give exactly the string of `itok.apply_chat_template(..., tokenize=False)`:
 * If the first message is not a system message, start with the default system message `ref.SMOLLM2_SYSTEM`.
 * Each message is `<|im_start|>{role}\n{content}<|im_end|>\n`.
 * If `add_generation_prompt` is true, end with `<|im_start|>assistant\n`.
@@ -170,14 +178,18 @@ passed(1)
 %% md
 ### 🧭 Why this design? Special tokens for roles
 
-**The problem.** The model must know who wrote each token, and where the answer ends. Plain text markers such as `### Response:` (the Alpaca format) can appear in the user text. Then the user text can change the roles.
+**The problem.** The model must know who wrote each token, and where the answer ends. Older formats used plain-text markers such as `### Response:` (the Alpaca format). The trouble is that plain text can appear anywhere, including inside a user's message, and then the user's text can rewrite the roles.
 
-**The choice.** ChatML puts each role between special tokens. If the user text is tokenized with the special tokens split (the cell after the template shows how), only the template can make a role boundary. The end token `<|im_end|>` also gives the model a learned way to stop.
+**The choice.** ChatML puts each role between special tokens, which plain text can't produce, provided the user text is tokenized with the special tokens split (the injection figure above). Then only the template can make a role boundary. As a bonus, the end token `<|im_end|>` gives the model a single, learnable way to say "I'm done".
 
-**The cost.** A template that does not match the model breaks it in a quiet way. The model still writes text, but the text is worse. Qwen3 shows a second risk: its template removes the `<think>` part of earlier assistant turns. Thus the text of turn 1 changes when turn 2 is in the same sequence. An SFT pipeline that renders the whole conversation at once then trains on a turn 1 that the model never wrote. Always render with the template that the model uses at inference.
+**The cost.** The template becomes part of the model's contract, and breaking the contract fails quietly: the model still writes text, it's just worse text. Qwen3 shows a subtler trap. Its template removes the `<think>` part of earlier assistant turns, so the text of turn 1 *changes* when turn 2 is in the same sequence. An SFT pipeline that renders the whole conversation at once then trains on a version of turn 1 that the model never actually wrote. The rule that follows: always render training data with the exact template that the model will see at inference.
 
 ---
 ## 2. The loss mask: learn the answers, not the questions
+
+Pretraining grades the model on every token: predict the next one, wherever you are. If you do the same on a rendered conversation, you also grade the model on predicting the *user's* question, the role headers, and the fixed system line. That's not what you want a chat model to get better at. You want it to get better at writing the assistant's part.
+
+The fix is simple to state: keep the whole conversation in the input, so the model can *read* the question, but only count the loss on the tokens the assistant wrote. The model still conditions on the prompt; it just isn't asked to produce it.
 
 ### 📐 Notation
 
@@ -190,15 +202,19 @@ passed(1)
 
 $$\mathcal{L}_{\text{SFT}}(\theta) = -\frac{1}{\sum_t m_t}\sum_{t=1}^{T-1} m_t \log p_\theta(x_t \mid x_{<t}).$$
 
-The sum is over the **assistant** tokens only. The model still reads the prompt (it is in $x_{<t}$), but it gets no gradient for predicting the prompt.
+The sum runs over the **assistant** tokens only, and the mean divides by how many there are. The prompt is still in $x_{<t}$, so the model reads it, but the model gets no gradient for predicting it.
 
-**What the mask covers.** The SmolLM2 template has three parts for each message: the header `<|im_start|>role\n`, the body `content<|im_end|>`, and a newline. The mask is 1 on the body of each assistant message, **including** `<|im_end|>`. If the model never learns to predict `<|im_end|>`, it does not learn to stop.
+Here is the example conversation of the notebook, token by token. (The system turn comes first, at positions 0 to 20, and is fully masked; the figure starts at the user turn.)
 
-**The label shift.** `logits[:, t]` predicts token $t+1$. Thus the loss compares `logits[:, :-1]` with `labels[:, 1:]`. PyTorch's `cross_entropy` with `ignore_index=-100` skips the masked positions and divides by the number of the other positions.
+![The tokens, ids, and labels of the user and assistant turns, and which logit predicts which label](figures/21/loss_mask_shift.png)
+
+**What the mask covers.** The SmolLM2 template has three parts for each message: the header `<|im_start|>role\n`, the body `content<|im_end|>`, and a newline. The mask is 1 on the body of each assistant message, **including** `<|im_end|>`: in the figure, the two green labels are `4` (id 36) and `<|im_end|>` (id 2). That second one matters more than it looks. If the model is never graded on predicting `<|im_end|>`, it never learns to stop.
+
+**The label shift.** The bottom two rows of the figure show the other half. A causal model's output at position $t$ is its guess for token $t+1$, so `logits[:, t]` is compared with `labels[:, t+1]`. In code: compare `logits[:, :-1]` with `labels[:, 1:]`. The very last logit has nothing to predict and is dropped. In this example only two predictions enter the loss (the purple cells): the newline after `assistant` predicting `4`, and `4` predicting `<|im_end|>`. PyTorch's `cross_entropy` with `ignore_index=-100` skips every other position and divides by the count of the rest, which is exactly the $\sum_t m_t$ of the formula.
 
 ### ✍️ Exercise 2 ⭐⭐ — tokenize with a mask, then compute the masked loss
 
-Write two functions:
+The figure is the spec. Write two functions:
 1. `tokenize_chat(tok, messages)` returns `(ids, labels)`. Tokenize each message in three parts (header, body, newline) with `add_special_tokens=False`. The labels copy the ids of the body of each assistant message. All other labels are `IGNORE = -100`. Add the default system message first, as in Exercise 1.
 2. `sft_loss(logits, labels)` returns the mean NLL over the positions with a label. Shift by one position.
 
@@ -306,7 +322,7 @@ assert _trained_text == "4<|im_end|>"
 passed("2a")
 
 %% md
-The check compares your mask with the mask of `transformers`. That mask comes from the `{% generation %}` markers in `ref.GENERATION_TEMPLATE`, a copy of the SmolLM2 template. TRL needs these markers for `SFTConfig(assistant_only_loss=True)`.
+The check compares your mask with the one that `transformers` builds. That mask comes from a different route: `ref.GENERATION_TEMPLATE` is a copy of the SmolLM2 template with `{% generation %}` markers around the assistant body, and the tokenizer reports which tokens fall inside them. Two independent routes agreeing on all 150 conversations is good evidence that both are right. (TRL needs these markers too, for `SFTConfig(assistant_only_loss=True)`.)
 
 %% code
 # ✅ Check Exercise 2b: the loss must be the mean NLL of the assistant tokens only, and only they get gradient
@@ -351,7 +367,7 @@ passed("2b")
 %% md
 ### 🔬 Test the claim: without the mask, most of the gradient goes to the prompt
 
-How much of a conversation is the answer? The cell counts the tokens of 2000 full smol-smoltalk conversations. Then it measures the loss of the base model on each part of 24 first exchanges (one user turn and one answer). The prompt part includes the fixed system message and the role headers.
+Does the mask actually matter, or is it a nicety? It depends on two things: how much of a conversation is prompt, and how hard the prompt is to predict. The cell measures both. First it counts the tokens of 2000 full smol-smoltalk conversations. Then it measures the loss of the base model on each part of 24 first exchanges (one user turn and one answer). The prompt part includes the fixed system message and the role headers.
 
 %% code
 assistant_fraction = []
@@ -405,27 +421,33 @@ for name, data in [
     )
 
 %% md
-**Result.** In a full conversation the answers are the larger part. In a first exchange the prompt is about half of the tokens. The base model also predicts the prompt tokens worse than the answer tokens (about 4.2 nats against 2.0). Thus without the mask, the prompt tokens give about 70% of the loss. Most of the training signal then teaches the model to write user questions, headers, and the system line.
+**Result.** Over full conversations the answers are the larger part (median 0.78 of the tokens), because later turns are mostly long answers. But in a first exchange, the prompt is about half of the tokens. And the base model finds the prompt much *harder* to predict: about 4.2 nats per token against 2.0 for the answer. Multiply the two, and the picture is lopsided:
+
+![Tokens and summed loss of the prompt and the answer in 24 first exchanges](figures/21/prompt_share_of_loss.png)
+
+The prompt is 53% of the tokens but 69%, about 70%, of the summed loss (the right bar: 1818 × 4.15 against 1624 × 2.04). The gradient follows the loss, so without the mask most of the training signal would go to teaching the model to write user questions, headers, and the system line.
 
 ### 🧭 Why this design? Mask the prompt, or not?
 
-**The usual choice.** Most SFT code computes the loss on the answer only. TRL does it with `assistant_only_loss=True` or `completion_only_loss=True`. The model must learn to answer, not to write questions.
+**The usual choice.** Most SFT code computes the loss on the answer only; TRL does it with `assistant_only_loss=True` or `completion_only_loss=True`. The argument is the one above: the model must learn to answer, not to write questions.
 
-**The counter-result.** Shi et al., 2024, "Instruction Tuning With Loss Over Instructions", train on the instruction too. They report better scores in many settings, most when the instructions are long and the answers are short, or when there are few training examples. Their explanation is less overfitting to the answers.
+**The counter-result.** It's not that simple. Shi et al., 2024, "Instruction Tuning With Loss Over Instructions", train on the instruction too, and report better scores in many settings, most of all when the instructions are long and the answers are short, or when there are few training examples. Their explanation is that the extra tokens act as a regulariser: the model overfits less to the answers.
 
-**The rule that follows.** The mask is a hyperparameter, not a law. For the data of this notebook (long answers, a fixed system message), the mask is the safe default. The system message is the same in each example, so it carries no information to learn.
+**The rule that follows.** The mask is a hyperparameter, not a law. For the data of this notebook (long answers, a fixed system message), masking is the safe default. The system message in particular is identical in every example, so it carries no information worth learning.
 
 ---
 ## 3. The quality of instruction data
 
-LIMA (Zhou et al., 2023) fine-tuned a 65B model on "1,000 carefully curated prompts and responses". They state the **Superficial Alignment Hypothesis**: "A model's knowledge and capabilities are learnt almost entirely during pretraining, while alignment teaches it which subdistribution of formats should be used when interacting with users." If this is true, the quality and the variety of the examples matter more than their number.
+How much data does SFT need? LIMA (Zhou et al., 2023) gave a surprising answer: they fine-tuned a 65B model on just "1,000 carefully curated prompts and responses", and got a strong chat model. Their explanation is the **Superficial Alignment Hypothesis**: "A model's knowledge and capabilities are learnt almost entirely during pretraining, while alignment teaches it which subdistribution of formats should be used when interacting with users."
+
+Note what kind of claim that is: a hypothesis, supported by their experiment, not a law. But if it's roughly right, it changes what you should optimise. SFT isn't teaching facts; it's teaching a style of reply. Then the quality and variety of the examples matter far more than their number, and one bad pattern repeated a thousand times is a real problem.
 
 **Where the data comes from today.** Most open SFT data is synthetic: a strong model writes the answers, and often the questions too.
-* **Self-Instruct** (Wang et al., 2023) starts from 175 seed tasks. A model writes new tasks. A new task enters the pool only if its ROUGE-L similarity with each existing task is less than 0.7 (Self-Instruct §2.2).
-* **Magpie** (Xu et al., 2024) gives an aligned model only the template text before a user message. The model then writes a user question by itself, and in a second call, the answer.
+* **Self-Instruct** (Wang et al., 2023) starts from 175 seed tasks and asks a model to write new ones. To keep the pool varied, a new task enters only if its ROUGE-L similarity with every existing task is less than 0.7 (Self-Instruct §2.2).
+* **Magpie** (Xu et al., 2024) uses a neat trick. It gives an aligned model only the template text that comes *before* a user message. The model has seen thousands of user turns there, so it writes a plausible user question by itself; a second call writes the answer.
 * **smol-smoltalk**, the data of this notebook, is mostly `smol-magpie-ultra-short`. The SmolTalk card says that this part was "generated using the Magpie pipeline with Llama-3.1-405B-Instruct".
 
-The cell runs the Magpie idea on SmolLM2-135M-Instruct. It gives the model the template up to `<|im_start|>user\n` and lets it write.
+The cell runs the Magpie trick on SmolLM2-135M-Instruct: it gives the model the template up to `<|im_start|>user\n` and lets it write.
 
 %% code
 inst, _ = load_small_lm("smollm2-135m-instruct")
@@ -446,11 +468,11 @@ for new_tokens in generated[:, prompt_length:]:
     print("•", repr(itok.decode(new_tokens, skip_special_tokens=True)))
 
 %% md
-Even a 135M model writes questions that look like user questions. Thus the model learned the user turn during its own SFT. A large aligned model writes better and more varied questions. Then a pipeline filters them.
+Even a 135M model writes things that look like user questions ("Can you explain what is meant by 'time dilation' in physics?"). That's a small proof of the Magpie idea: the model's own SFT taught it what a user turn looks like, so it can play the user. A 405B model writes better and more varied questions, but a pipeline still has to filter them.
 
 ### Filters
 
-`ref.quality_filter` applies simple rules to one conversation: empty turns, very short answers, very long conversations, refusal phrases ("as an AI"), and repetitive answers (few distinct words). Real pipelines add a judge model that scores each example (Magpie appendix C), and a near-duplicate filter. The cell applies both kinds of rules to the first exchange of each conversation.
+`ref.quality_filter` applies simple rules to one conversation: empty turns, very short answers, very long conversations, refusal phrases ("as an AI"), and repetitive answers (few distinct words). Real pipelines go further: a judge model scores each example (Magpie appendix C), and a near-duplicate filter removes copies. The cell applies the rules and a near-duplicate check to the first exchange of each conversation.
 
 %% code
 reasons = Counter()
@@ -474,15 +496,23 @@ for index in duplicates[:3]:
     print("  ", repr(users[index][:100]))
 
 %% md
-The "repetitive answer" rule also removes good answers, for example one-word answers ("Yes") and code. A filter rule always trades false positives against false negatives. Examine a sample of what each rule removes before you trust it.
+The filters keep 1900 of 2000 first exchanges. But a rule is a blunt tool: the "repetitive answer" rule (few distinct words) also removes good answers, such as a one-word "Yes" or a block of code that reuses the same identifiers. Every filter rule trades false positives against false negatives, so look at a sample of what each rule removes before you trust it.
 
-The near-duplicates show a property of synthetic data: a generator model repeats famous puzzles (the bat and the ball, the snail in the well). Each copy adds the same answer again.
+The near-duplicates (47 of 2000) show a habit of synthetic data: a generator model loves famous puzzles, like the bat and the ball or the snail in the well. Each copy teaches the same answer again, which over-weights that one pattern.
 
 ### Decontamination
 
-A training example that contains a test question makes the test score too high (notebook 04, Section 6). Tülu 3 (Lambert et al., 2024, §3.2) uses this rule: "For each token in a test instance, we consider it to match a token in a train instance if the two instances share an 8-gram containing that token, and we consider the test instance itself to have significant overlap with a train instance if more than 50% of the test tokens have 8-gram matches with the same training instance." Tülu 3 compares the prompts only.
+There's one more kind of bad training example: one that contains a *test* question. Train on it, and the test score goes up for the wrong reason (notebook 04, Section 6). Tülu 3 (Lambert et al., 2024, §3.2) uses this rule: "For each token in a test instance, we consider it to match a token in a train instance if the two instances share an 8-gram containing that token, and we consider the test instance itself to have significant overlap with a train instance if more than 50% of the test tokens have 8-gram matches with the same training instance." Tülu 3 compares the prompts only.
+
+In plain words: slide a window of 8 words along the test question, mark every word that sits inside a window the training text also contains, and call the pair contaminated if more than half of the test words are marked. Why 8 words? A shared 8-word phrase is very unlikely by chance, but it survives small edits, such as changed numbers, that would defeat an exact-match check.
 
 ### ✍️ Exercise 3 ⭐⭐ — the 8-gram coverage
+
+Here is the check's own 10-word example, traced by hand:
+
+![The 8-grams of a 10-word test text, which ones the training text shares, and the flags they set](figures/21/ngram_coverage_trace.png)
+
+The test text has 10 − 8 + 1 = 3 windows. Only the first one (`a` to `h`) is in the training text's set of 8-grams, so it flags those 8 words, and the coverage is 8/10 = 0.8. Note that the flags are per *word*: if two matching windows overlapped, their shared words would still count once.
 
 Write `ngram_coverage(test_text, train_text, n)`. Use the words of `ref.words(text)` (lowercase letters and digits). Mark each word of the test text that is inside an n-gram that the training text also has. Return the marked fraction of the test words. Return 0 if the test text has fewer than n words.
 
@@ -550,7 +580,7 @@ passed(3)
 %% md
 ### 🔬 Test the claim: decontaminate the training sample against two benchmarks
 
-The cell compares the user turns of the 2000 training conversations with two benchmarks. These are the first 200 questions of GSM8K and the 541 prompts of IFEval, an instruction-following benchmark.
+The check above already showed the strength of the rule: a GSM8K question with every number changed still has coverage 0.89, so it's caught. Now the real use. The cell compares the user turns of the 2000 training conversations with two benchmarks: the first 200 questions of GSM8K, and the 541 prompts of IFEval, an instruction-following benchmark.
 
 %% code
 from datasets import load_dataset
@@ -574,14 +604,16 @@ print(f"IFEVAL: {closest[:230]!r}")
 print(f"coverage of the IFEval prompt: {ngram_coverage(closest, train_text):.2f}")
 
 %% md
-**Result.** No training conversation in this sample matches GSM8K. A few conversations of the `smol-contraints` subset match IFEval. The SmolTalk card says that this subset "has been decontaminated against IFEval". The rule flags these conversations anyway, because they share the long fixed phrases of the IFEval constraints ("Your entire response should be in English, and in all capital letters"). The question parts are different.
+**Result.** No training conversation in this sample matches GSM8K. But 19 conversations, all from the `smol-contraints` subset, are flagged against IFEval, and that's odd, because the SmolTalk card says this subset "has been decontaminated against IFEval". Read the printed pair and the puzzle resolves. The two texts ask completely different questions; what they share is the long, fixed wording of the IFEval constraints ("Your entire response should be in English, and in all capital letters"). That boilerplate alone covers 0.59 of the IFEval prompt, above the 0.5 line.
 
-This example shows the limit of an n-gram rule. It finds shared phrases, not shared tasks. Tülu 3 reports the same limit for the other direction: an embedding match finds paraphrases, but they "found it difficult to distinguish mere distributional similarity from actual paraphrasing" (§3.2). Decontamination is a decision about each benchmark, not a single number.
+So the rule did exactly what it was built to do, and it was still the wrong answer. An n-gram rule finds shared *phrases*, not shared *tasks*. The opposite tool fails the other way: Tülu 3 reports that an embedding match finds paraphrases, but they "found it difficult to distinguish mere distributional similarity from actual paraphrasing" (§3.2). Decontamination is a judgment you make for each benchmark, not a single number you compute once.
 
 %% md
 ### The data for the rest of the notebook
 
-The cell keeps the first exchange of each conversation that passes the filters and has at most 256 tokens. It shuffles them with a fixed seed. The last 32 are the held-out test set: no training run of this notebook sees them. `answer_ppl` is the perplexity of the answer tokens only, with the mask of Exercise 2.
+From here on we need a fixed dataset and one yardstick. The cell keeps the first exchange of each conversation that passes the filters and has at most 256 tokens (short enough for a CPU), and shuffles them with a fixed seed. The last 32 are the held-out test set: no training run of this notebook sees them.
+
+The yardstick is `answer_ppl`: the perplexity of the answer tokens only, with the mask of Exercise 2. It asks "how surprised is the model by the answers a good assistant actually gave?" The gap between the base model (8.23) and the instruct model (2.92) is the distance SFT has to cover.
 
 %% code
 examples = []  # (ids, labels, messages)
@@ -615,7 +647,7 @@ print(f"  instruct model: {answer_ppl(inst):6.2f}")
 
 ### The cost of full fine-tuning
 
-Full fine-tuning with AdamW stores, for each parameter, the weight, its gradient, a float32 master copy, and two Adam moments. `ref.memory_gb` counts the usual mixed-precision recipe: 16 bytes for each parameter, without activations.
+Why not simply train all the weights? Because training needs far more memory than the weights alone. Full fine-tuning with AdamW stores, for each parameter, the weight itself, its gradient, a float32 master copy, and two Adam moments. `ref.memory_gb` counts the usual mixed-precision recipe: 2 + 2 + 4 + 8 = 16 bytes for each parameter, before any activations. The weight is only 2 of those 16 bytes.
 
 %% code
 for name, n_params in [
@@ -631,7 +663,19 @@ for name, n_params in [
 print("(LoRA parameters = 0.5% of the model; no activations, no batch)")
 
 %% md
-The QLoRA paper gives "more than 780 GB of GPU memory" for 16-bit fine-tuning of a 65B model (QLoRA §1). The cost model gives about 1040 GB because it adds a float32 master copy. Both numbers show the same fact: full fine-tuning of a large model needs many GPUs. LoRA removes the optimizer cost. QLoRA also removes most of the weight cost: the 65B model fits in 48 GB before activations.
+![Weights against gradients and optimizer state for full fine-tuning, LoRA, and QLoRA](figures/21/memory_budget.png)
+
+The orange part of each bar is the gradients and the optimizer state; the brown part is the weights. For full fine-tuning the orange part dominates: 910 of the 1040 GB for the 65B model. The QLoRA paper gives "more than 780 GB of GPU memory" for 16-bit fine-tuning of a 65B model (QLoRA §1); our cost model is higher because it adds a float32 master copy. Either way, the conclusion is the same: full fine-tuning of a large model needs a rack of GPUs.
+
+Now read the bars downward. LoRA freezes the weights and trains a small add-on (0.5% of the model's size here), so the orange part almost vanishes, and what's left is the frozen weights. QLoRA then stores those frozen weights in about 4 bits instead of 16, and the 65B model drops to 38.7 GB, under the red line of one 48 GB GPU, before activations. The rest of this section builds LoRA; Section 5 builds the 4-bit storage.
+
+### The idea: learn the change, not the weights
+
+Fine-tuning starts from a weight $W_0$ that is already good and nudges it to $W_0 + \Delta W$. Full fine-tuning lets $\Delta W$ be any matrix of the same size, $d_{out} \times d_{in}$ numbers. LoRA bets that the nudge doesn't need that much freedom: that $\Delta W$ is close to a **low-rank** matrix, one that can be written as a tall thin matrix $B$ times a short wide matrix $A$.
+
+![W0 plus the update s·BA, with the shapes of W0, B, and A](figures/21/lora_shapes.png)
+
+The shapes are the whole trick. $B$ is $d_{out} \times r$ and $A$ is $r \times d_{in}$, so $BA$ has the full shape $d_{out} \times d_{in}$ of $W_0$ and can be added to it, but it's built from only $r(d_{in} + d_{out})$ numbers. A rank-$r$ matrix can only push its input in $r$ directions: $A$ reads $r$ numbers out of the input, and $B$ writes them back into the $d_{out}$ output dimensions. The bet is that adapting a model to chat needs only a few such directions per layer. The end of this section tests that bet on the real SFT update of SmolLM2.
 
 ### 📐 Notation
 
@@ -646,7 +690,13 @@ The QLoRA paper gives "more than 780 GB of GPU memory" for 16-bit fine-tuning of
 
 $$\mathbf{h} = W_0\mathbf{x} + \Delta W\mathbf{x} = W_0\mathbf{x} + s\,B(A\mathbf{x}).$$
 
-The paper writes $h = W_0x + BAx$ (LoRA §4.1, Eq. 3) for a column vector $\mathbf{x}$. In code, a batch of row vectors gives `base(x) + s * (x @ A.T) @ B.T`. LoRA trains $r(d_{in} + d_{out})$ numbers instead of $d_{in}\,d_{out}$. For a $576 \times 576$ projection of SmolLM2 with $r = 8$, this is 9,216 instead of 331,776 numbers.
+The paper writes $h = W_0x + BAx$ (LoRA §4.1, Eq. 3) for a column vector $\mathbf{x}$. In code, `x` is a batch of row vectors, so every matrix appears transposed: `base(x) + s * (x @ A.T) @ B.T`. LoRA trains $r(d_{in} + d_{out})$ numbers instead of $d_{in}\,d_{out}$. For a $576 \times 576$ projection of SmolLM2 with $r = 8$, that's $8 \cdot (576 + 576) = 9{,}216$ instead of 331,776 numbers, 36 times fewer.
+
+**The order of the multiplications.** The formula has the brackets in a specific place, $B(A\mathbf{x})$, and that placement is what makes LoRA cheap at training time:
+
+![The LoRA forward pass with shapes: a frozen path through W0 and a side path through the r-wide bottleneck](figures/21/lora_flow.png)
+
+The input goes two ways. The top path is the frozen layer, unchanged. The bottom path first squeezes `x` down to just $r$ numbers per token (`x @ A.T`), then expands them to $d_{out}$ (`@ B.T`), scales by $s$, and adds the result. The extra work is about $r(d_{in} + d_{out})$ multiply-adds per token. If you computed $BA$ first, you'd build a full $d_{out} \times d_{in}$ matrix at every call, which is as big as the weight you were trying not to train.
 
 ### ✍️ Exercise 4 ⭐⭐ — a LoRA layer
 
@@ -654,6 +704,12 @@ Complete `LoRALinear`:
 * `__init__`: only `A` and `B` train. They have the shapes and the init of the 📐 table: `A` gets the init of `nn.Linear` (`nn.init.kaiming_uniform_` with `a=math.sqrt(5)`), and `B` is zero. `self.scale` is $s = \alpha / r$.
 * `forward`: compute $\mathbf{h}$ from the formula above, for a batch of row vectors `x` of shape `(..., d_in)`.
 * `merge`: put $\Delta W$ into `base.weight`, so that the layer gives the same outputs with no LoRA path. `unmerge` (given) undoes it.
+
+Why merge at all? During training you want the two paths separate, because only $A$ and $B$ get gradients. After training, the side path is just overhead: an extra pair of matmuls in every layer. But $W_0\mathbf{x} + s\,B(A\mathbf{x}) = (W_0 + s\,BA)\mathbf{x}$, so you can fold the update into the weight once and serve a plain `nn.Linear`. Here it is with numbers you can check by hand:
+
+![A worked merge with a 2x3 weight and rank 1: the two paths and the merged weight give the same output](figures/21/lora_merge.png)
+
+With $s = 2$, $B = (1, 2)^\top$, and $A = (0.5, -1, 0)$, the update is $\Delta W = 2 \cdot BA$, and the merged weight is $W_0 + \Delta W$. For $\mathbf{x} = (1, 2, 1)$ both routes give $\mathbf{h} = (0, -5)$. Merging is also reversible: subtract the same $\Delta W$ and you get $W_0$ back, so one base model can switch between several adapters.
 
 %% code
 class LoRALinear(nn.Module):
@@ -816,19 +872,21 @@ assert torch.allclose(
 passed(4)
 
 %% md
-The check tests the two claims of LoRA §4.1. First, $B = 0$, "so ∆W = BA is zero at the beginning of training": the output of the LoRA model is exactly the base output. Second, there is "no additional inference latency": you "explicitly compute and store W = W0 + BA", and you "recover W0 by subtracting BA". Merge and unmerge give the same outputs (to float32 rounding), and unmerge gives back $W_0$.
+The check tests the two claims of LoRA §4.1. First, $B = 0$, "so ∆W = BA is zero at the beginning of training": the output of the LoRA model is exactly the base output, bit for bit. Second, there is "no additional inference latency": you "explicitly compute and store W = W0 + BA", and you "recover W0 by subtracting BA". Merge and unmerge give the same outputs (to float32 rounding), and unmerge gives back $W_0$.
 
 ### 🧭 Why this design? Why B = 0, and why not A = 0 too?
 
-**Why zero.** Fine-tuning starts from a good model. A random $\Delta W$ at step 0 adds noise to each layer, and the first steps then spend effort to remove it. With $B = 0$, the fine-tuned model **is** the pretrained model at step 0.
+**Why start at zero.** Fine-tuning starts from a model that's already good. A random $\Delta W$ at step 0 would add noise to every layer, and the first training steps would be spent cleaning up that noise instead of learning anything. With $B = 0$, $\Delta W = BA = 0$, and the fine-tuned model at step 0 **is** the pretrained model.
 
-**Why only one of them.** The gradients are $\partial\mathcal{L}/\partial B = s\,G\,(A\mathbf{x})^{\top}$ and $\partial\mathcal{L}/\partial A = s\,B^{\top}G\,\mathbf{x}^{\top}$, with $G = \partial\mathcal{L}/\partial\mathbf{h}$. If both are zero, both gradients are zero, and nothing ever trains. With $A$ random and $B = 0$, $B$ gets a gradient at step 1. Then $A$ gets a gradient from step 2. peft uses the same init ("initialize A the same way as the default for nn.Linear and B to zero", in `peft/tuners/lora/layer.py`).
+**Why only one of them.** Look at the gradients. With $G = \partial\mathcal{L}/\partial\mathbf{h}$,
+$$\frac{\partial\mathcal{L}}{\partial B} = s\,G\,(A\mathbf{x})^{\top}, \qquad \frac{\partial\mathcal{L}}{\partial A} = s\,B^{\top}G\,\mathbf{x}^{\top}.$$
+Each gradient has the *other* matrix in it. If $A = 0$ and $B = 0$, both gradients are zero, both matrices stay zero, and nothing ever trains: a saddle point you can't leave. With $A$ random and $B = 0$, the gradient of $B$ is nonzero at step 1 (it contains $A\mathbf{x} \neq 0$). After that step $B \neq 0$, so $A$ starts getting a gradient from step 2. One random matrix is enough to break the symmetry, and the zero in the other keeps the start exact. peft uses the same init ("initialize A the same way as the default for nn.Linear and B to zero", in `peft/tuners/lora/layer.py`).
 
-**Why the scale $\alpha/r$.** LoRA §4.1: "When optimizing with Adam, tuning α is roughly the same as tuning the learning rate". They "simply set α to the first r we try and do not tune it". rsLoRA (Kalajdzievski, 2023) shows that $\alpha/r$ makes the update too small at a large rank. It divides by $\sqrt{r}$ instead (`LoraConfig(use_rslora=True)` in peft).
+**Why the scale $\alpha/r$.** LoRA §4.1: "When optimizing with Adam, tuning α is roughly the same as tuning the learning rate". They "simply set α to the first r we try and do not tune it". The point of dividing by $r$ is that you can change the rank without re-tuning the learning rate, at least approximately. rsLoRA (Kalajdzievski, 2023) shows that $\alpha/r$ shrinks the update too much at a large rank, and divides by $\sqrt{r}$ instead (`LoraConfig(use_rslora=True)` in peft).
 
 ### 🔬 Test the claim: A = 0 and B = 0 never trains
 
-The cell trains the toy model to copy a random linear map, with three inits of LoRA.
+The gradient argument above is a proof, but it's worth seeing. The cell trains a single LoRA layer to reach a random rank-4 change of its base weight, with three inits. Then it asks the same question of the real model: how good is SmolLM2 + LoRA at step 0, before any training?
 
 %% code
 def toy_train(init, steps=150):
@@ -884,19 +942,27 @@ print(
 )
 
 %% md
-**Result.** With both matrices at zero, the loss never moves. With the LoRA init, the loss at step 0 is the loss of the base layer, and training finds the rank-4 change. In this toy task the base layer is far from the target, so a random start costs nothing: "both random" even ends lower.
+**Result.**
 
-The real model shows the cost. With the LoRA init, the model at step 0 is exactly the base model. With a random $B$, the noise of 210 layers adds up, and the model at step 0 is much worse than the base model. Training must first remove this damage.
+![Toy losses for the three inits, and the answer perplexity of SmolLM2 + LoRA at step 0](figures/21/lora_init.png)
+
+On the left, the red dashed line is the $A = B = 0$ init: flat at 3.47 for all 150 steps, exactly as the gradient argument says. The LoRA init (green) starts at the base layer's loss and finds the rank-4 change. In this toy task, a random start costs nothing: the base layer is far from the target anyway, and "both random" (orange) even ends lower.
+
+The right panel shows where the cost of a random start appears: in a real, already-good model. With the LoRA init, SmolLM2 at step 0 has an answer perplexity of 8.23, exactly the base model's. With a random $B$, the small random updates of 210 layers add up, and the step-0 perplexity jumps to 20.28. Training would have to repair that damage before it could make progress.
 
 ### Why a low rank is enough
 
-**Intrinsic dimension.** Aghajanyan et al., 2020, train only $d$ numbers $\theta_d$ and map them to all weights with a fixed random matrix $P$: $\theta = \theta_0 + P\theta_d$. They report that "only 200 trainable parameters randomly projected back into the full space" tune RoBERTa "to achieve 90% of the full parameter performance levels on MRPC". The change that fine-tuning needs lives in a small subspace.
+The whole method rests on the bet that $\Delta W$ is nearly low-rank. Is there a reason to believe it?
 
-**Intrinsic rank.** LoRA §4.1 makes a stronger guess: the change of each weight matrix also has a low rank. LoRA Table 6 supports it: on WikiSQL and MultiNLI, GPT-3 with $r = 1$ on $W_q$ and $W_v$ scores about the same as with $r = 64$. The authors also warn (footnote 6): "we do not expect a small r to work for every task or dataset". A new language, for example, needs a larger change.
+**Intrinsic dimension.** Aghajanyan et al., 2020, ran a striking experiment. They train only $d$ numbers $\theta_d$ and map them to *all* weights with a fixed random matrix $P$: $\theta = \theta_0 + P\theta_d$. They report that "only 200 trainable parameters randomly projected back into the full space" tune RoBERTa "to achieve 90% of the full parameter performance levels on MRPC". If 200 numbers in a random subspace get you that far, the change fine-tuning needs must live in a small subspace.
+
+**Intrinsic rank.** LoRA §4.1 makes a stronger, more specific guess: the change of *each weight matrix* also has a low rank. LoRA Table 6 supports it: on WikiSQL and MultiNLI, GPT-3 with $r = 1$ on $W_q$ and $W_v$ scores about the same as with $r = 64$. The authors also warn (footnote 6): "we do not expect a small r to work for every task or dataset". Teaching a model a new language, for example, needs a larger change than teaching it a reply format.
 
 ### 🔬 Test the claim: the real SFT update of SmolLM2 is low-rank
 
-Hugging Face made SmolLM2-135M-Instruct from SmolLM2-135M with SFT, then DPO (smol-smoltalk card). All weights changed, the embeddings too (the cell shows the size of the change). Thus $\Delta W = W_{\text{instruct}} - W_{\text{base}}$ is a real update with no rank limit. The cell measures the part of the energy $\lVert\Delta W\rVert_F^2$ in the top-$k$ singular values. It compares this part with a random matrix of the same shape. Then it keeps only the top-$k$ part of each $\Delta W$ and measures the answer perplexity.
+We can test the guess on a real update. Hugging Face made SmolLM2-135M-Instruct from SmolLM2-135M with SFT, then DPO (smol-smoltalk card), with full fine-tuning: every weight changed, the embeddings too (the cell shows the size of the change). So $\Delta W = W_{\text{instruct}} - W_{\text{base}}$ is a real update that had no rank limit at all. If it turns out to be nearly low-rank anyway, that's evidence for LoRA's bet.
+
+How do you measure "nearly low-rank"? The singular values $\sigma_1 \ge \sigma_2 \ge \dots$ of a matrix say how much it stretches along each of its directions, and $\lVert\Delta W\rVert_F^2 = \sum_i \sigma_i^2$. The **energy** in the top $k$ is $\sum_{i \le k}\sigma_i^2 / \sum_i \sigma_i^2$: the fraction of the matrix that its best rank-$k$ approximation keeps. A matrix of rank $k$ has all its energy in the top $k$. A random matrix spreads its energy over all directions, so it's the baseline to beat. The cell measures the energy of three real updates, then keeps only the top-$k$ part of each $\Delta W$ and measures the answer perplexity.
 
 %% code
 base_weights = base.state_dict()
@@ -926,7 +992,9 @@ for key in [
     )
 
 %% md
-The update has more of its energy in a few directions than a random matrix, most clearly in the first attention layer. But the energy is not concentrated in a very small rank. The perplexity test that follows measures what matters: does the low-rank part keep the behavior?
+![The energy of the real SFT update in its top 8 and top 32 singular values, against a random matrix](figures/21/delta_energy.png)
+
+The purple bars are always higher than the gray ones, so the real update *is* more concentrated than noise. In the first attention layer the effect is strong: 64% of the energy in just 8 of 576 directions, against 5% for noise. But deeper in the network it fades: the `down_proj` of layer 15 keeps only 21% in its top 32. So the honest summary is "more low-rank than random, but not rank 8". Energy is only a proxy, though. The cell that follows measures what matters: does the low-rank part keep the *behavior*?
 
 %% code
 ppl_base = answer_ppl(base)
@@ -962,14 +1030,20 @@ for rank in [8, 32, 128, None]:
 del mixed, svds
 
 %% md
-**Result.** The full update of the linear layers moves the answer perplexity most of the way from the base model to the instruct model. The rest comes from the embeddings and the norms. The rank-limited parts give less: about 30% of the way at rank 8, more than half at rank 32, and about 80% at rank 128. The largest rank of these matrices is 576.
+**Result.**
 
-Thus the update of full fine-tuning is not of rank 8. This does not contradict LoRA. SVD takes the best rank-$k$ part of an update that full training found without a rank limit. LoRA searches for its own update inside the rank-$r$ space from the start. Section 6 measures what a rank-16 LoRA finds.
+![Answer perplexity of the base model plus the best rank-k part of the real update, for k = 8, 32, 128, and full](figures/21/rank_k_perplexity.png)
+
+The full update of the 7 linear layers of each block (the "full ΔW" bar) moves the answer perplexity 88% of the way from the base model to the instruct model; the last 12% comes from the embeddings and the norms, which this test leaves at their base values. The rank-limited parts give less: 29% of the way at rank 8, 57% at rank 32, and 78% at rank 128. (The largest possible rank of these matrices is 576.)
+
+So the update that full fine-tuning found is clearly not a rank-8 update. Does that sink LoRA? No, and the reason is subtle. SVD takes the best rank-$k$ slice of an update that was found *without* a rank limit, an update free to spread itself over all directions. LoRA never had that freedom: it searches for its own update inside the rank-$r$ space from step 0, and the optimizer puts what it can into those $r$ directions. Those are different questions, and Section 6 measures what a rank-16 LoRA actually finds.
 
 ---
 ## 5. QLoRA: a 4-bit frozen base
 
-LoRA trains a few parameters, but the frozen weights still use 2 bytes each. QLoRA (Dettmers et al., 2023) stores them in 4 bits and keeps LoRA in 16 bits. Its abstract says this "reduces memory usage enough to finetune a 65B parameter model on a single 48GB GPU". It has three parts: the **NF4** data type, **double quantization**, and **paged optimizers**.
+Look back at the memory figure: after LoRA, almost all the memory is the frozen weights, still at 2 bytes each. They don't train, so they don't need to be precise enough for small gradient updates; they only need to be precise enough to compute with. QLoRA (Dettmers et al., 2023) takes that opening. It stores the frozen weights in 4 bits and keeps LoRA in 16 bits. Its abstract says this "reduces memory usage enough to finetune a 65B parameter model on a single 48GB GPU". It has three parts: the **NF4** data type, **double quantization**, and **paged optimizers**.
+
+The core question of 4-bit storage: you get only $2^4 = 16$ distinct values per weight. Which 16 values should they be, and how do you map millions of real numbers onto them?
 
 ### 📐 Notation
 
@@ -982,7 +1056,15 @@ LoRA trains a few parameters, but the frozen weights still use 2 bytes each. QLo
 | $c_2$ | the absmax of each block (the first-level constant) | one per 64 weights |
 | $c_1$ | the scale of each group of 256 constants $c_2$ (double quantization) | one per 16,384 weights |
 
-**The idea of NF4.** Pretrained weights are close to a normal distribution with mean 0 (QLoRA §3, Appendix F). After a block is divided by its absmax, the values are in $[-1, 1]$ and keep this shape. A data type with equal probability mass in each bin uses the 16 codes best. QLoRA Eq. 4 puts the values at the midpoints of the quantiles of $\mathcal N(0, 1)$. Then it makes the type asymmetric to get an exact zero: "we create an asymmetric data type by estimating the quantiles qi of two ranges qi: 2k−1 for the negative part and 2k−1 + 1 for the positive part and then we unify these sets of qi and remove one of the two zeros".
+**Step one: blocks and absmax.** The 16 values live in $[-1, 1]$, but weights don't. So cut the weights into small blocks of 64, divide each block by its largest absolute value (its **absmax**), and store that one number alongside the block. Now every value of the block is in $[-1, 1]$, and the largest one is exactly ±1. Why small blocks? One large outlier sets the absmax of its whole block and squeezes all the other values toward 0, so a small block limits the damage of each outlier.
+
+**Step two: where to put the 16 values.** The obvious choice is to space them evenly, like INT4. But look at what the values in a block actually look like:
+
+![A histogram of a real weight matrix after absmax scaling, with the INT4 levels and the NF4 levels](figures/21/nf4_levels.png)
+
+Pretrained weights are close to a normal distribution with mean 0 (QLoRA §3, Appendix F), and they keep that bell shape after the scaling. (The spikes at ±1 are the absmax values themselves, one per block.) Evenly spaced levels waste their outer codes on the thin tails, where few weights live, and leave the crowded middle under-served: in the top panel, the busiest INT4 level takes 16% of all the weights. NF4 instead spaces the levels so that each one covers about the same *probability mass* of a normal distribution: dense near 0, sparse in the tails. Its busiest level takes only 10%. That's the sense in which NF4 "uses the 16 codes best".
+
+QLoRA Eq. 4 puts the values at the midpoints of the quantiles of $\mathcal N(0, 1)$. Then it makes the type asymmetric to get an exact zero: "we create an asymmetric data type by estimating the quantiles qi of two ranges qi: 2k−1 for the negative part and 2k−1 + 1 for the positive part and then we unify these sets of qi and remove one of the two zeros". In words: 8 quantiles for the positive side, 7 for the negative side, and one exact 0, which is 16 values. The exact zero matters, because zeros and padding should quantize with no error.
 
 ### ✍️ Exercise 5 ⭐⭐ — the NF4 values
 
@@ -1047,9 +1129,19 @@ passed(5)
 %% md
 ### ✍️ Exercise 6 ⭐⭐⭐ — blockwise NF4 and double quantization
 
+Now put the two steps together on one block. The figure uses 8 made-up weights so you can follow every number; the real block has 64, but nothing else changes.
+
+![One block through absmax scaling, nearest-level codes, and dequantization](figures/21/nf4_block_trace.png)
+
+Read it top to bottom. The absmax is 0.058, so dividing makes the fourth weight exactly 1.00. Each scaled value then snaps to its nearest NF4 level: −0.53 lands on level 2 (−0.5251), 0.21 on level 10 (0.2461), and so on. Only the codes (4 bits each) and the absmax are stored. To use the weight, look the code up in the 16-value table and multiply by the absmax. The bottom row is close to the top row but not equal; the difference is the quantization error. Notice what comes back exactly: the 0, and the absmax itself.
+
 **6a.** Write `nf4_quantize(w, block=64)`. Reshape `w` into rows of 64 values. Divide each row by its absmax. Give each value the index (0 to 15) of the nearest NF4 value. Return `(codes, absmax)`.
 
-**6b.** Double quantization (QLoRA §3): "Since the cFP32 2 are positive, we subtract the mean from c2 before quantization to center the values around zero and make use of symmetric quantization." Then it quantizes groups of 256 constants to 8 bits. Write `double_quantize(absmax, block=256)`. Subtract the mean. Pad to a multiple of 256 and reshape. Scale each group so that its absmax is 448, the largest value of FP8 E4M3. Store the result as `torch.float8_e4m3fn`. Return `(c2_fp8, c1, mean)`, where `c1` is the float32 scale of each group.
+**6b.** Now the absmax constants themselves. One float32 per 64 weights is 32/64 = 0.5 extra bits per weight, which is 12% on top of the 4 bits. Double quantization quantizes the constants too (QLoRA §3): "Since the cFP32 2 are positive, we subtract the mean from c2 before quantization to center the values around zero and make use of symmetric quantization." Then it quantizes groups of 256 constants to 8 bits, with one float32 scale per group.
+
+![Where the bits of one weight go, without and with double quantization](figures/21/double_quant_bits.png)
+
+Write `double_quantize(absmax, block=256)`. Subtract the mean. Pad to a multiple of 256 and reshape. Scale each group so that its absmax is 448, the largest value of FP8 E4M3. Store the result as `torch.float8_e4m3fn`. Return `(c2_fp8, c1, mean)`, where `c1` is the float32 scale of each group.
 
 %% code
 FP8_E4M3_MAX = 448.0  # the largest finite value of torch.float8_e4m3fn
@@ -1107,7 +1199,7 @@ def double_dequantize(c2, c1, mean, n):
     return centered + mean
 
 %% hint
-For 6a: the absmax of a block is the largest $|w|$ in the block. After the division, each value is in $[-1, 1]$, the range of the NF4 values, and the largest value of the block becomes exactly ±1. Thus the absmax itself is stored with no error (the check tests this). A `clamp_min` on the absmax prevents a division by zero for a block of zeros.
+For 6a: the absmax of a block is the largest $|w|$ in the block. After the division, each value is in $[-1, 1]$, the range of the NF4 values, and the largest value of the block becomes exactly ±1. Thus the absmax itself is stored with no error (the check tests this). A block of zeros has absmax 0, and 0/0 gives NaN, which then spreads into every output that uses the weight. A `clamp_min` on the absmax prevents this, and the block still dequantizes to zeros, because 0 times any scale is 0.
 
 %% hint
 For 6a: "the nearest value" means the smallest $|x - q_j|$ over the 16 values $q_j$. You can compute all 16 distances for all values at once with broadcasting, because a `(n_blocks, block, 1)` tensor minus a `(16,)` tensor gives `(n_blocks, block, 16)`. Then the code of each value is the index of its smallest distance, which `argmin` over the last dimension gives.
@@ -1169,7 +1261,9 @@ print(
 passed(6)
 
 %% md
-bitsandbytes stores the second-level constants with its own 8-bit "dynamic" code, not with FP8 E4M3. The paper says "8-bit Floats". Both are 8-bit codes with a float32 scale for each group of 256. Thus the memory is the same. Only the small rounding of the constants is different.
+Your NF4 matches bitsandbytes to $1.8 \cdot 10^{-7}$, and the relative error of the whole matrix is about 9%. The double-quantized constants are off by at most 5%, which is small compared with the rounding of the weights themselves.
+
+One honest difference: bitsandbytes stores the second-level constants with its own 8-bit "dynamic" code, not with FP8 E4M3. The paper says "8-bit Floats". Both are 8-bit codes with a float32 scale for each group of 256, so the memory is the same; only the small rounding of the constants differs.
 
 ### 🧮 The memory of the constants
 
@@ -1194,7 +1288,7 @@ print(
 %% md
 ### 🔬 Test the claim: NF4 is better than uniform 4-bit for weights
 
-The cell quantizes the 7 linear layers of all 30 blocks of SmolLM2-135M-Instruct with two 4-bit types and the same block of 64:
+The histogram argued that NF4 should fit the weights better. Here's the test. The cell quantizes the 7 linear layers of all 30 blocks of SmolLM2-135M-Instruct with two 4-bit types and the same block of 64, so the only difference is where the levels sit:
 * **INT4**: 15 equally spaced levels from −1 to 1 (`ref.int4_absmax`).
 * **NF4**: the 16 normal quantiles of Exercise 5.
 
@@ -1224,13 +1318,17 @@ for name, roundtrip in [("INT4", ref.int4_absmax), ("NF4", ref.nf4_roundtrip)]:
     del quantized_model
 
 %% md
-**Result.** NF4 has a smaller weight error than INT4 with the same bits and the same block. The perplexity of the NF4 model is closer to the float32 model. QLoRA §4 reports the same order (Table 2: mean Pile perplexity 34.34 for Int4 and 27.41 for NF4 with double quantization, for models from 125M to 13B).
+**Result.** With the same bits and the same blocks, NF4 has a smaller weight error than INT4 (0.0935 against 0.1128), and its model is much closer to the float32 model (answer perplexity 3.58 against 4.14, from 2.92). Putting the levels where the weights are pays off. QLoRA §4 reports the same order (Table 2: mean Pile perplexity 34.34 for Int4 and 27.41 for NF4 with double quantization, for models from 125M to 13B).
 
-Both 4-bit models of this 135M model are clearly worse than the float32 model. QLoRA trains LoRA on top of the 4-bit model, and QLoRA §4 reports that this recovers the quality of 16-bit fine-tuning.
+But don't miss the other half of the result: both 4-bit versions of this 135M model are clearly worse than float32. 4 bits is lossy. QLoRA's answer is to train LoRA *on top of* the 4-bit model, so the adapter can learn to compensate, and QLoRA §4 reports that this recovers the quality of 16-bit fine-tuning.
 
 ### QLoRA = a frozen NF4 base + LoRA in 16 bits
 
-QLoRA Eq. 5: $Y = X\,\text{doubleDequant}(c_1, c_2, W_{\text{NF4}}) + X L_1 L_2$. The forward pass makes a 16-bit copy of each weight from its 4-bit codes, only for the time of one matrix multiplication. The gradient flows through this copy to the input of the layer, and the LoRA matrices $L_1, L_2$ get their gradient. The 4-bit codes get no gradient. `ref.NF4Linear` does this on a CPU.
+QLoRA Eq. 5 puts the pieces together: $Y = X\,\text{doubleDequant}(c_1, c_2, W_{\text{NF4}}) + X L_1 L_2$.
+
+![The QLoRA forward pass: dequantize the stored weight for one matmul, add the 16-bit LoRA path](figures/21/qlora_flow.png)
+
+The key point is the difference between *storage* and *compute*. The weights sit in memory as 4-bit codes with their constants (red box). For each matrix multiplication, the forward pass rebuilds a temporary 16-bit copy, multiplies, and throws the copy away. The LoRA path ($L_1, L_2$ are LoRA's $A^\top$ and $B^\top$) runs in 16 bits beside it. In the backward pass, the gradient flows through the temporary copy to the layer's input, so earlier layers still learn, and $L_1, L_2$ get their gradients; the 4-bit codes get none. The price is the extra dequantization work in every forward and backward pass. `ref.NF4Linear` does all this on a CPU.
 
 %% code
 qbase = ref.quantize_linears(copy.deepcopy(base))
@@ -1265,7 +1363,9 @@ print(
 del qbase, qlora_params, nf4_layers
 
 %% md
-The third part of QLoRA, **paged optimizers**, uses NVIDIA unified memory. It moves the optimizer state to CPU RAM when the GPU runs out of memory (QLoRA §3). It has no CPU equivalent. In bitsandbytes it is `bnb.optim.PagedAdamW` (and `PagedAdamW8bit`).
+The linear weights shrink from 212 MB to 55 MB, about the 4.127/16 ratio you'd predict, and one training step works: there's a finite loss and a nonzero gradient on the LoRA parameters, while the codes stay frozen.
+
+The third part of QLoRA, **paged optimizers**, solves a different problem: memory *spikes*. A long sequence can briefly need much more activation memory than average, and an out-of-memory error at that moment kills the run. Paged optimizers use NVIDIA unified memory to move the optimizer state to CPU RAM when the GPU runs out, and back when it's needed (QLoRA §3). It has no CPU equivalent. In bitsandbytes it is `bnb.optim.PagedAdamW` (and `PagedAdamW8bit`).
 
 The 🖥️ cell that follows runs real QLoRA with `bitsandbytes` and `peft` on a GPU.
 
@@ -1339,9 +1439,11 @@ torch.cuda.empty_cache()
 ---
 ## 6. A tiny SFT run on a CPU
 
-The cell fine-tunes the **base** model SmolLM2-135M with your `LoRALinear` on all 7 linear layers of each block ($r = 16$, $\alpha = 32$). The data is 320 first exchanges from smol-smoltalk, after the filters of Section 3. The run is one epoch: 40 steps of 8 examples. This is a very small run: Hugging Face trained SmolLM2-135M-Instruct on the full data (460k conversations), then with DPO.
+Time to use every piece at once: your template, your mask and loss, the filtered data, and your `LoRALinear`. The cell fine-tunes the **base** model SmolLM2-135M with LoRA on all 7 linear layers of each block ($r = 16$, $\alpha = 32$). The data is 320 first exchanges from smol-smoltalk, after the filters of Section 3. The run is one epoch: 40 steps of 8 examples.
 
-The evaluation uses `llmlab.eval`: the answer perplexity on 32 held-out examples, with a bootstrap confidence interval of the change for each example. A second test looks at the format: does the model learn to end its turn with `<|im_end|>`?
+Keep the scale in mind before you read the results. Hugging Face trained SmolLM2-135M-Instruct on the full data (460k conversations), then with DPO. This run sees 320. So the question isn't "do we match the instruct model?" (we won't), it's "which parts of chat behavior move first?"
+
+The evaluation uses `llmlab.eval`: the answer perplexity on 32 held-out examples, with a bootstrap confidence interval of the change for each example, so that we know whether the improvement is more than noise. A second test looks at the format: does the model learn to end its turn with `<|im_end|>`?
 
 %% code
 train_set = [(ids, labels) for ids, labels, _ in examples[:320]]
@@ -1408,11 +1510,11 @@ plt.show()
 %% md
 ### 🔬 Test the claim: SFT teaches the format first
 
-The Superficial Alignment Hypothesis says that SFT teaches mostly the format. The clearest part of the format is the end of the turn. The cell measures two numbers on the 32 held-out examples:
-* The probability that the model gives to `<|im_end|>` at the true end of the answer.
-* The perplexity of the answer without its last token: the content part.
+The perplexity fell from 8.23 to 5.17, and the bootstrap interval of the per-token NLL decrease, [0.448, 0.594] nats, is far from 0: the run learned something real. But *what*? The Superficial Alignment Hypothesis predicts that SFT teaches mostly the format. The clearest single piece of the format is the end of the turn, so we can split the answer in two and measure each part separately on the 32 held-out examples:
+* **Format:** the probability that the model gives to `<|im_end|>` at the true end of the answer.
+* **Content:** the perplexity of the answer without its last token.
 
-Then each model answers 8 held-out prompts with greedy decoding, up to 128 new tokens.
+Then each model answers 8 held-out prompts with greedy decoding, up to 128 new tokens, to see whether it actually stops.
 
 %% code
 @torch.no_grad()
@@ -1469,15 +1571,19 @@ for name, model in [("base", base), ("base + LoRA SFT", merged), ("instruct", in
     )
 
 %% md
-**Result.** The base model gives `<|im_end|>` almost no probability (about $10^{-4}$) at the end of an answer. After 40 steps on 320 examples, the probability is about 100 times larger (about 0.01), and the content perplexity also decreases. But the probability is still far below the probability of the instruct model. Thus in greedy decoding the LoRA model does not stop within 128 tokens in this sample: it continues a list or repeats a phrase.
+**Result.**
 
-This is an honest limit of a CPU run. The format and the content change together, and both are far from the instruct model, which Hugging Face trained on the full 460k conversations and then with DPO. A test with two epochs on the same 320 examples (not in this notebook) gave a probability of about 0.02 and no stops either. The SFT signal for the stop token is one token in each example, so it needs many more examples than this CPU run can use.
+![The probability of the stop token at the end of the answer, and the content perplexity, for the three models](figures/21/sft_format_result.png)
 
-The merge test shows the deployment path of LoRA §4.1. After the merge, the model has plain `nn.Linear` layers, the same outputs, and no extra cost at inference.
+The left panel is on a log scale, and it needs to be. The base model gives `<|im_end|>` almost no probability (about $10^{-4}$) at the end of an answer: it has never been taught that answers end. After 40 steps on 320 examples, the probability is about 100 times larger (0.013). The content perplexity also falls, from 6.63 to 5.01. But both are still far from the instruct model, which puts 0.70 on the stop token. An average of 0.013 isn't enough to win a greedy decision, so in this sample the LoRA model never stops within 128 tokens: it continues a list or repeats a phrase (the printed `* * * *` is an extreme case).
+
+This is an honest limit of a CPU run, and it partly contradicts the simple story. The format didn't move first while the content waited; the two moved together, and both are far from the instruct model. A test with two epochs on the same 320 examples (not in this notebook) gave a probability of about 0.02 and no stops either. Here's one reason the stop token is slow to learn: it's one token in each example, while the content is dozens. So in the masked loss, the stop token gets a tiny share of the signal, and it needs many more examples than this run can use.
+
+The merge test at the top of the cell shows the deployment path of LoRA §4.1. After the merge, the model has plain `nn.Linear` layers, the same outputs, and no extra cost at inference.
 
 ### 🧭 Why this design? Which layers get LoRA
 
-LoRA §7.1 puts LoRA on the attention weights only ($W_q$ and $W_v$) and reports that this is better than one weight type with a larger rank. QLoRA §4 found that this default was not enough for large models: "LoRA on all linear transformer block layers are required to match full finetuning performance". They also report that the rank $r$ does not change the result much (QLoRA Appendix A). This notebook puts LoRA on all 7 linear layers of each block, as QLoRA does.
+LoRA §7.1 puts LoRA on the attention weights only ($W_q$ and $W_v$) and reports that, for a fixed budget of trainable parameters, spreading a small rank over two weight types beats one weight type with a larger rank. QLoRA §4 found that this default was not enough for large models: "LoRA on all linear transformer block layers are required to match full finetuning performance". They also report that the rank $r$ does not change the result much (QLoRA Appendix A). Taken together, the lesson is that *where* the adapter sits matters more than how wide it is. This notebook puts LoRA on all 7 linear layers of each block, as QLoRA does.
 
 %% code
 del sft, merged, inst

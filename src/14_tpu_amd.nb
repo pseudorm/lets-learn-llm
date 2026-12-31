@@ -1,12 +1,14 @@
 %% md
 # 14 — TPU and AMD compared
 
-Notebooks 12 and 13 wrote kernels for NVIDIA GPUs and for Trainium. This notebook looks at the two other large families of AI accelerators: Google TPUs and AMD Instinct GPUs. You do not need either one. Each idea comes with a version that runs on a CPU:
+Notebooks 12 and 13 wrote kernels for NVIDIA GPUs and for Trainium. This notebook looks at the other two big families of AI accelerators: Google TPUs and AMD Instinct GPUs. The point isn't to learn two more APIs. It's to see which ideas carry over between all four machines (tiling, arithmetic intensity, Megatron sharding) and which are tied to one vendor's hardware (a giant systolic array, 64-wide wavefronts, static shapes).
 
-* The TPU matrix unit (MXU) becomes a cycle-by-cycle NumPy simulation.
-* JAX Pallas kernels run in **interpret mode** on the CPU. The TPU interpreter also checks TPU rules.
-* XLA sharding runs on 8 simulated CPU devices.
-* Triton compiles a kernel for AMD targets (`gfx942`, `gfx950`) without an AMD GPU. You read the machine code that it makes.
+You don't need either chip. Each idea comes with a version that runs on a CPU:
+
+* The TPU matrix unit (MXU) becomes a cycle-by-cycle NumPy simulation, so you can watch data move through it.
+* JAX Pallas kernels run in **interpret mode** on the CPU. The TPU interpreter goes further and also checks the TPU's rules, which catches bugs that the plain interpreter hides.
+* XLA sharding runs on 8 simulated CPU devices, and you read the collectives that the compiler inserts.
+* Triton compiles a kernel for AMD targets (`gfx942`, `gfx950`) without an AMD GPU, and you read the machine code it makes.
 
 | # | Exercise | Difficulty | Used again in |
 |---|---|---|---|
@@ -31,7 +33,7 @@ The reference code is in `llmlab/pallas_kernels.py` and `llmlab/pallas_kernels_t
 %% md
 ## 0. Setup
 
-JAX makes its devices when you import it. The flag `--xla_force_host_platform_device_count=8` tells XLA to show the CPU as 8 devices. Thus you must set the flag **before** the first `import jax`. Section 4 uses the 8 devices as a small "TPU slice".
+JAX creates its list of devices at the moment you import it, and never looks again. The flag `--xla_force_host_platform_device_count=8` tells XLA to present the one CPU as 8 devices, so it has to be set **before** the first `import jax`; setting it later does nothing. Section 5 uses those 8 fake devices as a small "TPU slice".
 
 %% code
 import math
@@ -62,21 +64,21 @@ print(
 ---
 ## 1. The TPU at a glance
 
-A TPU chip has one or two **TensorCores**. Each TensorCore has three compute units and a fast on-chip memory:
+A GPU is a crowd of many small cores. A TPU is the opposite bet: a few very large, very simple units, fed by a compiler that plans every data movement in advance. A TPU chip has one or two **TensorCores**, and each TensorCore looks like this:
 
-```
-HBM (16 – 192 GiB per chip) ──DMA──► VMEM (on-chip SRAM, tens of MiB)
-                                       │
-                 ┌─────────────────────┼──────────────────────┐
-                 ▼                     ▼                      ▼
-          MXU (systolic array)   VPU (vector unit)      scalar unit
-          matmul, f32 accumulate  shape (8, 128):        control, addresses,
-          128x128 or 256x256      8 sublanes x 128 lanes the loop over the grid
-```
+![One TPU TensorCore: HBM, DMA to VMEM, then the MXU, the VPU, and the scalar unit](figures/14/tpu_core.png)
 
-Chips connect directly to their neighbors with the **inter-chip interconnect (ICI)**. The links form a 2D torus (v5e, v6e) or a 3D torus (v5p, TPU7x).
+Read it from left to right. The weights and activations live in HBM, which is large but slow. A DMA engine copies **blocks** of them into VMEM, a small on-chip scratchpad. Then three units work on what's in VMEM:
 
-These numbers are from the Google Cloud TPU documentation (pages for v5e, v5p, v6e, and TPU7x, read in December 2026). The values are per chip.
+* the **MXU**, a systolic array that does nothing but matmuls (Section 2 takes it apart),
+* the **VPU**, a vector unit of shape (8 sublanes, 128 lanes) for everything else: softmax, norms, element-wise adds,
+* the **scalar unit**, which runs the control flow, computes addresses, and steps through the loop of a Pallas grid (Section 4).
+
+The important word in the figure is "no cache". Nothing on a TPU guesses what to keep close; the compiler, or you in Pallas, decides which block sits in VMEM at each moment. Most of this notebook follows from that one choice.
+
+Chips talk to their neighbors directly over the **inter-chip interconnect (ICI)**. The links form a 2D torus (v5e, v6e) or a 3D torus (v5p, TPU7x), which matters for sharding in Section 5.
+
+These numbers are from the Google Cloud TPU documentation (pages for v5e, v5p, v6e, and TPU7x, read in December 2026). The values are per chip. Two columns are worth comparing as you read: the peak FLOP/s and the HBM bandwidth. Their ratio, the "ridge point", decides in Section 4 how large a block must be to keep the chip busy.
 
 | | v5e | v5p | v6e (Trillium) | TPU7x (Ironwood) |
 |---|---|---|---|---|
@@ -90,7 +92,7 @@ These numbers are from the Google Cloud TPU documentation (pages for v5e, v5p, v
 | Chips per pod | 256 | 8,960 | 256 | 9,216 |
 | ICI topology | 2D torus | 3D torus | 2D torus | 3D torus |
 
-Google announced the eighth generation in April 2026 as two chips. **TPU 8t** (training) has 216 GB of HBM, 6,528 GB/s, 12.6 PFLOP/s of FP4, and 128 MB of VMEM. **TPU 8i** (inference) has 288 GB, 8,601 GB/s, 10.1 PFLOP/s of FP4, and 384 MB of on-chip SRAM (Google Cloud blog, "TPU 8t and TPU 8i technical deep dive"). This notebook uses the earlier generations because their documentation is complete.
+Google announced the eighth generation in April 2026 as two chips. **TPU 8t** (training) has 216 GB of HBM, 6,528 GB/s, 12.6 PFLOP/s of FP4, and 128 MB of VMEM. **TPU 8i** (inference) has 288 GB, 8,601 GB/s, 10.1 PFLOP/s of FP4, and 384 MB of on-chip SRAM (Google Cloud blog, "TPU 8t and TPU 8i technical deep dive"). This notebook sticks to the earlier generations, because their documentation is complete.
 
 ### 📐 Notation
 
@@ -107,25 +109,35 @@ Google announced the eighth generation in April 2026 as two chips. **TPU 8t** (t
 ---
 ## 2. The MXU is a systolic array
 
-A matmul needs each weight many times. A normal processor reads each value from memory each time. The first TPU paper says: "As reading a large SRAM uses much more power than arithmetic, the matrix unit uses systolic execution to save energy by reducing reads and writes of the Unified Buffer" (Jouppi et al., 2017, §2).
+**The problem.** In $Y = XW$ with $M$ input rows, every weight $W_{ij}$ is used $M$ times, and every input value $X_{mi}$ is used $n$ times. A normal processor fetches the operands from memory (or a register file) for every single multiply. That fetch, not the multiply, is what costs energy. The first TPU paper puts it plainly: "As reading a large SRAM uses much more power than arithmetic, the matrix unit uses systolic execution to save energy by reducing reads and writes of the Unified Buffer" (Jouppi et al., 2017, §2).
 
-In a **weight-stationary** systolic array, PE $(i, j)$ holds one weight $W_{ij}$. Each cycle, every PE does three things:
+**The idea.** Build a grid of $n \times n$ tiny multiply-add cells (processing elements, PEs), and instead of fetching values, *pass them along*. In a **weight-stationary** array, PE $(i, j)$ loads one weight $W_{ij}$ and keeps it. Then, every clock cycle, every PE does the same three things:
 
-1. It takes an input value $x$ from its left neighbor and gives it to its right neighbor on the next cycle.
+1. It takes an input value $x$ from its left neighbor (and hands it to its right neighbor on the next cycle).
 2. It takes a partial sum $p$ from its upper neighbor.
-3. It gives $p + x \cdot W_{ij}$ to its lower neighbor.
+3. It hands $p + x \cdot W_{ij}$ to its lower neighbor.
 
-A value $X_{mi}$ enters row $i$ on the left. It meets the weights $W_{i0}, W_{i1}, \dots$ one cycle after the other. The partial sum of output $Y_{mj}$ moves down column $j$ and collects $X_{mi} W_{ij}$ in each row. After $n$ rows it is complete.
+Think of a bucket brigade. An input value $X_{mi}$ enters row $i$ on the left and walks right, meeting $W_{i0}, W_{i1}, \dots$ one cycle after another. Meanwhile the running sum for output $Y_{mj}$ walks down column $j$, picking up one term $X_{mi} W_{ij}$ in each row. When it falls out the bottom after $n$ rows, it is the complete dot product. Each value was read from SRAM once and then reused by passing it from neighbor to neighbor.
 
-The input row $i$ must start $i$ cycles late (the **skew**), so that $X_{mi}$ and the partial sum of $Y_{mj}$ are in PE $(i, j)$ at the same cycle $t = m + i + j$. The paper says that a multiply-accumulate "moves through the matrix as a diagonal wavefront" (§2).
+Here is one cycle of a 3 × 3 array, drawn as what happens to the whole register arrays at once:
+
+![One clock cycle as whole-array shifts: inputs shift right, partial sums shift down, then add x times W](figures/14/systolic_shift.png)
+
+Look at the top row first: every input moves one PE right, the right-hand column falls off, and the new values `x_left` enter on the left. Below, every partial sum moves one PE down, row 0 gets zeros (nothing is above it), and then each PE adds its own product. Because all PEs move in lock-step, "move every value by one PE" is just a shift of a NumPy array. That's the key to Exercise 1.
+
+**The timing trick: the skew.** For the sum to be right, the input $X_{mi}$ and the partial sum of $Y_{mj}$ must be in PE $(i, j)$ *in the same cycle*. The inputs travel right and the sums travel down, so they only meet if input row $i$ starts $i$ cycles late. With that **skew**, $X_{mi}$ is in PE $(i, j)$ at cycle $t = m + i + j$ (the deep dive below proves it). Draw which input row is in which PE over time and you get a diagonal band sweeping through the array:
+
+![The diagonal wavefront: which input row is in each PE at each cycle, for M = 3 and n = 3](figures/14/systolic_wavefront.png)
+
+The paper describes exactly this picture: a multiply-accumulate "moves through the matrix as a diagonal wavefront" (§2). Notice the counts under each frame: 1, 3, 6, 7, 6, 3, 1 busy PEs out of 9. The array spends cycles filling up and draining, and only in the middle is it nearly full. That waste is the subject of the first 🔬 test.
 
 ### ✍️ Exercise 1 ⭐⭐ — one clock cycle of the array
 
-Write `systolic_step`. It gets the registers after cycle $t-1$ and the new left-edge inputs. It returns the registers after cycle $t$:
+Write `systolic_step`. It gets the registers after cycle $t-1$ and the new left-edge inputs, and returns the registers after cycle $t$:
 * `x_reg[i, j]`: the input value that is in PE $(i, j)$.
-* `p_reg[i, j]`: the partial sum that PE $(i, j)$ gives to the PE below it.
+* `p_reg[i, j]`: the partial sum that PE $(i, j)$ hands to the PE below it.
 
-The driver `run_systolic` makes the skew and collects the outputs at the bottom. It is complete.
+The figure of one cycle above is the whole exercise: two shifts and one element-wise multiply-add. The driver `run_systolic` is complete; it builds the skew and collects the outputs at the bottom edge.
 
 %% code
 def systolic_step(x_reg, p_reg, W, x_left):
@@ -205,11 +217,13 @@ passed(1)
 %% md
 ### 🔬 Test the claim: the array is full only when $M$ is large
 
-The array needs $M + 2n - 2$ cycles for $M$ input rows. During the first $2n-2$ cycles it fills, and during the last ones it drains. Thus the fraction of busy PEs over the whole run is
+The wavefront figure already shows the problem in miniature. Each PE does useful work for exactly $M$ cycles (once per input row), so the useful work is $M n^2$ PE-cycles. But the whole run takes $M + 2n - 2$ cycles, because the first input needs $2n - 2$ extra cycles to cross the array diagonally, and during that time most PEs are idle. So the fraction of busy PEs is
 
 $$U(M, n) = \frac{M\,n^2}{n^2\,(M + 2n - 2)} = \frac{M}{M + 2n - 2}.$$
 
-The cell counts the busy PEs in each cycle of the simulation. Then it prints $U$ for real MXU sizes.
+Check it on the figure: $M = 3$, $n = 3$ gives $3 / 7$, and indeed the busy counts add up to $27$ out of $7 \times 9 = 63$ PE-cycles. The formula says the fill and drain are a fixed cost of about $2n$ cycles, so they only fade away when $M$ is much larger than $2n$. For a real MXU, $2n$ is 254 or 510.
+
+The cell counts the busy PEs in each cycle of the simulation, compares the total with the formula, and then prints $U$ for real MXU sizes.
 
 %% code
 _, _, busy_per_cycle = ref.systolic_matmul(
@@ -231,11 +245,19 @@ for M in [8, 64, 256, 1024, 8192]:
     print(f"{M:9d} {M / (M + 254):9.1%} {M / (M + 510):9.1%}")
 
 %% md
-**Result.** The simulation and the formula agree. When $M$ is 8, a 256 × 256 MXU is busy for less than 2% of the time. This is the systolic form of a fact from notebook 11: decoding with a small batch is limited by memory, not by compute. The real TPU makes the cost smaller: the matrix unit "holds one 64 KiB tile of weights plus one for double-buffering" (§2), so it loads the next weights while the current ones work, and it streams many row blocks through the same weights. The fill and drain still cost time, so a TPU needs large batches.
+**Result.** The bar chart has the shape of the wavefront: a ramp up, a flat top where all 16 PEs work, and a ramp down. The simulation and the formula agree at 0.667. The table is the sobering part, and it's easier to see as a curve:
+
+![Busy fraction M/(M+2n-2) against M for n = 128 and n = 256, with the printed values](figures/14/systolic_utilization.png)
+
+With $M = 8$ rows, a 256 × 256 MXU is busy 1.5% of the time; it only passes 90% somewhere past $M = 4000$. The gray band is where LLM decoding with a small batch lives (one new token per sequence per step). This is the systolic form of a fact from notebook 11: decoding with a small batch is limited by memory, not by compute, and a bigger matrix unit doesn't help it.
+
+The real TPU softens the cost. Its matrix unit "holds one 64 KiB tile of weights plus one for double-buffering" (§2), so it loads the next weights while the current ones work, and it streams many row blocks through the same weights. But the fill and drain don't go away, which is why a TPU wants large batches.
 
 ### 🔬 Test the claim: a larger array is not always faster
 
-A matmul with $K \times N$ weights uses $\lceil K/n \rceil \cdot \lceil N/n \rceil$ weight tiles. A dimension that is not a multiple of $n$ gets padding. The TPU paper gives an example (§7): a 600 × 600 matrix takes "9 steps" on a 256 × 256 unit and "four steps" on a 512 × 512 unit, "but each step takes four times longer". The cell computes the padding cost for each MXU size.
+If small batches waste the array, why not just build a bigger one, so each tile does more work? Because weights rarely come in multiples of $n$. A matmul with $K \times N$ weights is cut into $\lceil K/n \rceil \cdot \lceil N/n \rceil$ weight tiles, and a dimension that isn't a multiple of $n$ gets padded with zeros. The PEs that multiply those zeros do real work for nothing.
+
+The TPU paper gives an example (§7): a 600 × 600 matrix takes "9 steps" on a 256 × 256 unit and "four steps" on a 512 × 512 unit, "but each step takes four times longer". The cell computes the padding cost for each MXU size.
 
 %% code
 print(f"{'MXU n':>6} {'tiles':>6} {'useful fraction':>16} {'relative time':>14}")
@@ -250,39 +272,49 @@ print(
 )
 
 %% md
-**Result.** With 512 × 512, only 34% of the multiply-adds are useful. The time model ($\text{tiles} \times n^2$) gives a ratio of 16/9 = 1.78 between 512 and 256. The paper measured 32 µs against 18 µs, the same ratio. This is one reason why the MXU stayed at 128 × 128 for several generations. v6e and TPU7x moved to 256 × 256, so a weight dimension that is a multiple of 256 is best on them.
+**Result.** Here are the same three cases drawn to scale:
+
+![A 600 x 600 matrix padded to 128, 256, and 512 tiles, with the useful fraction and the time of each](figures/14/mxu_padding.png)
+
+The gray area is the waste. On 128 × 128 tiles, 600 overshoots 5 × 128 = 640 by a thin strip, so 87.9% of the work is useful. On 512 × 512 tiles, 600 needs two tiles per side (1024), and only 34% of the work is useful. The simple time model ($\text{tiles} \times n^2$) gives a ratio of 16/9 = 1.78 between 512 and 256, and the paper measured 32 µs against 18 µs: the same ratio. So the bigger array really was slower on this matrix.
+
+This is one reason the MXU stayed at 128 × 128 for several generations. v6e and TPU7x moved to 256 × 256, so on those chips a weight dimension that is a multiple of 256 is best. Model designers pick sizes like 4096 or 14336 partly for this reason.
 
 ### 🧭 Why this design? A systolic array instead of many small cores
 
-**The problem.** A neural network spends most of its time in matmuls. A matmul reuses each value many times. In a GPU, each Tensor Core reads its operands from registers, and the registers get them from shared memory. All of this movement costs energy.
+**The problem.** A neural network spends most of its time in matmuls, and a matmul reuses each value many times. On a GPU, each Tensor Core reads its operands from registers, which get them from shared memory, which gets them from HBM. Every hop costs energy, and it happens again for every small tile.
 
-**The TPU choice.** A systolic array moves each value from one PE to the next. A weight is read from SRAM once and then used $M$ times. An input is read once and used $n$ times. The paper says that "the 24 MiB Unified Buffer is almost a third of the die and the Matrix Multiply Unit is a quarter" (§2). Control logic is small, because the array does one thing.
+**The TPU choice.** A systolic array replaces those reads with hand-offs between neighbors. A weight is read from SRAM once and then used $M$ times; an input is read once and used $n$ times. The chip spends its area on memory and multipliers, not on control: the paper says that "the 24 MiB Unified Buffer is almost a third of the die and the Matrix Multiply Unit is a quarter" (§2). The control logic stays small because the array only ever does one thing.
 
-**The cost.** The array is fast only for large, regular matmuls. A small batch leaves it empty (first experiment). Shapes that are not multiples of $n$ waste work (second experiment). Other operations (softmax, normalization) go to the vector unit. Both costs push the software to big, static, padded shapes. The next section explains how XLA uses this.
+**The cost.** The array is only fast for large, regular matmuls. A small batch leaves it mostly empty (the first experiment), and shapes that aren't multiples of $n$ waste work (the second). Everything that isn't a matmul (softmax, normalization) goes to the much smaller vector unit. All of this pushes the software towards big, static, padded shapes, which is exactly what the XLA compiler of the next section is built around.
 
-**GPUs and AMD.** NVIDIA Tensor Cores and AMD Matrix Cores are small matrix engines inside each core (for example the `mma.sync m16n8k16` instruction on Ada and `v_mfma_f32_32x32x8_f16` on CDNA3, which Section 5 shows). The tile per instruction is much smaller than an MXU. Thus a GPU wastes less work on odd shapes, but it moves the data through registers more often.
+**GPUs and AMD.** NVIDIA Tensor Cores and AMD Matrix Cores are small matrix engines, one or a few per core (for example the `mma.sync m16n8k16` instruction on Ada and `v_mfma_f32_32x32x8_f16` on CDNA3, which Section 6 shows). Each instruction works on a tile that is far smaller than an MXU. So a GPU wastes less on odd shapes and small batches, but it moves data through registers more often. Neither design is better at everything; they bet on different workloads.
 
 <details><summary>🧮 Deep dive: why the output leaves column j at cycle m + (n−1) + j</summary>
 
-Fix one output $Y_{mj} = \sum_{i=0}^{n-1} X_{mi} W_{ij}$. Its partial sum must be in PE $(i, j)$ in the same cycle as the input $X_{mi}$.
+Fix one output $Y_{mj} = \sum_{i=0}^{n-1} X_{mi} W_{ij}$. For the sum to be right, its partial sum must be in PE $(i, j)$ in the same cycle as the input $X_{mi}$, for every row $i$. Follow the two travellers separately:
 
-* **Inputs.** Row $i$ of the input starts $i$ cycles late, so $X_{mi}$ enters column 0 at cycle $m + i$. It moves one column per cycle. Thus it is in PE $(i, j)$ at cycle $m + i + j$.
-* **Partial sums.** Let the partial sum of $Y_{mj}$ be in PE $(0, j)$ at cycle $m + j$. It moves down one row per cycle, so it is in PE $(i, j)$ at cycle $m + j + i$.
+* **The input.** Row $i$ of the input starts $i$ cycles late, so $X_{mi}$ enters column 0 at cycle $m + i$. It moves one column per cycle, so it is in PE $(i, j)$ at cycle $m + i + j$.
+* **The partial sum.** The partial sum of $Y_{mj}$ starts in PE $(0, j)$ at cycle $m + j$ (that's where $X_{m0}$ is then). It moves down one row per cycle, so it is in PE $(i, j)$ at cycle $m + j + i$.
 
-The two times are equal for each $i$. Thus each PE adds the correct product. The sum leaves the last row $n-1$ at cycle $m + (n - 1) + j$. The last output ($m = M-1$, $j = n-1$) leaves at cycle $M + 2n - 3$, so the run takes $M + 2n - 2$ cycles.
+The two times are equal for every $i$, so every PE adds the right product to the right sum. Without the skew, the input would arrive $i$ cycles too early in row $i$, and each sum would mix values from different input rows. In the wavefront figure, the time $t = m + i + j$ is why each input row forms an anti-diagonal.
 
-The weights must be in the array before the first input. The paper says that "the weights are preloaded, and take effect with the advancing wave alongside the first data of a new block" (§2). This model does not count the weight load.
+The sum leaves the last row $n-1$ at cycle $m + (n - 1) + j$. The last output ($m = M-1$, $j = n-1$) leaves at cycle $M + 2n - 3$, so the run takes $M + 2n - 2$ cycles.
+
+The weights must be in the array before the first input. The paper says that "the weights are preloaded, and take effect with the advancing wave alongside the first data of a new block" (§2). This model doesn't count the weight load.
 
 </details>
 
 ---
 ## 3. Why XLA needs static shapes
 
-JAX does not run your Python function on the TPU. `jax.jit` **traces** the function once with abstract values (a shape and a dtype, no data). XLA then compiles the whole traced program for that shape. At compile time, XLA plans the fusion of operations, the memory layout, the tiling for the MXU, and the size of every buffer. A new input shape needs a new plan, so `jax.jit` traces and compiles again.
+Section 2 ended with a machine that wants every shape known, padded, and planned. This section shows how the software side meets that demand, and what it costs you.
 
-Two results follow:
-1. **An output shape must not depend on the data.** `jnp.nonzero(x)` returns as many indices as `x` has nonzero values. Under `jit` this is an error, unless you give a fixed `size`.
-2. **Each new shape costs a compile.** A server that gets requests of every length compiles for every length.
+JAX doesn't run your Python function on the TPU. `jax.jit` **traces** it once with abstract values: placeholders that have a shape and a dtype but no data. XLA then compiles the whole traced program for exactly those shapes. At compile time it decides which operations to fuse, how to lay out memory, how to tile each matmul for the MXU, and how big every buffer is. All of those decisions depend on the shapes, so a new input shape needs a whole new plan: `jax.jit` traces and compiles again.
+
+Two consequences follow:
+1. **An output shape must not depend on the data.** `jnp.nonzero(x)` returns as many indices as `x` has nonzero values, and at trace time there are no values, only a shape. Under `jit` this is an error, unless you promise a fixed `size`.
+2. **Each new shape costs a compile.** A server that gets requests of every length would compile for every length.
 
 %% code
 values = jnp.array([0, 3, 0, 5])
@@ -297,7 +329,7 @@ print("with size=4:", nonzero_fixed_size(values)[0])
 %% md
 ### 🔬 Test the claim: each new length compiles again
 
-The cell counts the traces of a small attention function. A Python side effect (`traces += 1`) runs only during a trace, not during a cached call.
+To count the compiles, we use a small trick. A Python side effect such as `traces += 1` runs only while JAX traces the function; a cached call skips the Python code entirely and runs the compiled program. So the counter counts traces. The cell sends 40 requests with random lengths to a small attention function.
 
 %% code
 traces = 0
@@ -329,7 +361,9 @@ print(
 %% md
 ### ✍️ Exercise 2 ⭐ — shape buckets
 
-The usual fix is **bucketing**: pad each input to the next size from a short list. A mask tells the model which positions are real. Then the number of compiles is at most the number of buckets.
+The cell above compiled once for every distinct length: 34 traces for 40 requests. The usual fix is **bucketing**. Choose a short list of sizes, and pad each input up to the next size on the list. A boolean mask travels with the padded input and tells the model which rows are real. Now the number of compiles is at most the number of buckets, whatever lengths arrive.
+
+The price is the padded rows, which go through every matmul like real ones. A good bucket list keeps that waste small; a list with only one huge bucket would compile once but waste most of the compute.
 
 Write `pad_to_bucket(x, buckets)`. `x` is a NumPy array of shape `(length, d)`. Return the padded array of shape `(bucket, d)`, where `bucket` is the smallest bucket that is at least `length`, and a boolean mask of shape `(bucket,)`. The mask is `True` for the real rows. If no bucket is large enough, raise `ValueError`.
 
@@ -397,22 +431,28 @@ print(
 )
 
 %% md
-**Result.** The buckets cut the traces from one for each length to at most four, and the total time goes down by a large factor. The padded rows cost compute, but they do not change the result. The mask removes the padded keys from the softmax and the padded queries from the output. The same trade appears on GPUs: vLLM records CUDA graphs only for a list of batch sizes and pads each batch to the next size (notebook 16).
+**Result.** The buckets cut the traces from 34 to 4, and the total time from 5.73 s to 0.56 s. Here is what happened to each request, and what it bought:
+
+![The 40 request lengths padded to the buckets 16, 32, 64, 128, and the measured traces and times](figures/14/bucketing.png)
+
+On the left, each bar is one request: blue for its real rows, gray for the padding up to its bucket. The 40 requests have 2,439 real rows, and the padding adds 1,017 more (42%, computed from the same random lengths). That's a lot of wasted compute, but on the right you can see why it's worth it: on this CPU, compiling dominates, and 4 compiles are far cheaper than 34. On a TPU serving many requests, the compiles happen once at startup and the trade looks even better.
+
+The padded rows cost compute but don't change the answer, because the mask removes the padded keys from the softmax and the padded query rows from the output (the check compares against unpadded runs). The same trade appears on GPUs: vLLM records CUDA graphs only for a list of batch sizes and pads each batch to the next size (notebook 16).
 
 ### 🧭 Why this design? Compile the whole program
 
-**The choice.** XLA compiles the whole step (forward, backward, optimizer) as one program. It fuses element-wise operations into the matmuls, plans every buffer before the run, and schedules the DMA transfers between HBM and VMEM. A TPU core is a simple in-order machine with a large vector and matrix unit. It has no hardware that hides a bad schedule at run time. Thus a good compile-time plan matters more than on a GPU.
+**The choice.** XLA compiles the whole training step (forward, backward, optimizer) as one program. It fuses element-wise operations into the matmuls, plans every buffer before the run starts, and schedules every DMA transfer between HBM and VMEM. This fits the hardware: a TPU core is a simple in-order machine with large vector and matrix units, and it has no hardware that hides a bad schedule at run time (no caches, no thread scheduler switching to other work). So the quality of the compile-time plan matters more than on a GPU.
 
-**The cost.** Shapes must be known when XLA compiles. A dynamic shape (a variable sequence length, a data-dependent number of tokens per expert in an MoE) becomes a padded static shape plus a mask, or one compile for each bucket.
+**The cost.** Shapes must be known when XLA compiles. Anything dynamic (a variable sequence length, a data-dependent number of tokens per expert in an MoE) has to become a padded static shape plus a mask, or one compile per bucket.
 
-**GPUs.** A CUDA or HIP kernel reads its sizes at launch time, so eager PyTorch has no recompiles. `torch.compile` and CUDA graphs bring the same static-shape trade to GPUs (notebook 11 and notebook 16).
+**GPUs.** A CUDA or HIP kernel reads its sizes at launch time, so eager PyTorch never recompiles. When you want GPU-side whole-program optimization, `torch.compile` and CUDA graphs bring back the same static-shape trade (notebook 11 and notebook 16).
 
 ---
 ## 4. Pallas: write a TPU kernel in Python
 
-XLA writes most TPU kernels for you. **Pallas** lets you write one yourself, in Python, with JAX operations on blocks. On TPU it compiles through Mosaic. On GPU it has backends for NVIDIA Hopper and Blackwell. With `interpret=True`, the same kernel runs on a CPU.
+XLA writes most TPU kernels for you. When it doesn't do well enough (a fused attention, an unusual layout), **Pallas** lets you write the kernel yourself, in Python, with ordinary JAX operations on blocks. On TPU it compiles through Mosaic; on GPU it has backends for NVIDIA Hopper and Blackwell; and with `interpret=True` the same kernel runs on a CPU.
 
-A `pallas_call` has four parts:
+The central idea is that you never write "load these bytes". You describe the work as a **grid** of small programs, and for each array you say which **block** each program needs. Pallas works out the copies from that description. A `pallas_call` has four parts:
 
 | Part | Meaning |
 |---|---|
@@ -421,7 +461,9 @@ A `pallas_call` has four parts:
 | `index_map(*grid_indices)` | gives the **block index** of the array for this program. Pallas multiplies it by `block_shape` to get the element offset. |
 | the kernel | gets one `Ref` for each block (`x_ref[...]` reads the block, `o_ref[...] = v` writes it). |
 
-The JAX documentation says that "TPUs are actually highly sequential machines" and that the grid "is generally not processed in parallel, but sequentially, in lexicographic order" (Pallas TPU details). On a TPU, the grid is a loop. Pallas copies the blocks between HBM and VMEM and overlaps the copies with the compute: it "performs pipelined execution when a grid and BlockSpecs are supplied" (Pallas software pipelining). On a GPU, Pallas launches the programs in parallel, as Triton does.
+What does the grid mean on a TPU? Not what it means on a GPU. The JAX documentation says that "TPUs are actually highly sequential machines" and that the grid "is generally not processed in parallel, but sequentially, in lexicographic order" (Pallas TPU details). So on a TPU the grid is a **loop** that the scalar unit steps through, last axis innermost. While one step computes, Pallas copies the blocks of the next step from HBM to VMEM: it "performs pipelined execution when a grid and BlockSpecs are supplied" (Pallas software pipelining). On a GPU, Pallas instead launches the programs in parallel, as Triton does.
+
+Keep the loop picture in mind. It explains both the bug in the first 🔬 test below and the traffic count of Exercise 4.
 
 ### 📐 Notation
 
@@ -437,9 +479,13 @@ $$C_{ij} = \sum_{k} A_{ik}\, B_{kj}$$
 
 ### ✍️ Exercise 3a ⭐ — a Pallas RMSNorm kernel
 
-RMSNorm (notebook 06) normalizes each row: $y = x / \sqrt{\operatorname{mean}(x^2) + \varepsilon} \cdot w$. One program gets `block_rows` full rows. Write the kernel body. The `pallas_call` is complete.
+Start with the simplest useful grid: one axis. RMSNorm (notebook 06) normalizes each row, $y = x / \sqrt{\operatorname{mean}(x^2) + \varepsilon} \cdot w$, and rows are independent. So we cut $x$ into horizontal strips of `block_rows` full rows, one strip per program:
 
-A Pallas kernel does not return a value. It reads its input blocks from the `Ref`s, and it writes its output block into `o_ref`.
+![RMSNorm grid: each program gets a strip of full rows, and every program gets the same weight block](figures/14/rmsnorm_blockspecs.png)
+
+The row `BlockSpec` maps program $i$ to block $(i, 0)$: strip $i$, and the only block along $d$. The weight `BlockSpec` maps every program to block $(0, 0)$, so all four programs see the same `w`, and since its index never changes, the pipeline copies it only once (Exercise 4 counts exactly this). Because each program holds whole rows, the mean of a row needs nothing from another program, which is what makes this a one-axis grid. A norm over *columns* would not split this way.
+
+Write the kernel body; the `pallas_call` is complete. Note that a Pallas kernel doesn't return a value. It reads its input blocks from the `Ref`s and writes its output block into `o_ref`.
 
 %% code
 import functools
@@ -508,9 +554,15 @@ passed("3a")
 %% md
 ### ✍️ Exercise 3b ⭐⭐⭐ — a tiled matmul with grid, BlockSpecs, and a VMEM accumulator
 
-The grid is `(M // bm, N // bn, K // bk)`. Program $(i, j, k)$ adds $A_{ik} B_{kj}$ to an accumulator for $C_{ij}$. The accumulator is a scratch buffer in VMEM: `pltpu.VMEM((bm, bn), jnp.float32)`. Pallas gives it to the kernel as an extra `Ref` after the outputs.
+A matmul needs a three-axis grid, and this is where BlockSpecs earn their keep. Think of the block formula $C_{ij} = \sum_k A_{ik} B_{kj}$ as nested loops: $i$ picks a block row of $C$, $j$ picks a block column, and $k$ walks along the sum. The grid is `(M // bm, N // bn, K // bk)`, and program $(i, j, k)$ does one term of one sum: it adds $A_{ik} B_{kj}$ into a running total for $C_{ij}$.
 
-The kernel has three steps:
+Here is a small case, with $C$ cut into 2 × 3 blocks and the sum in 2 steps. The two panels show the two programs that build block $C_{12}$:
+
+![Grid (2, 3, 2): the blocks of A, B, and C that programs (1, 2, 0) and (1, 2, 1) read and write](figures/14/matmul_blockspecs.png)
+
+From left to right: the $A$ block moves along row 1, the $B$ block moves down column 2, and the $C$ block stays put. That's the whole content of the three index maps. Note that each map returns a *block* index such as $(1, 0)$, not an element offset; Pallas multiplies it by the block shape for you.
+
+Since $C_{12}$ is built over several programs, its running total must live somewhere between them. That's the accumulator: a scratch buffer in VMEM, `pltpu.VMEM((bm, bn), jnp.float32)`, which Pallas passes to the kernel as an extra `Ref` after the outputs. It is one buffer shared by every program, and it is never reset by Pallas, so the kernel has to manage it in three steps:
 1. When $k = 0$, set the accumulator to zero.
 2. Add the block product $A_{ik} B_{kj}$ in float32. The MXU always accumulates in float32.
 3. When $k$ is the last step, write the accumulator to `o_ref`.
@@ -607,9 +659,15 @@ passed("3b")
 %% md
 ### 🔬 Test the claim: the generic interpreter can hide a TPU bug
 
-The JAX docs say: "The grid axis corresponding to the reduction dimension has to be the last one", and "we do require that all invocations that write to a particular slice are consecutive" (Pallas TPU details). The reason is the pipeline. When the output block index changes, the pipeline writes the old block to HBM and starts a new buffer. It does not read the old block back.
+Exercise 3b put $k$ last in the grid. Was that just a convention? No, it's a rule: the JAX docs say "The grid axis corresponding to the reduction dimension has to be the last one", and "we do require that all invocations that write to a particular slice are consecutive" (Pallas TPU details).
 
-The cell runs a kernel that breaks this rule. The reduction axis is first, and the kernel adds into `o_ref` directly. The generic interpreter keeps every output in one array, so it gives the correct answer. The TPU interpreter (`pltpu.InterpretParams()`) models the TPU pipeline and stops with an error.
+The reason is the pipeline, and the loop picture of Section 4 makes it visible. An output block sits in a VMEM buffer while its index stays the same. When the index changes, the pipeline writes that buffer out to HBM and starts a fresh one. It never reads an output block back from HBM. So a block must be finished in one uninterrupted run of steps:
+
+![The output block at each grid step: with k last each block's visits are consecutive, with k first every block comes back](figures/14/grid_order_revisit.png)
+
+In the top row ($k$ last), each block of $C$ is visited twice in a row and then never again. In the bottom row ($k$ first), the loop visits all four blocks with $k = 0$, then all four again with $k = 1$. When $C_{00}$ comes back at step 4, it starts from a fresh buffer: the partial sum from step 0 is already gone to HBM and will be overwritten.
+
+The cell runs such a kernel, which adds into `o_ref` directly with the reduction axis first. The generic interpreter keeps every output in one array, so it happens to give the right answer. The TPU interpreter (`pltpu.InterpretParams()`) models the pipeline and stops with an error.
 
 %% code
 def bad_kernel(a_ref, b_ref, o_ref):  # grid (k, i, j): the reduction axis is FIRST
@@ -656,11 +714,13 @@ except Exception as error:
     pltpu.reset_tpu_interpret_mode_state()  # the docs require this after an error
 
 %% md
-**Result.** The generic interpreter gives an error of about $4 \times 10^{-5}$ (float32 rounding), so the kernel looks correct. The TPU interpreter finds that output block (0, 0) was visited at grid step (0, 0, 0) and again at step (1, 0, 0). On a real TPU, the second visit starts from a new buffer, and the answer is wrong. Test Pallas TPU kernels with `pltpu.InterpretParams()`, not only with `interpret=True`.
+**Result.** The generic interpreter reports a maximum error of about $2 \times 10^{-5}$, plain float32 rounding, so the kernel looks correct. The TPU interpreter finds exactly the revisit of the figure: output block (0, 0) was visited at grid step (0, 0, 0) and again at step (1, 0, 0). On a real TPU, that second visit starts from a new buffer and the answer is wrong. The lesson: test Pallas TPU kernels with `pltpu.InterpretParams()`, not only with `interpret=True`. The plain interpreter checks your math; the TPU interpreter also checks your use of the hardware.
 
 ### 🔬 Test the claim: the TPU lowering checks the block shape
 
-The vector unit has 8 sublanes and 128 lanes. A block must fit this tiling. You can lower a kernel for TPU on a CPU (`.lower(lowering_platforms=("tpu",))`): JAX runs the Mosaic checks but does not need a TPU. The cell tries some block shapes for an array of shape `(64, 512)`.
+The VPU works on registers of shape (8 sublanes, 128 lanes), and VMEM is laid out in tiles of that shape. A block that cuts through the middle of a tile can't be loaded as whole registers. So Pallas requires blocks that are made of whole tiles, or that cover the whole array.
+
+You can check this without a TPU: `.lower(lowering_platforms=("tpu",))` runs the Mosaic checks of the TPU compiler on a CPU. The cell tries some block shapes for an array of shape `(64, 512)`.
 
 %% code
 def add_one(x_ref, o_ref):
@@ -684,11 +744,21 @@ for block_shape in [(8, 128), (16, 256), (64, 512), (8, 100), (8, 64)]:
         print(f"{label} rejected: {str(error)[:130]}...")
 
 %% md
-**Result.** The blocks `(8, 128)`, `(16, 256)`, and the full array lower. The blocks `(8, 100)` and `(8, 64)` are rejected: "the last two dimensions of your block shape [must be] divisible by 8 and 128 respectively, or be equal to the respective dimensions of the overall array". An NVIDIA or AMD GPU accepts these blocks (a Triton block size only must be a power of two). The rule comes from the VPU shape `(8, 128)`.
+**Result.** The blocks `(8, 128)`, `(16, 256)`, and the full array lower. The blocks `(8, 100)` and `(8, 64)` are rejected: "the last two dimensions of your block shape [must be] divisible by 8 and 128 respectively, or be equal to the respective dimensions of the overall array". Drawn on the tile grid of the array, the rule is easy to see:
+
+![Five block shapes on the (8, 128) tile grid of a (64, 512) array: three lower, two are rejected](figures/14/vpu_tiling.png)
+
+The green blocks cover whole tiles. The red ones end partway through a 128-lane tile. An NVIDIA or AMD GPU accepts both of the red blocks (a Triton block size only has to be a power of two), because a GPU thread can load any element it likes. The TPU rule comes straight from the VPU shape `(8, 128)`.
 
 ### ✍️ Exercise 4 ⭐⭐ — HBM traffic of a pipelined kernel
 
-The pipeline copies a block only when its block index changes between two consecutive grid steps: "if the data slices between two consecutive iterations are the same", "the pipeline will not issue a `copy_in`/`copy_out` on that buffer" (Pallas software pipelining). Thus the order of the grid and the block sizes decide the HBM traffic.
+Now that the grid is a loop, we can predict exactly how many bytes a kernel moves. The pipeline copies a block only when its block index changes between two consecutive grid steps: "if the data slices between two consecutive iterations are the same", "the pipeline will not issue a `copy_in`/`copy_out` on that buffer" (Pallas software pipelining). So the HBM traffic depends on the order of the grid axes and on the block sizes, and you can count it without running anything.
+
+Here is the count for the matmul with a 2 × 2 × 2 grid. Each row is one operand, each column is one grid step, and a filled cell means "the index changed, so a block is copied":
+
+![Walking grid (2, 2, 2): A and B change at every step, C only when j changes](figures/14/pipeline_copies.png)
+
+Because $k$ is the innermost loop, the index of $A$, $(i, k)$, and of $B$, $(k, j)$, change at every step: 8 copies each. The index of $C$, $(i, j)$, holds still across the two $k$ steps: 4 copies, one per output block. Notice that $A_{00}$ is copied at step 0 *and again* at step 2, after $A_{01}$ came in between. VMEM holds only the current block of each operand, so a block that comes back is a new copy.
 
 Write `hbm_bytes(grid, operands)`. `grid` is a tuple of grid sizes. Each operand is `(index_map, block_shape, itemsize)`. Walk the grid in lexicographic order (the last axis is the inner loop). For each step and each operand, add the bytes of one block when its index is different from the index at the step before. At the first step, each operand is copied. Count outputs in the same way as inputs: an output block is written to HBM once each time its index changes.
 
@@ -771,7 +841,9 @@ passed(4)
 %% md
 ### 🔬 Test the claim: larger blocks make the matmul compute-bound
 
-The **arithmetic intensity** is FLOPs divided by HBM bytes (notebook 11). The **ridge point** of a chip is its peak FLOP/s divided by its HBM bandwidth. A kernel with an intensity below the ridge point waits for memory.
+With the traffic counter, we can answer the practical question: how large must a block be? Recall from notebook 11 that the **arithmetic intensity** of a kernel is its FLOPs divided by its HBM bytes, and the **ridge point** of a chip is its peak FLOP/s divided by its HBM bandwidth. If the intensity is below the ridge, the compute units sit and wait for memory, however fast they are.
+
+The figure above already hints at the answer: $A$ is re-read once per block column of $C$, and $B$ once per block row. Larger output blocks mean fewer block rows and columns, so fewer re-reads.
 
 The cell computes the traffic of a 4096 × 4096 × 4096 bf16 matmul for some block sizes. It also computes the VMEM that one grid step needs: two buffers for each input and output block (the docs say "Pallas on TPU only supports double-buffering"), plus the float32 accumulator. The ridge points come from the table in Section 1.
 
@@ -810,11 +882,15 @@ for block, bk in [
     )
 
 %% md
-**Result.** With square blocks of side $b$, the intensity is about $b/2$ FLOP per byte for bf16 (the deep dive derives it). The size $b_k$ does not change the traffic. It changes only the VMEM. Blocks of 128 give 63 FLOP/byte, which is memory-bound on each TPU in the table. Blocks of 1024 give 455 FLOP/byte in 12 MiB of VMEM. This fits the "16 MiB+ per TensorCore" that the Pallas docs give. It passes the ridge of v5e, v5p, and TPU7x, but not the ridge of v6e (560). v6e has a high peak for its HBM bandwidth, so it needs even larger blocks, or a loop order that keeps a block of $A$ in VMEM for several $j$ (the deep dive).
+**Result.** Two rows of the table show the key point: `(512, 128)` and `(512, 512)` move exactly the same 544 MiB. The depth $b_k$ doesn't change the traffic at all; it only changes the VMEM. What matters is the side $b$ of the output block, and with square blocks the intensity is about $b/2$ FLOP per byte for bf16 (the deep dive derives it). Against the ridges of the four chips:
+
+![FLOP per byte against the output block size, with the ridge point of each TPU as a dashed line](figures/14/block_intensity.png)
+
+Blocks of 128 give 63 FLOP/byte, which is memory-bound on every TPU in the table. Blocks of 1024 give 455 FLOP/byte in 12 MiB of VMEM, which fits the "16 MiB+ per TensorCore" that the Pallas docs give, and they pass the ridge of v5e, v5p, and TPU7x. They don't pass v6e (560). The gray bar shows why you can't simply keep doubling: the formula gives 819 FLOP/byte for $b = 2048$, but `matmul_vmem_bytes` gives 36 MiB of VMEM per step even with $b_k = 256$, more than twice the 16 MiB that the docs promise (a value we computed; the notebook doesn't run it). v6e has a high peak for its HBM bandwidth, so it needs a smarter loop order instead, for example one that keeps a block row of $A$ in VMEM for several $j$ (the deep dive).
 
 <details><summary>🧮 Deep dive: the traffic of a tiled matmul</summary>
 
-The loop order is $i$, then $j$, then $k$ (inner). Count the copies of each array:
+The loop order is $i$, then $j$, then $k$ (inner). Count the copies of each array, exactly as the pipeline-copies figure does for the small grid:
 
 * $A_{ik}$ changes at every step, because $k$ changes at every step. There are $\frac{M}{b_m}\frac{N}{b_n}\frac{K}{b_k}$ steps, each with $b_m b_k$ elements. Total: $MK \cdot \frac{N}{b_n}$ elements. Thus $A$ is read $N / b_n$ times.
 * $B_{kj}$ also changes at every step. Total: $KN \cdot \frac{M}{b_m}$ elements.
@@ -822,30 +898,32 @@ The loop order is $i$, then $j$, then $k$ (inner). Count the copies of each arra
 
 With $s$ bytes per element and $b_m = b_n = b$:
 $$\text{bytes} = s\left(\frac{2MNK}{b} + MN\right), \qquad \text{intensity} = \frac{2MNK}{\text{bytes}} \approx \frac{b}{s} \text{ for } K \gg b.$$
-For bf16 ($s = 2$) the intensity is about $b/2$. To make it larger, make the output block larger. A deeper $b_k$ only makes each step longer.
+For bf16 ($s = 2$) the intensity is about $b/2$. Check it against the table: $b = 1024$ gives $2 \cdot 4096^3 / (2 \cdot (2 \cdot 4096^3/1024 + 4096^2)) \approx 455$. To make the intensity larger, make the output block larger. A deeper $b_k$ only makes each step longer: it does fewer, bigger copies of the same total bytes.
 
-A real kernel can do better with a different loop order. For example, if one block row of $A$ fits in VMEM, you can keep it for all $j$. The method is the same: count when the block index changes.
+A real kernel can do better with a different loop order. For example, if one block row of $A$ fits in VMEM, you can keep it for all $j$. The method stays the same: count when the block index changes.
 
 </details>
 
 ### 🧭 Why this design? Explicit VMEM instead of a cache
 
-**The problem.** A matmul is fast only if the data that it reuses is in fast memory. A CPU and a GPU use caches (L1, L2) that the hardware fills. The program cannot see the caches, so the hardware guesses what to keep.
+**The problem.** A matmul is only fast if the data it reuses is in fast memory when it's needed. CPUs and GPUs use caches (L1, L2) that the hardware fills on its own. The program can't see them, so the hardware has to guess what to keep, and a wrong guess shows up as a stall you didn't plan for.
 
-**The TPU choice.** VMEM is a scratchpad. The compiler (or you, in Pallas) decides which block goes where, and a DMA engine copies it. The grid and the BlockSpecs describe the copies, and Pallas overlaps them with the compute. There is no cache miss and no guess, so the time of a kernel is easy to predict.
+**The TPU choice.** VMEM is a scratchpad, not a cache. The compiler (or you, in Pallas) decides which block goes where, and a DMA engine copies it. The grid and the BlockSpecs describe the copies, and Pallas overlaps them with the compute. There are no cache misses and no guesses, which is why Exercise 4 could predict the traffic to the byte.
 
-**The cost.** You must plan the blocks. A block that is too large does not fit: blocks that "exceed VMEM capacity will produce a compiler out-of-memory error" (Pallas TPU details). A block that is too small is memory-bound (the last experiment).
+**The cost.** You have to plan the blocks, and there are two ways to get it wrong. A block that's too large doesn't fit: blocks that "exceed VMEM capacity will produce a compiler out-of-memory error" (Pallas TPU details). A block that's too small is memory-bound (the last experiment).
 
-**The same idea elsewhere.** NVIDIA shared memory, AMD LDS (Section 5), and Trainium SBUF (notebook 13) are also scratchpads that the program controls. A Triton kernel describes its blocks in almost the same way as a Pallas kernel. The real difference is the loop: on a TPU the grid runs in order on one core, and on a GPU the programs run in parallel on many cores.
+**The same idea elsewhere.** NVIDIA shared memory, AMD LDS (Section 6), and Trainium SBUF (notebook 13) are also scratchpads that the program controls, and a Triton kernel describes its blocks in almost the same way as a Pallas kernel. The real difference is the loop: on a TPU the grid runs in order on one core, and on a GPU the programs run in parallel on many cores.
 
 ---
 ## 5. Sharding over a mesh
 
-A TPU slice is a grid of chips with ICI links between neighbors. JAX describes the slice as a **mesh** with named axes, for example `("data", "model")`. A `PartitionSpec` says which array dimension is split over which mesh axis. `P("data", None)` splits dimension 0 over the `data` axis and keeps dimension 1 complete on each device.
+So far everything ran on one chip. A model that doesn't fit on one chip has to be split across many, and then the question becomes: who holds which piece, and what has to be sent between them?
 
-You give the shardings of the inputs. XLA (the GSPMD partitioner, Xu et al., 2021) then finds the shardings of all intermediate values and inserts the collectives (all-reduce, all-gather, and more) that the program needs. On the 8 CPU devices of this notebook, the compiled program is the same kind of program that a TPU slice runs.
+A TPU slice is a grid of chips with ICI links between neighbors. JAX describes the slice as a **mesh**: an array of devices with named axes, for example `("data", "model")`. Then, for each array, a `PartitionSpec` says which of its dimensions is cut along which mesh axis. `P("data", None)` means "cut dimension 0 into pieces along the `data` axis, and give every device all of dimension 1". An array dimension marked `None` is not split; a mesh axis that isn't named is one the array is copied along.
 
-`jax.make_mesh` also orders the devices for the physical links. Its docstring says, for TPU v3: "It orders the devices into a ring, which yields efficient all-reduces".
+You only give the shardings of the inputs. XLA (the GSPMD partitioner, Xu et al., 2021) then works out the shardings of every intermediate value and inserts whatever collectives (all-reduce, all-gather, and others) the program needs to stay correct. On the 8 CPU devices of this notebook, the compiled program is the same kind of program that a TPU slice runs, so you can read the collectives in its HLO.
+
+`jax.make_mesh` also orders the devices to match the physical links. Its docstring says, for TPU v3: "It orders the devices into a ring, which yields efficient all-reduces".
 
 %% code
 mesh = jax.make_mesh(
@@ -878,11 +956,21 @@ def compile_sharded(fn, specs, *arrays):
 %% md
 ### ✍️ Exercise 5a ⭐⭐ — the Megatron layout
 
-Megatron-LM (Shoeybi et al., 2019, §3) splits an MLP over $t$ devices in this way:
-* $W_1$ is split by **columns**. Each device computes its own part of the hidden layer, and GELU works on each part alone, with no communication.
-* $W_2$ is split by **rows**. Each device multiplies its part of the hidden layer with its rows of $W_2$. The result is a partial sum, so one **all-reduce** gives the output.
+Megatron-LM (Shoeybi et al., 2019, §3) splits an MLP over $t$ devices with one simple observation: the hidden layer is a list of independent units. So give each device a slice of the hidden units, and give it everything it needs to compute *only those*:
+* $W_1$ is split by **columns**. Each column of $W_1$ makes one hidden unit, so each device computes its own slice of the hidden layer. GELU acts on each unit alone, so it needs no communication either.
+* $W_2$ is split by **rows**. Row $u$ of $W_2$ is what hidden unit $u$ contributes to the output. Each device multiplies its slice of the hidden layer by its rows, and gets one term of the sum over all hidden units. One **all-reduce** adds the terms.
 
-Give the three `PartitionSpec`s: `x` split by batch over `data`, `w1` by columns over `model`, `w2` by rows over `model`. The compiled program must contain one all-reduce and nothing else.
+Here is our MLP on the `(2, 4)` mesh of the cell above, with each array cut by its Megatron spec:
+
+![The 2 x 4 mesh and how the Megatron PartitionSpecs cut x, w1, and w2](figures/14/mesh_specs.png)
+
+Colors are the `model` coordinate. Device 6 sits at `data` 1, `model` 2, so it gets the second half of the batch rows of `x`, the third column slice of `w1`, and the third row slice of `w2`. Both weight slices cover hidden units 128 to 191, so its two matmuls fit together with nothing sent in between. And here is what the four devices of one `data` row compute:
+
+![Megatron MLP on four devices: local matmul, GELU, local matmul, then one psum of the partial outputs](figures/14/megatron_flow.png)
+
+Every step before the final box is local. Only the four partial outputs, each `(8, 64)` in float32 = 2 KiB, are added across devices.
+
+Now write the three `PartitionSpec`s: `x` split by batch over `data`, `w1` by columns over `model`, `w2` by rows over `model`. The compiled program must contain one all-reduce and nothing else.
 
 %% code
 # >>> EXERCISE 5a: Megatron specs for (x, w1, w2)
@@ -916,7 +1004,7 @@ passed("5a")
 %% md
 ### 🔬 Test the claim: the Megatron layout moves the least data
 
-The cell compiles the same MLP with four layouts. It prints the collectives and the size of each collective result on one device.
+Is Megatron's layout really the best, or just one that works? GSPMD will make *any* layout correct by inserting collectives, so we can simply try others and read the bill. The cell compiles the same MLP with four layouts, and prints the weights stored per device and the collectives with the size of each result on one device.
 
 %% code
 layouts = {
@@ -946,15 +1034,20 @@ for name, specs in layouts.items():
     )
 
 %% md
-**Result.** All four layouts give the correct output. XLA adds the collectives that each layout needs:
-* **Replicated weights** need no collective, but each device stores all weights (128 KiB here). This is data parallelism. It does not fit a large model.
-* **Both by columns** must all-gather the hidden layer (8 KiB on each device), because $W_2$ needs all of its rows.
-* **Row, then column** must all-reduce the hidden layer (8 KiB).
-* **Megatron** all-reduces only the output (2 KiB), which is $d_{hidden}/d_{out} = 4$ times smaller. Each device stores a quarter of the weights.
+**Result.** All four layouts give the correct output; they differ only in what they cost:
+
+![Weights per device and collective bytes per device for the four layouts](figures/14/layout_costs.png)
+
+* **Replicated weights** (gray) need no collective, but every device stores all the weights (128 KiB here). This is plain data parallelism, and it stops working once the model doesn't fit on one device.
+* **Both by columns** splits the weights, but then $W_2$ needs all of its rows, i.e. the whole hidden layer, so XLA all-gathers it (8 KiB per device).
+* **Row, then column** produces a partial sum of the hidden layer, so XLA all-reduces it (8 KiB) before GELU can run.
+* **Megatron** (green) all-reduces only the output (2 KiB), which is $d_{hidden}/d_{out} = 4$ times smaller, and still stores a quarter of the weights per device.
+
+The general lesson: communicate the *narrow* tensor. The hidden layer of an MLP is 4 times wider than its input and output, and Megatron arranges things so it never crosses a link.
 
 ### ✍️ Exercise 5b ⭐⭐ — the same layout by hand with `shard_map`
 
-`jax.jit` lets XLA choose the collectives. `shard_map` lets you write the program of **one** device. Inside it, each array is the local block, and you call the collectives yourself. `jax.lax.psum(v, "model")` adds `v` over the devices of the `model` axis (an all-reduce).
+`jax.jit` let XLA choose the collectives. `shard_map` turns it around: you write the program of **one** device, as in the Megatron-flow figure. Inside it, each array is the local block, and you call the collectives yourself. `jax.lax.psum(v, "model")` adds `v` over the devices of the `model` axis (an all-reduce), and every device gets the sum.
 
 Write `local_mlp`. Its inputs are the local blocks of the Megatron layout. Its output must be the complete output for the local batch rows.
 
@@ -1004,18 +1097,18 @@ passed("5b")
 %% md
 ### 🧭 Why this design? A torus and a compiler that inserts the collectives
 
-**The ICI mesh.** TPU chips connect directly to their neighbors: 4 neighbors in a 2D torus (v5e, v6e), 6 neighbors in a 3D torus (v5p, TPU7x). There is no switch inside a slice. A ring all-reduce along one axis of the torus uses only neighbor links, so it is fast. A full v5e or v6e pod is a 16 × 16 2D torus. TPU7x builds slices from 4 × 4 × 4 cubes, connected by optical circuit switches into a 3D torus (TPU7x docs).
+**The ICI mesh.** TPU chips connect directly to their neighbors: 4 neighbors in a 2D torus (v5e, v6e), 6 in a 3D torus (v5p, TPU7x). There is no switch inside a slice. A torus is a grid whose edges wrap around, so each row and each column of chips is a ring, and a ring all-reduce along one axis uses only neighbor links. A full v5e or v6e pod is a 16 × 16 2D torus. TPU7x builds slices from 4 × 4 × 4 cubes, connected by optical circuit switches into a 3D torus (TPU7x docs).
 
-**The consequence for sharding.** A mesh axis must map to a physical ring. Then the collectives on that axis use the short links. This is why `jax.make_mesh` orders the devices.
+**The consequence for sharding.** The bet of a switchless torus is that most traffic is between neighbors. That only holds if each mesh axis of your program maps onto a physical ring, so that the collectives on that axis use short links. This is why `jax.make_mesh` orders the devices for you.
 
-**GPUs and AMD.** An 8-GPU server connects all GPUs with a switch (NVLink) or with direct links between each pair (AMD Infinity Fabric). The MI355X has "7x16 AMD Infinity Fabric™ Links" and a peak ring bandwidth of 1,008 GB/s for 8 GPUs (AMD CDNA 4 whitepaper, Table 2). Between servers, the traffic goes over the network (notebook 20). The L40S of this series has no NVLink, so all of its traffic goes over PCIe and the network.
+**GPUs and AMD.** An 8-GPU server makes the opposite bet: it connects all GPUs through a switch (NVLink) or with direct links between every pair (AMD Infinity Fabric), so any GPU can talk to any other at full speed, but only within the server. The MI355X has "7x16 AMD Infinity Fabric™ Links" and a peak ring bandwidth of 1,008 GB/s for 8 GPUs (AMD CDNA 4 whitepaper, Table 2). Between servers, the traffic goes over the network (notebook 20). The L40S of this series has no NVLink, so all of its traffic goes over PCIe and the network.
 
-**The compiler.** In PyTorch, you call `all_reduce` yourself (notebooks 15 and 20). In JAX, you can write only the input shardings and let GSPMD insert the collectives (Exercise 5a). You can also write them yourself with `shard_map` (Exercise 5b). The math is the same Megatron math.
+**The compiler.** In PyTorch, you call `all_reduce` yourself (notebooks 15 and 20). In JAX, you can write only the input shardings and let GSPMD insert the collectives (Exercise 5a), or write them yourself with `shard_map` (Exercise 5b). Either way it's the same Megatron math.
 
 ---
 ## 6. AMD Instinct: CDNA, wavefronts, and LDS
 
-AMD Instinct GPUs use the **CDNA** architecture. Their programming model is close to the NVIDIA model:
+After the TPU, AMD feels familiar. AMD Instinct GPUs use the **CDNA** architecture, and their programming model is close to NVIDIA's: many cores, each running many threads, with a scratchpad shared by a group of threads. Most of the differences are names, and this table translates them. The one difference that changes your code is the second row.
 
 | NVIDIA (CUDA) | AMD (HIP / ROCm) | Notes |
 |---|---|---|
@@ -1042,7 +1135,15 @@ These numbers are from the ROCm GPU specifications table and the AMD CDNA 4 whit
 
 The next generation, the MI455X (CDNA 5), was announced in July 2026. Its datasheet gives 432 GB of HBM4 at 23.3 TB/s and a peak of up to 40 PFLOP/s at four-bit precision.
 
-The CDNA 4 whitepaper explains the larger LDS: "The LDS in the AMD CDNA 4 architecture is 160KB", and it "doubles the read bandwidth to 256 bytes per clock". This is "particularly valuable for matrix multiplication".
+The CDNA 4 whitepaper explains the larger LDS: "The LDS in the AMD CDNA 4 architecture is 160KB", and it "doubles the read bandwidth to 256 bytes per clock". This is "particularly valuable for matrix multiplication", because a tiled matmul keeps its tiles of $A$ and $B$ in LDS, just as a Pallas kernel keeps its blocks in VMEM. Keep the two LDS sizes in mind (64 KiB and 160 KiB per CU): they come back as a limit on occupancy in Exercise 6.
+
+### A wavefront is 64 lanes
+
+On both vendors, a group of threads executes **one instruction at a time, together**: the hardware fetches one instruction and applies it to every lane. NVIDIA's group is a warp of 32; AMD CDNA's is a wavefront of 64:
+
+![A warp of 32 lanes, a wavefront of 64 lanes, and a branch that runs both paths with half the lanes switched off](figures/14/wave_vs_warp.png)
+
+The bottom of the figure shows what this means for a branch. If lanes disagree on an `if`, the wave can't do both at once, so it runs path A with the B-lanes switched off, then path B with the A-lanes switched off. A wider wave does more work per instruction, but it is also more likely to contain lanes that disagree. And any code that hard-codes 32 (a warp shuffle across 32 lanes, a 32-bit lane mask) silently computes the wrong thing on CDNA.
 
 ### 📐 Notation
 
@@ -1058,7 +1159,7 @@ The CDNA 4 whitepaper explains the larger LDS: "The LDS in the AMD CDNA 4 archit
 
 ### 🔬 Test the claim: the Triton kernel of notebook 12 compiles for AMD without changes (🐧 Linux)
 
-Triton has a backend for AMD GPUs. `triton.compile` can compile a kernel for a target that is not present: here `gfx942` (MI300X), `gfx950` (MI355X), and `sm_89` (the L40S of this series). The source is the tiled matmul of notebook 12 (a copy is in `llmlab/pallas_kernels_triton.py`). The cell first runs the kernel in the Triton interpreter. Then it compiles the same source for the three targets and reads facts from the output.
+If 64-wide waves break CUDA code, how much work is it to port a kernel? For a Triton kernel, none. Triton has a backend for AMD GPUs, and `triton.compile` can compile for a target that isn't present: here `gfx942` (MI300X), `gfx950` (MI355X), and `sm_89` (the L40S of this series). The source is the tiled matmul of notebook 12 (a copy is in `llmlab/pallas_kernels_triton.py`). The cell first runs the kernel in the Triton interpreter, then compiles the same source for the three targets and reads facts from the compiled output.
 
 %% code linux
 import torch
@@ -1091,22 +1192,28 @@ for name, facts in compiled.items():
     )
 
 %% md
-**Result (from a run in the Linux container).** The interpreter gives an error of about $10^{-5}$. The same source compiles for all three targets with no change:
-* With `num_warps=4`, a workgroup has $4 \times 64 = 256$ threads on AMD and $4 \times 32 = 128$ threads on NVIDIA.
-* On AMD, the compiler picks MFMA instructions (`v_mfma_f32_32x32x8_f16` on `gfx942`, `v_mfma_f32_32x32x16_f16` on `gfx950`). On the L40S it picks `mma.sync ... m16n8k16`.
-* The tiles go through LDS on AMD and through shared memory on NVIDIA. For the same source and block sizes, the compiler uses 4 times more LDS on `gfx950` (64 KiB) than on `gfx942` (16 KiB). The 160 KiB LDS of CDNA 4 has space for this.
+**Result (from a run in the Linux container).** The interpreter gives an error of about $10^{-5}$, and the same source compiles for all three targets with no change. Read the table row by row and you can see the compiler doing the porting for you:
+* With `num_warps=4`, a workgroup has $4 \times 64 = 256$ threads on AMD and $4 \times 32 = 128$ threads on NVIDIA. The kernel never mentioned threads, so it never had to change.
+* On AMD, the compiler picks MFMA instructions (`v_mfma_f32_32x32x8_f16` on `gfx942`, `v_mfma_f32_32x32x16_f16` on `gfx950`). On the L40S it picks `mma.sync ... m16n8k16`. The names encode the tile per instruction: the CDNA 4 MFMA does twice the $K$ depth of the CDNA 3 one.
+* The tiles go through LDS on AMD and through shared memory on NVIDIA. For the same source and block sizes, the compiler uses 4 times more LDS on `gfx950` (64 KiB) than on `gfx942` (16 KiB), because the 160 KiB LDS of CDNA 4 has room for it.
 
-The kernel is portable. Its **tuning** is not: the block sizes, `num_warps`, and `num_stages` that are best on one target are not best on the other. The ROCm workload guide gives AMD-specific advice: `num_stages=2` "for kernels with a single GEMM", and `num_stages=1` for "Flash Attention, or any other kernel that fuses 2 GEMMs". It also adds AMD-only options, for example `waves_per_eu` and `matrix_instr_nonkdim`. Notebook 12 autotunes these values on the target.
+So the kernel is portable, but its **tuning** is not: the block sizes, `num_warps`, and `num_stages` that are best on one target are not best on another. The ROCm workload guide gives AMD-specific advice: `num_stages=2` "for kernels with a single GEMM", and `num_stages=1` for "Flash Attention, or any other kernel that fuses 2 GEMMs". It also adds AMD-only options, for example `waves_per_eu` and `matrix_instr_nonkdim`. Notebook 12 autotunes these values on the target.
 
 ### ✍️ Exercise 6 ⭐⭐ — the occupancy formula of the ROCm guide
 
-A SIMD hides the latency of memory by switching between resident waves. The number of resident waves is limited by the VGPRs and by the LDS. The ROCm workload optimization guide gives this procedure ("Compute the occupancy of a kernel"):
+A TPU hides memory latency with a compile-time schedule. A GPU does it at run time instead: when one wave waits for memory, the SIMD switches to another wave that is ready, at no cost, because every resident wave keeps its own registers on the chip. So the more waves fit on a SIMD at once (the **occupancy**), the more waiting it can hide. Two resources decide how many fit:
+
+![The VGPR limit on one SIMD and the LDS limit on one CU](figures/14/amd_occupancy.png)
+
+On the left, **registers**. Each lane of a SIMD has 512 VGPRs, and every resident wave needs its own share. A kernel that uses 170 VGPRs gets 176 (CDNA 3 hands them out in groups of 16), and only two of those fit in 512. A kernel that needs about 500 fits once. On the right, **LDS**. It belongs to the whole CU, and each workgroup takes its $L$ bytes. A 64 KiB workgroup fills a CDNA 3 CU, while the 160 KiB of CDNA 4 holds two.
+
+The two limits count different things (waves on one SIMD, workgroups on one CU of 4 SIMDs), so the formula converts between them. The ROCm workload optimization guide gives this procedure ("Compute the occupancy of a kernel"):
 
 1. Round the VGPR count of the kernel up to the allocation granule. `occ_vgpr` = min(8, floor(512 / rounded VGPRs)). This is the number of waves per SIMD that the registers allow.
 2. `occ_lds` = floor(LDS per CU / $L$). This is the number of workgroups per CU that the LDS allows.
 3. occ = min(floor(occ_vgpr · 4 / $n_W$), occ_lds) · $n_W$ / 4.
 
-The "4" is the number of SIMDs in a CU. Write `occupancy`. The architecture data is in `ref.AMD_ARCH`.
+The "4" is the number of SIMDs in a CU. Worked example: 170 VGPRs and no LDS, $n_W = 4$ on CDNA 3. Step 1 gives 176 and $\lfloor 512/176 \rfloor = 2$ waves per SIMD. Step 3 turns that into $\lfloor 2 \cdot 4 / 4 \rfloor = 2$ workgroups per CU, and back into $2 \cdot 4 / 4 = 2$ waves per SIMD. Write `occupancy`. The architecture data is in `ref.AMD_ARCH`.
 
 %% code
 def occupancy(vgpr, lds_bytes, num_warps, arch="gfx942"):
@@ -1165,7 +1272,7 @@ passed(6)
 %% md
 ### 🔬 Test the claim: a large tile costs occupancy (🐧 Linux)
 
-The cell compiles the matmul with two tile sizes for both AMD targets. It reads the VGPR count and the LDS bytes from the compiled code and computes the occupancy with your function.
+Section 4 said that bigger blocks raise the arithmetic intensity. On a GPU, bigger tiles also need more registers and more LDS, which costs occupancy. The cell compiles the matmul with two tile sizes, and with two or three pipeline stages, for both AMD targets. It reads the VGPR count and the LDS bytes from the compiled code and computes the occupancy with your function.
 
 %% code linux
 print(
@@ -1187,19 +1294,25 @@ for name, arch in [("MI300X", "gfx942"), ("MI355X", "gfx950")]:
         print(f"{name:7} {tile:>11} {stages:6d} {vgpr:5d} {lds:7d} B {waves:10.2f}")
 
 %% md
-**Result (from a run in the Linux container).** The 128 × 128 tile uses about 170 to 220 VGPRs, so 2 waves fit on each SIMD. The 256 × 256 tile with 4 waves needs about 500 VGPRs, so only 1 wave fits. Then the SIMD has no other wave to run while it waits for memory. On MI355X, a third pipeline stage (`num_stages=3`) raises the LDS of one workgroup to 96 KiB. Only one such workgroup fits in 160 KiB, so the occupancy also drops to 1. On MI300X, the compiler did not add LDS for the third stage in this test. A larger tile has a higher arithmetic intensity (Section 4) but a lower occupancy. The autotuner of notebook 12 finds the balance by measurement. The same trade exists on NVIDIA GPUs, with registers per SM instead of VGPRs per SIMD.
+**Result (from a run in the Linux container).** The three columns side by side tell the story:
+
+![VGPRs, LDS, and occupancy of the six compiled kernels](figures/14/tile_occupancy.png)
+
+The 128 × 128 tile uses 166 to 223 VGPRs, so 2 waves fit on each SIMD. The 256 × 256 tile with 4 waves needs 508 to 512 VGPRs, nearly the whole register file, so only 1 wave fits, and the SIMD has nothing else to run while that wave waits for memory. The last row is a different limit: on MI355X, a third pipeline stage (`num_stages=3`) raises the LDS of one workgroup to 96 KiB, only one such workgroup fits in 160 KiB, and occupancy drops to 1 even though the registers would allow 2. On MI300X, the compiler didn't add LDS for the third stage in this test, so nothing changed there.
+
+So the GPU version of Section 4's trade has two sides. A larger tile has a higher arithmetic intensity but a lower occupancy, and the formula can't tell you which side wins for a given kernel. The autotuner of notebook 12 finds the balance by measurement. The same trade exists on NVIDIA GPUs, with registers per SM instead of VGPRs per SIMD.
 
 ### 🧭 Why this design? 64-wide wavefronts
 
-**The choice.** AMD GCN and CDNA execute one instruction for 64 lanes. Compared with a 32-wide warp, a wider wave needs less control logic for each lane, and each instruction does more work.
+**The choice.** AMD GCN and CDNA execute each instruction for 64 lanes. Compared with a 32-wide warp, a wider wave spends less control logic (instruction fetch, decode, scheduling) per lane, and each instruction does twice the work.
 
-**The cost.** A branch that splits the lanes of a wave executes both paths, and a wide wave splits more often. CUDA code that assumes 32 threads in a warp (warp shuffles over 32 lanes, a mask of 32 bits, reductions in steps of 32) is not correct on CDNA without changes. `hipify` converts the names of the CUDA API, but it does not change this assumption in your code.
+**The cost.** A branch that splits the lanes of a wave runs both paths (the wavefront figure), and a wider wave is more likely to split. CUDA code that assumes 32 threads in a warp (warp shuffles over 32 lanes, a 32-bit mask, reductions in steps of 32) is wrong on CDNA until you change it. `hipify` converts the names of the CUDA API, but it can't find this assumption in your code.
 
-**Why Triton ports well.** A Triton kernel describes blocks, not threads. The compiler maps the block to waves of 64 or warps of 32 (`threads/warp` in the first 🐧 cell). For this reason the Triton kernels of notebook 12 run on AMD with almost no change. vLLM and PyTorch (`torch.compile` emits Triton) use the same path on ROCm.
+**Why Triton ports well.** A Triton kernel describes blocks, not threads. The compiler maps each block onto waves of 64 or warps of 32 (the `threads/warp` column of the first 🐧 cell). That's why the Triton kernels of notebook 12 run on AMD with almost no change, and why vLLM and PyTorch (`torch.compile` emits Triton) use the same path on ROCm.
 
 ### 🖥️ On real hardware
 
-The two cells that follow need real hardware. On the L40S of this series, the first cell runs on CUDA. On an AMD GPU with the ROCm build of PyTorch, the same cell runs on HIP with no change, because the ROCm build reuses `torch.cuda` and the device name `"cuda"`. The second cell needs a Cloud TPU VM with `jax[tpu]`.
+The two cells that follow need real hardware. On the L40S of this series, the first cell runs on CUDA. On an AMD GPU with the ROCm build of PyTorch, the same cell runs on HIP with no change, because the ROCm build reuses `torch.cuda` and the device name `"cuda"`. The second cell needs a Cloud TPU VM with `jax[tpu]`, and times the Pallas matmul of Exercise 3b with three block sizes, so you can check the intensity argument of Section 4 on a real chip.
 
 %% code gpu
 # Needs: 1 GPU. An NVIDIA GPU (L40S) runs it on CUDA. An AMD Instinct GPU with ROCm PyTorch runs it on HIP.
@@ -1261,6 +1374,8 @@ else:
 %% md
 ---
 ## 7. Summary: what is portable and what is vendor-specific
+
+The four machines of notebooks 12 to 14 look very different, but the top half of this table is the same on all of them: tile the work so it fits fast memory, count the bytes, accumulate in float32, split the narrow tensor. The bottom half is what you have to relearn on each one.
 
 | Idea | TPU | AMD Instinct | NVIDIA | Portable? |
 |---|---|---|---|---|

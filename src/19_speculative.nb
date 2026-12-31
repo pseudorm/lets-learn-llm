@@ -1,7 +1,9 @@
 %% md
 # 19 — Speculative decoding: from the proof to DFlash
 
-A large model generates one token for each forward pass. At batch size 1, each pass reads all the weights from memory, and the GPU does little arithmetic for each byte (notebook 11). **Speculative decoding** uses this idle arithmetic. A cheap **drafter** guesses several tokens. The **target** model checks all the guesses in one forward pass and keeps the correct ones. With the right acceptance rule, the output has **exactly** the distribution of the target.
+A large model generates one token per forward pass, and at batch size 1 that pass is a strange thing: it streams every weight in from memory and then does almost no arithmetic with it (notebook 11 measured this). The GPU sits mostly idle, waiting on bytes. So here's a tempting question: if reading the weights is the expensive part, could one read serve *several* tokens instead of one?
+
+**Speculative decoding** says yes. A cheap **drafter** guesses a few tokens ahead. The big **target** model then checks all those guesses in one forward pass, which costs about the same as producing one token, and keeps the guesses it agrees with. The surprising part, and the first thing this notebook proves, is that with the right acceptance rule the output has **exactly** the target's distribution. A bad drafter makes you slower, never wrong.
 
 | # | Exercise | Difficulty | Used again in |
 |---|---|---|---|
@@ -20,7 +22,9 @@ A large model generates one token for each forward pass. At batch size 1, each p
 * 💡 The **Hint** dropdowns help when you are stuck. The **Solution** dropdown is the last resort.
 * Each major idea has four parts: 📐 **Notation**, 🧭 **Why this design?**, 🧮 **Deep dive** (collapsed), and 🔬 **Test the claim**.
 
-The main sources are Leviathan, Kalman, and Matias, 2023 (arXiv 2211.17192), Chen et al., 2023 (arXiv 2302.01318), Medusa (Cai et al., 2024, arXiv 2401.10774), EAGLE-3 (Li et al., 2025, arXiv 2503.01840), and DFlash (Chen, Liang, and Liu, 2026, arXiv 2602.06036). A section number such as "§3.2" refers to the paper that the paragraph names. The target model in the CPU cells is SmolLM2-135M. The drafters train for 700 steps on about 39k tokens, and the text says so at each result. On a free laptop CPU, the full notebook runs in about four minutes.
+The main sources are Leviathan, Kalman, and Matias, 2023 (arXiv 2211.17192), Chen et al., 2023 (arXiv 2302.01318), Medusa (Cai et al., 2024, arXiv 2401.10774), EAGLE-3 (Li et al., 2025, arXiv 2503.01840), and DFlash (Chen, Liang, and Liu, 2026, arXiv 2602.06036). A section number such as "§3.2" refers to the paper that the paragraph names.
+
+The target model in the CPU cells is SmolLM2-135M. Our drafters train for only 700 steps on about 39k tokens, so they're far weaker than the papers' drafters, and the text reminds you of this at each result. On a free laptop CPU, the full notebook runs in about four minutes.
 
 %% md
 ## 0. Setup
@@ -46,24 +50,33 @@ T0 = time.time()
 ---
 ## 1. The big picture
 
-```
-plain decoding:        target ─► x1     target ─► x2     target ─► x3     ...      (1 token per target pass)
+Plain decoding pays one full target pass for every token. Speculative decoding splits each step into a cheap guess and an expensive check, and hopes that the check approves several guesses at once:
 
-speculative decoding:  drafter ─► x1 x2 x3 x4   (cheap guesses)
-                       target  ─► checks the 4 guesses in ONE pass, keeps x1 x2, adds its own x3'   (3 tokens per pass)
-```
+![Plain decoding: one target pass per token. Speculative decoding: 4 drafts, one verify pass, 3 tokens kept](figures/19/big_picture.png)
 
 One step has three parts:
-1. **Draft.** The drafter proposes $\gamma$ tokens $x_1 \dots x_\gamma$.
-2. **Verify.** The target reads the prefix and the $\gamma$ guesses in one forward pass. With the causal mask, this pass gives the target distribution after **each** guess: $p_1, \dots, p_{\gamma+1}$.
-3. **Accept.** A rule keeps the first $n$ guesses and adds one token from the target. Thus each target pass gives between $1$ and $\gamma + 1$ tokens.
+1. **Draft.** The drafter proposes $\gamma$ tokens $x_1 \dots x_\gamma$. It's small, so this is cheap.
+2. **Verify.** The target reads the prefix and the $\gamma$ guesses in **one** forward pass.
+3. **Accept.** A rule keeps the first $n$ guesses and adds one token of the target's own. So each target pass yields between $1$ and $\gamma + 1$ tokens, and never fewer than plain decoding.
+
+Why can a single pass check all four guesses? Because of the causal mask. When the target processes a sequence, the output at each position is its prediction for the *next* token, given everything to the left. Feed it the prefix followed by the guesses, and position by position it tells you what it would have said:
+
+![One causal pass over prefix + x1..x4 gives p1..p5: the output before each draft checks that draft](figures/19/verify_pass.png)
+
+Look at the arrows: $p_1$ comes out of the last prefix position, so it is the target's own distribution for the slot where the drafter put $x_1$. $p_2$ comes out of $x_1$'s position, and so on. The last output, $p_5$, is a free extra: if every guess survives, it gives one more token (the **bonus token**). The check is only valid up to the first wrong guess, though: $p_4$ assumes that $x_3$ was right, so once $x_3$ is rejected, $p_4$ and $x_4$ are useless.
 
 Two questions decide everything in this notebook:
 * **Is it exact?** Section 2 proves that the output has the target distribution, for any drafter.
-* **Is it fast?** The speedup depends on the number of accepted tokens and on the cost of drafting and verifying. Sections 3 to 6 make each part better, and Section 7 shows why the speedup gets smaller when the batch gets larger.
+* **Is it fast?** The speedup depends on how many guesses get accepted and on what drafting and verifying cost. Sections 3 to 6 make each part better, and Section 7 shows why the speedup shrinks as the batch grows.
 
 ---
 ## 2. The proof: speculative sampling gives the target distribution
+
+### The problem: how do you "check" a sampled token?
+
+With greedy decoding, checking is easy: a guess is right if it equals the target's argmax. But with sampling there's no single right token. The target says "token 3 with probability 0.4, token 2 with 0.3, ...", and the drafter, with its own different opinions, has sampled something. If we simply kept every draft, the text would follow the *drafter's* distribution, which is the whole thing we want to avoid. If we kept a draft only when it matched a fresh sample from the target, we'd reject almost everything.
+
+The trick is a form of rejection sampling. Think of the drafter as an assistant who proposes tokens with frequencies $q$, when the boss wants frequencies $p$. Where the assistant proposes a token *too often* ($q(x) > p(x)$), the boss vetoes some of those proposals, just enough to bring the rate down to $p(x)$. Where the assistant proposes a token *too rarely* ($q(x) < p(x)$), every proposal is accepted, but that's still not enough. The vetoes free up probability mass, and the boss spends it on exactly the tokens that were under-proposed.
 
 ### 📐 Notation
 
@@ -80,34 +93,50 @@ Two questions decide everything in this notebook:
 Note: Leviathan et al. call the target $p$ and the drafter $q$, as here. Chen et al. use the opposite letters.
 
 **The rule** (Leviathan §2.3, Chen et al. "Modified Rejection Sampling"). Sample $x \sim q$.
-* If $u < p(x)/q(x)$, **accept** $x$.
+* If $u < p(x)/q(x)$, **accept** $x$. (When $p(x) \ge q(x)$ the ratio is at least 1, so $x$ is always accepted.)
 * Otherwise, **reject** $x$ and sample a new token from $r$.
 
-**The claim.** The token that comes out has the distribution $p$, for any $q$.
+Here is the rule on the four-token example that the check of Exercise 1 uses, $p = (0.1, 0.2, 0.3, 0.4)$ and $q = (0.7, 0.1, 0.1, 0.1)$:
+
+![Bar charts: p and q; the accepted mass min(p, q) and the gap max(0, p - q); the residual r](figures/19/accept_residual.png)
+
+Read it from left to right. The drafter loves token t0 ($q = 0.7$), but the target gives it only 0.1. So t0 is accepted with probability $0.1/0.7$, and the accepted mass of t0 is exactly $\min(p, q) = 0.1$. Tokens t1 to t3 are always accepted, but the drafter proposes each one only with probability 0.1, so each gets 0.1 of mass from the accept path. In total the accept path delivers $\beta = 0.1 + 0.1 + 0.1 + 0.1 = 0.4$ (the green bars in the middle panel), and the orange bars show what is still missing to reach $p$. That missing mass adds up to $1 - \beta = 0.6$, which is exactly the probability of a rejection. So on a rejection we sample from the orange bars, normalized: $r = (0, 0.1, 0.2, 0.3)/0.6 = (0, 0.17, 0.33, 0.50)$. Green plus $0.6 \cdot r$ gives back $p$ exactly.
+
+Notice what $r$ never does: it never gives a token where $q \ge p$, like t0. That token already got all its mass from the accept path.
+
+**The claim.** The token that comes out has the distribution $p$, for any $q$. The example is not a special case, as the proof shows.
 
 **The proof.** A token $x$ comes out by two paths: it was drafted and accepted, or a draft was rejected and $x$ came from $r$.
 $$P(\text{out} = x) = \underbrace{q(x)\min\!\Big(1, \tfrac{p(x)}{q(x)}\Big)}_{\text{draft } x\text{, accept}} + \underbrace{(1-\beta)}_{\text{reject}}\; r(x) = \min(p(x), q(x)) + \max(0,\ p(x) - q(x)) = p(x).$$
-The last step uses $\min(a, b) + \max(0, a - b) = a$. The probability of a rejection is $1 - \sum_x q(x)\min(1, p(x)/q(x)) = 1 - \sum_x \min(p(x), q(x)) = 1 - \beta$. This value cancels the normalizer of $r$. $\blacksquare$
+The last step uses $\min(a, b) + \max(0, a - b) = a$. The probability of a rejection is $1 - \sum_x q(x)\min(1, p(x)/q(x)) = 1 - \sum_x \min(p(x), q(x)) = 1 - \beta$, and this value cancels the normalizer of $r$. $\blacksquare$
+
+Notice that nothing in the proof depends on $q$ being good. A bad drafter only makes $\beta$ small, so most drafts are rejected and we fall back on the target's own samples. That costs speed, but the distribution stays exact.
+
+**From one token to a chain.** The drafter proposes $\gamma$ tokens, and the rule runs over them from left to right, stopping at the first rejection:
+
+![A trace of 4 drafts: two accepted, the third rejected and resampled, the fourth never examined](figures/19/chain_trace.png)
+
+The numbers in this trace are made up for illustration. $x_1$ and $x_2$ pass the test. $x_3$ fails ($u = 0.70$ is not below $p/q = 0.20$), so the rule replaces it with a sample from $r_3$ and stops. $x_4$ is thrown away without a test: it was drafted *after* $x_3$, so it continues a text that no longer exists. The deep dive below explains why the chain stays exact.
 
 <details><summary>🧮 Deep dive: from one token to γ tokens, and the acceptance rate</summary>
 
-**Many tokens.** The drafter proposes $x_1, \dots, x_\gamma$ one after the other. Each $x_i$ comes from $q_i = q(\cdot \mid \text{prefix}, x_{<i})$. The verification pass gives $p_i = p(\cdot \mid \text{prefix}, x_{<i})$ for $i = 1 \dots \gamma+1$. The rule runs from left to right. It applies the one-token rule to $(p_i, q_i, x_i)$. At the first rejection, it samples from $r_i$ and stops. If all $\gamma$ drafts are accepted, it samples one more token from $p_{\gamma+1}$ (the **bonus token**).
+**Many tokens.** The drafter proposes $x_1, \dots, x_\gamma$ one after the other, each $x_i$ from $q_i = q(\cdot \mid \text{prefix}, x_{<i})$. The verification pass gives $p_i = p(\cdot \mid \text{prefix}, x_{<i})$ for $i = 1 \dots \gamma+1$. The rule runs from left to right and applies the one-token rule to $(p_i, q_i, x_i)$. At the first rejection, it samples from $r_i$ and stops. If all $\gamma$ drafts are accepted, it samples one more token from $p_{\gamma+1}$ (the **bonus token**).
 
-By induction on the position: when the rule reaches position $i$, the tokens before $i$ have the target distribution. Conditioned on these tokens, position $i$ is exactly the one-token case. Thus position $i$ also has the target distribution. The steps after a rejection never use the rejected draft, so they condition on a correct prefix. Leviathan et al. give the proof in Appendix A.1, and Chen et al. in Theorem 1.
+Why is the chain still exact? By induction on the position. Suppose that when the rule reaches position $i$, the tokens before $i$ have the target distribution. Conditioned on those tokens, position $i$ is exactly the one-token case, so position $i$ also has the target distribution. And the rule never uses anything after a rejection, so it always conditions on a correct prefix. Leviathan et al. give the proof in Appendix A.1, and Chen et al. in Theorem 1.
 
-**The acceptance rate.** $\beta = \sum_x q(x)\min(1, p(x)/q(x)) = \sum_x \min(p(x), q(x)) = 1 - \tfrac{1}{2}\lVert p - q\rVert_1$. This value is one minus the **total-variation distance** of $p$ and $q$ (Leviathan Theorem 3.5, where $D_{LK}$ is the TV distance). A drafter that is close to the target in TV gets a high acceptance rate.
+**The acceptance rate.** $\beta = \sum_x q(x)\min(1, p(x)/q(x)) = \sum_x \min(p(x), q(x)) = 1 - \tfrac{1}{2}\lVert p - q\rVert_1$. In the figure above, $\beta$ is the total height of the green bars: the overlap of the two distributions. It equals one minus the **total-variation distance** of $p$ and $q$ (Leviathan Theorem 3.5, where $D_{LK}$ is the TV distance). So a drafter that is close to the target in TV gets a high acceptance rate, and that's the only thing about the drafter that the speed depends on.
 
-**Greedy decoding** is a special case. The target distribution puts all the mass on its argmax. Then $p(x) = 1$ for one token, and a draft is accepted if and only if it is the argmax. Sections 4 to 6 use this case.
+**Greedy decoding** is a special case. The target distribution puts all its mass on its argmax, so $p(x) = 1$ for one token and a draft is accepted if and only if it is the argmax. Sections 4 to 6 use this case.
 
 </details>
 
 ### ✍️ Exercise 1 ⭐⭐ — the accept-or-resample rule
 
-Write `accept_or_resample(p, q, x, u)`. It returns `(token, accepted)`.
+Write `accept_or_resample(p, q, x, u)`, the one-token rule from the figure above. It returns `(token, accepted)`.
 * `p`, `q`: 1-D probability tensors of length $V$. `x`: the draft token (an int). `u`: a float in $[0, 1)$.
-* Accept $x$ if $u \cdot q(x) < p(x)$. This test is the same as $u < p(x)/q(x)$, without a division by zero.
-* Otherwise, return a token sampled from the residual distribution $r$. `token` is a Python int.
-* Use `generator` for each random call, so that the check can repeat your samples.
+* Accept $x$ if $u \cdot q(x) < p(x)$. This test is the same as $u < p(x)/q(x)$, but it can't divide by zero.
+* Otherwise, return a token sampled from the residual distribution $r$ (the normalized orange bars). `token` is a Python int.
+* Pass `generator` to each random call, so that the check can repeat your samples.
 
 %% code
 def accept_or_resample(p, q, x, u, generator=None):
@@ -182,11 +211,11 @@ passed(1)
 %% md
 ### 🔬 Test the claim: samples from speculative sampling have the target distribution
 
-The proof is exact. The test checks it with samples, at the level of whole **sequences**, so it also tests the chain of $\gamma$ tokens and the bonus token.
+A proof is convincing, but it's worth seeing your own code reproduce it. The test works on whole **sequences**, not single tokens, so it also exercises the chain of $\gamma$ tokens and the bonus token.
 
 * The target $P$ and the drafter $Q$ are two random Markov models over $V = 6$ tokens: row $v$ of each table is the distribution of the next token after token $v$. $Q$ is a bad drafter on purpose.
-* The cell samples 3-token sequences 20,000 times with `spec_sample_markov` ($\gamma = 2$), which calls **your** `accept_or_resample` through `verify_chain`. There are $6^3 = 216$ possible sequences.
-* A Pearson chi-square test compares the counts with the exact probabilities. A p-value above 0.01 means that the test finds no difference. The cell also gives the total-variation (TV) distance. For comparison, it runs a **wrong** rule that accepts each draft and never resamples.
+* The cell samples 3-token sequences 20,000 times with `spec_sample_markov` ($\gamma = 2$), which calls **your** `accept_or_resample` through `verify_chain`. There are $6^3 = 216$ possible sequences, and we know the exact probability of each.
+* A Pearson chi-square test compares the counts with those exact probabilities. A p-value above 0.01 means that the test finds no difference. The cell also gives the total-variation (TV) distance. For contrast, it runs a **wrong** rule that keeps every draft and never resamples.
 
 %% code
 def verify_with_yours(draft, draft_probs, target_probs, generator):
@@ -240,15 +269,21 @@ _, _, _, direct_tv = sd.chi_square_tv(direct_counts, exact)
 print(f"TV of 20,000 samples drawn directly from P, for scale: {direct_tv:.3f}")
 
 %% md
-**Result.** With your rule, the chi-square test finds no difference from the target (p-value well above 0.01), and the TV distance is at the level of a direct sample from $P$. The naive rule gives a very different distribution, even though it uses the same drafts. The drafter is bad ($\beta$ from 0.1 to 0.5), so the cost is only speed: each 3-token sequence needs about 2.6 target calls instead of 3. A bad drafter makes speculative decoding slow, never wrong.
+**Result.** With your rule, the chi-square test finds no difference from the target (p-value well above 0.01), and the TV distance is as small as that of 20,000 samples drawn directly from $P$. In other words, the speculative samples are as good as the real thing. The naive rule, using the very same drafts, lands on a completely different distribution. That's the residual's job made visible: it's what turns the drafter's opinions back into the target's.
+
+The drafter here is bad on purpose ($\beta$ between 0.1 and 0.5), and it shows up only in the speed: each 3-token sequence needs about 2.6 target calls instead of 3. A bad drafter makes speculative decoding slow, never wrong.
 
 ### How many tokens does one target call give?
 
-Assume that each draft token is accepted with the same probability $\alpha$, independently (Leviathan §3.1 makes this simplifying assumption). The step stops at the first rejection, and it always adds one token from the target. Thus the number of tokens $N$ of one step is a geometric variable that is capped at $\gamma + 1$.
+To reason about speed, we need the expected number of tokens per step. Leviathan §3.1 makes a simplifying assumption: each draft token is accepted with the same probability $\alpha$, independently of the others. Real drafts aren't independent (an easy stretch of text tends to make several guesses right in a row), but the assumption gives a clean formula. The step stops at the first rejection, and it always adds one token from the target, so the number of tokens $N$ in one step is a geometric variable capped at $\gamma + 1$.
+
+![Left: the bars alpha^k add up to the expected tokens. Right: tau against alpha for several gamma, with its cap](figures/19/expected_tokens.png)
+
+The left panel shows the trick for computing $E[N]$. The step gives more than $k$ tokens exactly when the first $k$ drafts all pass, which has probability $\alpha^k$. Adding up those probabilities, one bar per $k$, gives the expected value. With $\alpha = 0.6$ and $\gamma = 7$, the bars are $1, 0.6, 0.36, \dots$ and they sum to 2.46.
 
 ### ✍️ Exercise 2 ⭐ — the expected acceptance length
 
-Write `expected_tokens(alpha, gamma)`, the expected value of $N$. Use the sum $E[N] = \sum_{k=0}^{\gamma} P(N > k) = \sum_{k=0}^{\gamma} \alpha^k$, then write it in closed form. This value is the **acceptance length** $\tau$ that the DFlash and EAGLE papers report. It includes the bonus token, so $1 \le \tau \le \gamma + 1$.
+Write `expected_tokens(alpha, gamma)`, the expected value of $N$. Start from the sum of the bars, $E[N] = \sum_{k=0}^{\gamma} P(N > k) = \sum_{k=0}^{\gamma} \alpha^k$, and write it in closed form. This value is the **acceptance length** $\tau$ that the DFlash and EAGLE papers report. It includes the bonus token, so $1 \le \tau \le \gamma + 1$.
 
 %% code
 def expected_tokens(alpha, gamma):
@@ -300,12 +335,18 @@ plt.tight_layout()
 plt.show()
 
 %% md
-A longer draft helps only when $\alpha$ is high. At $\alpha = 0.6$, the curve for $\gamma = 15$ is almost the same as the curve for $\gamma = 3$: the expected value is at most $1/(1-\alpha) = 2.5$. This limit is the reason that DFlash puts its effort into a better drafter, and not only into a longer block.
+The plot (and the right panel of the figure above) carries the main lesson of this section: a longer draft helps only when $\alpha$ is high. At $\alpha = 0.6$, the curve for $\gamma = 15$ is almost the same as the curve for $\gamma = 3$. The reason is that the bars shrink geometrically: even with infinitely many drafts they add up to at most $1/(1-\alpha) = 2.5$. Drafts far out in the chain are very unlikely to be reached, so they're nearly worthless.
+
+So the length of the draft is not the lever; the acceptance rate is. This is why DFlash puts its effort into a better drafter, and not only into a longer block.
 
 ---
 ## 3. Four types of drafters
 
-All drafters do the same job: give cheap guesses that the target accepts often. They differ in what they read and how many passes they need.
+Section 2 says that the speed depends only on how often the target accepts the drafter's guesses, and on what the guesses cost. So every drafter design is a trade-off between those two: guess better, or guess cheaper. The designs differ in two ways. The first is what they read: only the tokens, or also the target's internal features, which already contain a lot of what the target "thinks" comes next. The second is how many passes they need for $\gamma$ guesses.
+
+![Five drafters: which target layers each one reads, and how many passes it needs for gamma tokens](figures/19/drafter_zoo.png)
+
+The layer strips are schematic (5 boxes standing for the target's layers, bottom to top). Read down the figure and you see the history of the field: drafters read more and more of the target, and need fewer and fewer passes. The table gives the details.
 
 | Drafter | What it reads | Passes for $\gamma$ tokens | Example |
 |---|---|---|---|
@@ -315,26 +356,26 @@ All drafters do the same job: give cheap guesses that the target accepts often. 
 | **MTP heads** | the hidden state of the target and the next token | 1 for each MTP module | DeepSeek-V3, notebook 10 |
 | **DFlash** | features of 5 target layers, injected into each draft layer | **1** (a whole block) | Chen, Liang, and Liu, 2026 |
 
-* **Separate draft model.** A small model of the same family, with the same tokenizer. It needs no training, but it does not see what the target "thinks", and it costs $\gamma$ sequential passes.
-* **Medusa heads** (Cai et al., §2.1.1). Head $k$ predicts the token at offset $k + 1$ from the last hidden state $h_t$ of the target, with one residual feed-forward layer: $p^{(k)}_t = \operatorname{softmax}(W^{(k)}_2(\operatorname{SiLU}(W^{(k)}_1 h_t) + h_t))$. MEDUSA-1 trains only the heads on a frozen target. Each head guesses independently of the other guesses, so its top-1 guesses often do not fit together. Medusa makes up for this with a **tree** of the top-$s_k$ guesses of each head (§2.1.2, and Section 4 below).
-* **EAGLE-3** (Li et al., §3.1). It concatenates the features $l, m, h$ of a low, a middle, and a high layer of the target, and an FC layer reduces them to width $k$. The draft model is **one** decoder layer. For the next draft token it reuses its own output, because the target has no feature for a token that it has not checked yet. "Training-time test" (§3.2) trains the drafter on its own outputs for this reason. EAGLE-3 also uses the dynamic draft tree of EAGLE-2.
+* **Separate draft model.** A small model of the same family, with the same tokenizer. It needs no training, which is its big attraction. But it doesn't see what the target "thinks", and it costs $\gamma$ sequential passes.
+* **Medusa heads** (Cai et al., §2.1.1). Head $k$ predicts the token at offset $k + 1$ from the last hidden state $h_t$ of the target, with one residual feed-forward layer: $p^{(k)}_t = \operatorname{softmax}(W^{(k)}_2(\operatorname{SiLU}(W^{(k)}_1 h_t) + h_t))$. MEDUSA-1 trains only the heads on a frozen target. All heads run at once, so drafting is one pass. The catch: each head guesses without knowing what the other heads guessed, so their top-1 guesses often don't fit together ("the cat" + "on" + "mat" from three heads that each had a different sentence in mind). Medusa makes up for this with a **tree** of the top-$s_k$ guesses of each head (§2.1.2, and Section 4 below).
+* **EAGLE-3** (Li et al., §3.1). It concatenates the features $l, m, h$ of a low, a middle, and a high layer of the target, and an FC layer reduces them to width $k$. The draft model is **one** decoder layer. For the second draft token there's a problem: the target hasn't processed the first draft token yet, so there's no target feature for it. EAGLE-3 reuses the drafter's own output in its place. Because the drafter must cope with its own (imperfect) outputs at inference time, "training-time test" (§3.2) trains it on its own outputs too. EAGLE-3 also uses the dynamic draft tree of EAGLE-2.
 * **MTP heads.** DeepSeek-V3 trains one MTP module next to the main model (notebook 10). At inference, the module is a drafter for one extra token. DeepSeek-V3 reports that "the acceptance rate of the second token prediction ranges between 85% and 90%" and that this gives "1.8 times TPS" (§5.4.3).
-* **DFlash** (Section 5) drafts a whole block in **one** pass, and conditions each draft layer on the target features.
+* **DFlash** (Section 5) drafts a whole block in **one** pass, and conditions each draft layer on the target features. It combines the cheapness of Medusa (one pass) with the rich inputs of EAGLE-3.
 
 ### 🧭 Why this design? Read the target's features, not only its tokens
 
-**The problem.** A separate small model must predict the next tokens from the text alone. The target already computed a rich representation of the context. A drafter that sees only tokens repeats this work with much less capacity.
+**The problem.** A separate small model must predict the next tokens from the text alone. But the target has *already* read that text with billions of parameters and built a rich representation of it. A drafter that sees only tokens has to redo that work with a tiny fraction of the capacity. It's like asking an intern to guess the boss's next sentence without letting them see the boss's notes.
 
-**The alternatives.** Medusa reads the last hidden state. EAGLE (version 1) predicts the next top-layer feature, and then uses the LM head of the target. EAGLE-3 removes the feature-prediction loss and reads a **mix** of low, middle, and high features. In its ablation (Table 2, on LLaMA-Instruct 3.1 8B), "remove fea con" raises the acceptance length on MT-Bench from 4.05 to 5.37, and "fused features" raises it to 6.13.
+**The alternatives.** Medusa reads the last hidden state. EAGLE (version 1) predicts the next top-layer feature, and then uses the LM head of the target. EAGLE-3 removes the feature-prediction loss and reads a **mix** of low, middle, and high features. In its ablation (Table 2, on LLaMA-Instruct 3.1 8B), "remove fea con" raises the acceptance length on MT-Bench from 4.05 to 5.37, and "fused features" raises it to 6.13. So the drafter does better when it's free to use the features however it likes, and better still when it sees several depths of the target.
 
-**What DFlash adds.** DFlash §4.1 argues that the hidden states of a large target "implicitly encode information about future token predictions". It reads features from 5 layers (between the second and the third-to-last layer) and injects them into **every** draft layer as keys and values, not only into the input. In its Table 9, KV injection gives a longer acceptance length than input fusion for both autoregressive and block-diffusion drafting.
+**What DFlash adds.** DFlash §4.1 argues that the hidden states of a large target "implicitly encode information about future token predictions". It reads features from 5 layers (between the second and the third-to-last layer) and injects them into **every** draft layer as keys and values, not only into the input. The idea is that an input-only signal gets diluted as it passes up through the draft layers, while keys and values in every layer keep it at hand. This is the paper's design argument; the evidence is its Table 9, where KV injection gives a longer acceptance length than input fusion for both autoregressive and block-diffusion drafting.
 
 ---
 ## 4. Tree verification: many branches in one pass
 
-A chain of $\gamma$ drafts fails at the first wrong token. If the drafter is unsure, it can offer **several** candidates at each position. The candidates form a **token tree**: each node is a token, and the path from the root to a node is one candidate continuation. SpecInfer (Miao et al., 2024) calls this "token tree verification". Medusa (§2.1.2) builds the tree as a Cartesian product of the top-$s_k$ tokens of each head.
+A chain of $\gamma$ drafts is fragile: it dies at the first wrong token, even if the drafter's *second* guess at that position was right. When the drafter is unsure, why not hedge, and offer **several** candidates at each position? The candidates form a **token tree**: each node is a token, and the path from the root to a node is one candidate continuation. SpecInfer (Miao et al., 2024) calls this "token tree verification". Medusa (§2.1.2) builds the tree as a Cartesian product of the top-$s_k$ tokens of each head.
 
-The target must give, for **each node**, its prediction after the path to that node. A naive method runs one pass for each branch. **Tree attention** does it in **one** pass: put all the nodes after the prefix in one sequence, and change the attention mask so that each node sees only the prefix and its own ancestors.
+The target must now give, for **each node**, its prediction after the path to that node. The obvious way runs one pass for each branch, which throws away the whole point (one weight read for many tokens). **Tree attention** does it in **one** pass. Put all the nodes after the prefix in one flat sequence, and change the attention mask so that each node sees only the prefix and its own ancestors. Each node then "believes" that it sits in a normal sentence made of its own branch, and the other branches are invisible to it.
 
 ### 📐 Notation
 
@@ -352,16 +393,15 @@ The rules for $M$ and `pos`:
 2. Each node row sees all $P$ prefix positions, itself, and each of its ancestors. It does **not** see its siblings or their subtrees.
 3. Node $i$ has the position $P + \operatorname{depth}(i)$. Two siblings get the **same** position, because they are two choices for the same place in the text (Medusa Figure 2: "The positional indices for positional encoding are adjusted in line with this structure").
 
-Example with $P = 2$ and two branches `a→b` and `c→d` (`parents = [-1, 0, -1, 2]`):
-```
-           p0 p1 | a  b  c  d
-      p0    1  .  | .  .  .  .
-      p1    1  1  | .  .  .  .
-  a (pos 2) 1  1  | 1  .  .  .
-  b (pos 3) 1  1  | 1  1  .  .
-  c (pos 2) 1  1  | .  .  1  .
-  d (pos 3) 1  1  | .  .  1  1
-```
+Here is the smallest interesting example: $P = 2$ and two branches `a→b` and `c→d` (`parents = [-1, 0, -1, 2]`):
+
+![The tree p0 p1 then a-b and c-d, and its 6x6 mask: c and d never see a or b; siblings share positions](figures/19/tree_mask.png)
+
+Read the mask row by row. The top-left block is the usual causal mask of the prefix. Every node row has the whole prefix switched on (the dark columns at the left), because every branch continues the same prefix. Inside the node block, row `b` has `a` and itself, and that's exactly the sentence "p0 p1 a b". Row `c` has *only* itself in the node block: the red box marks the entries that a plain causal mask would switch on (c comes after a and b in the list) and that the tree mask must switch off. Without this, `c` would read `a` and `b` as if they came earlier in its text.
+
+The positions matter just as much. `a` and `c` both get position 2, because each one is a candidate for the third token of the text. If `c` got position 4 (its index in the flat list), RoPE would tell the target that two tokens were missing before it.
+
+Rule 2 also gives the algorithm. The visible set of a node is the visible set of its parent plus the node itself, so you can fill the rows in list order, each one by copying its parent's row.
 
 ### ✍️ Exercise 3 ⭐⭐⭐ — the tree attention mask
 
@@ -447,7 +487,15 @@ passed(3)
 %% md
 ### 🔬 Test the claim: one tree pass gives the same predictions as one pass for each branch
 
-The cell loads the target (SmolLM2-135M) and builds a Medusa-style tree: the Cartesian product of 3 candidates at depth 1 and 2 candidates at depth 2, plus 1 at depth 3 (Medusa §2.1.2 gives the size as $\sum_k \prod_{i\le k} s_i = 3 + 6 + 6 = 15$ nodes). The candidates are the top tokens of the target itself, so the tree is realistic. The cell runs **one** forward pass with your mask (as a float mask with $-\infty$) and your positions. Then it runs **one pass for each leaf**, with the normal causal mask on the prefix plus that branch. It compares the logits at each node.
+The claim is an equivalence: a pass with the tree mask computes the same thing as a separate pass for each branch. If the mask lets a node see one token too many or too few, its logits change, so comparing logits is a sharp test.
+
+The cell loads the target (SmolLM2-135M) and builds a Medusa-style tree: the Cartesian product of 3 candidates at depth 1, 2 candidates at depth 2, and 1 at depth 3. Medusa §2.1.2 gives the size as $\sum_k \prod_{i\le k} s_i = 3 + 6 + 6 = 15$ nodes. The depth-1 candidates are the target's own top 3 tokens, so the tree is realistic.
+
+![The 15-node Medusa tree (3 x 2 x 1) and the node block of its mask, colored by depth-1 branch](figures/19/medusa_tree.png)
+
+In the mask, each row has at most three entries switched on in the node block: its depth-1 ancestor, its depth-2 ancestor, and itself. Every row also sees the 13 prefix tokens (not drawn). That is very sparse: a causal mask over the same 15 nodes would switch on 120 entries in this block, and the tree mask has 3 + 12 + 18 = 33.
+
+The cell runs **one** forward pass with your mask (as a float mask with $-\infty$) and your positions. Then it runs **one pass for each leaf**, with the normal causal mask on the prefix plus that branch, and compares the logits at each node.
 
 %% code
 from llmlab.hf import load_small_lm
@@ -508,11 +556,19 @@ print(
 )
 
 %% md
-**Result.** One pass with the tree mask gives the same logits as a separate pass for each branch. The difference is at the level of float32 rounding. The tree pass is also much faster, because it reads the weights once for all 15 nodes. Notice that a tree adds **verification** work: 15 tokens instead of the 3 tokens of one chain. Section 7 shows why this cost matters when the batch is large.
+**Result.** One pass with the tree mask gives the same logits as a separate pass for each of the 6 branches: the largest difference, 2.8e-05, is float32 rounding (the two computations add numbers in a different order). The tree pass is also faster, 111 ms against 492 ms in this run, because it reads the weights once for all 15 nodes instead of 6 times.
+
+Notice what the tree costs, though. The target now processes 15 new tokens instead of the 3 of one chain, and at most 3 of them can ever be accepted. On a memory-bound GPU those extra tokens are almost free. Section 7 shows when they stop being free.
 
 ### ✍️ Exercise 4 ⭐⭐ — accept the longest correct path (greedy)
 
-With greedy decoding, the target accepts a node if the node's token is the target's argmax after the node's parent. Start at the root. While a child of the current node has the token that the target wants, move to that child. When no child matches, stop: the target's wanted token is the **bonus** token.
+With greedy decoding, the target accepts a node if the node's token is the target's argmax after the node's parent. So verification is a walk down the tree:
+
+![Greedy walk: from 'cat', follow 'sat' then 'on'; no child of 'on' is 'a', so 'a' is the bonus token](figures/19/greedy_walk.png)
+
+(The tokens in this figure are made up.) At the root, the target wants "sat", and one child is "sat", so we step there. After "sat", the target wants "on", and again a child matches. After "on", the target wants "a", but the only child is "the", so the walk stops. The accepted path is "sat on", and "a", the target's own prediction at the place where the walk stopped, is the bonus token: 3 tokens from one pass. The nodes "sits", "is", and "down" are never accepted. Their `node_preds` were computed (that is the waste of a tree), but they continue texts that the target didn't choose.
+
+The rule in words: start at the root. While a child of the current node has the token that the target wants, move to that child. When no child matches, stop: the target's wanted token is the **bonus** token.
 
 Write `greedy_tree_accept(parents, tokens, root_pred, node_preds)`. It returns `(path, bonus)`:
 * `root_pred`: the target's argmax after the prefix (at the last prefix position).
@@ -589,11 +645,11 @@ print(
 
 **Claim.** Medusa (§2.1.2): "leveraging multiple candidates during decoding can enhance the expected acceptance length within a decoding step."
 
-**The test.** A drafter guesses three tokens ahead, with its top-3 candidates at each depth. The cell compares two drafts with the **same** drafter:
+**The test.** A drafter guesses three tokens ahead, with its top-3 candidates at each depth. The cell compares two drafts made from the **same** guesses:
 * a **chain** of the top-1 guess at each depth (3 nodes),
-* a **tree** that keeps the top-3 candidates at each depth, but only below the top-1 path (`topk_tree`, 9 nodes).
+* a **tree** that keeps the top-3 candidates at each depth, but only below the top-1 path (`topk_tree`, 9 nodes). It's a "main path with side branches": if the top-1 guess at some depth is wrong, the tree gets a second and third chance at that depth, but then it stops.
 
-Here the drafter is a **noisy copy of the target**: its logits are the target's logits plus Gaussian noise, at three noise levels. This setup isolates the effect of the tree from the quality of a trained drafter. The cell measures the acceptance length $\tau$ on 40 positions of Shakespeare text, with exact greedy verification by the target.
+To isolate the effect of the tree from the quality of a trained drafter, the drafter here is a **noisy copy of the target**: its logits are the target's logits plus Gaussian noise, at three noise levels. The cell measures the acceptance length $\tau$ on 40 positions of Shakespeare text, with exact greedy verification by the target.
 
 %% code
 from llmlab.data import tiny_shakespeare
@@ -659,37 +715,45 @@ for noise in [1.0, 3.0, 6.0]:
     )
 
 %% md
-**Result.** With the same drafter, the tree accepts more tokens than the chain at each noise level. The gain is largest for a fairly good drafter: when its top-1 guess is wrong, the correct token is often its second or third guess. A very bad drafter (noise 6) gains almost nothing, because the correct token is rarely in its top 3. The price is verification: 9 nodes instead of 3.
+**Result.** With the same drafter, the tree accepts more tokens than the chain at each noise level:
+
+![The topk_tree shape, and the measured tau of chain and tree at noise 1, 3, and 6](figures/19/chain_vs_tree.png)
+
+The gain is largest for a fairly good drafter (noise 1: 2.00 → 2.42). When its top-1 guess is wrong, the correct token is often its second or third guess, and the side branches catch it. A very bad drafter (noise 6: 1.02 → 1.05) gains almost nothing, because the correct token is rarely in its top 3 at all. A tree can't rescue a drafter that has no idea. The price is verification: 9 nodes instead of 3, so 3 times the tokens for at most a 21% gain in $\tau$ here.
 
 ### 🧭 Why this design? Static trees, dynamic trees, or no tree
 
-**The problem.** A tree raises $\tau$, but each node is one more token that the target must process.
+**The problem.** A tree raises $\tau$, but each node is one more token that the target must process, and most nodes are never accepted. Whether that's a good deal depends on how free those extra tokens really are.
 
 **The alternatives.**
 * **Static trees.** Medusa and EAGLE use a "predefined, static, and context-independent" tree (EAGLE-3 §2.2). Medusa §2.3.3 searches for a tree shape on a calibration set.
 * **Dynamic trees.** EAGLE-2 uses the confidence of the drafter to grow the tree where the drafter is unsure, and EAGLE-3 keeps this method.
 * **No tree.** DFlash verifies one block of 16 tokens. Its Table 1 compares it with EAGLE-3 with tree sizes 16 and 60. DFlash (16) has a higher $\tau$ than EAGLE-3 (60), with "substantially lower verification overhead".
 
-**At large batches,** a server often turns the tree off. The EAGLE-3 throughput tests in SGLang and in vLLM (§4.3, §4.4) "did not use the tree structure", with a chain length of 3 and 2. Section 7 explains why.
+**At large batches,** a server often turns the tree off. The EAGLE-3 throughput tests in SGLang and in vLLM (§4.3, §4.4) "did not use the tree structure", with a chain length of 3 and 2. Section 7 explains why: at a large batch, the target's pass is no longer memory-bound, and every unaccepted node costs real compute.
 
 ---
 ## 5. Mini-DFlash: draft a whole block in one pass
 
 ### The idea
 
-An autoregressive drafter needs $\gamma$ sequential passes: $T_{\text{draft}} = \gamma \cdot t_{\text{step}}$ (DFlash §3.2, Eq. 2). A **block-diffusion** drafter fills all $\gamma$ positions of a block of mask tokens in **one** pass: $T_{\text{draft}} = t_{\text{parallel}}$ (Eq. 3). DFlash uses one denoising step, so each draft token sees the mask tokens of its block, not the guesses of the other tokens. A drafter of this kind is weak alone (§4.1 and Table 10). DFlash fixes this: it conditions every draft layer on the target's own features.
+The drafters so far have a hidden cost. A good drafter like EAGLE-3 is autoregressive: to guess $x_3$ it must first guess $x_1$ and $x_2$, so it needs $\gamma$ sequential passes, $T_{\text{draft}} = \gamma \cdot t_{\text{step}}$ (DFlash §3.2, Eq. 2). Each pass is small, but at batch size 1 even a small pass pays a fixed price in kernel launches and weight reads, and $\gamma$ of them add up.
 
-```
-target pass ─► hidden states of layers l1, l2, l3 for each context token ─► concat ─► FC ─► RMSNorm ─► ctx  (C, d)
+A **block-diffusion** drafter avoids this. It takes a block of placeholder ("mask") tokens and fills all $\gamma$ positions in **one** pass: $T_{\text{draft}} = t_{\text{parallel}}$ (Eq. 3).
 
-draft block:   [ x_anchor, <mask>, <mask>, ..., <mask> ]          (1 + gamma tokens, bidirectional inside the block)
-each layer:    Q = W_Q h_block       K = W_K [ctx ; h_block]      V = W_V [ctx ; h_block]
-output:        the target's LM head on positions 1..gamma ─► gamma draft tokens in one pass
-```
+![AR drafting: 4 passes, each reading the previous guesses. Block drafting: anchor + 4 masks, one bidirectional pass](figures/19/ar_vs_block.png)
 
-The anchor $x_{\text{anchor}}$ is the bonus token of the last verification. The target has not seen it yet, so it has no feature, but its embedding is known. DFlash Appendix A.3 writes the attention of layer $i$ as
+The figure shows the trade. DFlash uses one denoising step, so each draft position sees only the anchor and the mask tokens of its block, not the guesses at the other positions. Position 3 has to guess its token without knowing what position 2 will say. That makes a block drafter weak on its own (§4.1 and Table 10). DFlash's bet is that the target's features can make up for it: if the drafter can read what the target already "knows" about the upcoming text, it doesn't need to see its own earlier guesses as much.
+
+The anchor $x_{\text{anchor}}$ is the bonus token of the last verification. The target hasn't processed it yet, so it has no target feature, but its embedding is known, so it starts the block as a real token. DFlash Appendix A.3 writes the attention of draft layer $i$ as
 $$Q_i = W^Q_i H_d, \qquad K_i = [W^K_i H_t;\ W^K_i H_d], \qquad V_i = [W^V_i H_t;\ W^V_i H_d],$$
-with $H_t = \operatorname{RMSNorm}(W_c[H^{(l_1)}; \dots; H^{(l_5)}])$. The target features "only serve as additional KV entries": they get no query, no FFN, and no update in the draft layers.
+with $H_t = \operatorname{RMSNorm}(W_c[H^{(l_1)}; \dots; H^{(l_5)}])$. In words: the queries come only from the draft block, but the keys and values come from the target features *and* the draft block, stacked:
+
+![KV injection data flow: target features become ctx; ctx stacked with h gives K and V; Q comes from h only](figures/19/kv_injection.png)
+
+Follow the shapes. Our mini version fuses 3 target layers (not 5) into `ctx` of shape `(C, d)`. That's stacked on top of the draft hidden states `h` of shape `(T, d)`, giving `(C + T, d)`, and the **same** $W_K$ and $W_V$ project both parts. The queries come from `h` alone, so the score matrix is `(T, C + T)`: one row per draft position, and one column per key, context and block together. The target features "only serve as additional KV entries": they get no query, no FFN, and no update in the draft layers. They are like reference notes that every draft layer can look up, without changing them.
+
+What it costs: every draft layer now attends over $C + T$ keys instead of $T$, and the target must hand over the hidden states of several layers for every context token. In return, a 2-layer drafter can lean on the target's full depth.
 
 ### 📐 Notation
 
@@ -705,7 +769,7 @@ with $H_t = \operatorname{RMSNorm}(W_c[H^{(l_1)}; \dots; H^{(l_5)}])$. The targe
 
 ### ✍️ Exercise 5 ⭐⭐ — KV injection
 
-Write the attention of one draft layer, with the formula of DFlash Appendix A.3 above. The API facts:
+Write the attention of one draft layer, with the formula of DFlash Appendix A.3 above and the shapes of the figure. The API facts:
 * `q_proj`, `k_proj`, `v_proj`, `o_proj` are `nn.Linear(d, d)` layers. The keys and values use the **same** `k_proj` and `v_proj` for the target features and for the draft tokens.
 * `sd.rope(x, pos)` applies RoPE to `x` of shape `(..., len, hd)` with positions `pos` of shape `(..., len)`. Apply it to the queries and to the keys, before the dot product.
 * `F.scaled_dot_product_attention(q, k, v, attn_mask=...)` takes a bool mask where True means "can attend".
@@ -800,24 +864,36 @@ sd.kv_injection_attention = kv_injection_attention  # the drafters below use you
 
 ### Training: many blocks in one pass
 
-DFlash trains on the target's own responses (§5, "Datasets"). For each sequence it samples **anchor** positions $a$ at random. Each anchor starts one block: the input is $[x_a, \text{mask}, \dots, \text{mask}]$ and the targets are $x_{a+1}, \dots, x_{a+B-1}$ (§4.2, "Random sampling of masked blocks"). This setup "directly matches inference-time behavior, where the draft model always conditions on a clean token produced by the target model".
+DFlash trains on the target's own responses (§5, "Datasets"), so the drafter learns to imitate the target, not some other text. For each sequence it samples **anchor** positions $a$ at random. Each anchor starts one block: the input is $[x_a, \text{mask}, \dots, \text{mask}]$ and the targets are $x_{a+1}, \dots, x_{a+B-1}$ (§4.2, "Random sampling of masked blocks"). This setup "directly matches inference-time behavior, where the draft model always conditions on a clean token produced by the target model".
 
-All the blocks of a sequence go into **one** forward pass with a sparse mask (Figure 4):
-* A query of block $j$ sees the target features of the positions **before** its anchor, $0 \dots a_j - 1$.
-* It sees all the positions of its own block (bidirectional attention inside the block).
-* It sees **no other block**. Without this rule, block $j$ can read the anchor of a later block, and that anchor is a future token of block $j$.
+One block per forward pass would be very wasteful: a sequence of 88 tokens gives many possible anchors. So all the blocks of a sequence go into **one** forward pass, side by side, and a sparse mask keeps them from seeing each other (Figure 4). Here's the mask for the small example of the check cell, with anchors 3 and 9, $L = 14$ context positions, blocks of $B = 4$, and a window of 4 context features:
 
-The loss weights the early positions of a block more, because "errors at early positions within a draft block invalidate all subsequent tokens" (§4.2). For the token at position $k = 1 \dots B-1$ of a block, Eq. 4 gives
+![DFlash training mask (2 blocks, anchors 3 and 9): each block sees up to 4 features before its anchor and only its own block; the causal variant below](figures/19/train_mask.png)
+
+Look at the top panel (DFlash) row by row:
+* A query of block $j$ sees the target features of the positions **before** its anchor (orange). Block 0 (anchor 3) sees positions 0, 1, 2. Block 1 (anchor 9) would see 0 to 8, but the window cuts that to the last 4, positions 5 to 8.
+* The anchor column itself (red box) is **off**. The drafter must not read the target's feature *at* the anchor. At inference, the target hasn't processed the anchor yet, so that feature doesn't exist.
+* A query sees all the positions of its own block (bidirectional attention inside the block), and **no other block**. Without this rule, block 0 could read block 1's anchor $x_9$, which is a future token from block 0's point of view: the drafter would learn to copy the answer.
+
+The bottom panel is the same layout with `causal=True`: inside each block, a position sees only itself and the positions before it. The AR drafter trains with this mask, so it learns to draft one token at a time.
+
+**The loss.** Not all positions in a block are equally valuable. Verification stops at the first wrong token, so "errors at early positions within a draft block invalidate all subsequent tokens" (§4.2):
+
+![w_k = exp(-(k-1)/gamma_w) for three block sizes, and why: after a wrong token at k = 3, positions 4..7 are discarded](figures/19/loss_weights.png)
+
+So the loss weights the early positions more. For the token at position $k = 1 \dots B-1$ of a block, Eq. 4 gives
 $$w_k = \exp\!\Big(-\frac{k-1}{\gamma_w}\Big).$$
-Appendix A.1 sets $\gamma_w = 7$ for block size 16, 5 for block size 10, and 4 for block size 8. (The paper calls the decay rate $\gamma$. This notebook writes $\gamma_w$ to keep $\gamma$ for the number of draft tokens.)
+Appendix A.1 sets $\gamma_w = 7$ for block size 16, 5 for block size 10, and 4 for block size 8. Each choice keeps the weight of the last position at about 0.13 to 0.22, so later positions still count but much less. (The paper calls the decay rate $\gamma$. This notebook writes $\gamma_w$ to keep $\gamma$ for the number of draft tokens.)
 
 ### ✍️ Exercise 6a ⭐⭐⭐ — the DFlash training mask
 
-`anchors` has shape `(S, m)`: $m$ anchor positions for each of $S$ sequences of length $L$. Return the bool mask of shape `(S, m·B, L + m·B)`. The first $L$ columns are the context features, the last $m \cdot B$ columns are the draft positions, in block order. Also apply a context window: a query sees only the features of positions $a - \texttt{max\_ctx} \dots a - 1$. With `causal=True`, a draft position sees only the positions of its block up to itself (the same layout, used by the autoregressive drafter).
+`anchors` has shape `(S, m)`: $m$ anchor positions for each of $S$ sequences of length $L$. Return the bool mask of shape `(S, m·B, L + m·B)`, the matrix of the figure above for each sequence. The first $L$ columns are the context features, the last $m \cdot B$ columns are the draft positions, in block order. Also apply a context window: a query sees only the features of positions $a - \texttt{max\_ctx} \dots a - 1$. With `causal=True`, a draft position sees only the positions of its block up to itself (the bottom panel, used by the autoregressive drafter).
+
+Notice that the mask has two independent parts. The context part depends on the anchors (each block has its own orange window), and the draft part doesn't depend on them at all (it's the same block-diagonal pattern for every sequence).
 
 ### ✍️ Exercise 6b ⭐ — the position-weighted block loss
 
-`logits` has shape `(..., B-1, V_d)` and `targets` has shape `(..., B-1)`. A target of `-100` means "ignore" (a token outside the draft vocabulary). Return $\sum w_k \cdot \text{CE}_k / \sum w_k$ over the valid entries. With `gamma=None`, use $w_k = 1$.
+`logits` has shape `(..., B-1, V_d)` and `targets` has shape `(..., B-1)`. A target of `-100` means "ignore" (a token outside the draft vocabulary). Return $\sum w_k \cdot \text{CE}_k / \sum w_k$ over the valid entries. With `gamma=None`, use $w_k = 1$, which makes it the plain mean cross-entropy.
 
 %% code
 def dflash_train_mask(anchors, L, block_size, max_ctx, causal=False):
@@ -935,9 +1011,9 @@ sd.block_loss_ref = block_loss
 %% md
 ### The data and three drafters
 
-The cell below makes the training data. It takes 480 prompts of 24 tokens from Tiny Shakespeare and lets the target continue each one with 64 greedy tokens. DFlash also trains on "responses generated by the target model" (§5). For each token it stores the hidden states of 3 target layers, chosen as in the DFlash code (`build_target_layer_ids`: uniform from the second layer to the third-to-last). The first 448 sequences train the drafters, and the last 32 test them.
+The cell below makes the training data. It takes 480 prompts of 24 tokens from Tiny Shakespeare and lets the target continue each one with 64 greedy tokens, as DFlash trains on "responses generated by the target model" (§5). For each token it stores the hidden states of 3 target layers, chosen as in the DFlash code (`build_target_layer_ids`: uniform from the second layer to the third-to-last). The first 448 sequences train the drafters, and the last 32 test them.
 
-Then it trains three drafters with the **same** network (`sd.BlockDrafter`: 2 layers of width 576, about 7.6M trainable parameters, the frozen embedding and LM head of the target, and a draft vocabulary of the 4096 most frequent tokens):
+Then it trains three drafters with the **same** network (`sd.BlockDrafter`: 2 layers of width 576, about 7.6M trainable parameters, the frozen embedding and LM head of the target, and a draft vocabulary of the 4096 most frequent tokens). The three differ in exactly one thing each, so that every comparison isolates one design choice:
 
 | Drafter | Draft pass | Context |
 |---|---|---|
@@ -945,7 +1021,7 @@ Then it trains three drafters with the **same** network (`sd.BlockDrafter`: 2 la
 | **AR with KV injection** | 7 passes of 1 token (causal) | target features, injected as KV (the "DFlash-AR" row of DFlash Table 9) |
 | **block, no target features** | 1 pass for 7 tokens | the token embeddings only (like DFlash Table 10, "without target feature") |
 
-Each drafter trains for 700 steps of 8 sequences with 12 anchors each, with your mask and your loss ($\gamma_w = 4$ for blocks of 8, as in Appendix A.1). This is very short: a real DFlash drafter trains for 6 epochs on about 800K samples (Appendix A.1).
+Mini-DFlash against the AR drafter tests block drafting against sequential drafting, with the same inputs. Mini-DFlash against the third row tests whether the target features matter, with the same drafting style. Each drafter trains for 700 steps of 8 sequences with 12 anchors each, with your mask and your loss ($\gamma_w = 4$ for blocks of 8, as in Appendix A.1). This is very short: a real DFlash drafter trains for 6 epochs on about 800K samples (Appendix A.1). Expect the trends of the paper, not its numbers.
 
 %% code
 layer_ids = sd.build_target_layer_ids(target.config.num_hidden_layers, 3)
@@ -1006,7 +1082,7 @@ for name, causal, train_inputs in [
 
 **Claims.** DFlash §4.1: without the target's representations, "the diffusion drafter must effectively predict future tokens from scratch", and the speedups are "modest". DFlash §3.2: an autoregressive drafter has a drafting cost that grows linearly with $\gamma$, while a block drafter does all $\gamma$ tokens in one pass.
 
-**The test.** For 12 random positions in each of the 32 test sequences, each drafter drafts 7 tokens after the anchor. The test sequences are greedy outputs of the target, so the target's greedy continuation of a prefix is the rest of the sequence. Thus the number of accepted tokens is the length of the common prefix of the draft and the true continuation (`offline_accept_lengths`). This measurement is exact for greedy decoding and it needs no target pass. The cell also times one draft call of each drafter.
+**The test.** For 12 random positions in each of the 32 test sequences, each drafter drafts 7 tokens after the anchor. Here's a neat shortcut: the test sequences are greedy outputs of the target, so the target's greedy continuation of any prefix is simply the rest of the sequence. The number of accepted tokens is then the length of the common prefix of the draft and the true continuation, plus the bonus (`offline_accept_lengths`). This is exact for greedy decoding, and it needs no target pass at all. The cell also times one draft call of each drafter.
 
 %% code
 test_inputs = {
@@ -1034,16 +1110,22 @@ for name, drafter in drafters.items():
     )
 
 %% md
-**Result.** All three drafters use the same network and the same training steps. The target features raise $\tau$: mini-DFlash accepts more tokens than the block drafter that sees only the token embeddings. The gap is small here. Our target has 135M parameters and the drafter trained for 700 steps, while DFlash Table 10 compares drafters of large targets after full training.
+**Result.** All three drafters use the same network and the same training steps, so the differences come from the design alone:
 
-The autoregressive drafter with KV injection has the highest $\tau$. Each of its tokens sees the earlier draft tokens, while a one-step block drafter guesses all 7 positions from masks. DFlash Table 9 shows the same order: "DFlash-AR" has a longer acceptance length than block DFlash (for example 4.8 against 4.2 on GSM8K). But one draft call of the AR drafter takes about 5 times longer, because it runs 7 passes instead of 1. The next test measures both effects in the full decoding loop.
+![Histograms of tau (1..8) for the three drafters, and the time of one draft call](figures/19/tau_histograms.png)
+
+The target features raise $\tau$: mini-DFlash reaches 2.06, against 1.68 for the block drafter that sees only the token embeddings. In the histogram, the gray bars pile up at $\tau = 1$ (the first guess is already wrong, so only the bonus token is kept), and mini-DFlash moves some of that mass to 3 and 4. The gap is modest here: our target has 135M parameters and the drafter trained for 700 steps, while DFlash Table 10 compares drafters of large targets after full training.
+
+The autoregressive drafter with KV injection has the highest $\tau$, 2.96. Look at its histogram: a spike at 8, where all 7 drafts were right. That's what sequential drafting buys. Once an AR drafter is on a predictable stretch, each guess builds on the last one and it can stay right all the way. A one-step block drafter guesses all 7 positions from masks, so it rarely gets a long run. DFlash Table 9 shows the same order: "DFlash-AR" has a longer acceptance length than block DFlash (for example 4.8 against 4.2 on GSM8K).
+
+But look at the right panel. One draft call of the AR drafter takes 28.8 ms against 4.4 ms, more than 6 times longer in this run, because it runs 7 passes instead of 1. Whether the higher $\tau$ is worth that time is the question of the next test, which measures both in the full decoding loop.
 
 %% md
 ### 🔬 Test the claim: the output is lossless, and the wall-clock speedup follows $T_{\text{draft}} + T_{\text{verify}}$
 
-**The test.** `spec_generate_greedy` runs the full loop of the DFlash code (`dflash_generate`): prefill, draft from the current features, verify the block with the target and its KV cache, keep the longest matching prefix and the bonus token, crop the KV cache, and append the features of the accepted tokens. The cell runs plain greedy decoding and speculative decoding with two drafters on 6 test prompts, 48 new tokens each. It checks that the outputs are **identical**, and it measures the time of each part.
+**The test.** `spec_generate_greedy` runs the full loop of the DFlash code (`dflash_generate`): prefill, draft from the current features, verify the block with the target and its KV cache, keep the longest matching prefix and the bonus token, crop the KV cache back to the accepted length, and append the features of the accepted tokens. The cell runs plain greedy decoding and speculative decoding with two drafters on 6 test prompts, 48 new tokens each. It checks that the outputs are **identical**, and it measures the time of each part.
 
-DFlash Eq. 1 gives the time per token: $L = (T_{\text{draft}} + T_{\text{verify}})/\tau$. The cell measures each term on this CPU, so you can see which term decides the speedup.
+DFlash Eq. 1 gives the time per token: $L = (T_{\text{draft}} + T_{\text{verify}})/\tau$. Plain decoding has $L = t(1)$, the time of a 1-token pass. Speculative decoding wins only if one draft plus one verification costs less than $\tau$ plain passes. The cell measures each term on this CPU, so you can see which term decides the speedup.
 
 %% code
 @torch.no_grad()
@@ -1108,12 +1190,16 @@ for name in ["mini-DFlash", "AR + KV injection"]:
     )
 
 %% md
-**Result.** Both drafters give **exactly** the greedy output of the target, so the method is lossless. On a CPU, the wall-clock speedup is close to 1: in different runs of this notebook it was between about 0.6× and 1.1×. The times change from run to run, so the order of the two drafters can change too. The measured terms explain why the speedup is small:
-* A pass of 8 tokens costs about 1.4 to 2.2 times a pass of 1 token on this CPU. PyTorch uses a matrix-vector kernel for one token, which is faster than the matrix-matrix kernel (notebook 11 measured the same effect). Thus a speedup needs $\tau$ above about 2, plus the draft time. The briefly trained drafters reach $\tau$ of about 1.7 to 2.3 on these prompts, so there is little left after the extra cost of the larger pass.
-* The AR drafter has the higher $\tau$, so it needs fewer verification passes. But its draft time is a large part of each token. The block drafter spends several times less time on drafting. This is the argument of DFlash §3.2: $T_{\text{draft}} = \gamma \cdot t_{\text{step}}$ for an AR drafter, and $t_{\text{parallel}}$ for a block drafter.
-* The $\tau$ here is lower than in the offline test of the last cell. This test uses only 6 of the 32 test sequences, and the anchors are the positions that the generation reaches, not random positions. Thus it measures a different, smaller sample.
+**Result.** Both drafters give **exactly** the greedy output of the target, so the method is lossless. Here is where the time goes in the run saved with this notebook:
 
-On a GPU at batch size 1, a pass of 16 tokens costs almost the same time as a pass of 1 token. Section 7 puts the DFlash and EAGLE-3 numbers of the paper into a cost model of an L40S, and the 🖥️ lab of Section 8 measures them.
+![Time per token: plain 44.4 ms; mini-DFlash 2.7 draft + 26.5 verify; AR 12.3 draft + 22.2 verify](figures/19/e2e_breakdown.png)
+
+In this run, mini-DFlash was 1.44× faster and the AR drafter 1.22× faster. Don't read too much into the exact values: on a CPU the speedup moves a lot between runs. In earlier runs of this notebook it was between about 0.6× and 1.1×, and the order of the two drafters changed too. The measured terms explain why the speedup stays small:
+* A pass of 8 tokens costs more than a pass of 1 token on this CPU: 1.14 times in this run, and about 1.4 to 2.2 times in other runs. PyTorch uses a matrix-vector kernel for one token, which is faster than the matrix-matrix kernel (notebook 11 measured the same effect). So the blue bar of a speculative step is longer than a plain pass, and $\tau$ must make up for it. The briefly trained drafters reach $\tau$ of about 1.7 to 2.3 on these prompts, which leaves little after the extra cost of the larger pass.
+* The AR drafter has the higher $\tau$ (2.21 against 1.82), so its blue bar is shorter: fewer verification passes per token. But its pink bar, the draft time, is more than 4 times longer, and that eats the gain. This is the argument of DFlash §3.2 in miniature: $T_{\text{draft}} = \gamma \cdot t_{\text{step}}$ for an AR drafter, and $t_{\text{parallel}}$ for a block drafter.
+* The $\tau$ here is lower than in the offline test of the last cell. This test uses only 6 of the 32 test sequences, and the anchors are the positions that the generation reaches, not random positions, so it measures a different, smaller sample.
+
+A GPU at batch size 1 is a much friendlier place for speculative decoding: there, a pass of 16 tokens costs almost the same time as a pass of 1 token, so the blue bar barely grows. Section 7 puts the DFlash and EAGLE-3 numbers of the paper into a cost model of an L40S, and the 🖥️ lab of Section 8 measures them.
 
 %% md
 ---
@@ -1121,9 +1207,9 @@ On a GPU at batch size 1, a pass of 16 tokens costs almost the same time as a pa
 
 ### 🧭 Why this design? Speculative decoding spends idle compute
 
-**The problem.** Plain decoding at batch size 1 is memory-bound. One step reads all the weights and does 2 FLOPs per weight for one token. On an L40S in BF16, the ridge is $362 \cdot 10^{12} / 864 \cdot 10^9 \approx 420$ FLOP/byte, and a decode step does about 1 FLOP/byte (notebook 11). Thus a verification pass of $\gamma + 1 = 16$ tokens costs almost the same time as a pass of 1 token. Speculative decoding spends this idle compute on guesses.
+**The problem.** Plain decoding at batch size 1 is memory-bound. One step reads all the weights and does 2 FLOPs per weight for one token. On an L40S in BF16, the ridge is $362 \cdot 10^{12} / 864 \cdot 10^9 \approx 420$ FLOP/byte, and a decode step does about 1 FLOP/byte (notebook 11). So the arithmetic units are idle more than 99% of the time, and a verification pass of $\gamma + 1 = 16$ tokens costs almost the same time as a pass of 1 token: the weights are read once either way. Speculative decoding is a way to spend this idle compute on guesses.
 
-**What changes with the batch.** A server decodes $B$ requests together. Each step still reads the weights once, but it does $2N \cdot B$ FLOPs. When $B(\gamma + 1)$ tokens approach the ridge, the verification pass becomes **compute-bound**, and each rejected draft token costs real time. Plain decoding also uses the GPU better at large $B$. EAGLE-3 §4.3 says it directly: "As batch sizes increase, this redundancy decreases, reducing the effectiveness of speculative sampling."
+**What changes with the batch.** But a server rarely decodes one request. It decodes $B$ requests together, and that already uses the idle compute for something else: each step still reads the weights once, but it does $2N \cdot B$ FLOPs. Speculative decoding now competes with batching for the same spare arithmetic. When $B(\gamma + 1)$ tokens approach the ridge, the verification pass becomes **compute-bound**. From then on, every extra token costs real time, and a rejected draft token is pure waste. EAGLE-3 §4.3 says it directly: "As batch sizes increase, this redundancy decreases, reducing the effectiveness of speculative sampling."
 
 **The measured trend.** EAGLE-3 Table 3 (SGLang, H100, LLaMA-Instruct 3.1 8B, chain of 3, no tree) gives a throughput gain of 1.81× at batch 2, 1.48× at 16, and 1.38× at 64. DFlash Table 12 (vLLM, Qwen3.5-9B, Math500) gives 4.0× at concurrency 1, 3.2× at 8, 2.5× at 16, and 1.9× at 32. In DFlash Table 5 (SGLang, LLaMA-3.1-8B, GSM8K), EAGLE-3 with a tree of 60 tokens goes from 1.9× at concurrency 1 to 0.6× at 32: it becomes **slower** than plain decoding.
 
@@ -1142,7 +1228,9 @@ On a GPU at batch size 1, a pass of 16 tokens costs almost the same time as a pa
 
 $$t(B, n) = \max\!\left(\frac{2 N B n}{\epsilon\,\Pi},\ \frac{N b + B c\, k_{kv}}{\beta_{mem}}\right), \qquad \text{speedup}(B) = \frac{\tau \cdot t(B, 1)}{t(B, \gamma + 1) + T_{\text{draft}}(B)}.$$
 
-$\tau$ is the acceptance length (tokens per verification, Exercise 2). An autoregressive drafter runs $\gamma$ passes of 1 token. A block drafter runs 1 pass of $\gamma + 1$ tokens. The model ignores attention FLOPs, the kernel launch time, and the scheduler. It gives the trend, not exact numbers.
+Read the first formula as a race between two clocks. The compute clock counts FLOPs, and it grows with $B \cdot n$. The memory clock counts bytes: the weights once per pass, plus each request's KV cache. The pass takes as long as the slower clock. At small $B$ the memory clock wins by far, so $t(B, 16) \approx t(B, 1)$ and verification is free. At large $B$ the compute clock takes over, and $t(B, 16)$ heads toward $16 \cdot t(B, 1)$.
+
+In the speedup, the numerator is the time that plain decoding needs for $\tau$ tokens, and the denominator is the time of one speculative step. $\tau$ is the acceptance length (tokens per verification, Exercise 2). An autoregressive drafter runs $\gamma$ passes of 1 token. A block drafter runs 1 pass of $\gamma + 1$ tokens. The model ignores attention FLOPs, the kernel launch time, and the scheduler. It gives the trend, not exact numbers.
 
 ### ✍️ Exercise 7 ⭐⭐ — the roofline time of one forward pass
 
@@ -1261,14 +1349,20 @@ plt.tight_layout()
 plt.show()
 
 %% md
-**Result.** At small batches, both curves are flat: the passes are memory-bound, so the speedup is about $\tau$ divided by the extra cost of the drafter. DFlash gets a higher value because its $\tau$ is twice as large, even though its drafter is larger. When $B \cdot 16$ tokens make the pass compute-bound on the L40S, the verification of 16 tokens becomes compute-bound, and both curves fall. With $\epsilon = 0.5$, the fall starts at a smaller batch, and EAGLE-3 with 16 verified tokens falls below 1.0. This trend agrees with the measurements of EAGLE-3 Table 3, DFlash Table 5, and DFlash Table 12. The model ignores attention cost and scheduling, so it gives only the shape of the curve.
+**Result.** The left panel below is the cause, and the right panel (the table above) is the effect:
 
-The model also explains two choices of the papers. DFlash §5.5.4: "large blocks can increase verification cost under compute-bound settings (e.g., large batch sizes); reducing the block size in such cases can therefore yield better overall speedup." And the EAGLE-3 batch tests in SGLang and vLLM use a short chain and no tree.
+![Left: t(B,16)/t(B,1) of the cost model against B. Right: the predicted speedups of DFlash and EAGLE-3](figures/19/roofline_batch.png)
+
+On the left, the cost of verifying 16 tokens instead of 1 stays at exactly 1.0 while the pass is memory-bound: up to a batch of about 35 with $\epsilon = 1$ and about 16 with $\epsilon = 0.5$. After that knee it climbs. (It never gets near 16 in this range, because the KV cache keeps the 1-token pass partly memory-bound.)
+
+On the right, at small batches both curves are flat: the speedup is about $\tau$ divided by the extra cost of the drafter, 5.36 for DFlash and 2.40 for EAGLE-3. DFlash gets the higher value because its $\tau$ is about twice as large, even though its drafter is larger (1.67B against 0.37B parameters per token). Past the knee, both curves fall. With $\epsilon = 0.5$ the fall starts at a smaller batch, and EAGLE-3 with 16 verified tokens drops below 1.0 at batch 128 (0.71). The method then makes the server *slower*. This trend agrees with the measurements of EAGLE-3 Table 3, DFlash Table 5, and DFlash Table 12. The model ignores attention cost and scheduling, so it gives only the shape of the curve.
+
+The model also explains two choices of the papers. DFlash §5.5.4: "large blocks can increase verification cost under compute-bound settings (e.g., large batch sizes); reducing the block size in such cases can therefore yield better overall speedup." And the EAGLE-3 batch tests in SGLang and vLLM use a short chain and no tree. Both choices cut the number of verified tokens that are likely to be rejected, which matters only once those tokens cost compute.
 
 %% md
 ### 🔬 Test the claim on this CPU: the extra tokens of a verification pass stop being free at a larger batch
 
-The cost model says that the ratio $t(B, \gamma + 1) / t(B, 1)$ is near 1 while the pass is memory-bound, and that it grows toward $\gamma + 1$ when the pass becomes compute-bound. The cell measures this ratio for the real target on this CPU, for batch sizes 1 to 64 and $\gamma + 1 = 8$. Then it computes the speedup that the measured ratio allows with the acceptance length of mini-DFlash from Section 6 (and a free drafter): $\tau \cdot t(B, 1) / t(B, 8)$.
+The cost model says that the ratio $t(B, \gamma + 1) / t(B, 1)$ is near 1 while the pass is memory-bound, and that it grows toward $\gamma + 1$ when the pass becomes compute-bound. A model is only a model, so let's measure the left panel of the last figure on real hardware. The cell measures the ratio for the real target on this CPU, for batch sizes 1 to 64 and $\gamma + 1 = 8$. Then it computes the speedup that the measured ratio allows with the acceptance length of mini-DFlash from Section 6, and a drafter that costs nothing: $\tau \cdot t(B, 1) / t(B, 8)$. It's an upper bound, because a real drafter costs time.
 
 %% code
 @torch.no_grad()
@@ -1304,13 +1398,19 @@ for B in [1, 2, 4, 8, 16, 32, 64]:
     )
 
 %% md
-**Result.** The ratio grows with the batch, as the cost model predicts: at batch 64, 8 tokens per request cost several times as much as 1 token. At batch 1 the ratio is also high, but for a different reason: PyTorch uses a faster kernel for a single row (the 1-token pass of one request), so the 1-token baseline is unusually cheap. The machine is shared with other jobs, so each number is noisy. Read the trend from batch 2 to batch 64, not the single values.
+**Result.** The ratio grows with the batch, as the cost model predicts:
+
+![Measured t(B,8)/t(B,1) on the CPU from 1.15 at B = 1 to 5.28 at B = 64, and the speedup bound falling below 1](figures/19/cpu_batch_ratio.png)
+
+At batch 64, 8 tokens per request cost 5.28 times as much as 1 token, and the speedup bound falls to 0.34: even with a free drafter, speculative decoding would be 3 times slower than plain decoding there. A CPU has far less spare compute than a GPU, so it reaches this regime at a much smaller batch. That's the same curve as the L40S model, shifted to the left.
+
+At batch 1 the ratio may also come out high, but for a different reason: PyTorch uses a faster kernel for a single row (the 1-token pass of one request), so the 1-token baseline is unusually cheap. In the saved run it was 1.15. The machine is shared with other jobs, so each number is noisy. Read the trend from batch 2 to batch 64, not the single values.
 
 %% md
 ---
 ## 8. 🖥️ Lab: DFlash and EAGLE-3 in `vllm serve`
 
-The lab serves Qwen3-8B on one L40S three times: without a drafter, with EAGLE-3, and with DFlash. For each server it runs `vllm bench serve` on 128 GSM8K questions at concurrency 1, 4, 16, and 32, with greedy decoding. `vllm bench serve` reads the speculative-decoding counters of the server (`vllm:spec_decode_num_drafts`, `vllm:spec_decode_num_accepted_tokens`, and others) before and after the run, and reports the acceptance length as `1 + accepted / drafts`.
+Everything so far ran a tiny model on a CPU, or a cost model on paper. The lab tests the predictions on the real thing. It serves Qwen3-8B on one L40S three times: without a drafter, with EAGLE-3, and with DFlash. For each server it runs `vllm bench serve` on 128 GSM8K questions at concurrency 1, 4, 16, and 32, with greedy decoding. `vllm bench serve` reads the speculative-decoding counters of the server (`vllm:spec_decode_num_drafts`, `vllm:spec_decode_num_accepted_tokens`, and others) before and after the run, and reports the acceptance length as `1 + accepted / drafts`.
 
 The configurations come from the model cards and the vLLM docs (checked in December 2026). vLLM changes quickly, so check `vllm serve --help` for your version.
 

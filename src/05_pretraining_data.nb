@@ -1,7 +1,9 @@
 %% md
 # 05 — Pretraining data: from Common Crawl to a quality dataset
 
-A pretraining set is mostly web text. The raw web is mostly menus, shops, spam, and copies. In this notebook you take one real Common Crawl file and build a small pretraining set from it with the steps of FineWeb, DCLM, and Nemotron-CC. You measure each step against labels that a human gave.
+A pretraining set is mostly web text, and the raw web is mostly *not* text you'd want a model to learn from: menus, shop pages, spam, error pages, and endless copies of the same thing. Every serious dataset (FineWeb, DCLM, Nemotron-CC) is the answer to one question: how do you find the good pages among billions, cheaply, without a human reading them?
+
+In this notebook you take one real Common Crawl file and build a small pretraining set from it, step by step, with the same methods those papers use. The twist is that you also label 50 pages by hand first. That turns every filter from "a paper says this works" into something you can check: how many good pages did it throw away, and how many bad ones did it let through?
 
 | # | Exercise | Difficulty | Used again in |
 |---|---|---|---|
@@ -23,6 +25,16 @@ A pretraining set is mostly web text. The raw web is mostly menus, shops, spam, 
 **Sources.** The main source is Penedo et al., 2024, "The FineWeb Datasets" (FineWeb). In this notebook, "FineWeb §3.4" means Section 3.4 of that paper. The other papers are in the list at the end. All rule thresholds come from the papers, and the notebook gives the section for each one.
 
 **Cost.** The notebook downloads about 110 MB of Common Crawl data, 1 MB of fastText weights, and small samples of four Hugging Face datasets. It loads two small models (135M and 360M parameters). On a laptop CPU it runs in about five minutes.
+
+### The pipeline at a glance
+
+Think of the pipeline as a funnel. Each stage looks only at what the stage before it kept, and throws some of that away. Here is what happens to the one file of this notebook (the numbers are outputs of the cells below):
+
+![The filtering funnel: 22 399 WET documents down to 614 classified documents](figures/05/pipeline_funnel.png)
+
+Two things stand out. First, the heuristic rules of Section 3 do most of the work: they keep only 16% of the English documents. Second, dedup barely changes anything in one file (1 237 to 1 228), because copies are mostly spread *across* files and crawls. Section 4 explains why that matters.
+
+Every stage makes two kinds of mistakes: it throws away good pages, and it keeps bad ones. Your 50 labels are the ruler that measures both.
 
 %% md
 ## 0. Setup
@@ -56,7 +68,13 @@ Common Crawl (CC) publishes a new crawl about once a month. The December 2026 cr
 | **WAT** | metadata: links, headers | 161 MB |
 | **WET** | plain text that CC extracted from the HTML | 68 MB |
 
-Each crawl has a file `wet.paths.gz` that lists all its WET files. WET file number $i$ and WARC file number $i$ hold the same pages. A WARC file is a sequence of separate gzip members, one for each record. Thus an HTTP **range request** for the first 40 MiB gives a valid WARC file that is shorter. The download function uses this, so the notebook downloads 110 MB, not 1 GB.
+WET is the convenient choice: it's 14 times smaller and already plain text. The catch is that CC's text extraction is simple, and Section 2 shows what that costs. To try a better extractor you need the raw HTML, which only WARC has. So we want both, for the same pages.
+
+Luckily they line up. Each crawl has a file `wet.paths.gz` that lists all its WET files, and WET file number $i$ and WARC file number $i$ hold the same pages. Each WET record points back to its WARC record by id, so the code can join the two:
+
+![A WARC file is a chain of gzip members; a range request for a prefix still gives whole records](figures/05/warc_wet_layout.png)
+
+The figure also shows the trick that keeps the download small. A WARC file isn't one big gzip stream: it's a sequence of separate gzip members, one for each record. So if you ask the server for only the first 40 MiB (an HTTP **range request**), you get a shorter file in which every member but the last is complete. The reader just stops at the broken one. That's why the notebook downloads 110 MB, not 1 GB.
 
 %% code
 print("newest crawls:", dp.latest_crawls())
@@ -82,9 +100,11 @@ print(example["text"][:400])
 %% md
 ### Language ID
 
-Most of the web is not English. FineWeb keeps a page when the fastText language classifier `lid.176` gives English a probability of at least **0.65** (FineWeb §3.3). C4 used `langdetect` with a threshold of 0.99 (Raffel et al., 2020, §2.2). The classifier reads character n-grams, so it is fast: it labels all 22 399 documents in a few seconds.
+The first filter is the easy one: most of the web isn't English. FineWeb keeps a page when the fastText language classifier `lid.176` gives English a probability of at least **0.65** (FineWeb §3.3). C4 was much stricter: it used `langdetect` with a threshold of 0.99 (Raffel et al., 2020, §2.2). A strict threshold throws away pages that mix languages or have short text, so it's a choice between purity and data.
 
-GlotLID (Kargaran et al., 2023) has many more labels (its v4 model card lists 2 581), but its smallest file is 130 MB. This notebook uses `lid.176.ftz` (0.9 MB) for the same idea.
+The classifier reads character n-grams, not words, which makes it fast enough to run on everything: it labels all 22 399 documents in a few seconds.
+
+GlotLID (Kargaran et al., 2023) has many more labels (its v4 model card lists 2 581), which matters for low-resource languages. But its smallest file is 130 MB, so this notebook uses `lid.176.ftz` (0.9 MB) for the same idea.
 
 %% code
 lid = dp.load_lid()
@@ -116,11 +136,11 @@ print(
 %% md
 ### ✍️ Exercise 1 ⭐ — label a sample of web pages by hand
 
-Every filter in this notebook makes errors. You can only count the errors if you have labels. The cell below takes 50 English pages that are in both the WARC prefix and the WET file. It prints the start of the text of each page.
+Every filter in this notebook makes errors, and you can't count errors without knowing the right answer. So before any filter, you make the right answers yourself. The cell below takes 50 English pages that are in both the WARC prefix and the WET file, and prints the start of the text of each page.
 
 Read each page. Give it the label **1** if you want the text in a pretraining set (coherent prose with some content). Give it **0** for navigation, shop stubs, spam, error pages, and lists of links. A borderline page is fine: choose and move on. Ten minutes is enough.
 
-The solution uses the labels that the author of this notebook gave (`dp.LABELS`). Your labels can differ. A real project uses several labelers and measures their agreement.
+The solution uses the labels that the author of this notebook gave (`dp.LABELS`). Your labels can differ, and that's the point: "quality" is a judgment, not a fact. A real project uses several labelers and measures how often they agree.
 
 %% code
 wet_position = {doc["id"]: position for position, doc in enumerate(wet_docs)}
@@ -146,13 +166,13 @@ labels = [dp.LABELS[page["url"]] for page in sample]
 labels = np.array(labels)
 
 %% hint
-Ask one question for each page: "Can a model learn language or facts from this text?" A pretraining set exists to teach a model, so a page that teaches nothing is a 0, even if it is not harmful. Do not think long about one page, because the filters later make many more errors than one borderline label.
+Ask one question for each page: "Can a model learn language or facts from this text?" A pretraining set exists to teach a model, so a page that teaches nothing is a 0, even if it is harmless. Don't think long about one page: the filters later make far more errors than one borderline label, and one page is only 2% of the sample.
 
 %% hint
-The printout shows only the lines with 8 or more words, because prose has long lines and menus have short lines. If a page has no such lines, then it is almost always a 0: menus, prices, or a "please wait" page.
+The printout shows only the lines with 8 or more words, because prose has long lines and menus have short ones. If a page shows no such lines, it is almost always a 0: menus, prices, or a "please wait" page. This is the same idea that FineWeb's rule 3 uses later, so you are already thinking like a filter.
 
 %% hint
-Spam that reads well (a casino guide, a page that sells drugs) is a 0 for most labelers. Its sentences are correct, but it teaches nothing. Label it 0, because Section 3 uses these pages to show what rules cannot see.
+Spam that reads well (a casino guide, a page that sells drugs) is a 0 for most labelers. Its sentences are correct, but it teaches nothing, and a model trained on it learns to write spam. Label it 0: Section 3 uses exactly these pages to show what rules that look only at the form of a text cannot see.
 
 %% code
 # ✅ Check Exercise 1
@@ -169,16 +189,28 @@ passed(1)
 ---
 ## 2. Text extraction: WARC with your own extractor compared with WET
 
-The WET text keeps the menus and footers of each page. FineWeb found that WET files "retained too much boilerplate and menu text" and extracted the text from the WARC HTML with `trafilatura` (FineWeb §3.2, Figure 1). DCLM compared three extractors: resiliparse and trafilatura gave 24.1 and 24.5 CORE points, WET gave 20.7 (Li et al., 2024, Table 3). DCLM chose resiliparse because it "is 8× faster" (DCLM §4.2).
+### The problem: every page carries its template
+
+An HTML page is mostly template: a menu, a side bar, a footer, and the same ones on every page of the site. If the extracted text keeps the template, then every page of a shop adds the same 50 menu lines to the training set. The WET text does keep it. FineWeb found that WET files "retained too much boilerplate and menu text", so they extracted the text from the WARC HTML themselves with `trafilatura` (FineWeb §3.2, Figure 1).
+
+DCLM measured how much this matters for a trained model. They compared three extractors: resiliparse and trafilatura gave 24.1 and 24.5 CORE points, WET gave 20.7 (Li et al., 2024, Table 3). That's a large gap for a step that looks like plumbing. DCLM chose resiliparse anyway, because it "is 8× faster" (DCLM §4.2): at web scale, speed is a real cost.
+
+### Two ways to find the menu
 
 The module has three extractors:
 * `dp.extract_trafilatura`: the library that FineWeb uses.
 * `dp.extract_resiliparse`: the library that DCLM uses, with `main_content=True`.
 * `dp.html_to_text_simple`: about 30 lines of `lxml`. It drops `<script>`, `<nav>`, `<header>`, `<footer>`, and similar tags, and puts a newline after block tags.
 
+The simple one trusts the tag names: if HTML calls a block `<nav>`, it's a menu. The other two are **main-content** extractors: they judge each block by what's in it (its tag and class name, the length of its text, how much of it is links) and keep only the blocks that look like the body of the page. Here is a toy page; the three functions really give these results on it:
+
+![Which blocks of a toy page each extractor keeps](figures/05/extractor_blocks.png)
+
+The `<div>` menu has no boilerplate tag, so the simple extractor keeps "Sale" and "Cart". The main-content extractors drop it because it's short items and no prose. The price of guessing from content is that the guess can be wrong, and page 13 below is a case where it is.
+
 ### 🔬 Test the claim: a main-content extractor removes the short menu lines
 
-The cell measures three things for each extractor on the 50 labeled pages: the time, the mean length, and the fraction of lines that are shorter than 30 characters. Most menu items are short lines.
+The cell measures three things for each extractor on the 50 labeled pages: the time, the mean length, and the fraction of lines that are shorter than 30 characters. Menu items are mostly short lines, so that last number is a rough "how much menu is left" meter.
 
 %% code
 extractors = {
@@ -220,7 +252,11 @@ print("WET        :", sample_wet[page_index][:230].replace("\n", " | "))
 print("trafilatura:", texts["trafilatura"][page_index][:230].replace("\n", " | "))
 
 %% md
-**Result.** trafilatura cuts the mean length by about a third and the fraction of short lines from 0.66 to 0.37. resiliparse is between WET and trafilatura, and it is many times faster than trafilatura (read the time column. DCLM reports 8 times on its setup). The simple `lxml` extractor drops the `<nav>` tags but keeps the menus that are made of `<div>` and `<li>`, so its output is almost the same as WET. No extractor is perfect: on page 13 (a university menu page), trafilatura keeps the full menu.
+![The extractor table as bars: length, short-line fraction, and time](figures/05/extractor_results.png)
+
+**Result.** trafilatura cuts the mean length by about a third (8 229 to 5 333 characters) and the fraction of short lines from 0.66 to 0.37: most of what it removes is menu. resiliparse lands between WET and trafilatura, and it is many times faster than trafilatura (read the time column; DCLM reports 8 times on its setup). The simple `lxml` extractor drops the `<nav>` tags but keeps the menus that are made of `<div>` and `<li>`, so its output is almost the same as WET, exactly as the toy page predicted.
+
+No extractor is perfect: on page 13 (a university menu page), trafilatura keeps the full menu, because the menu is the biggest block of text on the page.
 
 The rest of the notebook uses the trafilatura text for the labeled pages, and the WET text for the full file (the WARC prefix has only about 1 300 pages).
 
@@ -230,6 +266,8 @@ labeled = texts["trafilatura"]
 %% md
 ---
 ## 3. Heuristic filters
+
+After extraction you still have thousands of pages, and most of them are bad. The cheapest way to throw out the worst is a set of rules that look at simple statistics of a page: how long it is, how its lines end, how much it repeats. Before the rules themselves, we need a way to score a rule.
 
 ### 📐 Notation
 
@@ -242,7 +280,13 @@ labeled = texts["trafilatura"]
 | false positive rate of a rule | $P(f = \text{drop} \mid y = 1)$: good pages that the rule removes |
 | catch rate of a rule | $P(f = \text{drop} \mid y = 0)$: bad pages that the rule removes |
 
-"Positive" here means "the rule fires". A rule with a high false positive rate removes good data. A rule with a low catch rate does not do much.
+"Positive" here means "the rule fires". A rule with a high false positive rate removes good data; a rule with a low catch rate doesn't do much. You always need both numbers, because each one alone is easy to game: a rule that drops every page has a perfect catch rate.
+
+Each rate reads only one row of the table of outcomes. Here is the table for the FineWeb rules on your 50 pages (from the 🔬 cell later in this section):
+
+![The 2x2 table of label against rule decision, and the two rates](figures/05/confusion_rates.png)
+
+Because each rate uses one row, neither depends on how many good pages the sample happens to have. That makes them a fair way to compare rules.
 
 ### The three rule sets
 
@@ -254,6 +298,18 @@ labeled = texts["trafilatura"]
 1. the fraction of lines that end in punctuation is **≤ 0.12**,
 2. the fraction of characters in duplicated lines is **≥ 0.1**, or
 3. the fraction of lines shorter than 30 characters is **≥ 0.67**.
+
+### Why these three statistics
+
+Each FineWeb rule measures one symptom of "this isn't prose". Prose lines end with a full stop; menus, prices, and titles don't. Templates repeat the same lines ("Home", "Log In") over and over. And menus are made of short lines. None of the rules reads a single word for meaning: they only look at the *shape* of the lines.
+
+Here is a small shop page run through all three:
+
+![The three FineWeb statistics of a six-line shop page against their thresholds](figures/05/fineweb_rules_trace.png)
+
+Rule 1 passes, because 2 of 6 lines end in a full stop (0.33 is above 0.12). Rule 2 passes too: it counts only the *second* "Home" (4 of 85 characters, 0.047), because the first copy is real content. But 5 of the 6 lines are shorter than 30 characters, so rule 3 fires. The two good sentences don't save the page, because every rule looks at a fraction of all lines, not at the best line.
+
+That example also shows what these rules don't do. A page passes or fails as a whole, so a page that passes keeps all its menu lines. The rules can't read content, so well-written spam passes. And the thresholds come from the statistics of one crawl, not from any law of language.
 
 ### ✍️ Exercise 2 ⭐⭐ — the FineWeb rules
 
@@ -296,13 +352,13 @@ def fineweb_rules(text):
     # <<<
 
 %% hint
-All three rules are fractions over the same list of non-empty lines, so make this list once. Make it first, because an empty list must return `"fineweb_empty"` before any division by its length. The order of the checks matters too, because the function returns the name of the FIRST rule that fires, and the check compares this name with `dp.fineweb_filter`.
+All three rules are fractions over the same list of non-empty lines, so make this list once. Make it first, because an empty list must return `"fineweb_empty"` before you divide by its length (a division by zero would crash on an empty page). The order of the checks matters too: the function returns the name of the FIRST rule that fires, and the check compares this name with `dp.fineweb_filter`.
 
 %% hint
-Rule 1 asks "does a line end like a sentence?". Use `rstrip()` before the test, because many lines end with a space. `str.endswith` accepts a tuple of suffixes, so one call tests all of `dp.TERMINAL_PUNCT`. In Python, `True` counts as 1 in a `sum`.
+Rule 1 asks "does a line end like a sentence?". Use `rstrip()` before the test, because many lines end with a space, and `"end. "` does not end with `"."`. `str.endswith` accepts a tuple of suffixes, so one call tests all of `dp.TERMINAL_PUNCT`. In Python, `True` counts as 1 in a `sum`, so a sum over a generator of booleans counts the lines.
 
 %% hint
-Rule 2 counts only the copies after the first one, because the first copy is real content. Thus you need to know, for each line, if you saw it before. A `set` answers this in constant time. A `Counter` of all lines gives a different number: it does not tell you which copy is the first.
+Rule 2 counts only the copies after the first one, because the first copy is real content (look at the two "Home" lines in the figure above). So for each line you need to know whether you saw it before. A `set` answers this in constant time. A `Counter` of all lines gives a different number: it knows how many copies there are, but not which copy is the first.
 
 %% code
 # ✅ Check Exercise 2
@@ -335,7 +391,7 @@ passed(2)
 %% md
 ### 🔬 Test the claim: measure the false positives of each rule against your labels
 
-FineWeb chose each threshold from histograms of a "high-quality" and a "low-quality" version of one crawl (FineWeb §3.6). Then they checked each rule with a training run. You cannot train 28B-token models here, but you can count the errors of each rule on your labels, on the WET text and on the trafilatura text.
+FineWeb chose each threshold from histograms of a "high-quality" and a "low-quality" version of one crawl (FineWeb §3.6), and then checked each rule with a training run. You can't train 28B-token models here, but you can do something FineWeb couldn't: count the errors of each rule against labels you made yourself. The cell does it twice, on the WET text and on the trafilatura text, so you also see how much the extractor changes what a rule does.
 
 %% code
 bad_words = dp.load_bad_words()
@@ -388,14 +444,18 @@ removed_good_urls = [
 print("good pages that the bad-word rule removes:", removed_good_urls)
 
 %% md
-**Result.** Read your own table. With the reference labels:
-* The extraction changes what the rules do. On WET text, Gopher repetition removes 35% of the good pages, because the repeated menus of WET look like repeated text. On trafilatura text it removes 10%. The FineWeb rules remove 40% of the good WET pages and 25% of the good trafilatura pages.
-* Gopher quality has few false positives (5%). On trafilatura text it catches 40% of the bad pages, mostly with the 50-word minimum: a page with only a menu becomes very short after extraction.
-* The C4 rules catch the most bad pages, but on trafilatura text they also remove 35% of the good pages. Most of these good pages have fewer than 3 sentences after the line rules. FineWeb dropped the C4 terminal-punctuation rule because it "eliminates an excessively large amount of data" (FineWeb §3.5).
-* The bad-word list removes 3 of the 20 good pages: a book blog, a page about a singer whose nickname has a swear word, and a chapter of a book about mod_perl. Gopher used SafeSearch instead of a word list, because word lists "have been found to disproportionately filter out inoffensive content associated with minority groups" (Rae et al., Appendix A.1, citing Dodge et al., 2021).
-* Gopher + FineWeb together keep 9 bad pages. Among them are a casino guide, an escort page, and a hacked page that sells pills. These pages have well-formed sentences. Rules see the form of a text, not its content. Section 5 uses models for this.
+Here is the reference table as a picture. Up-left is good (catch a lot, remove few good pages), the diagonal is a rule that removes good and bad pages at the same rate, and each arrow shows what switching from WET to trafilatura text does to one rule set:
 
-With 20 good pages, one page is 5% of the good set. Thus a difference of one or two pages is noise.
+![False positive rate against catch rate of each rule set, on WET and on trafilatura text](figures/05/rule_rates.png)
+
+**Result.** Read your own table. With the reference labels:
+* The extraction changes what the rules do. On WET text, Gopher repetition removes 35% of the good pages, because the repeated menus of WET look like repeated text. On trafilatura text it removes 10%. The FineWeb rules remove 40% of the good WET pages and 25% of the good trafilatura pages. In other words, a bad extractor makes the later filters look worse than they are.
+* Gopher quality has few false positives (5%). On trafilatura text it catches 40% of the bad pages, mostly with the 50-word minimum: a page that was only a menu becomes very short after extraction.
+* The C4 rules catch the most bad pages, but on trafilatura text they also remove 35% of the good pages. Most of these good pages have fewer than 3 sentences left after the line rules. This is why FineWeb dropped the C4 terminal-punctuation rule: it "eliminates an excessively large amount of data" (FineWeb §3.5).
+* The bad-word list removes 3 of the 20 good pages: a book blog, a page about a singer whose nickname has a swear word, and a chapter of a book about mod_perl. Gopher used SafeSearch instead of a word list, because word lists "have been found to disproportionately filter out inoffensive content associated with minority groups" (Rae et al., Appendix A.1, citing Dodge et al., 2021).
+* Gopher + FineWeb together still keep 9 bad pages, among them a casino guide, an escort page, and a hacked page that sells pills. These pages have well-formed sentences. Rules see the form of a text, not its content, and Section 5 brings in models for that.
+
+A word of caution: with 20 good pages, one page is 5% of the good set (that's the grid of the x axis above). So a difference of one or two pages is noise.
 
 %% md
 <details><summary>🧮 Deep dive: why a threshold on a statistic, and how FineWeb chose 0.12</summary>
@@ -409,11 +469,13 @@ FineWeb used the globally and the individually deduplicated versions of the 2013
 ---
 ## 4. Deduplication
 
-The web has many copies: mirrors, templates, and pages that quote each other. Lee et al. (2021) found "a single 61 word English sentence that is repeated over 60,000 times" in C4. Deduplication lets models "emit memorized text ten times less frequently" (Lee et al., abstract).
+The web is full of copies: mirrors, templates, and pages that quote each other. Lee et al. (2021) found "a single 61 word English sentence that is repeated over 60,000 times" in C4. A model that sees the same text thousands of times memorizes it, and dedup lets models "emit memorized text ten times less frequently" (Lee et al., abstract). It also saves compute: a copy costs training steps and teaches nothing new.
 
 ### Exact deduplication
 
-Hash a normalized copy of each document (lowercase, no punctuation, single spaces). Two documents with the same hash are copies.
+The easy case first. Normalize each document (lowercase, no punctuation, single spaces) and hash it. Two documents with the same hash are copies. For example, `"Hello, World!  Price: $5.99"` and `"hello world PRICE 5.99"` both normalize to `"hello world price 599"`, so they get the same SHA-1.
+
+The hash is what makes this cheap. It turns a document into a short key, so a `Counter` or a `set` finds all copies in one pass over the documents, without comparing any two of them. The limit is just as clear: change one word and the hash is completely different.
 
 %% code
 labeled_ids = {page["id"] for page in sample}
@@ -435,7 +497,13 @@ print(f"the most common text occurs {top_count} times:", repr(top_text[:120]))
 %% md
 ### Near duplicates: Jaccard similarity and MinHash
 
-Exact hashes miss copies with a changed date or a different ad. The standard measure for near copies is the **Jaccard similarity** of the two sets of word $n$-grams ("shingles"):
+Exact hashes miss copies with a changed date or a different ad. For those we need a measure of "how similar", and the standard one is the **Jaccard similarity** of the two sets of word $n$-grams, called **shingles**. Cut each document into overlapping runs of $n$ words, and ask: what fraction of all the shingles do the two documents share?
+
+![Two sentences that differ in one word share 4 of their 6 shingles](figures/05/shingles_jaccard.png)
+
+Changing one word only changes the shingles that contain it. With FineWeb's 5-word shingles, that's at most 5 shingles, so two long pages that differ in a few words still have a Jaccard similarity close to 1.
+
+**The problem.** Computing $J$ for every pair is hopeless. After exact dedup this notebook has 7 746 documents, which is about 30 million pairs ($7746 \cdot 7745 / 2$). A full crawl has billions of documents, so about $10^{18}$ pairs. We need to find the similar pairs *without looking at all pairs*. MinHash and LSH do this in two steps: first shrink each document to a short, fixed-size fingerprint, then use the fingerprints as dictionary keys so that similar documents land in the same place.
 
 ### 📐 Notation
 
@@ -448,9 +516,34 @@ Exact hashes miss copies with a changed date or a different ad. The standard mea
 | $k = b \cdot r$ | number of hash functions = $b$ bands of $r$ rows |
 | $s$ | the Jaccard similarity of a pair |
 
-**The MinHash property.** For one random hash function, $P[\operatorname{sig}_j(A) = \operatorname{sig}_j(B)] = J(A, B)$. Thus the fraction of equal values in two signatures estimates $J$. The 🧮 Deep dive below proves this.
+### Step 1: MinHash, a fingerprint that estimates $J$
 
-**LSH (locality-sensitive hashing).** Comparing all pairs costs $O(n^2)$. Instead, cut each signature into $b$ bands of $r$ values. Put each document in one bucket for each band, keyed by the $r$ values. Two documents become a **candidate pair** if they share a bucket in at least one band. FineWeb uses $k = 112$, $b = 14$, $r = 8$ (FineWeb §3.4, Appendix E.1).
+A shingle set has a different size for every document, and comparing sets is slow. MinHash replaces it with $k$ numbers. Each hash function $h_j$ gives every shingle a random-looking number, and the signature keeps only the smallest number in the set. Do that for $k$ different hash functions and you have a signature of length $k$, whatever the length of the document.
+
+The surprise is that this tiny fingerprint still knows $J$. **The MinHash property:** for one random hash function, $P[\operatorname{sig}_j(A) = \operatorname{sig}_j(B)] = J(A, B)$. So the fraction of equal values in two signatures estimates $J$. Here is the whole computation with small numbers ($p = 7$, $S_A = \{1, 2, 3\}$, $S_B = \{2, 3, 4\}$, so the true $J = 2/4 = 0.5$):
+
+![The k x m table of hash values, its row minima, and the signatures of A and B](figures/05/minhash_table.png)
+
+Look at the red cell of each row: the shingle with the smallest hash in the *union*. That shingle decides everything. If it is in both sets (rows 1 and 2), both minima are that same number. If it's in only one set (row 0), the minima differ. Every shingle of the union is equally likely to be the red one, and 2 of the 4 are in both sets, so the chance of a match is exactly $J$. The 🧮 deep dive after Exercise 4 writes this argument out.
+
+With only 3 hashes the estimate is noisy (0.67 here). The check of Exercise 3 uses 256 hashes and gets 0.500. The table is also exactly what Exercise 3a builds: a `(k, m)` array with one row per hash function and one column per shingle, then a minimum along each row.
+
+### Step 2: LSH, turning fingerprints into buckets
+
+The signatures are short, but comparing all pairs of signatures is still $O(n^2)$. **LSH (locality-sensitive hashing)** avoids comparisons altogether. Stack the signatures into a matrix and cut its columns into $b$ bands of $r$ values:
+
+![The signature matrix of shape (n, k) cut into b bands of r columns](figures/05/signature_matrix.png)
+
+For each band, put each document into a bucket keyed by its $r$ values in that band. Two documents become a **candidate pair** if they share a bucket in at least one band. FineWeb uses $k = 112$, $b = 14$, $r = 8$ (FineWeb §3.4, Appendix E.1). Here are the buckets for the four signatures of the Exercise 3 check:
+
+![Each band is its own dictionary from r values to documents; shared buckets give the pairs](figures/05/lsh_buckets.png)
+
+Each band is a separate dictionary, so the key (5, 5) of band 0 and the key (5, 5) of band 1 are different buckets. Filling one band's dictionary is one pass over the documents, so the cost is $O(n \cdot b)$, and only documents in the same bucket ever form a pair. Pair (1, 2) is never examined at all.
+
+**What MinHash + LSH doesn't do.**
+* It doesn't compute $J$. A candidate pair is only "probably similar": some candidates have a low true $J$, and some similar pairs share no bucket. The S-curve of Exercise 4 gives both probabilities.
+* It doesn't find a copied paragraph inside a long page, because $J$ measures the whole set.
+* It doesn't decide which copy to keep. The union-find step of the 🔬 cell does that.
 
 ### ✍️ Exercise 3 ⭐⭐⭐ — MinHash signatures and LSH bands
 
@@ -493,13 +586,13 @@ def lsh_pairs(sigs, b, r):
     # <<<
 
 %% hint
-For 3a, you need the value $h_j(x)$ for every pair of a hash function $j$ and a shingle $x$: a `(k, m)` table. Then the signature is the minimum of each row. Broadcasting makes this table in one expression: give `a` and `c` a new last axis and `h` a new first axis (`a[:, None]` has shape `(k, 1)`). Keep all arrays `np.uint64`, because a mix with Python ints can change the dtype to `float64` and lose precision.
+For 3a, you need the value $h_j(x)$ for every pair of a hash function $j$ and a shingle $x$: the `(k, m)` table of the MinHash figure. Then the signature is the minimum of each row. Broadcasting makes this table in one expression: give `a` and `c` a new last axis and `h` a new first axis (`a[:, None]` has shape `(k, 1)`, `h[None, :]` has shape `(1, m)`, and together they broadcast to `(k, m)`). Keep all arrays `np.uint64`, because a mix with Python ints can turn the dtype into `float64`, which cannot hold 62-bit products exactly.
 
 %% hint
-For 3b, two documents are a candidate pair if their `r` values in one band are equal. Equal keys go to the same dict entry, so a dict from "the `r` values" to "the list of documents" finds all equal rows in one pass. This costs $O(n)$ for each band, and not $O(n^2)$. A numpy row is not hashable, but its bytes are: `row.tobytes()` is a good key.
+For 3b, two documents are a candidate pair if their `r` values in one band are equal. Equal keys go to the same dict entry, so a dict from "the `r` values" to "the list of documents" finds all equal rows in one pass, exactly like the bucket figure. This costs $O(n)$ per band instead of $O(n^2)$. A numpy row is not hashable (it is mutable), but its bytes are: `row.tobytes()` is a good key.
 
 %% hint
-In each bucket, every two documents form a pair. If you add the document indices in increasing order, then each list is sorted, so each pair comes out as `(i, j)` with `i < j`. `itertools.combinations(docs, 2)` gives all pairs of a list. Use a `set` for the result, because two documents that match in several bands must give only one pair.
+In each bucket, every two documents form a pair. If you add the document indices in increasing order, each list stays sorted, so each pair comes out as `(i, j)` with `i < j` for free. `itertools.combinations(docs, 2)` gives all pairs of a list. Use a `set` for the result, because two documents that match in several bands must give only one pair.
 
 %% code
 # ✅ Check Exercise 3
@@ -534,7 +627,13 @@ passed(3)
 %% md
 ### 🔬 Test the claim: MinHash finds near copies that exact hashing misses
 
-The cell runs exact dedup and then MinHash + LSH with the FineWeb setting on all English documents. Then it computes the true Jaccard similarity of each candidate pair. A candidate pair with a low true $J$ is a false candidate. The union-find step joins pairs into clusters (if A ≈ B and B ≈ C, then A, B, and C are one cluster, as in FineWeb).
+The cell runs exact dedup and then MinHash + LSH with the FineWeb setting on all English documents. Then, because the pool is small enough, it computes the true Jaccard similarity of each candidate pair, so you can see how often LSH is wrong. A candidate pair with a low true $J$ is a false candidate.
+
+One more step turns pairs into a decision. If A ≈ B and B ≈ C, then A, B, and C are one cluster (as in FineWeb), even if A and C were never a candidate pair. The union-find step builds these clusters, and each cluster keeps one document:
+
+![Union-find joins candidate pairs into clusters; each cluster keeps its first document](figures/05/union_find_clusters.png)
+
+`dp.clusters_from_pairs` gives each document the smallest index of its cluster as its root, so the cell can count the clusters with `len(set(roots))`. Every document beyond the first in a cluster is removed.
 
 %% code
 t0 = time.time()
@@ -581,15 +680,32 @@ print("  A:", unique_texts[i][:150].replace("\n", " | "))
 print("  B:", unique_texts[j][:150].replace("\n", " | "))
 
 %% md
-**Result.** Exact dedup removes 3.5% of the English documents. The most common text, a "please wait" page of a bot-protection service, occurs 216 times. MinHash removes about 100 more documents. The median true $J$ of the candidate pairs is 0.75, the target of the setting. About 5% of the candidates have $J < 0.5$. This is the price of LSH: a pipeline can check the true $J$ of each candidate, but FineWeb does not. The example pair is two pages of one shop, with the same long menu and a different product.
+**Result.** Exact dedup removes 3.5% of the English documents. The most common text, a "please wait" page of a bot-protection service, occurs 216 times. MinHash removes about 100 more documents (105 in the solution run). The median true $J$ of the candidate pairs is 0.75, which is what the setting aims for. About 5% of the candidates have $J < 0.5$: that's the price of LSH. A pipeline could check the true $J$ of each candidate, but FineWeb doesn't. The example pair is two pages of one shop with the same long menu and a different product, which is a good illustration of what "near copy" means on the web: mostly shared template.
 
 ### The S-curve: how `b` and `r` set the threshold
 
-Two documents with similarity $s$ have the same value in one row with probability $s$. They have the same $r$ values in one band with probability $s^r$. They miss in all $b$ bands with probability $(1 - s^r)^b$. Thus
+Why does $b = 14, r = 8$ aim at 0.75? Follow one pair with similarity $s$ through the bands. By the MinHash property, the two signatures agree in one row with probability $s$. A band needs all $r$ rows to agree, so it matches with probability $s^r$. The pair misses in all $b$ bands with probability $(1 - s^r)^b$. Thus
 
 $$P(\text{candidate} \mid s) = 1 - (1 - s^r)^b.$$
 
-This function of $s$ has the shape of an S. FineWeb gives the same derivation (Appendix E.1). The steep part is near $s^* \approx (1/b)^{1/r}$. For $b = 14, r = 8$ this is $0.72$. FineWeb says that this setting targets "documents that are at least 75% similar" (§3.4).
+FineWeb gives the same derivation (Appendix E.1). The two parts pull in opposite directions, and that's where the S comes from:
+
+![How s^r and the b bands combine into an S-shaped curve, for b = 14 and r = 8](figures/05/s_curve_steps.png)
+
+The power $s^r$ (orange) makes one band very strict: even at $s = 0.8$, all 8 rows agree only 17% of the time. The 14 bands (blue) give 14 independent chances, which lifts that 17% to 92%. At $s = 0.5$ one band matches only 4 times in 1 000, and 14 chances don't help much (5%). In numbers:
+
+| $s$ | $s^8$ (one band matches) | $(1-s^8)^{14}$ (all 14 miss) | $P(\text{candidate})$ |
+|---|---|---|---|
+| 0.3 | 0.0001 | 0.999 | 0.001 |
+| 0.5 | 0.0039 | 0.947 | 0.053 |
+| 0.6 | 0.0168 | 0.789 | 0.211 |
+| 0.7 | 0.0576 | 0.436 | 0.565 |
+| 0.8 | 0.1678 | 0.077 | 0.924 |
+| 0.9 | 0.4305 | 0.0004 | 1.000 |
+
+The steep part is near $s^* \approx (1/b)^{1/r}$, where one band matches with probability $1/b$, so on average one of the $b$ bands matches. For $b = 14, r = 8$ this is $0.72$. FineWeb says that this setting targets "documents that are at least 75% similar" (§3.4).
+
+**The trade-off.** With $k$ fixed, $b \cdot r = k$, so a larger $r$ means a smaller $b$. A large $r$ moves the steep part to the right: fewer false candidates, but more missed copies. A large $b$ moves it to the left. You can't have both, so Exercise 4 picks the $(b, r)$ with the lowest total error.
 
 ### ✍️ Exercise 4 ⭐⭐ — choose `b` and `r`
 
@@ -631,13 +747,13 @@ def choose_br(k, s_lo, s_hi):
     # <<<
 
 %% hint
-For 4a, the formula is already in the text, so the work is to make it correct for an array. Convert `s` to a float array first (`np.asarray(s, dtype=float)`), because then the same code works for one float and for a whole curve, and integer powers do not overflow.
+For 4a, the formula is already in the text, so the work is to make it correct for an array. Convert `s` to a float array first (`np.asarray(s, dtype=float)`): then the same code works for one float and for a whole curve, and an integer `s` cannot overflow or round in the power.
 
 %% hint
-For 4b, `b` and `r` are not independent: `b * r` must be `k`. Thus a choice of `r` fixes `b = k // r`, and you need only one loop, over the values of `r` that divide `k`. There are few of them (10 for 112), so you can check all and keep the best. The cost adds two errors with the same unit (a probability), so you can compare them directly.
+For 4b, `b` and `r` are not independent: `b * r` must be `k`. So a choice of `r` fixes `b = k // r`, and you need only one loop, over the values of `r` that divide `k`. There are few of them (10 for 112), so you can check them all and keep the best. The cost adds two errors in the same unit (a probability), which is why adding them is meaningful.
 
 %% hint
-The check accepts several answers near the best one, because with `s_lo = 0.5` and `s_hi = 0.9` some pairs have almost the same cost. If your answer is `(112, 1)` or `(1, 112)`, then you return the first or the last pair that you tried, not the pair with the lowest cost.
+The check accepts several answers near the best one, because with `s_lo = 0.5` and `s_hi = 0.9` some pairs have almost the same cost (for k = 112, 16×7 costs 0.118 and 8×14 costs 0.126, against 0.054 for 14×8). If your answer is `(112, 1)` or `(1, 112)`, then you return the first or the last pair that you tried, not the pair with the lowest cost.
 
 %% code
 # ✅ Check Exercise 4
@@ -686,7 +802,11 @@ plt.tight_layout()
 plt.show()
 
 %% md
-A larger $r$ moves the curve to the right (stricter). A larger $b$ moves it to the left. With more hashes ($k = 9000$ in RefinedWeb), the curve becomes a sharp step. FineWeb Figure 13 compares its 112 hashes with the 9 000 hashes of RefinedWeb.
+A larger $r$ moves the curve to the right (stricter), a larger $b$ moves it to the left, and more hashes make it steeper: with $k = 9000$ in RefinedWeb, the curve is almost a step. FineWeb Figure 13 compares its 112 hashes with the 9 000 hashes of RefinedWeb. The right panel below shows the cost of Exercise 4b for every way to split 112 hashes, and why $14 \times 8$ wins between $s = 0.5$ and $s = 0.9$:
+
+![S-curves for several (b, r) with k = 112, and the cost of each split](figures/05/s_curve_family.png)
+
+On the left of the cost panel, small $r$ makes every pair a candidate (red: false candidates). On the right, large $r$ misses real copies (purple). The best split sits where both are small. So why not just use more hashes? Because each hash is one more pass over every shingle of every document: RefinedWeb's curve costs 80 times the hashing of FineWeb's.
 
 <details><summary>🧮 Deep dive: why P[min-hash equal] = Jaccard</summary>
 
@@ -700,16 +820,20 @@ The linear hash $(a x + c) \bmod p$ is not a true random permutation, but it is 
 
 ### 🧭 Why this design? Deduplicate each crawl, not the whole web
 
-FineWeb first deduplicated all 96 crawls together, from the newest to the oldest. In the oldest crawls this removed "as much as 90% of the original base filtered data". A model trained on the result "showed little improvement over a model trained on the non-deduplicated data" (FineWeb §3.4, Figure 3).
+You might think that more dedup is always better: why not dedup all crawls together? FineWeb tried exactly that. They deduplicated all 96 crawls together, from the newest to the oldest. In the oldest crawls this removed "as much as 90% of the original base filtered data". And a model trained on the result "showed little improvement over a model trained on the non-deduplicated data" (FineWeb §3.4, Figure 3).
 
-To find out why, they trained on the 10% of the 2013-48 crawl that the global dedup kept, and on the 90% that it removed (after a dedup of that part alone). The removed data was **better**: the kept data "contains more ads, incoherent lists of keywords and generally badly formatted text" (Figure 4). The good pages of an old crawl also appear in later crawls, so the global dedup removes them. The spam is new each month, so it stays.
+To find out why, they trained on the 10% of the 2013-48 crawl that the global dedup kept, and on the 90% that it removed (after a dedup of that part alone). The removed data was **better**: the kept data "contains more ads, incoherent lists of keywords and generally badly formatted text" (Figure 4). A small picture shows the mechanism:
 
-FineWeb then deduplicated each crawl alone. This kept 20T tokens and matched RefinedWeb (Figure 5). Their hypothesis: the gain of dedup comes from the removal of very large clusters, while the removal of small clusters (fewer than about 100 copies, the number of crawls) "can harm performance".
+![Global dedup from newest to oldest leaves mostly spam in the oldest crawl](figures/05/dedup_scope.png)
+
+A good page lives for years, so later crawls fetch it again, and the global dedup removes it from every older crawl. A spam page lives for a month, so it is unique in its crawl, and it survives. The global dedup quietly turns the old crawls into spam collections. A per-crawl dedup keeps each crawl as a fair sample of the web of its time.
+
+FineWeb then deduplicated each crawl alone. This kept 20T tokens and matched RefinedWeb (Figure 5). Their hypothesis: the gain of dedup comes from the removal of very large clusters, while the removal of small clusters (fewer than about 100 copies, the number of crawls) "can harm performance". Note what this design gives up: a good page that is in all 96 crawls can be in the final set up to 96 times. FineWeb bets that this level of repetition is harmless, and its experiments support the bet.
 
 ---
 ## 5. Model-based filters
 
-Rules see the form of a text. A model can see its content. There are three common types:
+Rules see the form of a text. To see its content, you need a model. There are three common types, and they differ mostly in what they compare a page *against*:
 
 | Type | Example | Signal |
 |---|---|---|
@@ -721,7 +845,15 @@ Rules see the form of a text. A model can see its content. There are three commo
 
 CCNet trains a 5-gram KenLM model on Wikipedia and computes the perplexity of each paragraph. Then it splits each language into three equal parts, "head, middle and tail" (CCNet §3.4). Low perplexity means "close to Wikipedia". DCLM tested this idea with a 154M-parameter Transformer and found that it was worse than a fastText classifier (DCLM Table 4: 29.0 against 30.2 CORE).
 
-The cell uses SmolLM2-135M as the LM. It measures the mean negative log-likelihood (NLL) of the first 256 tokens of each labeled page.
+The idea has a weak point you can see coming. A low NLL doesn't only mean "looks like good text"; it also means "easy to predict". And a text that repeats one sentence is very easy to predict after the first copy: the LM simply copies from its context. So repetitive junk can look like the best text of all.
+
+The cell uses SmolLM2-135M as the LM. It measures the mean negative log-likelihood (NLL) of the first 256 tokens of each labeled page, and of a page of repeated spam.
+
+**How to read the AUC.** From here on, each method gives every page a score, and we compare the scores with your labels with the AUC (area under the ROC curve). The AUC is the probability that a random good page gets a higher score than a random bad page. It uses only the order of the scores, so it can compare an NLL, a probability, and a rank on equal terms:
+
+![AUC as the fraction of (good, bad) pairs in the right order](figures/05/auc_pairs.png)
+
+In this example, 5 of the 6 (good, bad) pairs are in the right order, so the AUC is 0.83. An AUC of 1.0 puts every good page above every bad page; 0.5 is what random scores give.
 
 %% code
 from llmlab.hf import load_small_lm
@@ -751,13 +883,21 @@ for name, in_third in thirds.items():
 del lm
 
 %% md
-**Result.** On this sample, perplexity does not separate good from bad pages: the AUC is 0.54, and 0.5 means no separation. The "head" third (lowest perplexity) has fewer good pages than the middle third. Repeated spam gets an NLL of 0.38, far below every real page. Gopher warned about this: "samples that are assigned high likelihood by a model are not necessarily high quality, even if the data used to train the model was high quality — repetitious text falls under this category" (Rae et al., Appendix A.1). This is one reason why the repetition rules run first.
+![Mean NLL of good pages, bad pages, and repeated spam; the share of good pages in each CCNet third](figures/05/perplexity_result.png)
 
-Two limits of this test: CCNet scores each paragraph with a model of Wikipedia only, and SmolLM2 was trained on a large mix that includes web text. A model of web text gives a low perplexity to typical web text, menus included.
+**Result.** On this sample, perplexity doesn't separate good from bad pages: the AUC is 0.54, barely above the 0.5 of a coin flip. The "head" third (lowest perplexity) even has fewer good pages (29%) than the middle third (56%). And the repeated spam gets an NLL of 0.38, far below every real page (3.09 for good pages, 3.26 for bad ones). Gopher warned about exactly this: "samples that are assigned high likelihood by a model are not necessarily high quality, even if the data used to train the model was high quality — repetitious text falls under this category" (Rae et al., Appendix A.1). This is one reason why the repetition rules run first.
+
+Two limits of this test: CCNet scores each paragraph with a model of Wikipedia only, while SmolLM2 was trained on a large mix that includes web text. A model of web text gives a low perplexity to typical web text, menus included. So this is a fair test of "perplexity under a general LM", not of CCNet's exact setup.
 
 ### ✍️ Exercise 5 ⭐⭐ — a DCLM-style fastText classifier
 
-DCLM trains a binary fastText classifier. The positive class is 200K examples from OpenHermes 2.5 (instruction data) and high-score answers from r/ExplainLikeImFive (ELI5). The negative class is random web text from their RefinedWeb reproduction. They keep the top 10% by the classifier score (DCLM §4.4, Table 5). The classifier uses word unigrams and bigrams.
+DCLM takes a different route: instead of asking "is this text predictable?", it asks "does this text look like the text I want?" It trains a binary fastText classifier. The positive class is 200K examples from OpenHermes 2.5 (instruction data) and high-score answers from r/ExplainLikeImFive (ELI5). The negative class is random web text from their RefinedWeb reproduction. They keep the top 10% by the classifier score (DCLM §4.4, Table 5). The classifier uses word unigrams and bigrams.
+
+![DCLM's classifier: two piles of text, a bag of words and bigrams, and one linear layer](figures/05/fasttext_flow.png)
+
+Notice that nobody labels web pages here. "Quality" is defined entirely by the positive pile: the classifier learns to tell "explanation-like" text from "random web" text. The negative pile contains some good pages too, but that's fine, because most random web pages are bad, so the classifier still learns "less like a menu, more like an explanation". The cost of this design is that a different positive pile would give a different idea of quality, and the classifier has no way to know.
+
+fastText is fast because it ignores word order: it averages one learned vector per word and word bigram, and puts one linear layer on top. Training pushes the vector of each word toward the label of the texts that contain it, so words that are common in explanations and rare on shop pages push a page toward `hq`. That's crude, but it can score billions of pages.
 
 Your version uses 1 000 + 1 000 positives (downloaded through the Hugging Face rows API) and 2 000 random English WET documents as negatives. The labeled pages are not in the training set.
 
@@ -806,10 +946,10 @@ dclm_scores = quality_score(clf, labeled)
 print(f"train + score: {time.time() - t0:.1f} s")
 
 %% hint
-The point of this exercise is the choice of data, not the code: the positives define what "quality" means for the classifier. Thus the code is short, and the helpers in the markdown cell do the work. fastText learns from a text file with one example per line, `__label__hq word word ...`, so `dp.train_fasttext` writes this file for you (with `dp.fasttext_line`).
+The point of this exercise is the choice of data, not the code: the positives define what "quality" means for the classifier. So the code is short, and the helpers in the markdown cell do the work. fastText learns from a text file with one example per line, `__label__hq word word ...`, and `dp.train_fasttext` writes this file for you (with `dp.fasttext_line`).
 
 %% hint
-Use the score of the `hq` class, not the predicted label. The rest of the notebook ranks documents and keeps the top part, and a ranking needs a number for each document. `dp.fasttext_score` returns this number. It calls the C++ predict directly, because the Python `predict` of some fasttext builds returns wrong probabilities.
+Use the score of the `hq` class, not the predicted label. The rest of the notebook ranks documents and keeps the top part, and a ranking needs a number for each document; a 0/1 label would make most pages tie. `dp.fasttext_score` returns this number. It calls the C++ predict directly, because the Python `predict` of some fasttext builds returns wrong probabilities.
 
 %% code
 # ✅ Check Exercise 5
@@ -833,15 +973,21 @@ print(
 passed(5)
 
 %% md
-**Result.** The classifier separates new ELI5 answers from web text almost perfectly (AUC 0.99). That is easy and does not prove much. The important number is the AUC on your labels: 0.79, against 0.54 for perplexity, although the classifier never saw a labeled web page. The classifier prefers explanations and questions, which is the DCLM idea of "quality". This idea and the labels agree only in part.
+**Result.** The classifier separates new ELI5 answers from web text almost perfectly (AUC 0.99). That's the easy test, and it doesn't prove much: ELI5 answers and web pages look very different. The number that matters is the AUC on your labels: 0.79, against 0.54 for perplexity, even though the classifier never saw a labeled web page. The classifier prefers explanations and questions, which is DCLM's idea of "quality". That idea and your labels agree, but only in part.
 
 ### ✍️ Exercise 6 ⭐⭐ — an LLM as annotator (FineWeb-Edu)
 
-FineWeb-Edu asks Llama-3-70B-Instruct to score 460 000 pages from 0 to 5 for educational value, with an additive prompt (FineWeb §4 and Appendix F.1. The prompt is `dp.EDU_PROMPT`). Then it trains a small regression head on the Snowflake-arctic-embed-m embeddings with 410 000 of these labels, and runs it on all of FineWeb. With a threshold of 3, the classifier has an F1 score of 82% on the validation set.
+FineWeb-Edu goes one step further and asks a large LLM to do the labeling. It asks Llama-3-70B-Instruct to score 460 000 pages from 0 to 5 for educational value, with an additive prompt (FineWeb §4 and Appendix F.1. The prompt is `dp.EDU_PROMPT`). Then it trains a small regression head on the Snowflake-arctic-embed-m embeddings with 410 000 of these labels, and runs it on all of FineWeb. With a threshold of 3, the classifier has an F1 score of 82% on the validation set.
 
-The Llama-3-70B labels are public (`HuggingFaceFW/fineweb-edu-llama3-annotations`). You use them two ways:
-1. **The annotator.** A tiny annotator (SmolLM2-360M-Instruct) gets the same prompt. Instead of generation, the code forces the answer to start with `Educational score: ` and reads the probabilities of the digits 0 to 5 at the next position. The expected value $\sum_k k\,p(k)$ is the score.
-2. **The student.** A TF-IDF + ridge regression student (sklearn) learns the 70B labels, like the embedding regressor of FineWeb-Edu.
+Why two models? A 70B model reads a page well, but it is far too slow to run on billions of pages. A small model is fast, but it can't follow a long rubric. So each does what it's good at:
+
+![FineWeb-Edu: a slow teacher labels a sample once, a fast student copies it on everything](figures/05/teacher_student.png)
+
+The student never sees the prompt. It only learns, from the labels, which features of a text go with a high score. The bet is that "educational value" leaves enough surface traces (vocabulary, structure) for a cheap model to pick up.
+
+The Llama-3-70B labels are public (`HuggingFaceFW/fineweb-edu-llama3-annotations`). You use them two ways, to test both roles at small scale:
+1. **The annotator.** Can a tiny model be the teacher? A tiny annotator (SmolLM2-360M-Instruct) gets the same prompt. Instead of generation, the code forces the answer to start with `Educational score: ` and reads the probabilities of the digits 0 to 5 at the next position. The expected value $\sum_k k\,p(k)$ is the score (left panel of the figure in the result below).
+2. **The student.** Can a cheap model copy the 70B teacher? A TF-IDF + ridge regression student (sklearn) learns the 70B labels, like the embedding regressor of FineWeb-Edu.
 
 Write `annotate(texts, max_chars)`. It returns the score of the tiny annotator for each text, as a numpy array. The module function `dp.edu_score_llm(model, tok, text, max_chars)` scores one text: it builds the chat prompt with the first `max_chars` characters, runs one forward pass, and returns $\sum_k k\,p(k)$.
 
@@ -885,7 +1031,7 @@ tiny_scores = annotate([ann_text[i] for i in probe])
 print(f"tiny annotator on {len(probe)} pages: {time.time() - t0:.0f} s")
 
 %% hint
-The annotator reads the digit probabilities instead of generating an answer, because one forward pass is much faster than 100 generated tokens, and an expected value is a smooth score that a rank correlation can use. `dp.edu_score_llm` does this for one text, so `annotate` only applies it to each text with the model and tokenizer that the cell loaded. Pass `max_chars` through, because the check compares your first score with a call with `max_chars=600`.
+The annotator reads the digit probabilities instead of generating an answer for two reasons: one forward pass is much faster than 100 generated tokens, and an expected value is a smooth score, so two pages that would both get "2" can still be ranked. `dp.edu_score_llm` does this for one text, so `annotate` only applies it to each text with the model and tokenizer that the cell loaded. Pass `max_chars` through, because the check compares your first score with a call with `max_chars=600`.
 
 %% code
 # ✅ Check Exercise 6
@@ -936,7 +1082,11 @@ print(f"AUC of the edu student on your 50 labels: {auc_edu:.2f}")
 annotator = None  # free the memory (annotate() is not used after this cell)
 
 %% md
-**Result.** The 360M annotator gives almost the same score (2.5 to 2.7) to every page, whatever the 70B score is. Its Spearman correlation with the 70B labels is 0.21 on 30 pages, which is weak (with 30 pages, a correlation below about 0.36 is not significant at the 5% level). A model of this size cannot do the task with this prompt. A TF-IDF student that learns from about 1 600 labels of the 70B model reaches 0.64 on held-out pages. This is why FineWeb-Edu uses a large LLM for the labels and a small model only to copy them.
+![Expected score from digit probabilities, and the measured scores of the tiny annotator](figures/05/annotator_result.png)
+
+**Result.** The 360M annotator gives almost the same score (2.5 to 2.7) to every page, whatever the 70B score is: the red line in the right panel is flat. A model that doesn't understand the task spreads its probability over the digits in about the same way for every page, so its expected value barely moves. Its Spearman correlation with the 70B labels is 0.21 on 30 pages, which is weak (with 30 pages, a correlation below about 0.36 is not significant at the 5% level). A model of this size can't do the task with this prompt.
+
+The student is a different story. A TF-IDF student that learns from about 1 600 labels of the 70B model reaches 0.64 on held-out pages. Copying a judgment is much easier than making it. This is why FineWeb-Edu uses a large LLM for the labels and a small model only to copy them.
 
 The edu student also ranks your labeled pages better than chance (AUC 0.70), but less well than the DCLM classifier (0.79). "Educational" and "good for pretraining" are related but different targets.
 
@@ -979,14 +1129,18 @@ print(f"parsed {parsed.mean():.0%} answers. Spearman vs Llama-3-70B: {rho7:.2f}"
 %% md
 ### 🧭 Why this design? Nemotron-CC ensembles classifiers to keep more data
 
-DCLM keeps the top 10% and FineWeb-Edu keeps the pages with a score of 3 or more. Nemotron-CC notes that "both of the two quality classifiers have a limited recall (around 10%) of high-quality tokens", which is a problem for a long training run (Su et al., 2024, §2.2). Their method:
+A classifier filter has a cost that's easy to miss: it throws away most of the data. DCLM keeps the top 10% and FineWeb-Edu keeps the pages with a score of 3 or more. That's fine for a short training run, but a long run needs more unique tokens than that. Nemotron-CC notes that "both of the two quality classifiers have a limited recall (around 10%) of high-quality tokens", which is a problem for a long training run (Su et al., 2024, §2.2). Their method:
 
 1. Three classifiers with different ideas of quality: two FineWeb-Edu-style classifiers (with labels from Mixtral 8x22B and from Nemotron-340B) and the DCLM classifier.
 2. For each classifier, turn the score into a rank-based integer from 0 to 19, so that each bucket has about 5% of the documents.
 3. The final score of a document is the **maximum** of the three integers.
 4. Group the 20 buckets into 5 quality levels by an annealing experiment for each bucket.
 
-The maximum keeps a document if any classifier likes it. Thus different kinds of good text survive.
+Step 2 is needed because the raw scores live on different scales (a probability, a 0-to-5 score), so their maximum would mean nothing. A rank bucket says the same thing for every classifier: "this page is in your top 5%". Step 3 then keeps a page if *any* classifier likes it, so different kinds of good text survive. Here is a toy version with five documents and five buckets (`dp.score_buckets` computes `rank * n_buckets // n`), next to the measurement of the 🔬 cell below:
+
+![Rank buckets and their maximum on five documents, and the measured recall and precision](figures/05/ensemble_buckets.png)
+
+In the toy, each classifier keeps 2 documents, and the maximum keeps 3: document a (an explanation that DCLM likes) and document c (a textbook-style page that the edu classifier likes) both survive. The ensemble isn't a stricter filter; it's a more generous one. That only works if each member is good on its own, because a noisy classifier in the maximum adds all its mistakes to the kept set.
 
 For the low-quality buckets, Nemotron-CC rephrases the text with an LLM in "Wikipedia style" (Prompt 5, from Maini et al., 2024). For the high-quality buckets, it generates four other variants: diverse question-answer pairs, a distilled passage, extracted knowledge, and a knowledge list. The result is 6.3T tokens: 4.4T real and 1.9T synthetic (Table 4).
 
@@ -1014,7 +1168,11 @@ for name, doc_buckets in buckets.items():
     )
 
 %% md
-**Result.** At the same bucket threshold, each classifier alone keeps 12 pages and finds 35% or 40% of the good pages. The max of DCLM and the edu student keeps 20 pages and finds 60% of the good pages, with about the same precision (60%). The two classifiers like different good pages, so the maximum adds recall at little cost. With 50 pages, each number moves by 5% for one page, so read the direction of the effect, not its size. Nemotron-CC measured the effect with 50B-token annealing runs on a 70%-trained 8B model (§2.2).
+**Result.** At the same bucket threshold, each classifier alone keeps 12 pages and finds 35% or 40% of the good pages (right panel of the figure above). The max of DCLM and the edu student keeps 20 pages and finds 60% of the good pages, with about the same precision (60%). The two classifiers like different good pages, so the maximum adds recall at little cost. With 50 pages, each number moves by 5% for one page, so read the direction of the effect, not its size. Nemotron-CC measured the effect properly, with 50B-token annealing runs on a 70%-trained 8B model (§2.2).
+
+Here is a summary of every score of this section against your labels:
+
+![AUC of each score against the 50 hand labels](figures/05/classifier_auc.png)
 
 The next cell shows synthetic rephrasing with SmolLM2-360M-Instruct on CPU, with the Nemotron-CC Prompt 5. The 🖥️ cell after it uses a 7B instruct model.
 
@@ -1066,13 +1224,15 @@ print(
 )
 
 %% md
-The 360M model repeats the instruction in its answer and keeps most of the spam. Rephrasing needs a model that follows instructions well. Nemotron-CC used the instruct version of Mistral NeMo 12B (Su et al., §2.3).
+The 360M model repeats the instruction in its answer and keeps most of the spam. It's the same lesson as the tiny annotator: rephrasing needs a model that follows instructions well. Nemotron-CC used the instruct version of Mistral NeMo 12B (Su et al., §2.3).
 
 ---
 ## 6. Hygiene: PII, blocklists, licenses, and decontamination
 
+The filters so far ask "is this good text?". This section asks different questions: is it safe to train on, are we allowed to, and will it spoil our benchmarks?
+
 ### PII redaction
-FineWeb anonymizes "email addresses and public IP addresses using regex patterns" (FineWeb Appendix A, the datasheet, "Personal and Sensitive Information"). `dp.redact_pii` replaces both. It keeps private IP addresses (`192.168.x.x`, `10.x.x.x`), because these do not identify a person.
+FineWeb anonymizes "email addresses and public IP addresses using regex patterns" (FineWeb Appendix A, the datasheet, "Personal and Sensitive Information"). `dp.redact_pii` replaces both. It keeps private IP addresses (`192.168.x.x`, `10.x.x.x`), because these do not identify a person or a machine on the internet.
 
 %% code
 t0 = time.time()
@@ -1091,10 +1251,10 @@ redacted, _, _ = dp.redact_pii(
 print(redacted)
 
 %% md
-There are about 3 800 e-mail matches in 8 000 pages. Most are contact addresses of shops and clubs. Some matches are wrong because WET text joins words: `admin@trinitybibledallas.orgPhone` includes the word "Phone". Regexes also miss names, phone numbers, and street addresses. Projects that need more use a named-entity model, for example Microsoft Presidio.
+There are about 3 800 e-mail matches in 8 000 pages. Most are contact addresses of shops and clubs, which are public on purpose, but the regex can't tell those from a private address, so it removes all of them. Some matches are wrong because WET text joins words: `admin@trinitybibledallas.orgPhone` includes the word "Phone". And regexes miss everything without a fixed pattern: names, phone numbers in free form, street addresses. Projects that need more use a named-entity model, for example Microsoft Presidio, at a much higher cost per page.
 
 ### URL blocklists
-RefinedWeb and FineWeb block URLs with a list of adult domains (the UT1 blocklist of the University of Toulouse, FineWeb §3.3) and with a list of words that can be in a URL. `dp.url_blocked` implements the domain and word checks. The cell uses a tiny example list, not UT1.
+RefinedWeb and FineWeb block URLs with a list of adult domains (the UT1 blocklist of the University of Toulouse, FineWeb §3.3) and with a list of words that can be in a URL. A URL check is the cheapest filter of all, since it doesn't even read the page. `dp.url_blocked` implements the domain and word checks. The cell uses a tiny example list, not UT1.
 
 %% code
 demo_domains = {"casino-example.com"}
@@ -1124,7 +1284,13 @@ This notebook does not give legal advice. A real project must ask its legal team
 
 ### ✍️ Exercise 7 ⭐⭐ — 13-gram decontamination
 
-If a benchmark question is in the training data, the benchmark score measures memory, not skill. GPT-3 searched for **13-gram** overlaps between the training data and all test sets. "For filtering purposes we define a gram as a lowercase, whitespace delimited word with no punctuation" (Brown et al., 2020, Appendix C). `dp.gpt3_ngrams` makes these n-grams.
+If a benchmark question is in the training data, the benchmark score measures memory, not skill. GPT-3 searched for **13-gram** overlaps between the training data and all test sets. "For filtering purposes we define a gram as a lowercase, whitespace delimited word with no punctuation" (Brown et al., 2020, Appendix C). `dp.gpt3_ngrams` makes these n-grams. Because of the lowercase and the removal of punctuation, a copy of a test item with other capitals or other punctuation still matches.
+
+The hard part isn't the n-grams, it's the scale: billions of training documents against thousands of test items. The trick is the direction of the lookup. You build an **inverted index** once, from each test n-gram to the tasks that contain it, and then each training document only asks the index about its own n-grams:
+
+![The 13-gram index is built once from the test sets; each web page then costs one lookup per n-gram](figures/05/ngram_index.png)
+
+The cost of checking one page then depends on the length of the page (a page of $m$ words has about $m$ 13-grams, so about $m$ dictionary lookups), not on the number of test items.
 
 1. `build_index(bench)`: `bench` maps a task name to a list of test texts. Return a dict from each 13-gram to the set of task names that contain it.
 2. `contaminated(text, index)`: return the set of task names that share at least one 13-gram with `text`. The function must not loop over the benchmark texts, because a real pipeline calls it for billions of documents.
@@ -1165,10 +1331,10 @@ def contaminated(text, index, n=13):
 The index turns a slow question ("is this n-gram in any of 6 000 test texts?") into one dict lookup, because a dict finds a key in constant time. This is why you build it once and use it for every training document. The value is a set of tasks and not one task, because the same 13-gram can occur in two benchmarks.
 
 %% hint
-In 7a, the first time that an n-gram appears, its set does not exist yet. `dict.setdefault(key, set())` returns the set that is there, or puts a new empty set there and returns it, so one line handles both cases.
+In 7a, the first time that an n-gram appears, its set does not exist yet. `dict.setdefault(key, set())` returns the set that is there, or puts a new empty set there and returns it, so one line handles both cases without an `if`.
 
 %% hint
-In 7b, most n-grams of a web page are not in the index. Thus use `index.get(gram, set())`, which gives an empty set for a missing key, and not `index[gram]`, which raises a `KeyError`. The result is the union of the sets of all n-grams of the text.
+In 7b, most n-grams of a web page are not in the index. So use `index.get(gram, set())`, which gives an empty set for a missing key, and not `index[gram]`, which raises a `KeyError` on the first unknown n-gram. The result is the union of the sets of all n-grams of the text.
 
 %% code
 # ✅ Check Exercise 7
@@ -1207,24 +1373,30 @@ print(
 passed(7)
 
 %% md
-**Result.** No document in this WET file shares a 13-gram with the three test sets. One file is 1/100 000 of the crawl, so this result says little about a full pretraining set. GPT-3 found overlaps for many benchmarks in its full set (Appendix C), and notebook 04 measures the drop in score on rephrased test sets.
+**Result.** No document in this WET file shares a 13-gram with the three test sets. Don't read too much into that: one file is 1/100 000 of the crawl, so this says little about a full pretraining set. GPT-3 found overlaps for many benchmarks in its full set (Appendix C), and notebook 04 measures the drop in score on rephrased test sets.
 
-The 13-gram test has two weak points. It misses a paraphrase of a test item. It also flags common phrases, so GPT-3 "ignored 13-grams that matched more than 10 training documents" (Appendix C).
+The 13-gram test has two weak points, one in each direction. It misses a paraphrase or a translation of a test item (and any item shorter than 13 words). And it flags common phrases that aren't contamination at all, so GPT-3 "ignored 13-grams that matched more than 10 training documents" (Appendix C). It also only flags documents: the pipeline still has to decide whether to drop them or cut out the matching span.
 
 ---
 ## 7. Data mixtures
 
-A pretraining set has several **domains** (web, code, books, Wikipedia, math). The mixture weights $\alpha$ decide how many tokens come from each domain. Two methods choose $\alpha$ with small models:
+A pretraining set has several **domains** (web, code, books, Wikipedia, math). The mixture weights $\alpha$ decide how many tokens come from each domain. Choosing $\alpha$ is hard for two reasons. The weights sum to 1, so more of one domain means less of every other. And domains help each other: Wikipedia tokens improve web loss, but do little for code. A mixture is always a trade, and you can't find the best trade by training a big model for every option.
+
+Two methods choose $\alpha$ with small models instead:
 
 * **DoReMi** (Xie et al., 2023). First train a small reference model with default weights. Then train a small proxy model with Group DRO: at each step, increase the weight of each domain where the proxy loss is much higher than the reference loss (the "excess loss"), with an exponentiated-gradient update (Algorithm 1, step size $\eta = 1$, smoothing $c = 10^{-3}$). The output is the mean of the weights over all steps. A 280M proxy gave weights for an 8B model that "reaches the baseline accuracy with 2.6x fewer training steps" (abstract).
 * **RegMix** (Liu et al., 2024). Train many tiny models with random mixtures, fit a regression from the mixture to the target loss, and pick the mixture with the best predicted loss. They trained 512 models with 1M parameters on 1B tokens to choose the mixture of a 1B model.
 * **Annealing.** Many recipes upsample the best data at the end of training, when the learning rate decays. MiniCPM adds high-quality data "during the annealing phase" of the WSD schedule (Hu et al., 2024, §5). Nemotron-CC uses annealing runs to rate each quality bucket (§2.2).
+
+The two methods optimize different things. DoReMi asks "which domain is furthest behind where it could be?" and gives it more weight, so it protects the worst domain. RegMix asks "which mixture gives the lowest loss on *one* target?", so it happily sacrifices the other domains. One DoReMi step, with made-up excess losses (0.1, 0, 0, 0.3) from uniform weights and $\eta = 1$: the factors are $e^{0.1} = 1.105$, 1, 1, and $e^{0.3} = 1.350$, and after normalizing (and the smoothing with $c$) the weights are (0.248, 0.224, 0.224, 0.303). Domains that are behind gain weight, and the rest pay for it.
 
 ### 🔬 Test the claim: a simulation of DoReMi and RegMix
 
 Training hundreds of LMs is not possible on a CPU. The cell uses a toy model of the loss of each domain instead:
 $$L_i(\alpha, n) = E_i + A_i \Big(\sum_j T_{ij}\,\alpha_j\, n\Big)^{-0.3}.$$
 $E_i$ is the entropy of domain $i$ (the loss that no model can beat), $n$ is the token budget, and $T_{ij}$ is how much a token of domain $j$ helps domain $i$. This power law is the shape of the data scaling laws of notebook 15. The numbers are invented: the cell tests the **methods**, not a real mixture.
+
+A worked example with the numbers of the cell, uniform weights, and $n = 40\,000$ tokens. Each domain gets 10 000 tokens. The web row of $T$ is (1.0, 0.5, 0.05, 0.5), so web gets $10\,000 \cdot 2.05 + 1 = 20\,501$ useful tokens (the code adds 1), and the web loss is $2.0 + 3.0 \cdot 20\,501^{-0.3} = 2.153$, the uniform value that the cell prints.
 
 %% code
 domains = ["web", "wiki", "code", "books"]
@@ -1298,20 +1470,22 @@ print(
 )
 
 %% md
+![The weights of each method, and the per-domain cost of an all-web mixture](figures/05/mixture_weights.png)
+
 **Result.**
 * DoReMi moves weight away from `books` (0.25 to 0.11), the domain that the other domains already help, and gives it to the other three domains. The worst excess loss over the entropy goes down a little (0.239 to 0.235), and the loss of `books` goes up a little. DoReMi optimizes the worst domain relative to a reference, not the mean, and the change is small in this toy.
-* RegMix puts 90% of the weight on `web`. Its web loss (2.128) is close to the best of 50 000 random mixtures (2.126), and better than the best of its own 64 runs (2.152). The regression averages the noise of the runs. The rank correlation of the predicted and the true loss is 0.91.
+* RegMix puts 90% of the weight on `web`. Its web loss (2.128) is close to the best of 50 000 random mixtures (2.126), and better than the best of its own 64 runs (2.152). The regression averages out the noise of the runs, which is the whole point of fitting a model instead of picking the best run. The rank correlation of the predicted and the true loss is 0.91.
 
-In this toy, the answer for the web loss is "mostly web". In real data, the transfer between domains decides the answer, and nobody knows $T_{ij}$. This is why both methods measure it with small runs.
+The right panel shows the trade that RegMix made. An all-web mixture (computed here with the toy loss of the cell) lowers the web loss from 2.153 to 2.125, but raises the code loss from 1.039 to 1.132, because web tokens barely help code. In this toy, the answer for the web loss is "mostly web". In real data, the transfer between domains decides the answer, and nobody knows $T_{ij}$. That's why both methods measure it with small runs.
 
 ---
 ## 8. Check the data
 
-The real test of a data pipeline is a model trained on the data. FineWeb, DCLM, and Nemotron-CC all decide each step with **ablation runs**: the same model, the same token budget, a different dataset. Then they compare benchmark scores.
+Everything so far measured filters against proxies: your labels, a classifier's AUC, a Jaccard similarity. The real test of a data pipeline is a model trained on the data. FineWeb, DCLM, and Nemotron-CC all decide each step with **ablation runs**: the same model, the same token budget, a different dataset. Then they compare benchmark scores.
 
 ### ✍️ Exercise 8 ⭐⭐ — train four tiny models on four datasets
 
-`dp.four_datasets` makes the four datasets from the English WET text, each one a subset of the one before:
+`dp.four_datasets` makes the four datasets from the English WET text, each one a subset of the one before (the funnel figure at the top shows their sizes):
 
 | Dataset | Steps |
 |---|---|
@@ -1321,6 +1495,8 @@ The real test of a data pipeline is a model trained on the data. FineWeb, DCLM, 
 | classified | + top 50% by your DCLM classifier |
 
 Write the body of the loop in `run_ablation(datasets, seeds, n_bytes, steps)`. Each run (one dataset, one seed) trains one model on the first `n_bytes` bytes of the dataset in a random document order, and gives one row: the mean bits per byte on `wiki` and on `held_web`. All models see the **same number of bytes**, so only the data differs. The seed must decide both the document order and the model, so that a run is reproducible.
+
+Using the same seed across datasets also lets you make a **paired** comparison. Part of the noise of a run comes from the seed itself: a lucky initialization helps on every dataset. If you subtract the `raw` run of the same seed, that part cancels, and what's left is closer to the effect of the data. The check prints these differences.
 
 The module has three helpers:
 * `dp.byte_stream(docs, n_bytes)` joins the documents into a `uint8` array of `n_bytes` bytes.
@@ -1367,16 +1543,16 @@ def run_ablation(datasets, seeds, n_bytes, steps):
     return results
 
 %% hint
-An ablation must change only one thing: the data. Thus every run gets the same number of bytes, the same number of steps, and the same evaluation. The seed decides the document order and the model initialization, so that two runs with the same seed and a different dataset are a fair pair. The last column of the check output uses these pairs.
+An ablation must change only one thing: the data. So every run gets the same number of bytes, the same number of steps, and the same evaluation. The seed decides the document order and the model initialization, so that two runs with the same seed and a different dataset are a fair pair. The last column of the check output uses these pairs.
 
 %% hint
-The document order matters, because `dp.byte_stream` takes the documents from the start of the list until it has `n_bytes`. Without a shuffle, all seeds read the same first documents. Use a `random.Random(seed)` object and not the global `random` module, because then the order does not depend on the calls that other cells made before.
+The document order matters, because `dp.byte_stream` takes the documents from the start of the list until it has `n_bytes`. Without a shuffle, all seeds read the same first documents, and the seed spread would underestimate the real noise. Use a `random.Random(seed)` object and not the global `random` module, because then the order does not depend on the calls that other cells made before.
 
 %% hint
-`Random.shuffle` changes the list in place and returns `None`. If you shuffle `docs` itself, then you change the datasets of the caller, and the next seed starts from a shuffled list. Copy the list first with `list(docs)`.
+`Random.shuffle` changes the list in place and returns `None`. If you shuffle `docs` itself, then you change the datasets of the caller, and the next seed starts from an already shuffled list, so the run is no longer reproducible from its seed alone. Copy the list first with `list(docs)`.
 
 %% hint
-The model is small (2 layers, width 64, about 0.1M parameters). 900 steps of batch 24 and block 64 read about 1.4M bytes, so `n_bytes = 2_000_000` gives less than one pass over the data. Thus no run sees a document twice, even for the smallest dataset.
+The model is small (2 layers, width 64, about 0.1M parameters). 900 steps of batch 24 and block 64 read about 1.4M bytes, so `n_bytes = 2_000_000` gives less than one pass over the data. Thus no run sees a document twice, even for the smallest dataset (6.0 MB), and repetition can't explain a difference between datasets.
 
 %% code
 # ✅ Check Exercise 8
@@ -1430,9 +1606,13 @@ plt.tight_layout()
 plt.show()
 
 %% md
-**Result.** Read each gap against the seed spread (± is the standard deviation over 3 seeds). The last column compares each run with the raw run of the same seed, which removes part of the seed noise.
-* On Wikipedia, `filtered` and `dedup` have a lower mean bits per byte than `raw`. In two of the three seeds the gain is about 0.07 to 0.11 bits. In the third seed there is no gain. Thus the effect is real but small at this scale, and three seeds are only just enough to see it. The rules remove menus and repeated lines, so the same byte budget has more prose.
-* On held-out raw web, no dataset is clearly better than `raw`. A model trained on cleaner data does not get better at menus. The choice of the evaluation set decides what "better data" means. FineWeb and DCLM evaluate on benchmarks such as HellaSwag and ARC, not on web perplexity.
+The table hides the most useful view, the paired differences. Each dot below is one seed: its bits per byte minus the `raw` run of the same seed. Below zero means better than raw.
+
+![Paired differences to raw for each seed, on Wikipedia and on held-out raw web](figures/05/ablation_paired.png)
+
+**Result.** Read each gap against the seed spread (± is the standard deviation over 3 seeds).
+* On Wikipedia, `filtered` and `dedup` have a lower mean bits per byte than `raw`. In two of the three seeds the gain is about 0.07 to 0.11 bits. In the third seed (green) there is no gain. So the effect is real but small at this scale, and three seeds are only just enough to see it. The rules remove menus and repeated lines, so the same byte budget holds more prose.
+* On held-out raw web, no dataset is clearly better than `raw`: the dots fall on both sides of zero. A model trained on cleaner data doesn't get better at menus. The choice of the evaluation set decides what "better data" means. FineWeb and DCLM evaluate on benchmarks such as HellaSwag and ARC, not on web perplexity.
 * Dedup removes less than 1% of the filtered set in one file, so `dedup` and `filtered` are almost the same data, and their difference is noise. Dedup matters at the scale of a full crawl.
 * `classified` has the largest seed spread and no clear gain. The DCLM classifier selects explanations and Q&A. A 0.1M-parameter byte model learns spelling and local structure, not knowledge, so it cannot show what the classifier adds.
 

@@ -1,12 +1,16 @@
 %% md
 # 08 — Long-context attention: compress and sparsify the KV cache (MLA, CSA, HCA)
 
-A model with a long context has two costs that grow with the length $T$. During decoding, it must **store** keys and values for every earlier token (the KV cache). It must also **read** those entries for every new token. This notebook builds the methods that modern models use to cut both costs. It ends with the hybrid CSA/HCA attention of DeepSeek-V4.
+Imagine a model halfway through reading a 1-million-token codebase. To write the next token, every attention layer needs the keys and values of all the tokens before it. It doesn't recompute them; it keeps them in the **KV cache**. That cache gives a long context two costs that both grow with the length $T$:
 
-Each method in this notebook answers two questions:
+1. **Storage.** Every token leaves some bytes behind in every layer, and they stay there for the rest of the sequence.
+2. **Reading.** Every new token has to go back over those entries, so each step gets slower as the context grows.
 
-1. **How many KV bytes does each token store?**
-2. **How many entries does each query read?**
+This notebook builds, one at a time, the tricks that modern models use to cut these two costs, and it ends with the hybrid CSA/HCA attention of DeepSeek-V4. To keep them straight, we'll ask the same two questions of every method: **how many KV bytes does each token store**, and **how many entries does each query read**? Here's the whole notebook in one picture, for a toy context of 32 tokens:
+
+![What each method stores for 32 tokens, and what the newest query reads](figures/08/cache_strategies.png)
+
+Read it row by row. MHA and GQA store a separate key and value for every token. MLA squeezes them into one small shared entry, but the query still reads all 32. A sliding window throws most of the past away. DSA keeps every entry but reads only a handful, chosen by a tiny indexer. CSA and HCA go further: they merge blocks of tokens into one entry, and keep only a short uncompressed window next to the query.
 
 | # | Exercise | Difficulty | Used again in |
 |---|---|---|---|
@@ -24,7 +28,7 @@ Each method in this notebook answers two questions:
 * 💡 The **Hint** dropdowns help when you are stuck. The **Solution** dropdown is the last resort.
 * Each major idea has four parts: 📐 **Notation**, 🧭 **Why this design?**, 🧮 **Deep dive** (collapsed), and 🔬 **Test the claim**.
 
-The module `llmlab/attention_variants.py` contains the reference version of each part. Notebook 18 imports its cost model `kv_bytes_per_token`. The full notebook runs on a CPU in about two minutes. Most of the time goes to training tiny models: one for RoPE scaling (Section 2) and five for the needle test (Section 9).
+The module `llmlab/attention_variants.py` contains the reference version of each part, and notebook 18 imports its cost model `kv_bytes_per_token`. The full notebook runs on a CPU in about two minutes. Most of that time goes to training tiny models: one for RoPE scaling (Section 2) and five for the needle test (Section 9).
 
 %% md
 ## 0. Setup
@@ -50,12 +54,12 @@ device = setup(seed=0)
 Notebook 01 gave the attention of one query $\mathbf{q}_t$ over the keys and values of tokens $0 \dots t$:
 $$\mathbf{o}_t = \sum_{s \le t} \operatorname{softmax}_s\!\Big(\frac{\mathbf{q}_t\cdot\mathbf{k}_s}{\sqrt{d_h}}\Big)\,\mathbf{v}_s .$$
 
-During decoding, the model makes one token at a time. It keeps $\mathbf{k}_s$ and $\mathbf{v}_s$ of each earlier token in a **KV cache**, so it does not compute them again. Two costs grow with the context length $T$:
+During decoding, the model makes one token at a time. The keys $\mathbf{k}_s$ and values $\mathbf{v}_s$ of earlier tokens never change, so it computes them once and keeps them in the **KV cache**. That saves compute, but it leaves two costs that grow with the context length $T$:
 
-* **Memory.** The cache holds $T \times (\text{bytes per token})$. At 1M tokens, a standard 61-layer BF16 GQA model with 8 KV heads of size 128 needs about 250 KB per token, which is about 262 GB for one sequence (Section 8 computes it).
-* **Compute and bandwidth.** Each new token reads all $T$ entries. For each entry, each head does one dot product for the score and one multiply-add for the value.
+* **Memory.** The cache holds $T \times (\text{bytes per token})$. A standard 61-layer BF16 GQA model with 8 KV heads of size 128 stores about 250 KB per token. At 1M tokens that's about 262 GB for **one** sequence, more than the weights of most models (Section 8 computes it).
+* **Compute and bandwidth.** Each new token reads all $T$ entries. For each entry, each head does one dot product for the score and one multiply-add for the value. The arithmetic is cheap; moving those bytes from memory is what makes a long-context step slow.
 
-The methods of this notebook attack these two costs in different ways:
+So there are two levers. You can make each entry **smaller**, or you can make each query **read fewer** entries. The methods of this notebook pull one lever or both:
 
 | Method | Bytes per token (per layer) | Entries read per query | Section |
 |---|---|---|---|
@@ -67,15 +71,23 @@ The methods of this notebook attack these two costs in different ways:
 | CSA | $(c + c_I)/m$ + window | $n_{\text{win}} + k$ (the indexer scores $T/m$) | 7 |
 | HCA | $c/m'$ + window | $n_{\text{win}} + T/m'$ | 7 |
 
-RoPE scaling (Section 2) solves a different problem: a model that was trained on short sequences must also work at positions that it never saw.
+RoPE scaling (Section 2) solves a different problem, and it comes first because every later method still uses RoPE: a model that was trained on short sequences must also work at positions that it never saw.
 
 %% md
 ---
 ## 2. Extend the context: RoPE scaling
 
-Notebook 06 built RoPE. Pair $i$ of a query or key rotates by the angle $pos\cdot\theta_i$, with $\theta_i = b^{-2i/d}$. A model that was trained with sequences of length $L$ saw only the angles $0 \dots (L-1)\theta_i$. At a position $pos > L$, the slow pairs reach angles that the model never saw. The attention scores then become unreliable.
+### The problem: angles the model has never seen
 
-All three methods below change the frequencies $\theta_i$, so that the angles at the new length $L' = sL$ stay in a range that the model knows. They differ in **which** pairs they change.
+Notebook 06 built RoPE: each pair $i$ of dimensions of a query or key is a clock hand that turns by $\theta_i$ radians per position, with $\theta_i = b^{-2i/d}$. Pair 0 turns fast (1 radian per step); the last pairs turn very slowly.
+
+Now train a model on sequences of length $L$ and think about what each hand has seen. A fast hand goes round the circle hundreds of times inside $L$, so it has seen every angle, many times over. A slow hand doesn't even finish one turn. Count the turns $r_i = L/\lambda_i$ of each pair for $d = 64$ and $L = 4096$:
+
+![The number of full turns of each pair inside L = 4096, with the YaRN thresholds](figures/08/rope_turns.png)
+
+The last 9 of the 32 pairs (red) make less than one full turn during training. Run the model at a position beyond $L$, and these pairs point at angles that **no training example ever produced**. The attention scores that depend on them are then extrapolations, and they become unreliable. The fast pairs (green) are fine: an angle past $L$ is just an angle they've seen before.
+
+So the fix is to slow some hands down, so that the angles at the new length $L' = sL$ stay inside the range the model knows. The three methods below all do this. They differ in **which** pairs they slow down, and that turns out to matter a lot.
 
 ### 📐 Notation
 
@@ -91,11 +103,26 @@ All three methods below change the frequencies $\theta_i$, so that the angles at
 | $r_i = L/\lambda_i$ | the number of full turns of pair $i$ inside $L$ | large for fast pairs |
 | $\alpha, \beta$ | the YaRN thresholds on $r_i$ (`beta_slow`, `beta_fast`) | 1 and 32 |
 
-The three methods:
+### Three ways to slow the hands
 
-* **Position Interpolation (PI)** (Chen et al., 2023): $\theta_i' = \theta_i / s$ for every pair. Position $sL$ now has the angle that position $L$ had.
-* **NTK-aware** (bloc97, 2023, written as Eq. 17–19 in the YaRN paper): change the base to $b' = b\cdot s^{d/(d-2)}$. The fastest pair ($i=0$) does not change. The slowest pair is divided by exactly $s$.
-* **YaRN** (Peng et al., 2023, §3.2–3.3): "NTK-by-parts" plus a temperature. A pair that turns many times inside $L$ ($r_i > \beta$) keeps its frequency. A pair that turns less than once ($r_i < \alpha$) is interpolated, $\theta_i/s$. A linear ramp mixes the two between $\alpha$ and $\beta$. YaRN also multiplies the logits by a factor. It scales cos and sin by $\sqrt{1/t} = 0.1\ln s + 1$ (Eq. 15), so the logits scale by $(0.1\ln s+1)^2$.
+* **Position Interpolation (PI)** (Chen et al., 2023) slows **every** pair by the same factor: $\theta_i' = \theta_i / s$. Position $sL$ now has exactly the angle that position $L$ had, so no pair ever leaves its training range. The price: the fast pairs are slowed too, and they were the ones that told neighbouring tokens apart.
+* **NTK-aware** (bloc97, 2023, written as Eq. 17–19 in the YaRN paper) changes the base instead: $b' = b\cdot s^{d/(d-2)}$. Because $\theta_i = b^{-2i/d}$, a bigger base hurts the slow pairs more than the fast ones. The fastest pair ($i=0$) doesn't change at all, and the slowest pair is divided by exactly $s$. In between, the change grows smoothly.
+* **YaRN** (Peng et al., 2023, §3.2–3.3) is "NTK-by-parts" plus a temperature. It looks at the turns $r_i$ directly. A pair that turns many times inside $L$ ($r_i > \beta$) keeps its frequency. A pair that turns less than once ($r_i < \alpha$) is interpolated, $\theta_i/s$. A linear ramp mixes the two in between. YaRN also makes the logits a little larger: it scales cos and sin by $\sqrt{1/t} = 0.1\ln s + 1$ (Eq. 15), so the logits scale by $(0.1\ln s+1)^2$.
+
+Here are the three rules side by side, as the factor $\theta_i'/\theta_i$ by which each pair is slowed, for $d = 64$, $L = 4096$, $s = 8$:
+
+![The factor theta_i'/theta_i of each pair for PI, NTK-aware, and YaRN](figures/08/rope_freq_change.png)
+
+PI (left) is flat: every pair is slowed 8 times. NTK-aware (middle) is a straight line on this log scale, from "kept" at pair 0 to "÷ 8" at pair 31. YaRN (right) has three zones that line up with the turn counts of the first figure: pairs 0 to 10 are kept exactly, pairs 23 to 31 are fully interpolated, and the ramp in between joins them. For $s = 8$, its factor on cos and sin is $0.1 \ln 8 + 1 = 1.208$.
+
+What does this do to the angles? Look at one fast pair and one slow pair, at the new length $L' = 8L$:
+
+![The angles that a fast and a slow pair reach, with no scaling, PI, and YaRN](figures/08/rope_angle_range.png)
+
+* **The slow pair (bottom row).** In training it only reached 31°. Without scaling, at position $8L$ it reaches 250°, deep in unseen territory (red). PI and YaRN both pull it back to 31°.
+* **The fast pair (top row).** It has seen the whole circle, so it needs no help. With PI, though, two neighbouring positions now differ by 7.2° instead of the 57.3° that the model learned. YaRN leaves this pair alone, so neighbours still differ by 57.3°.
+
+That's the whole argument for YaRN in one figure: interpolate where you must, and don't touch what already works.
 
 ### ✍️ Exercise 1 ⭐⭐ — write the three frequency rules
 
@@ -103,8 +130,8 @@ Return `(inv_freq, attention_factor)`. `inv_freq` has shape `(d/2,)` and holds $
 
 For YaRN, use the ramp of the reference code (the same as in Hugging Face Transformers and in the DeepSeek-V4 code):
 * $i(r) = \dfrac{d\,\ln\!\big(L/(2\pi r)\big)}{2\ln b}$ is the pair index whose wavelength fits exactly $r$ times into $L$ (the Deep dive derives it).
-* The ramp starts at $\text{low} = \max(\lfloor i(\beta)\rfloor, 0)$ and ends at $\text{high} = \min(\lceil i(\alpha)\rceil, d-1)$.
-* $\gamma_i = \operatorname{clamp}\big((i - \text{low})/(\text{high} - \text{low}),\ 0,\ 1\big)$, and $\theta_i' = \gamma_i\,\theta_i/s + (1-\gamma_i)\,\theta_i$.
+* The ramp starts at $\text{low} = \max(\lfloor i(\beta)\rfloor, 0)$ and ends at $\text{high} = \min(\lceil i(\alpha)\rceil, d-1)$. For $d = 64$, $L = 4096$, these are 10 and 23, the edges of the shaded band in the first figure.
+* $\gamma_i = \operatorname{clamp}\big((i - \text{low})/(\text{high} - \text{low}),\ 0,\ 1\big)$, and $\theta_i' = \gamma_i\,\theta_i/s + (1-\gamma_i)\,\theta_i$. So $\gamma_i = 0$ means "keep", and $\gamma_i = 1$ means "interpolate".
 
 %% code
 def rope_inv_freq(
@@ -154,13 +181,13 @@ def rope_inv_freq(
     raise ValueError(method)
 
 %% hint
-All three rules only change the frequencies, so the result always has the shape `(dim/2,)` of `inv_freq`. PI and YaRN start from the original $\theta_i$. NTK-aware is different: it changes the base $b$, so you must compute the powers again with the new base, with the same exponents $-2i/d$ as the first lines of the function.
+All three rules only change the frequencies, so the result always has the shape `(dim/2,)` of `inv_freq`. PI and YaRN start from the original $\theta_i$ and rescale it. NTK-aware is different: it changes the base $b$, and the base sits inside a power, so you must compute the powers again with the new base, with the same exponents $-2i/d$ as the first lines of the function.
 
 %% hint
-The ramp $\gamma_i$ is a vector over the pair index $i = 0 \dots d/2-1$, so you can compute it for all pairs at once. Compute $i(r)$ as a small Python function of $r$, because you need it twice (for $\beta$ and for $\alpha$). `math.floor`, `math.ceil`, and `Tensor.clamp` give the rounding and the limits of the formulas.
+The ramp $\gamma_i$ is a vector over the pair index $i = 0 \dots d/2-1$, so you can compute it for all pairs at once instead of looping. Write $i(r)$ as a small Python function of $r$, because you need it twice (for $\beta$ and for $\alpha$). `math.floor`, `math.ceil`, and `Tensor.clamp` give the rounding and the limits of the formulas.
 
 %% hint
-The pairs with a small index turn fast, so $i(\beta)$ with $\beta = 32$ is the SMALLER index (`low`). Below `low`, $\gamma_i = 0$ and the pair keeps $\theta_i$. If you swap `beta_fast` and `beta_slow`, then the ramp runs backwards, and the check against Transformers fails only for "yarn". If `high == low`, the division fails. The reference code divides by `max(high - low, 1e-3)`.
+The pairs with a small index turn fast, so the pair that turns 32 times, $i(\beta)$ with $\beta = 32$, is the SMALLER index (`low`), and $i(\alpha)$ is the larger one (`high`). Below `low`, $\gamma_i = 0$ and the pair keeps $\theta_i$. If you swap `beta_fast` and `beta_slow`, then the ramp runs backwards, and the check against Transformers fails only for "yarn". If `high == low`, the division fails. The reference code divides by `max(high - low, 1e-3)`.
 
 %% code
 # ✅ Check Exercise 1 against the RoPE code of Hugging Face Transformers
@@ -201,7 +228,7 @@ for method, (hf_type, rope_extra) in hf_settings.items():
 passed(1)
 
 %% md
-The plot shows the ratio $\theta_i'/\theta_i$ for each pair, for $d=64$, $L=4096$, $s=8$. A ratio of 1 means "no change". A ratio of $1/s$ means "full interpolation".
+The cell below draws the same ratio $\theta_i'/\theta_i$ as the figure above, but from your own function, for $d=64$, $L=4096$, $s=8$. A ratio of 1 means "no change", and a ratio of $1/s$ (the dotted line) means "full interpolation". It also counts the pairs that turn less than once inside $L$: those are the pairs that every method has to interpolate.
 
 %% code
 d_plot = 64
@@ -231,10 +258,12 @@ print(
 %% md
 ### 🧭 Why this design? Interpolate the slow pairs, keep the fast pairs
 
-* **PI** compresses all positions into the known range. Chen et al. (2023) show that the attention scores then stay bounded. But PI also divides the fast pairs by $s$. These pairs tell neighbouring tokens apart. The YaRN paper (§3.1) says that PI "removes the high frequency components of RoPE", and reports that fine-tunes with PI reached only about $s=8$ before the output degraded.
-* **NTK-aware** spreads the change: it keeps the fastest pair and interpolates the slowest pair. It needs no fine-tuning to work a little. But the best base for a given $s$ is hard to choose (YaRN §3.1).
-* **NTK-by-parts** (YaRN §3.2) uses the wavelength directly. A pair that turns many times inside $L$ has already seen every angle, so it can extrapolate. A pair with $\lambda_i > L$ has not, so it must interpolate.
-* **The temperature** (YaRN §3.3) corrects one more effect. A longer context spreads the softmax over more tokens, so its entropy grows. A small increase of the logits compensates. The value $0.1\ln s + 1$ is a fit to LLaMA models (Eq. 15). It is not derived.
+Each method makes a different bet about which pairs can be trusted beyond $L$:
+
+* **PI** bets on safety: compress every position into the known range. Chen et al. (2023) show that the attention scores then stay bounded. But it pays with the fast pairs, which tell neighbouring tokens apart. The YaRN paper (§3.1) says that PI "removes the high frequency components of RoPE", and reports that fine-tunes with PI reached only about $s=8$ before the output degraded.
+* **NTK-aware** spreads the change: it keeps the fastest pair and interpolates the slowest pair, with a smooth slope in between. It works a little even without fine-tuning. Its weak point is that the slope is set by one number, the base, and the best base for a given $s$ is hard to choose (YaRN §3.1).
+* **NTK-by-parts** (YaRN §3.2) uses the wavelength directly, which is the actual reason a pair fails. A pair that turns many times inside $L$ has already seen every angle, so it can extrapolate. A pair with $\lambda_i > L$ has not, so it must interpolate. The first figure of this section is that argument.
+* **The temperature** (YaRN §3.3) corrects one more effect. A longer context spreads the softmax over more tokens, so its entropy grows and the attention gets blurrier. A small increase of the logits sharpens it again. The value $0.1\ln s + 1$ is an empirical fit to LLaMA models (Eq. 15), not a derivation. At $s = 4$ it is 1.1386 (the check above prints it), so the logits grow by $1.1386^2 \approx 1.30$.
 
 DeepSeek-V4 uses YaRN with factor 16 and an original length of 65536 (its `config.json`: `rope_scaling.type = "yarn"`, `factor = 16`, `original_max_position_embeddings = 65536`).
 
@@ -242,18 +271,18 @@ DeepSeek-V4 uses YaRN with factor 16 and an original length of 65536 (its `confi
 
 Pair $i$ has the wavelength $\lambda_i = 2\pi b^{2i/d}$. The number of turns inside the training length is $r_i = L/\lambda_i$. Solve $r_i = r$ for $i$:
 $$\frac{L}{2\pi b^{2i/d}} = r \;\Longrightarrow\; b^{2i/d} = \frac{L}{2\pi r} \;\Longrightarrow\; i = \frac{d\,\ln\!\big(L/(2\pi r)\big)}{2\ln b}.$$
-This is `correction_dim(r)`. With $\beta = 32$, every pair below `low` turns at least 32 times inside $L$. With $\alpha = 1$, every pair above `high` turns less than once.
+This is `correction_dim(r)`. With $\beta = 32$, every pair below `low` turns at least 32 times inside $L$. With $\alpha = 1$, every pair above `high` turns less than once. For $d = 64$, $L = 4096$, $b = 10^4$: $i(32) = 10.47$ and $i(1) = 22.51$, so `low` = 10 and `high` = 23.
 
 **NTK-aware base.** NTK-aware keeps $\theta_0 = 1$ and asks that the slowest pair $i = d/2-1$ is divided by exactly $s$:
 $$b'^{-(d-2)/d} = \frac{b^{-(d-2)/d}}{s} \;\Longrightarrow\; b' = b\, s^{d/(d-2)} .$$
 
-**Why scale cos and sin.** The score is $(\mathbf{q}R_t)\cdot(\mathbf{k}R_s)$. If both rotated vectors are multiplied by $a$, the score is multiplied by $a^2$. Thus "multiply cos and sin by $\sqrt{1/t}$" is the same as "divide the logits by $t$" (YaRN Eq. 14). It costs nothing at run time.
+**Why scale cos and sin.** The score is $(\mathbf{q}R_t)\cdot(\mathbf{k}R_s)$. If both rotated vectors are multiplied by $a$, the score is multiplied by $a^2$. Thus "multiply cos and sin by $\sqrt{1/t}$" is the same as "divide the logits by $t$" (YaRN Eq. 14). It costs nothing at run time, because it is folded into the cos and sin tables.
 
 </details>
 
 ### 🔬 Test the claim: extend a tiny model from 64 to 256 tokens without fine-tuning
 
-The cell trains a tiny Llama-style model (`llmlab.modern.ModernGPT`, 2 layers, head size 24) on Tiny Shakespeare characters with $L = 64$. It then evaluates the model on sequences of 256 characters ($s = 4$). It only changes the RoPE tables. There is no fine-tuning. The cell reports the loss on positions $0 \dots 63$ and on positions $64 \dots 255$.
+Theory says YaRN should extend best and PI should hurt without fine-tuning. Let's check. The cell trains a tiny Llama-style model (`llmlab.modern.ModernGPT`, 2 layers, head size 24) on Tiny Shakespeare characters with $L = 64$. It then evaluates the model on sequences of 256 characters ($s = 4$). It only changes the RoPE tables; there is no fine-tuning. The cell reports the loss on positions $0 \dots 63$ (positions the model knows) and on positions $64 \dots 255$ (new ones).
 
 %% code
 from llmlab.data import tiny_shakespeare
@@ -333,19 +362,23 @@ plt.legend()
 plt.show()
 
 %% md
-**Result.** Read the table from the top:
+**Result.** Here are the numbers of the table as bars:
 
-* **PI without fine-tuning is the worst at all positions**, also inside $0 \dots 63$. It divides the fast pairs by 4, so the model can no longer tell neighbouring characters apart. Chen et al. fine-tune for 1000 steps after the change. Here there is no fine-tuning.
-* **NTK-aware and YaRN** give a lower loss than "none" on positions $64 \dots 255$. YaRN gives the lowest loss there. YaRN pays a small cost inside $0 \dots 63$, where its loss is a little higher than with "none".
-* The gains are small, because a character model uses mostly the last few characters. The fast pairs carry that information, and all methods except PI keep them.
+![Measured validation loss on seen and new positions for each RoPE scaling method](figures/08/rope_loss_result.png)
 
-The YaRN paper fine-tunes LLaMA 2 for 400 steps after the change (§4). This cell shows only the effect of the frequencies.
+* **PI without fine-tuning is the worst everywhere**, even on positions $0 \dots 63$ that the model already knows. That's the fast-pair damage from the angle figure: dividing every frequency by 4 means the model can no longer tell neighbouring characters apart. Chen et al. fine-tune for 1000 steps after the change; here there is no fine-tuning, so you see the raw damage.
+* **NTK-aware and YaRN** both beat "none" on the new positions $64 \dots 255$, and YaRN has the lowest loss there. YaRN pays a small cost inside $0 \dots 63$, where its loss is a little higher than with "none": its ramp and its temperature also change some pairs that short-range attention used.
+* **The gains are small.** A character model gets most of its information from the last few characters, which the fast pairs carry, and every method except PI keeps those pairs intact.
+
+The YaRN paper fine-tunes LLaMA 2 for 400 steps after the change (§4). This cell shows only the effect of the frequencies, which is the part that you control with Exercise 1.
 
 %% md
 ---
 ## 3. Local attention: sliding windows and attention sinks
 
-A sliding window keeps only the last $n_{\text{win}}$ tokens. The cache then has a fixed size, and each query reads at most $n_{\text{win}}$ entries. Xiao et al. (2023, "StreamingLLM") found a problem: a pretrained model that uses a pure sliding window fails as soon as the first tokens leave the window. Their fix is to keep the first few tokens ("attention sinks") in the cache forever.
+The bluntest fix for both costs is to forget. A sliding window keeps only the last $n_{\text{win}}$ tokens, so the cache has a fixed size, and each query reads at most $n_{\text{win}}$ entries, whatever the length of the context.
+
+Xiao et al. (2023, "StreamingLLM") found a surprising problem with it. A pretrained model with a pure sliding window works fine until the very first tokens leave the window, and then its output falls apart, even though those first tokens usually carry no useful content. Their fix is to keep the first few tokens (the "attention sinks") in the cache forever. To see why that works, we first need the mask.
 
 ### 📐 Notation
 
@@ -359,7 +392,11 @@ A sliding window keeps only the last $n_{\text{win}}$ tokens. The cache then has
 
 ### ✍️ Exercise 2 ⭐ — the sliding-window mask with sinks
 
-Key $s$ is allowed for query $t$ if $s \le t$ **and** ($t - s < n_{\text{win}}$ **or** $s < n_{\text{sink}}$). Build the full `(T, T)` mask without a Python loop.
+Key $s$ is allowed for query $t$ if $s \le t$ **and** ($t - s < n_{\text{win}}$ **or** $s < n_{\text{sink}}$). In words: never the future, and from the past only the recent tokens and the sinks. Here is the mask for $T = 8$ and $n_{\text{win}} = 3$, without and with one sink:
+
+![The (T, T) mask of a pure window and of a window with one sink, T = 8, n_win = 3](figures/08/window_sink_masks.png)
+
+The pure window is a band of width 3 along the diagonal. The sink adds column 0 back (red) once it has left the band, and only there: query 0 still can't see anything after itself. The check cell prints the right-hand matrix. Build the full `(T, T)` mask without a Python loop.
 
 %% code
 def window_sink_mask(T, window, n_sink=0, device=None):
@@ -377,10 +414,10 @@ def window_sink_mask(T, window, n_sink=0, device=None):
     # <<<
 
 %% hint
-The rule compares two indices, so the mask is a function of a query index and a key index. If the query index is a column `(T, 1)` and the key index is a row `(1, T)`, then each comparison broadcasts to a `(T, T)` bool tensor in one step. Bool tensors combine with `&` (and) and `|` (or). Python `and` and `or` do not work on tensors.
+The rule compares two indices, so the mask is a function of a query index and a key index, like the grid in the figure. If the query index is a column `(T, 1)` and the key index is a row `(1, T)`, then each comparison broadcasts to a `(T, T)` bool tensor in one step. Bool tensors combine with `&` (and) and `|` (or). Python `and` and `or` don't work on tensors, because they ask for one True or False for the whole tensor.
 
 %% hint
-The causal condition must apply to the sinks too. In Python, `&` binds more strongly than `|`. Thus, if you do not put the window condition and the sink condition in parentheses together, then query 0 can read sink 2, which is in its future. The check compares the full matrix with a loop, so it finds this error in the case `T=9, window=1, n_sink=3`.
+The causal condition must apply to the sinks too. In Python, `&` binds more strongly than `|`. Thus, if you don't put the window condition and the sink condition in parentheses together, then query 0 can read sink 2, which is in its future. The check compares the full matrix with a loop, so it finds this error in the case `T=9, window=1, n_sink=3`.
 
 %% code
 # ✅ Check Exercise 2 against a slow loop
@@ -404,13 +441,15 @@ print(window_sink_mask(8, 3, 1).int())
 %% md
 ### 🧭 Why this design? Softmax needs a place to put attention
 
-The softmax weights of a row must sum to 1. Xiao et al. (2023, §3.1) argue that a head with nothing useful to read still has to put its weight somewhere. Models learn to put it on the first tokens, because every later token can see them. A pure window removes these tokens, and the attention distribution changes everywhere. Their fix keeps "4 initial tokens" with the rolling window (§3.2). They also show that a model pretrained with one learnable sink token needs only that one token (§3.3).
+Here's the puzzle: why would tokens with no useful content matter so much? The answer is in the softmax. Its weights in a row must sum to 1. Xiao et al. (2023, §3.1) argue that a head with nothing useful to read **still has to put its weight somewhere**. Models learn to dump it on the first tokens, because those are the only tokens that every later token can see. The first tokens become a parking spot for unused attention.
 
-DeepSeek-V4 builds a sink into each head (§2.3.3, Eq. 27). A learned logit $z'_h$ adds $\exp(z'_h)$ to the softmax denominator. The weights of a row can then sum to less than 1, "and even to be near 0". The function `av.attention(..., sink=...)` implements this. The models of Section 9 use it.
+A pure window removes that parking spot. The weight that used to go there has to land on the tokens in the window instead, and the attention distribution changes everywhere at once. Keeping the sink gives the weight its parking spot back. Their fix keeps "4 initial tokens" with the rolling window (§3.2). They also show that a model pretrained with one learnable sink token needs only that one token (§3.3).
+
+DeepSeek-V4 builds the parking spot into each head instead (§2.3.3, Eq. 27). A learned logit $z'_h$ adds $\exp(z'_h)$ to the softmax denominator, as if there were one extra key that holds no value. The weights of a row can then sum to less than 1, "and even to be near 0". The function `av.attention(..., sink=...)` implements this, and the models of Section 9 use it.
 
 ### 🔬 Test the claim: a real model needs its sinks
 
-The cell loads SmolLM2-135M (trained with a context of 8192 tokens, with full attention). It computes the perplexity on 1024 tokens of Shakespeare, on positions 256 to 1023. It changes only the attention mask, with your `window_sink_mask`. It also measures how much attention the last 128 queries put on token 0.
+If the parking-spot story is right, two things should hold in a real model: removing the first token from the window should hurt badly, and the model should put far more weight on token 0 than its content deserves. The cell loads SmolLM2-135M (trained with a context of 8192 tokens, with full attention). It computes the perplexity on 1024 tokens of Shakespeare, on positions 256 to 1023, and changes only the attention mask, with your `window_sink_mask`. It also measures how much attention the last 128 queries put on token 0.
 
 %% code
 import transformers
@@ -459,13 +498,20 @@ print(f"a uniform softmax would give about {uniform_weight:.4f}")
 del attn_weights, attn_per_layer
 
 %% md
-**Result.** A window of 64 or 128 tokens without a sink raises the perplexity many times over the full attention. One sink token recovers most of the loss, and four sinks recover more. This is the result of StreamingLLM on a different model. From layer 12 on, the heads put 30% to 67% of their weight on token 0. This is 50 to 120 times the weight of a uniform softmax. The window alone throws this weight away. The window keeps the cost fixed, but the model can then not read anything older than the window. Sections 6 and 7 fix this.
+**Result.** Both predictions hold:
+
+![Perplexity for each mask, and the mean attention weight on token 0 per layer of SmolLM2-135M](figures/08/sink_measured.png)
+
+* **Left.** A window of 64 or 128 tokens without a sink makes the perplexity many times worse than full attention (297.9 and 169.2 against 29.4). One sink token recovers most of the loss (42.2), and four sinks recover more (38.8, and 33.9 with a window of 128). This is the StreamingLLM result, reproduced on a different model.
+* **Right.** From layer 12 on, the heads put 30% to 67% of their weight on token 0. A uniform softmax would give it about 0.0054, so this is 50 to 120 times more than its share. A pure window throws all of that weight away, which is why it breaks the model.
+
+The window keeps the cost fixed, and the sinks keep the model stable. What neither of them can do is read anything older than the window: a fact from token 300 is simply gone. Sections 6 and 7 fix that.
 
 %% md
 ---
 ## 4. MHA, GQA, and MQA: fewer key-value heads
 
-Multi-head attention (MHA, notebook 01) stores $n_h$ keys and $n_h$ values per token and layer. Multi-query attention (MQA, Shazeer 2019) stores one key and one value, shared by all query heads. Grouped-query attention (GQA, Ainslie et al. 2023) is in between: $n_g$ groups, and the query heads of one group share a key and a value.
+Notebook 06 introduced this idea; here we only need its cost and its data layout, because MLA and the V4 methods build on it. Multi-head attention (MHA, notebook 01) stores $n_h$ keys and $n_h$ values per token and layer, one pair for each head. Multi-query attention (MQA, Shazeer 2019) stores a single key and value, shared by all query heads. Grouped-query attention (GQA, Ainslie et al. 2023) sits in between: $n_g$ groups, and the query heads of one group share a key and a value. The bet is that heads need their own questions (queries) much more than their own labels (keys).
 
 ### 📐 Notation
 
@@ -480,7 +526,11 @@ Multi-head attention (MHA, notebook 01) stores $n_h$ keys and $n_h$ values per t
 
 ### ✍️ Exercise 3 ⭐⭐ — grouped-query attention
 
-Query head $j$ uses key-value head $\lfloor j / (n_h/n_g) \rfloor$. Thus query heads $0 \dots n_h/n_g - 1$ share key-value head 0, and so on. Return the attention output of all $n_h$ query heads.
+Query head $j$ uses key-value head $\lfloor j / (n_h/n_g) \rfloor$, so query heads $0 \dots n_h/n_g - 1$ share key-value head 0, and so on. The simplest way to compute this is to make copies of the cached heads, one per query head that reads it, and then run ordinary attention. The order of the copies is the whole exercise:
+
+![Two orders of copies for n_h = 8, n_g = 2: repeat_interleave is correct, repeat is wrong](figures/08/gqa_interleave.png)
+
+Each cached head must appear $n_h/n_g = 4$ times **in a row**, so that copy $j$ lines up with query head $j$. Return the attention output of all $n_h$ query heads.
 
 You can use `av.attention(q, k, v, mask)`. It is softmax attention with a bool mask (True = allowed). It expects the same number of heads in `q`, `k`, and `v` (or 1 head in `k` and `v`), and it returns `(output, weights)`.
 
@@ -499,10 +549,10 @@ def gqa_attention(q, k, v, mask=None):
     # <<<
 
 %% hint
-`av.attention` pairs head $j$ of `q` with head $j$ of `k` and `v`. Thus GQA is ordinary attention if `k` and `v` have one copy of a key-value head for each query head that uses it. The repeat makes no new information, so the result is correct. A real kernel does not make the copies, but the math is the same.
+`av.attention` pairs head $j$ of `q` with head $j$ of `k` and `v`. So GQA is ordinary attention if `k` and `v` hold one copy of a key-value head for each query head that uses it. The copies add no new information, so the result is exactly GQA. A real kernel doesn't make the copies (notebook 06 shows why and how), but the math is the same.
 
 %% hint
-The order of the copies must match the rule $\lfloor j / (n_h/n_g) \rfloor$: each key-value head must appear $n_h/n_g$ times in a row, `kv0, kv0, kv1, kv1, ...`. `Tensor.repeat_interleave(n, dim=1)` gives this order. `Tensor.repeat` gives `kv0, kv1, kv0, kv1`, which pairs the heads incorrectly. With `n_g = 1` or `n_g = n_h` both orders are the same, so only the case `n_h=8, n_g=2` of the check finds this error.
+The order of the copies must match the rule $\lfloor j / (n_h/n_g) \rfloor$: each key-value head appears $n_h/n_g$ times in a row, `kv0, kv0, kv1, kv1, ...`, as in the top row of the figure. `Tensor.repeat_interleave(n, dim=1)` gives this order. `Tensor.repeat` gives `kv0, kv1, kv0, kv1` (the bottom row), which pairs the heads incorrectly. With `n_g = 1` or `n_g = n_h` both orders are the same, so only the case `n_h=8, n_g=2` of the check finds this error.
 
 %% code
 # ✅ Check Exercise 3 against PyTorch (scaled_dot_product_attention with enable_gqa)
@@ -525,15 +575,25 @@ passed(3)
 %% md
 ### 🧭 Why this design? The quality and cost of fewer heads
 
-MQA cuts the cache by $n_h$ times, but Ainslie et al. (2023, §1) report "quality degradation" and training instability with it. GQA keeps most of the quality of MHA with a cache close to MQA. They also show how to "uptrain" an MHA checkpoint into GQA with about 5% of the original pretraining compute (§2.1, §3.2). SmolLM2-135M uses 9 query heads and 3 KV heads. Notebook 06 measures the effect of GQA on training.
+The check above prints the trade in numbers: 256 cached numbers per token and layer for MHA, 64 for GQA with 2 groups, 32 for MQA. That's the cache, and the bytes a decode step reads, cut by 4 and by 8.
 
-GQA saves memory, but each query still reads all $T$ cached tokens. The next sections attack both costs.
+MQA takes the biggest cut, but Ainslie et al. (2023, §1) report "quality degradation" and training instability with it: one key per token is too little room for all the heads. GQA keeps most of the quality of MHA with a cache close to MQA. They also show how to "uptrain" an MHA checkpoint into GQA with about 5% of the original pretraining compute (§2.1, §3.2). SmolLM2-135M, for example, uses 9 query heads and 3 KV heads. Notebook 06 measures the effect of GQA on training.
+
+Notice what GQA doesn't do: each query still reads all $T$ cached tokens, and each entry still has $2 n_g d_h$ numbers. To go further, the next section changes **what** an entry is.
 
 %% md
 ---
 ## 5. MLA: store a small latent, absorb the up-projection
 
-Multi-head latent attention (MLA, DeepSeek-V2 §2.1) stores one small vector per token, the latent $\mathbf{c}^{KV}_s$. Training up-projects it to all keys and values. Inference does not need to: the up-projection matrices can move into the query and the output.
+### The idea: cache the ingredients, not the dish
+
+GQA shrinks the cache by sharing keys between heads. Multi-head latent attention (MLA, DeepSeek-V2 §2.1) shrinks it a different way: every head keeps its own keys and values, but they are all **made from one small vector per token**, the latent $\mathbf{c}^{KV}_s$. The cache stores only that latent, and the full keys and values can be rebuilt from it with a matrix multiply. That's how training does it:
+
+![MLA in its training form: a small cached latent is up-projected to every key and value](figures/08/mla_training_flow.png)
+
+In the sizes of the Exercise 4 check, each token caches 32 + 8 = 40 numbers, while its 4 keys and 4 values would be 128. That's a good deal for memory. But look at the red note: if decoding worked this way, every step would rebuild 128 numbers for **every** cached token, which is more work than reading an ordinary MHA cache. A cache you have to unpack before each use isn't much of a win.
+
+The trick that makes MLA fast is that you never have to unpack it. The up-projection matrices can be moved off the cached side and onto the query and the output side, where they run once per step instead of once per cached token. This is called **absorption**.
 
 ### 📐 Notation (DeepSeek-V2 Eq. 9–19)
 
@@ -547,13 +607,32 @@ Multi-head latent attention (MLA, DeepSeek-V2 §2.1) stores one small vector per
 | $\mathbf{q}^C_{t,i}$, $\mathbf{q}^R_{t,i}$ | the content query and the RoPE query of head $i$ | `(d_h,)`, `(d_h^R,)` |
 | score | $\big(\mathbf{q}^C_{t,i}\cdot \mathbf{k}^C_{s,i} + \mathbf{q}^R_{t,i}\cdot\mathbf{k}^R_s\big) / \sqrt{d_h + d_h^R}$ | scalar |
 
-In the module, `W_uk = m.w_uk.weight.view(h, d_h, d_c)`, so `k_c[head] = c_kv @ W_uk[head].T`.
+In the module, `W_uk = m.w_uk.weight.view(h, d_h, d_c)`, so `k_c[head] = c_kv @ W_uk[head].T`. In other words, `W_uk[i]` is the paper's $W^{UK}_i$ transposed: it has shape `(d_h, d_c)`.
 
-**Absorption.** The content score is $\mathbf{q}^C\cdot(\mathbf{c}W^{UK}) = (\mathbf{q}^C W^{UK\top})\cdot\mathbf{c}$. Compute $\tilde{\mathbf{q}} = \mathbf{q}^C W^{UK\top}$ once per query, and take its dot product with the latent directly. In the same way, $\sum_s a_s (\mathbf{c}_s W^{UV}) = (\sum_s a_s \mathbf{c}_s) W^{UV}$. Attend over the latents, then up-project the result once.
+### Why absorption gives the same answer
+
+The whole idea is one law of algebra: a product of matrices doesn't care where you put the brackets, $(AB)C = A(BC)$. Stack the $S$ cached latents of one head as the rows of $C$ (shape `(S, d_c)`), and write $W$ for `W_uk[i]`. The keys of that head are $K = C W^\top$, and the content scores of a query $\mathbf{q}$ are $\mathbf{q} K^\top = \mathbf{q}\, (C W^\top)^\top = \mathbf{q}\, W\, C^\top$. Now choose the brackets:
+
+* **Training form:** $\mathbf{q}\,(W C^\top)$. First build all $S$ keys, then score them.
+* **Absorbed form:** $(\mathbf{q} W)\, C^\top$. First move the query into the latent space, once, then score the latents directly.
+
+Here it is with small numbers: $d_h = 2$, $d_c = 3$, $S = 4$ cached tokens.
+
+![A worked example: the training form and the absorbed form give the same scores 1, 4, 3, 2](figures/08/mla_regroup.png)
+
+Follow the top row: the 4 latents times $W^\top$ give 4 keys of size 2, and $\mathbf{q} = (1, 2)$ scores them as $(1, 4, 3, 2)$. Now the bottom row: $\mathbf{q} W = (1, 2, 0)$ is the absorbed query $\tilde{\mathbf{q}}$, a vector of size $d_c$, and its dot products with the 4 latents are the same $(1, 4, 3, 2)$. No key was ever built. You can check one by hand: latent 1 is $(0, 2, 0)$, and $\tilde{\mathbf{q}}\cdot(0, 2, 0) = 4$.
+
+The value side works the same way, with the brackets moved past the weighted sum: $\sum_s a_s (\mathbf{c}_s W^{UV}_i) = \big(\sum_s a_s \mathbf{c}_s\big) W^{UV}_i$. Attend over the latents with the weights $a_s$, then up-project the **one** result vector per head.
+
+**What it costs.** The absorbed query has size $d_c$ instead of $d_h$, so each score costs $d_c$ multiply-adds instead of $d_h$ (32 instead of 16 in the check, and 512 instead of 128 in DeepSeek-V3). Absorption trades a bit of arithmetic per cached token for never touching anything bigger than the cache. During decoding, where the bytes are the bottleneck, that's a very good trade.
 
 ### ✍️ Exercise 4 ⭐⭐⭐ — MLA in the absorbed form
 
-`av.mla_naive` is the training form: it builds every key and value. Write the inference form. It must read only the cache `(c_kv, k_rope)`, and it must never make a key or a value of size $d_h$ for a cached token.
+`av.mla_naive` is the training form: it builds every key and value. Write the inference form. It must read only the cache `(c_kv, k_rope)`, and it must never make a key or a value of size $d_h$ for a cached token. Here is the data flow, with the shape of every tensor:
+
+![The data flow of the absorbed form of MLA, with the shape of each tensor](figures/08/mla_absorbed_flow.png)
+
+The key property to look for: every tensor that has an $S$ dimension has width $d_c$, $d_r$, or 1 (the head dimension of the cache). The head dimension $h$ only appears after the query has met the cache.
 
 The specification:
 * Scores: $\big(\tilde{\mathbf{q}}_{t,i}\cdot\mathbf{c}^{KV}_s + \mathbf{q}^R_{t,i}\cdot\mathbf{k}^R_s\big)/\sqrt{d_h+d_h^R}$, with $\tilde{\mathbf{q}}_{t,i} = \mathbf{q}^C_{t,i} W^{UK\top}_i$. The module keeps $1/\sqrt{d_h+d_h^R}$ in `m.scale`.
@@ -589,13 +668,13 @@ def mla_absorbed(m, x, pos, c_kv, k_rope, mask=None):
     # <<<
 
 %% hint
-The idea is to do the matrix products in a different order. A key of head $i$ is $\mathbf{c}_s W^{UK\top}_i$, so the content score is $\mathbf{q}^C (\mathbf{c}_s W^{UK\top}_i)^\top = (\mathbf{q}^C W^{UK}_i)\,\mathbf{c}_s^\top$, with `W_uk[i]` of shape `(d_h, d_c)`. If you first move each query into the latent space (size $d_c$), then the cost of a score no longer depends on $d_h$, and the S cached latents are used as they are. The same argument moves $W^{UV}$ after the weighted sum.
+The idea is to do the matrix products in a different order, as in the worked example. In the code, the content key of head $i$ is `c_s @ W_uk[i].T`, so its score with a query `q` of that head is `q @ W_uk[i] @ c_s`, read as $\mathbf{q}\,W\,\mathbf{c}_s^\top$ with $W$ = `W_uk[i]` of shape `(d_h, d_c)`. If you group the first two factors, you get one vector of size $d_c$ per query, and the S cached latents are used as they are, so no key is ever built. The same argument moves $W^{UV}$ after the weighted sum.
 
 %% hint
-The weights have a separate matrix for each head, so a plain `@` does not do the job. `torch.einsum` can contract the `d_h` index of each query head with the same head of `W_uk`, and keep the head index $i$ in the result. Use the same idea for the output, but contract the latent index of `W_uv`. The latents have no head dimension. Add one of size 1 (`c_kv[:, None]`), so that one latent broadcasts to all heads.
+The weights have a separate matrix for each head, so a plain `@` doesn't do the job: it would mix the heads. `torch.einsum` can contract the `d_h` index of each query head with the same head of `W_uk`, and keep the head index $i$ in the result. Use the same idea for the output, but contract the latent index of `W_uv`. The latents have no head dimension, because one latent serves all heads. Add one of size 1 (`c_kv[:, None]`), so that it broadcasts to all heads.
 
 %% hint
-Add the content score and the RoPE score BEFORE you multiply by `m.scale`. The scale is $1/\sqrt{d_h+d_h^R}$ because the training form concatenates the two parts into one key. If you scale only one part, then the check against `av.mla_naive` fails, and the error is much larger than the 1e-10 limit.
+Add the content score and the RoPE score BEFORE you multiply by `m.scale`. The scale is $1/\sqrt{d_h+d_h^R}$ because the training form concatenates the two parts into one key of size $d_h + d_h^R$, and it scales the whole dot product. If you scale only one part, then the check against `av.mla_naive` fails, and the error is much larger than the 1e-10 limit.
 
 %% code
 # ✅ Check Exercise 4: the absorbed form equals the training form (float64)
@@ -623,13 +702,21 @@ passed(4)
 %% md
 ### 🧭 Why this design? Decoupled RoPE
 
-Absorption needs $\mathbf{q}^C (\ldots) \mathbf{k}^{C\top} = \mathbf{q}^C W^{UK\top} \mathbf{c}^\top$, with nothing that depends on the position between $\mathbf{q}^C$ and $W^{UK}$. RoPE puts a rotation $R_{t-s}$ there. DeepSeek-V2 (§2.1.3) says that "$W^{UK}$ cannot be absorbed into $W^Q$ any more during inference, since a RoPE matrix related to the currently generating token will lie between $W^Q$ and $W^{UK}$". Their fix gives the position to a small extra part: a RoPE query per head and **one RoPE key that all heads share**. The cache per token is then $d_c + d_h^R$ numbers (Table 1). DeepSeek-V2 uses $d_c = 4d_h$ and $d_h^R = d_h/2$. Its cache "is equal to GQA with only 2.25 groups" ($4.5\, d_h$ against $2\, n_g\, d_h$).
+There's a catch in the bracket trick, and it's RoPE. Absorption needs $\mathbf{q}^C W \mathbf{c}^\top$ with **nothing that depends on the key's position** between $\mathbf{q}^C$ and $W$, because $\tilde{\mathbf{q}} = \mathbf{q}^C W$ must be one fixed vector that works for every cached token. RoPE breaks exactly that:
 
-After absorption, MLA is a **multi-query attention** over shared entries $[\mathbf{c}^{KV}_s; \mathbf{k}^R_s]$: all heads read the same entry as the key, and its first $d_c$ numbers as the value. DeepSeek-V3.2 calls this the "MQA mode" of MLA (Appendix A). DSA and the CSA/HCA of DeepSeek-V4 build on this shared-entry form.
+![RoPE on the content key puts a position-dependent rotation between q and W^UK; decoupled RoPE moves the position into a separate small key](figures/08/mla_rope_problem.png)
+
+With RoPE on the content key, the score becomes $\mathbf{q}^C R_{t-s} W^\top \mathbf{c}_s^\top$, where $R_{t-s}$ rotates by the distance between the query and the key. That rotation is different for every cached token $s$, so the "absorbed query" $\mathbf{q}^C R_{t-s} W^\top$ would be different for every $s$ too. You'd need $S$ of them, which costs as much as building the $S$ keys. DeepSeek-V2 (§2.1.3) puts it this way: "$W^{UK}$ cannot be absorbed into $W^Q$ any more during inference, since a RoPE matrix related to the currently generating token will lie between $W^Q$ and $W^{UK}$".
+
+Their fix is to separate **what** from **where**. The content part gets no RoPE at all, so it can be absorbed. The position goes into a small extra part: a RoPE query per head and **one RoPE key that all heads share**. The score is the sum of the two dot products (bottom row of the figure). The cache per token is then $d_c + d_h^R$ numbers (Table 1). DeepSeek-V2 uses $d_c = 4d_h$ and $d_h^R = d_h/2$, so its cache "is equal to GQA with only 2.25 groups" ($4.5\, d_h$ against $2\, n_g\, d_h$).
+
+**A new way to see MLA.** After absorption, look at what the attention actually reads: one entry $[\mathbf{c}^{KV}_s; \mathbf{k}^R_s]$ per token, the **same** for all heads. Every head uses the whole entry as its key and its first $d_c$ numbers as its value. That's **multi-query attention** over shared entries. DeepSeek-V3.2 calls this the "MQA mode" of MLA (Appendix A). DSA and the CSA/HCA of DeepSeek-V4 build on this shared-entry form, so keep this picture in mind.
 
 ### 🔬 Test the claim: RoPE on the content key breaks absorption, and absorption is faster for decoding
 
-1. Rotate the content key $\mathbf{k}^C$ by RoPE, as a plain RoPE model does. Then compare the score with the absorbed score that ignores the rotation.
+Two claims to test:
+
+1. Rotate the content key $\mathbf{k}^C$ by RoPE, as a plain RoPE model does, and compare the score with the absorbed score that ignores the rotation. If the argument above is right, they should disagree badly.
 2. Time one decoding step over a cache of 4096 tokens, in the naive form and in the absorbed form.
 
 %% code
@@ -682,15 +769,19 @@ print(
 )
 
 %% md
-**Result.** Without RoPE, the absorbed score equals the explicit score to rounding error. With RoPE on the content key, the difference is much larger than a typical score. Absorption is then wrong, which is why MLA puts the position into a separate small key.
+**Result.** Without RoPE, the absorbed score equals the explicit score to rounding error ($1.1 \times 10^{-6}$). With RoPE on the content key, the difference is 7.5, while a typical score is about 0.86. That's not a small error; it's a different attention pattern. This is why MLA puts the position into a separate small key.
 
-For decoding, the naive form must up-project all 4096 latents to 8 keys and 8 values in each step. The absorbed form reads the 64 + 16 cached numbers per token directly, and the cell shows that it is faster. The exact ratio depends on the machine.
+![The cache of the Exercise 4 check, and the measured time of one decode step in the naive and absorbed forms](figures/08/mla_measured.png)
+
+For decoding, the naive form must up-project all 4096 latents to 8 keys and 8 values in each step. The absorbed form reads the 64 + 16 cached numbers per token directly. On the machine that ran this notebook, that was 3.44 ms against 0.52 ms, about 6.6 times faster. The exact ratio depends on the machine, but the direction doesn't: the naive form does work proportional to $S \cdot h \cdot d_h$, and the absorbed form doesn't.
 
 %% md
 ---
 ## 6. DSA: a lightning indexer selects the top-k tokens (DeepSeek-V3.2)
 
-MLA makes each entry small, but each query still reads all $T$ entries. DeepSeek Sparse Attention (DSA, DeepSeek-V3.2 §2.1) adds a small, cheap scorer, the **lightning indexer**. For each query, it scores all earlier tokens. The main attention then reads only the $k$ tokens with the highest scores.
+MLA makes each entry small, but each query still reads all $T$ of them. At 1M tokens that's a million entries per head, per layer, per new token. The sliding window read few entries, but it read the **wrong** ones whenever the answer was old.
+
+DeepSeek Sparse Attention (DSA, DeepSeek-V3.2 §2.1) tries to get the best of both: read few entries, but the right ones. It adds a small, cheap scorer, the **lightning indexer**. For each query, the indexer gives every earlier token a score, and the main attention then reads only the $k$ tokens with the highest scores. The analogy is a librarian who glances at every spine on the shelf, then hands you the 2048 books worth opening. Glancing is much cheaper than reading.
 
 ### 📐 Notation (DeepSeek-V3.2 Eq. 1–2)
 
@@ -704,10 +795,20 @@ MLA makes each entry small, but each query still reads all $T$ entries. DeepSeek
 | $I_{t,s} = \sum_j w^I_{t,j}\,\operatorname{ReLU}(\mathbf{q}^I_{t,j}\cdot\mathbf{k}^I_s)$ | the index score | scalar |
 | $k$ | the number of selected tokens | 2048 in V3.2 |
 
+The index score is like a tiny multi-query attention without the softmax: many query heads, one shared key per token, a ReLU instead of an exponential, and a per-token weight for each head. Here are the shapes as the code computes them:
+
+![The data flow of the lightning indexer and the top-k selection, with shapes](figures/08/dsa_indexer_flow.png)
+
 ### ✍️ Exercise 5 ⭐⭐ — index scores and top-k selection
 
 1. `lightning_index_scores(q_idx, w_idx, k_idx)` returns $I$ with shape `(B, T, S)`. Do not use a Python loop.
 2. `topk_select(scores, k, allowed)` returns a bool mask: True for the $k$ allowed entries with the highest score in each row. A row with fewer than $k$ allowed entries selects all of them, and never an entry that is not allowed.
+
+The check cell uses random scores for $T = 9$ and $k = 3$. This is what a correct selection looks like on its batch 0:
+
+![The index scores of the Exercise 5 check and the selected top-3 entries of each row](figures/08/dsa_topk_example.png)
+
+Look at rows 0 and 1: they have only 1 and 2 allowed keys, so they select 1 and 2, not 3. And the gray future is never selected, even in a row where it would outscore everything allowed.
 
 %% code
 def lightning_index_scores(q_idx, w_idx, k_idx):
@@ -740,13 +841,13 @@ def topk_select(scores, k, allowed):
     # <<<
 
 %% hint
-In the index score, the indexer head $j$ is a dimension that is summed at the end, so keep it as a dimension until then. A single `torch.einsum` can make all dot products $\mathbf{q}^I_{t,j}\cdot\mathbf{k}^I_s$ as a `(B, T, H_I, S)` tensor, because it contracts only the index $d_I$. The weight $w^I_{t,j}$ then needs a trailing dimension of size 1, so that it broadcasts over $s$.
+In the index score, the indexer head $j$ is a dimension that is summed only at the end, so keep it as a dimension until then. A single `torch.einsum` can make all dot products $\mathbf{q}^I_{t,j}\cdot\mathbf{k}^I_s$ as a `(B, T, H_I, S)` tensor, because it contracts only the index $d_I$. The weight $w^I_{t,j}$ then needs a trailing dimension of size 1, so that it broadcasts over $s$.
 
 %% hint
-For the selection, an entry that is not allowed must never win. If you give it the score $-\infty$, then `Tensor.topk` takes it only when the row has no other entries left. `topk` returns indices, not a mask. `Tensor.scatter_` can write True at these indices into a bool tensor of zeros (`torch.zeros_like(allowed)`).
+For the selection, an entry that is not allowed must never win. If you give it the score $-\infty$, then `Tensor.topk` takes it only when the row has no other entries left. `topk` returns indices, not a mask, so you need one more step: `Tensor.scatter_` can write True at these indices into a bool tensor of zeros (`torch.zeros_like(allowed)`).
 
 %% hint
-`topk` always returns exactly `k` indices per row, and it raises an error if `k` is larger than the last dimension. Thus limit `k` to `S`. In a short row (row 0 of a causal mask has 1 allowed entry), some of the `k` indices point to $-\infty$ entries. Remove them at the end with the `allowed` mask. The check counts the selected entries of each row and finds this error.
+`topk` always returns exactly `k` indices per row, and it raises an error if `k` is larger than the last dimension. So limit `k` to `S`. In a short row (row 0 of a causal mask has 1 allowed entry), some of the `k` indices point to $-\infty$ entries, because `topk` had to fill its quota. Remove them at the end with the `allowed` mask. The check counts the selected entries of each row (1, 2, 3, 3, ...) and finds this error.
 
 %% code
 # ✅ Check Exercise 5 against a slow loop
@@ -797,9 +898,11 @@ passed(5)
 %% md
 ### 🧭 Why this design? A cheap scorer, trained to copy the main attention
 
-* **Cheap.** The indexer has few heads, uses ReLU instead of softmax, and "can be implemented in FP8" (V3.2 §2.1). V3.2 says that DSA "reduces the core attention complexity of the main model from O($L^2$) to O($Lk$)". The indexer itself still costs O($L^2$), but with a much smaller constant (§2.3).
-* **A shared entry.** The selected tokens are latents of MLA. Each latent is shared by all query heads, because "each key-value entry must be shared across multiple queries for computational efficiency" (§2.1). DSA therefore uses the MQA mode of MLA.
-* **Trained by distillation.** First, a "dense warm-up" trains only the indexer for 1000 steps. Its target is the attention of the main model, summed over the heads and L1-normalized, with a KL loss (Eq. 3). Then sparse training continues on the selected set only (Eq. 4). The indexer input is detached, so "the training signal of the indexer is from only $\mathcal{L}^I$" (§2.1.1).
+* **It has to be cheap, because it still sees everything.** The indexer has few heads, uses ReLU instead of softmax, and "can be implemented in FP8" (V3.2 §2.1). V3.2 says that DSA "reduces the core attention complexity of the main model from O($L^2$) to O($Lk$)". Note what that sentence leaves out: the indexer itself still costs O($L^2$), with a much smaller constant (§2.3). DSA doesn't remove the quadratic term; it moves it to a part that's cheap per entry.
+* **It selects shared entries.** The selected tokens are latents of MLA, and each latent is shared by all query heads, because "each key-value entry must be shared across multiple queries for computational efficiency" (§2.1). If each head picked its own tokens, the kernel would have to fetch different entries for each head. So DSA runs MLA in its MQA mode, and one selection serves all heads.
+* **It learns by copying.** Nothing tells the indexer which tokens matter, so it learns that from the main attention. First, a "dense warm-up" trains only the indexer for 1000 steps. Its target is the attention of the main model, summed over the heads and L1-normalized, with a KL loss (Eq. 3). Then sparse training continues on the selected set only (Eq. 4). The indexer input is detached, so "the training signal of the indexer is from only $\mathcal{L}^I$" (§2.1.1): the indexer learns to predict attention, without the main model bending itself to make the indexer's job easier.
+
+**What it costs.** DSA cuts the reading, but not the storage: every token keeps its MLA entry, plus an indexer key. The cache is a bit *bigger* than plain MLA.
 
 The module `av.SharedKVAttention(mode="dsa")` implements these parts: a ReLU-weighted indexer with its own key projection, a detached input, the KL loss to the summed attention (`index_loss`), and a `sparse` switch for the dense warm-up. Section 9 trains it.
 
@@ -807,11 +910,17 @@ The module `av.SharedKVAttention(mode="dsa")` implements these parts: a ReLU-wei
 ---
 ## 7. CSA and HCA: compress the cache, then attend (DeepSeek-V4)
 
-DSA reads few entries, but it still stores one entry for every token. DeepSeek-V4 (§2.3) also cuts the number of **stored** entries. A learned **token-level compressor** merges each block of $m$ consecutive tokens into one entry.
+DSA reads few entries, but it still stores one entry for every token. At 1M tokens that's a million entries per layer, sitting in memory. DeepSeek-V4 (§2.3) also cuts the number of **stored** entries. A learned **token-level compressor** merges each block of $m$ consecutive tokens into one entry, so the cache shrinks $m$ times. It comes in two strengths:
 
-* **CSA** (Compressed Sparse Attention, §2.3.1): $m = 4$. The blocks **overlap**: entry $i$ mixes block $i$ and block $i-1$. A lightning indexer over the compressed entries selects the top-$k$ (1024 in V4-Pro, 512 in V4-Flash).
-* **HCA** (Heavily Compressed Attention, §2.3.2): $m' = 128$, no overlap, and **dense** attention over all compressed entries. With $m' = 128$, a 1M context has only 8192 entries.
-* **Both** (§2.3.3) add a sliding window of the last $n_{\text{win}} = 128$ uncompressed tokens, a learned attention sink per head, RMSNorm on the queries and the entries, and partial RoPE on the last 64 dimensions. Each entry is the key and the value of all heads (shared-KV MQA).
+* **CSA** (Compressed Sparse Attention, §2.3.1): $m = 4$. The blocks **overlap**: entry $i$ mixes block $i$ and block $i-1$. A lightning indexer over the compressed entries selects the top-$k$ (1024 in V4-Pro, 512 in V4-Flash). So CSA is "compress a little, then do DSA on the blocks".
+* **HCA** (Heavily Compressed Attention, §2.3.2): $m' = 128$, no overlap, and **dense** attention over all compressed entries. With $m' = 128$, a 1M context has only 8192 entries, few enough to read every one.
+* **Both** (§2.3.3) add a sliding window of the last $n_{\text{win}} = 128$ uncompressed tokens, a learned attention sink per head, RMSNorm on the queries and the entries, and partial RoPE on the last 64 dimensions. Each entry is the key and the value of all heads (shared-KV MQA, the form that MLA takes after absorption).
+
+Which tokens end up in which entry? Here it is for 16 tokens:
+
+![Which tokens feed each compressed entry, for CSA with m = 4 (overlapped) and HCA with m' = 8](figures/08/compression_who_reads.png)
+
+In CSA, each entry reads 8 tokens: its own block through series $a$, and the block before it through series $b$. Every token is used twice, once in each series, but there are still only $n/m$ entries. HCA is simpler: one block, one entry.
 
 ### 📐 Notation (DeepSeek-V4 Eq. 9–12 and 20–23)
 
@@ -824,19 +933,33 @@ DSA reads few entries, but it still stores one entry for every token. DeepSeek-V
 | $B^a, B^b$ | learned positional biases, one row per position in the block | `(m, c)` |
 | $C^{\text{Comp}}_i$ | compressed entry $i$ | `(c,)`, $i = 0\dots n/m-1$ |
 
-**CSA** (Eq. 11–12). For each channel, a softmax runs over $2m$ rows: rows $mi \dots m(i+1)-1$ of $Z^a+B^a$, and rows $m(i-1)\dots mi-1$ of $Z^b+B^b$:
+**HCA** (Eq. 22–23) is the easier one, so start there: one series, no overlap,
+$$C^{\text{Comp}}_i = \sum_{j=m'i}^{m'(i+1)-1} \operatorname{Softmax}_{\text{row}}(Z + B)_j \odot C_j .$$
+The softmax runs over the rows of the block (the tokens), **separately for each channel**. That detail is the heart of the compressor. Here is one block of 4 tokens with 3 channels, worked out:
+
+![A worked block of m = 4 tokens and c = 3 channels: a softmax per column of Z + B, then a weighted sum of C](figures/08/per_channel_softmax.png)
+
+Each column of $Z + B$ gets its own softmax, so each column of $S$ sums to 1. Channel 0 puts 0.95 of its weight on token 1, channel 1 puts 0.87 on token 0, and channel 2 puts 0.87 on token 2. The entry $(2.85, 1.70, 3.48)$ is close to "channel 0 of token 1, channel 1 of token 0, channel 2 of token 2". A plain mean, $(0.88, 0.25, 1.00)$, would blur all four tokens together. A learned compressor can keep, for every channel, the token that matters for that channel.
+
+**CSA** (Eq. 11–12) does the same over $2m$ rows. For each channel, a softmax runs over rows $mi \dots m(i+1)-1$ of $Z^a+B^a$, and rows $m(i-1)\dots mi-1$ of $Z^b+B^b$:
 $$C^{\text{Comp}}_i = \sum_{j=mi}^{m(i+1)-1} S^a_j \odot C^a_j + \sum_{j=m(i-1)}^{mi-1} S^b_j \odot C^b_j .$$
-For $i = 0$, the $b$ part is padded with $Z = -\infty$ and $C = 0$.
+For $i = 0$, the $b$ part is padded with $Z = -\infty$ and $C = 0$, so it gets weight 0.
 
-**HCA** (Eq. 22–23): one series, no overlap, $C^{\text{Comp}}_i = \sum_{j=m'i}^{m'(i+1)-1} \operatorname{Softmax}_{\text{row}}(Z + B)_j \odot C_j$.
+**Causality.** Query $t$ can read compressed entry $i$ only if block $i$ ends at or before $t$; otherwise the entry would contain tokens from the future. So the block that holds $t$ itself is not visible yet, and the sliding window covers it:
 
-**Causality.** Query $t$ can read compressed entry $i$ only if block $i$ ends at or before $t$. The block that holds $t$ is therefore not visible, and the sliding window covers it.
+![What one query reads in CSA and HCA: the window, the finished blocks, and its own unfinished block](figures/08/csa_hca_reads.png)
+
+Query 29 reads its 8 window tokens (teal), plus either the top-2 of the finished CSA blocks, or all 3 finished HCA blocks. Its own block isn't finished, so tokens 28 and 29 reach it only through the window.
 
 ### ✍️ Exercise 6 ⭐⭐⭐ — the token-level compressor
 
 Write `compress_kv`. Without `Cb` it is HCA (Eq. 22–23). With `Cb, Zb, Bb` it is the overlapped CSA form (Eq. 11–12): `C, Z, B` are series $a$, and `Cb, Zb, Bb` are series $b$. Drop a partial last block. Do not use a Python loop over the blocks.
 
-The first lines of the function already cut series $a$ into blocks: `Ca` and `Za` (with $B^a$ added) have the shape `(batch, n // m, m, c)`.
+The first lines of the function already cut series $a$ into blocks: `Ca` and `Za` (with $B^a$ added) have the shape `(batch, n // m, m, c)`. For CSA, the job is to line up series $b$ of block $i - 1$ with series $a$ of block $i$:
+
+![Exercise 6: shift series b by one block, then concatenate it under series a along dim 2](figures/08/csa_tensor_layout.png)
+
+Each column in the figure is one block (dimension 1), and each cell in it is one row of the block (dimension 2), for one channel. After the shift, column $i$ of `Cb_prev` holds the $b$ rows of block $i - 1$. Stacked under `Ca`, column $i$ of `C_both` holds exactly the 8 tokens of entry $i$, and the HCA computation then works without change.
 
 %% code
 def compress_kv(C, Z, B, m, Cb=None, Zb=None, Bb=None):
@@ -869,13 +992,13 @@ def compress_kv(C, Z, B, m, Cb=None, Zb=None, Bb=None):
     # <<<
 
 %% hint
-In the `(batch, n_blocks, m, c)` layout, dimension 2 holds the $m$ rows of one block. The equations sum over these rows, with a separate softmax for each channel. Thus a softmax over dimension 2, an element-wise product, and a sum over dimension 2 compute all blocks and all channels at once. This is HCA.
+In the `(batch, n_blocks, m, c)` layout, dimension 2 holds the $m$ rows of one block, and the last dimension holds the channels. The equations sum over the rows, with a separate softmax for each channel, as in the worked block. Thus a softmax over dimension 2, an element-wise product, and a sum over dimension 2 compute all blocks and all channels at once. That's all of HCA.
 
 %% hint
-For CSA, think of the $2m$ rows of entry $i$ as one longer block: the $m$ rows of series $a$ from block $i$, then the $m$ rows of series $b$ from block $i-1$. If you build a tensor where block $i$ holds series $b$ of block $i-1$, then `torch.cat` on dimension 2 makes the $2m$ rows. The HCA computation then works without change. To move every block one place along dimension 1, put one padding block in front and remove the last block.
+For CSA, think of the $2m$ rows of entry $i$ as one longer block: the $m$ rows of series $a$ from block $i$, then the $m$ rows of series $b$ from block $i-1$. If you build a tensor where block $i$ holds series $b$ of block $i-1$, then `torch.cat` on dimension 2 makes the $2m$ rows, and the HCA computation works without change. To move every block one place along dimension 1, put one padding block in front and remove the last block, as in the figure.
 
 %% hint
-Block 0 has no earlier block, so its padding must have no effect on the result. A weight of $-\infty$ gets exactly 0 after the softmax, so pad $Z$ with $-\infty$ and $C$ with 0. If you pad $Z$ with 0 instead, then the padding takes a part of the weight, and the check against the V4 code fails for block 0 only.
+Block 0 has no earlier block, so its padding must have no effect on the result. A weight of $-\infty$ gets exactly 0 after the softmax, so pad $Z$ with $-\infty$ and $C$ with 0. If you pad $Z$ with 0 instead, then the padding takes a part of the weight (it counts as a real row with logit 0), and the check against the V4 code fails for block 0 only.
 
 %% code
 # ✅ Check Exercise 6 against the logic of the DeepSeek-V4 reference code
@@ -938,16 +1061,18 @@ passed(6)
 %% md
 ### 🧭 Why this design? Compression, sparsity, and a window
 
-* **Why a learned compressor, not a mean.** The weights $Z$ depend on the content, and a separate softmax runs for each channel. Each channel of the entry can therefore take its value mainly from the one token in the block that matters for that channel. The positional bias $B$ lets it learn an order inside the block.
-* **Why overlap in CSA.** Each CSA entry reads $2m$ tokens, so a token near a block boundary is in two entries. The report says that "CSA in fact compresses the sequence length to $1/m$ times" anyway (§2.3.1), because each token contributes to series $a$ of one entry and series $b$ of the next one.
-* **Why a window.** "A query cannot access information from other tokens within its own compressed block. Meanwhile, recent tokens usually possess greater relevance to the query token" (§2.3.3). The window adds the last 128 tokens without compression.
-* **Why CSA and HCA in the same model.** The report gives the configuration (§4.2.1) but no ablation of the mix. The cost model in Section 8 shows the trade-off: CSA keeps a finer view of the past but pays for an indexer over $T/4$ entries, while HCA keeps a coarse summary that is cheap enough to read in full.
+* **Why a learned compressor, not a mean.** The worked block above is the answer. The weights $Z$ depend on the content, and a separate softmax runs for each channel, so each channel of the entry can take its value mainly from the one token in the block that matters for that channel. A mean would blur them. The positional bias $B$ lets the compressor also learn an order inside the block.
+* **Why overlap in CSA.** Without overlap, a token at the end of a block would never be mixed with the token right after it. With overlap, each CSA entry reads $2m$ tokens, so a token near a block boundary appears in two entries. The report notes that "CSA in fact compresses the sequence length to $1/m$ times" anyway (§2.3.1), because each token contributes to series $a$ of one entry and series $b$ of the next one. The overlap costs compute in the compressor, not cache.
+* **Why a window.** "A query cannot access information from other tokens within its own compressed block. Meanwhile, recent tokens usually possess greater relevance to the query token" (§2.3.3). The causality figure above shows the first problem. The window adds the last 128 tokens without compression, which fixes both.
+* **Why CSA and HCA in the same model.** The report gives the configuration (§4.2.1) but no ablation of the mix, so here we can only reason about costs. The cost model in Section 8 shows the trade-off: CSA keeps a finer view of the past but pays for an indexer over $T/4$ entries, while HCA keeps a coarse summary that is cheap enough to read in full.
 
 **Where this notebook simplifies V4.** `av.SharedKVAttention` keeps Eq. 11–12 and 22–23 with learned biases, RMSNorm on the queries and the entries, the ReLU-weighted indexer with top-$k$, the window branch, and the learned sink. It leaves out RoPE (the needle task of Section 9 needs no positions), the low-rank query, the grouped output projection, FP8/FP4 storage, and the Hadamard rotation of the indexer. Its indexer query comes from $\mathbf{h}_t$, not from the shared query latent $\mathbf{c}^Q_t$.
 
 %% md
 ---
 ## 8. The cost model: KV bytes per token and attention FLOPs
+
+We now have five designs, and claims like "about 2% of GQA". To check such claims you need a cost model: for each design, the number of bytes that one token of context leaves in the cache. Two details make it more than a multiplication. Real models store different parts of an entry at different precisions (the RoPE part in BF16, the rest in FP8), and the sliding window is a fixed cost that is shared out over the whole context.
 
 ### 📐 Notation
 
@@ -970,7 +1095,11 @@ One cached entry of size $w$, with $r$ RoPE dimensions, takes $E(w, r) = (w - r)
 | `csa` | $\min(T, n_{\text{win}})\,E(c, r)/T + \big(E(c, r) + c_I b_I\big)/m$ |
 | `hca` | $\min(T, n_{\text{win}})\,E(c, r)/T + E(c, r)/m'$ |
 
-The window term is a fixed cost, so its share per token falls as $T$ grows.
+The window term is a fixed cost, so its share per token falls as $T$ grows. A worked example for one V4-Pro layer at $T = 2^{20}$: an entry is $E(512, 64) = 448 \cdot 1 + 64 \cdot 2 = 576$ bytes, and the window costs $128 \cdot 576 / 2^{20} \approx 0.07$ bytes per token. A CSA layer adds $(576 + 128 \cdot 0.5)/4 = 160$ bytes, so it totals 160.07. An HCA layer adds $576/128 = 4.5$, so it totals 4.57. Here are those numbers next to the GQA8 baseline and V3.2:
+
+![KV bytes per token of one layer at T = 2^20, split into their parts](figures/08/kv_bytes_breakdown.png)
+
+The axis is logarithmic, so each step is 10 times. One BF16 GQA8 layer stores 4096 bytes per token, V3.2 stores 768, a V4 CSA layer 160, and a V4 HCA layer under 5.
 
 ### ✍️ Exercise 7 ⭐⭐ — KV bytes per token for one layer
 
@@ -1010,10 +1139,10 @@ def kv_bytes_layer(kind, cfg, T):
     raise ValueError(kind)
 
 %% hint
-Each formula is (the number of cached numbers) × (bytes per number), and the table gives the number of cached numbers. MHA and GQA store a key and a value for each KV head, which gives the factor 2. MLA and V4 store one entry that is the key and the value, so there is no factor 2. Their entries mix two precisions, so use `entry` for them. For MLA the entry width is $d_c + d_h^R$, and its RoPE part is $d_h^R$.
+Each formula is (the number of cached numbers) × (bytes per number), and the table gives the number of cached numbers. MHA and GQA store a key and a value for each KV head, which gives the factor 2. MLA and V4 store one entry that is both the key and the value, so there is no factor 2. Their entries mix two precisions, so use `entry` for them. For MLA the entry width is $d_c + d_h^R$, and its RoPE part is $d_h^R$.
 
 %% hint
-CSA and HCA store two things. The window is a fixed number of entries, $\min(T, n_{\text{win}})$, so its cost PER TOKEN is that number divided by $T$. The compressed part stores one entry for each block of $m$ tokens, so its cost per token is the entry divided by $m$. The CSA indexer key is also one per block. It is stored in its own format, `cfg.bytes_index`, not with `entry`.
+CSA and HCA store two things. The window is a fixed number of entries, $\min(T, n_{\text{win}})$, whatever the length of the context, so its cost PER TOKEN is that number divided by $T$. The compressed part stores one entry for each block of $m$ tokens, so its cost per token is the entry divided by $m$. The CSA indexer key is also one per block. It is stored in its own format, `cfg.bytes_index`, not with `entry`.
 
 %% code
 # ✅ Check Exercise 7 against the module (which notebook 18 imports), and against a real cache
@@ -1054,7 +1183,7 @@ del lm, lm_output, cache
 %% md
 ### 🔬 Test the claim: the KV cache of DeepSeek-V4 is about 2% of a BF16 GQA8 model at 1M tokens
 
-The DeepSeek-V4 report (§2.3.4) takes "BF16 GQA8 with a head dimension of 128" as the baseline. It says that the KV cache of V4 is "approximately 2% times of that baseline in the 1M-context setting". It also says (§1) that at 1M tokens V4-Pro needs "10% of the KV cache size relative to DeepSeek-V3.2", and V4-Flash 7%.
+The DeepSeek-V4 report (§2.3.4) takes "BF16 GQA8 with a head dimension of 128" as the baseline. It says that the KV cache of V4 is "approximately 2% times of that baseline in the 1M-context setting". It also says (§1) that at 1M tokens V4-Pro needs "10% of the KV cache size relative to DeepSeek-V3.2", and V4-Flash 7%. These are the report's own numbers; the cell below checks whether they follow from the published configurations.
 
 The configurations in the module come from the `config.json` files of the models and the report (§4.2.1):
 
@@ -1100,13 +1229,17 @@ print(
 )
 
 %% md
-**Result.** The model gives about 2.0% of the GQA8 baseline for V4-Pro (the report: "approximately 2%"). It gives about 11% of V3.2 for V4-Pro and about 7% for V4-Flash (the report: 10% and 7%). The small differences come from what the model leaves out, for example the scale factors of the quantized formats.
+**Result.** The cost model agrees with the report:
 
-The FLOP ratios are **not** the ratios of the report. The report gives 27% and 10% for the **single-token FLOPs of the whole model**, which include the MoE experts and all projections. This cost model counts only the attention core (scores, values, and the indexer).
+![The KV cache of one sequence of 2^20 tokens for each model, from the cost model](figures/08/model_cache_measured.png)
+
+V4-Pro comes out at 2.0% of the GQA8 baseline (the report: "approximately 2%"), and 5.18 GB instead of 261.99 GB for one 1M-token sequence. Against V3.2, the model gives 10.6% for V4-Pro and 7.4% for V4-Flash (the report: 10% and 7%). The small differences come from what the model leaves out, for example the scale factors of the quantized formats.
+
+The FLOP ratios of the last line (19% and 11%) are **not** the ratios of the report, and they shouldn't be. The report gives 27% and 10% for the **single-token FLOPs of the whole model**, which include the MoE experts and all projections. This cost model counts only the attention core (scores, values, and the indexer).
 
 ### 🔬 Test the claim: why alternate CSA and HCA?
 
-The cell keeps V4-Pro and changes only the layer types: all CSA, all HCA, or the real mix. It splits the FLOPs of one CSA layer into the core attention and the indexer.
+If HCA is so much smaller per layer (4.57 bytes against 160), why not use it everywhere? The cell keeps V4-Pro and changes only the layer types: all CSA, all HCA, or the real mix. It also splits the FLOPs of one CSA layer into the core attention and the indexer, to see where a CSA layer spends its time.
 
 %% code
 variants = {
@@ -1159,17 +1292,29 @@ plt.legend(fontsize=8)
 plt.show()
 
 %% md
-**Result.** All-HCA stores the fewest bytes, and all-CSA stores the most. In FLOPs at 1M tokens, the indexer dominates a CSA layer: it scores 262144 compressed keys with 64 heads, while the core attention reads only $128 + 1024$ entries. This is the reason that V4 runs the indexer in FP4 (§2.3.4). An HCA layer has no indexer, but its dense attention over 8192 entries costs more than the core of a CSA layer.
+**Result.** Here are the two printed tables as plots:
 
-At 1M tokens, HCA is cheaper than CSA in **both** bytes and FLOPs. Thus cost alone does not explain CSA. The reason for CSA is quality: an HCA entry merges 128 tokens, while CSA can still find one block of 4 tokens anywhere in the context. HCA keeps a coarse summary of everything at a low cost. The mix gets both views at a cost between the two. The report does not publish an ablation of the mix, so this is our reading of the costs, not a result of the report. Section 9 measures the quality side of the trade-off on a small task.
+![Bytes and FLOPs of all-CSA, all-HCA, and the V4-Pro mix, and the FLOPs of one CSA and one HCA layer](figures/08/csa_hca_tradeoff.png)
+
+* **Left.** All-HCA stores the fewest bytes (279 per token) **and** does the fewest FLOPs (133 GFLOP). All-CSA is the most expensive in both, and the real mix sits in between.
+* **Right.** In a CSA layer at 1M tokens, the indexer dominates: it scores 262144 compressed keys with 64 heads (4.29 GFLOP), while the core attention reads only $128 + 1024$ entries (0.30 GFLOP). This is the reason that V4 runs the indexer in FP4 (§2.3.4). An HCA layer has no indexer, but its dense attention over 8192 entries (2.18 GFLOP) costs more than the core of a CSA layer.
+
+So at 1M tokens, HCA beats CSA on **both** costs, and cost alone cannot explain why V4 keeps CSA. The reason must be quality: an HCA entry merges 128 tokens into one vector, while CSA can still find one block of 4 tokens anywhere in the context. HCA keeps a coarse summary of everything at a low cost; CSA keeps a sharp view of a few places. The mix gets both views, at a cost between the two. The report doesn't publish an ablation of the mix, so this is our reading of the costs, not a result of the report. Section 9 measures the quality side of the trade-off on a small task.
+
+The last plot of the cell shows bytes per token against the context length. The designs without a window are flat lines. The V4 lines fall a little as $T$ grows, because their fixed window is shared out over more tokens: for V4-Pro, the window is about 18% of the bytes per token at $T = 4096$, and about 0.1% at 1M (computed with `av.kv_bytes_per_token`).
 
 %% md
 ---
 ## 9. 🔬 Needle in a haystack: what each method can still find
 
-The task is synthetic, so a tiny model learns it in seconds:
+Costs are only half the story. A method that stores and reads nothing is free, and useless. So the last experiment asks what each design can still **find**. The task is synthetic, so a tiny model learns it in seconds:
+
 * A sequence has $T = 64$ positions. Between 1 and 16 random positions hold a pair (key token, value token). The other positions hold a filler.
 * The last position holds one of the keys again, with a "?" marker. The model must output the value of that key, one of 16 classes.
+
+![One needle sequence: pairs at random positions, and a query at the end that asks for one key](figures/08/needle_task.png)
+
+To answer, the last query must find one specific token, which can be anywhere. That's exactly what a window can't do, and what an indexer is for.
 
 The model has one attention layer and one MLP (`av.NeedleNet`). Only the attention changes:
 
@@ -1220,14 +1365,18 @@ plt.legend()
 plt.show()
 
 %% md
-**Result.** Read the table one row at a time:
+**Result.** Here is the table as bars (a missing bar means "not defined": no window, or no indexer):
 
-* **Dense** attention finds every needle. It reads all 64 entries.
-* **The sliding window** finds a needle only when it is inside the window ("near" is 1.0). Outside the window, its accuracy is at the level of chance or below. It reads 16 entries, but it cannot read the right ones.
-* **DSA** reads the same 16 entries per query as the window, and it finds every needle of the test set. Its recall of 1.0 shows that the indexer puts the needle into its top 16 every time. The indexer learned which token to read from the KL loss to the dense attention.
-* **CSA and HCA** find every needle when there is only one pair. With 16 pairs, a block of 4 tokens often holds more than one pair, and one 32-dimensional entry must keep all of them. Their accuracy falls, but it stays far above the window and above chance. CSA, with finer blocks ($m=4$) and an indexer, does better than HCA ($m'=8$). The recall of CSA is below 1, so some errors come from the selection and some from the compression. CSA and HCA also miss some needles inside the window. A possible reason is that the compressed entries compete with the window entries in the same softmax.
+![Needle accuracy, near and far accuracy, and indexer recall for each method](figures/08/needle_results.png)
 
-This is the trade-off of Section 8 in numbers. Sparse selection (DSA) keeps the full quality but must still store every token. Compression stores 2.7 to 4 times fewer entries and loses some detail when the needles are dense. V4 uses entries of 512 dimensions, so one entry has much more room than the 32 dimensions of this tiny model. The results do not show the quality of V4. They show the mechanism.
+Read it one method at a time:
+
+* **Dense** attention finds every needle. It reads all 64 entries, so it can't miss.
+* **The sliding window** finds a needle only when it is inside the window ("near" is 1.0). Outside the window its accuracy is 0.04, at the level of chance (0.062) or below. It reads 16 entries, but they are the wrong 16.
+* **DSA** reads the same 16 entries per query as the window, and it finds every needle of the test set. Its recall of 1.0 shows that the indexer puts the needle into its top 16 every time. It learned which token to read from nothing but the KL loss to the dense attention. Same reading cost as the window, completely different result: that's the value of choosing.
+* **CSA and HCA** find every needle when there is only one pair. With 16 pairs, a block of 4 tokens often holds more than one pair, and one 32-dimensional entry must keep all of them. Their accuracy falls (0.617 and 0.502), but it stays far above the window and above chance. CSA, with finer blocks ($m=4$) and an indexer, does better than HCA ($m'=8$). The recall of CSA is 0.705, below 1, so some errors come from the selection and some from the compression. CSA and HCA also miss some needles inside the window ("near" 0.804 and 0.549). A possible reason is that the compressed entries compete with the window entries in the same softmax.
+
+This is the trade-off of Section 8 in numbers. Sparse selection (DSA) keeps the full quality, but it must still store every token. Compression stores 2.7 to 4 times fewer entries and loses some detail when the needles are dense. Keep the scale in mind: V4 uses entries of 512 dimensions, so one entry has much more room than the 32 dimensions of this tiny model. These results don't show the quality of V4; they show the mechanism.
 
 %% code gpu
 # Needs: one CUDA GPU (an L40 is more than enough), about 5 minutes. Not tested on CPU.
@@ -1288,12 +1437,14 @@ for label, rope_settings in [("no scaling", None), ("YaRN, factor 2", yarn_setti
 ---
 ## 🎓 Summary
 
+Every method in this notebook pulls one of two levers: make each cached entry smaller, or make each query read fewer entries. Here is where each one landed:
+
 | Method | Bytes per token | Entries read per query | The key idea |
 |---|---|---|---|
 | RoPE scaling | — | — | Interpolate the slow pairs, keep the fast pairs (YaRN), and raise the logits a little. |
 | Window + sinks | fixed | $n_{\text{win}} + n_{\text{sink}}$ | Softmax needs a place for unused attention. Keep the first tokens, or learn a sink logit. |
 | GQA | $2 n_g d_h$ | $T$ | Query heads share key-value heads. |
-| MLA | $d_c + d_h^R$ | $T$ | Store a latent. Absorb $W^{UK}$ and $W^{UV}$. RoPE goes into a separate shared key. |
+| MLA | $d_c + d_h^R$ | $T$ | Store a latent. Absorb $W^{UK}$ and $W^{UV}$ by regrouping the products. RoPE goes into a separate shared key. |
 | DSA | MLA + indexer key | $k$ | A cheap ReLU indexer, trained to copy the dense attention, picks the top-$k$. |
 | CSA | $\approx(c + c_I)/4$ | $n_{\text{win}} + k$ | Learned overlapped compression by 4, then DSA over the blocks. |
 | HCA | $\approx c/128$ | $n_{\text{win}} + T/128$ | Heavy compression, dense attention over the blocks. |

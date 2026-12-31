@@ -1,7 +1,9 @@
 %% md
 # 10 — Beyond next-token prediction: MTP, diffusion LMs, LLM-JEPA
 
-Each model in notebooks 01 to 09 learns one task: predict the next token. This notebook builds four other training objectives, trains each on the same data, and compares them with one ruler.
+Every model in notebooks 01 to 09 learns exactly one task: read the tokens so far, predict the next one. That task is simple and it works, but it isn't the only way to turn text into a training signal. You could ask the model to look further ahead, to fill in holes anywhere in the text, or to predict a *summary* of what comes next instead of its exact characters.
+
+This notebook builds four such objectives, trains each one on the same data with the same small network, and then measures them all with one ruler. The point is not to crown a winner at our tiny scale (we can't), but to understand what each objective changes, what it buys, and what it costs.
 
 | # | Exercise | Difficulty | Used again in |
 |---|---|---|---|
@@ -19,7 +21,9 @@ Each model in notebooks 01 to 09 learns one task: predict the next token. This n
 * 💡 The **Hint** dropdowns help when you are stuck. The **Solution** dropdown is the last resort.
 * Each major idea has four parts: 📐 **Notation**, 🧭 **Why this design?**, 🧮 **Deep dive** (collapsed), and 🔬 **Test the claim**.
 
-The main sources are DeepSeek-V3 (arXiv 2412.19437), MDLM (Sahoo et al., 2024, arXiv 2406.07524), LLaDA (Nie et al., 2025, arXiv 2502.09992), BD3-LM (Arriola et al., 2025, arXiv 2503.09573), and LLM-JEPA (Huang, LeCun, and Balestriero, 2025, arXiv 2509.14252). A section number such as "§2.2" refers to the paper that the paragraph names. On a CPU, the full notebook runs in about five minutes. All training runs are short (1500 steps of a 0.1M-parameter model), and the text says so at each result.
+The main sources are DeepSeek-V3 (arXiv 2412.19437), MDLM (Sahoo et al., 2024, arXiv 2406.07524), LLaDA (Nie et al., 2025, arXiv 2502.09992), BD3-LM (Arriola et al., 2025, arXiv 2503.09573), and LLM-JEPA (Huang, LeCun, and Balestriero, 2025, arXiv 2509.14252). A section number such as "§2.2" refers to the paper that the paragraph names.
+
+On a CPU, the full notebook runs in about five minutes. That is only possible because every training run is short (1500 steps of a 0.1M-parameter model). Keep this in mind at every result: we will say each time what such a small run can and can't tell you.
 
 %% md
 ## 0. Setup
@@ -43,7 +47,11 @@ device = setup(seed=0)
 ---
 ## 1. The big picture
 
-A next-token model learns $p(x_t \mid x_{<t})$ for each $t$. The four objectives in this notebook change what the model predicts, or what it sees, or where the loss is.
+A next-token model learns $p(x_t \mid x_{<t})$ for each $t$. There are only three knobs you can turn on that recipe: **what the model sees** (the input and the attention mask), **what it must predict** (the targets), and **where the loss is measured** (on tokens, or on embeddings). Each objective of this notebook turns one or two of these knobs. The figure shows all five on the same six characters.
+
+![Five objectives on the same text: input, targets, attention and loss](figures/10/objectives_overview.png)
+
+Read it row by row. AR and MTP see the same causal input; MTP just adds a second row of targets, shifted one step further. Masked diffusion is the odd one: its input has holes, its targets are only the holes, and it may look both left and right. Block diffusion is a compromise: holes only in the current block, and only the blocks before it as context. LLM-JEPA keeps the normal AR row and adds a second pass whose "target" is not a token at all but a vector.
 
 | Objective | What the model predicts | Attention | Loss | At inference |
 |---|---|---|---|---|
@@ -53,14 +61,14 @@ A next-token model learns $p(x_t \mid x_{<t})$ for each $t$. The four objectives
 | **Block diffusion** (BD3-LM) | the masked tokens of one block, from the clean blocks before it | causal over blocks, full inside a block | the diffusion loss for each block | one block at a time, with a KV cache |
 | **LLM-JEPA** | the next token, and also the *embedding* of a second view from the first view | causal, plus a two-view mask | cross-entropy $+\ \lambda\,(1-\cos)$ | a normal AR model |
 
-All five use the same small Transformer from `llmlab.objectives`. Only the attention mask, the input, and the loss change. Thus the comparison in Section 7 tests the objectives, not the architectures.
+All five use the same small Transformer from `llmlab.objectives`. Only the attention mask, the input, and the loss change. This matters for the comparison in Section 7: if the network were different too, you couldn't tell whether a difference in quality came from the objective or from the architecture.
 
 %% md
 ## 2. The data and the shared backbone
 
-The data is Tiny Shakespeare at the character level: 65 characters. Two extra ids come after the characters: `MASK` (for diffusion) and `PRED` (the predictor token of LLM-JEPA). Characters give a small vocabulary, so a small model trains in a few hundred steps on a CPU.
+The data is Tiny Shakespeare at the character level: 65 characters. We add two extra ids after the characters: `MASK` (the hole that diffusion fills) and `PRED` (the predictor token of LLM-JEPA). We work with characters, not BPE tokens, because a vocabulary of 67 makes the output layer tiny, so a small model learns something useful in a few hundred steps on a CPU.
 
-`objectives.Transformer` is a pre-norm GPT with learned positions and a tied output head. Its `forward(idx, mask, pos, add_emb, return_hidden)` takes any attention mask: `"causal"`, `"full"`, or a boolean tensor where `True` means "this query can attend to this key".
+`objectives.Transformer` is a pre-norm GPT with learned positions and a tied output head. The one feature that makes this notebook possible is its `forward(idx, mask, pos, add_emb, return_hidden)`: it takes **any** attention mask, either `"causal"`, `"full"`, or a boolean tensor where `True` means "this query can attend to this key". Most of the objectives below differ from AR mainly in that mask, so you'll draw several of them.
 
 %% code
 text = tiny_shakespeare()
@@ -89,6 +97,10 @@ print("ASCII only:", all(ord(c) < 128 for c in text), "-> one character is one b
 ---
 ## 3. Multi-token prediction (MTP)
 
+A next-token loss asks one question per position: "what comes right after this?". That is a fairly short-sighted question. A model can answer it well by tracking only local patterns, and nothing pushes it to keep information about where the sentence is going two or three tokens from now. MTP adds that push: at every position, the model must also predict tokens further ahead.
+
+The simplest way would be extra output heads that each guess $t_{i+2}$, $t_{i+3}$, ... from the same hidden state. DeepSeek-V3 does something more careful, and the rest of this section is about exactly that difference.
+
 ### 📐 Notation (DeepSeek-V3 §2.2, with indices from 0)
 
 | Symbol | Meaning | Shape |
@@ -108,9 +120,17 @@ $$\mathbf{h}'^k_i = M_k\big[\mathrm{RMSNorm}(\mathbf{h}^{k-1}_i);\ \mathrm{RMSNo
 
 The total loss is $\mathcal{L}_{\text{main}} + \frac{\lambda}{D}\sum_{k=1}^{D}\mathcal{L}^k_{\text{MTP}}$ (eq. 24 and 25). Our code adds an RMSNorm before the shared head in each depth, the same as the final norm of the main model.
 
+In words: depth $k$ takes what the previous depth knew at position $i$, is **told** the true token $t_{i+k}$, thinks for one Transformer block, and then guesses the token after that. The formula is easy to read and easy to get wrong in code, because three different index ranges meet in it. The figure lays them out for a window of $T = 6$ and $D = 2$.
+
+![MTP index alignment for T = 6 and D = 2](figures/10/mtp_alignment.png)
+
+Follow the dashed red column, row $i = 1$. The main model has read $t_0, t_1$ and predicts $t_2$. Depth 1 takes $\mathbf{h}^0_1$, adds the embedding of the *true* $t_2$, and predicts $t_3$. Depth 2 takes $\mathbf{h}^1_1$, adds $t_3$, and predicts $t_4$. Every row of every depth only ever uses tokens up to the one it predicts minus one, so the causal order is kept.
+
+Now look at the right edge. Each depth loses one row, because the target of its last row would be $t_7$ or $t_8$, which isn't in the window. That's where the shapes $(B, T-k, d)$ come from. In code, the embeddings are `embed(tokens[:, k:T])` and the previous state is `h[:, :T-k]`: both start at row 0, so row $i$ of one lines up with row $i$ of the other.
+
 ### ✍️ Exercise 1 ⭐⭐ — the forward pass of the MTP modules
 
-Write one depth of the loop: eq. 21, 22, and 23 above. Depth $k$ has one row less than depth $k-1$, because the last row of depth $k-1$ has no token $t_{i+k}$ inside the window.
+Write one depth of the loop: eq. 21, 22, and 23 above. Depth $k$ has one row less than depth $k-1$, because the last row of depth $k-1$ has no token $t_{i+k}$ inside the window (the gray cells of the figure).
 
 The API: each `module` in `modules` has `module.norm_h`, `module.norm_e`, `module.norm_out` (RMSNorm), `module.proj` (the matrix $M_k$, as `nn.Linear(2d, d)`), and `module.block` (a causal block). `embed` is $\mathrm{Emb}$ and `out_head` is $\mathrm{OutHead}$. The RMSNorm `module.norm_out` comes before `out_head`.
 
@@ -136,13 +156,13 @@ def my_mtp_logits(h_main, tokens, modules, embed, out_head):
     return depth_logits
 
 %% hint
-Depth $k$ receives the true token $t_{i+k}$, so that it does not have to guess the tokens between $i$ and $i+k+1$. This is the "complete causal chain" of DeepSeek-V3. Thus row $i$ of depth $k$ needs two inputs at the same index $i$: the state $\mathbf{h}^{k-1}_i$ and the embedding of $t_{i+k}$. Find the slice of `tokens` that gives $t_{i+k}$ for $i = 0 \dots T-k-1$.
+Depth $k$ receives the true token $t_{i+k}$, so that it doesn't have to guess the tokens between $i$ and $i+k+1$. This is the "complete causal chain" of DeepSeek-V3. So row $i$ of depth $k$ needs two inputs at the same index $i$: the state $\mathbf{h}^{k-1}_i$ and the embedding of $t_{i+k}$. In the alignment figure, these are the purple and teal cells side by side. Find the slice of `tokens` that gives $t_{i+k}$ for $i = 0 \dots T-k-1$: it starts at $k$, because row 0 needs $t_k$.
 
 %% hint
-The two inputs must have the same number of rows, because eq. 21 joins them row by row. `h` from depth $k-1$ has $T-k+1$ rows, one row too many. Drop its last row, because that row has no $t_{i+k}$ inside the window. Join the two normalized inputs on the feature dimension, so that `module.proj` receives the `2d` features that it expects.
+The two inputs must have the same number of rows, because eq. 21 joins them row by row. `h` from depth $k-1$ has $T-k+1$ rows, one row too many. Drop its last row, because that row has no $t_{i+k}$ inside the window. Join the two normalized inputs on the feature dimension (not the time dimension), so that `module.proj` receives the `2d` features that it expects and each row stays one position.
 
 %% hint
-If you take the last $T-k$ rows of `h` instead of the first, the shapes are correct, but row $i$ then mixes $\mathbf{h}^{k-1}_{i+1}$ with $t_{i+k}$. The shape test passes, but the value test against `objectives.mtp_logits` fails.
+If you take the last $T-k$ rows of `h` instead of the first, the shapes are correct, but row $i$ then mixes $\mathbf{h}^{k-1}_{i+1}$ with $t_{i+k}$: the state already knows $t_{i+k}$, so the "extra" token tells it nothing new, and the alignment is off by one. The shape test passes, but the value test against `objectives.mtp_logits` fails.
 
 %% code
 # ✅ Check Exercise 1
@@ -182,19 +202,25 @@ passed(1)
 %% md
 ### 🧭 Why this design? Sequential modules, not parallel heads
 
-**The problem.** A next-token loss gives one training signal for each position. DeepSeek-V3 gives two reasons for MTP (§2.2): "an MTP objective densifies the training signals and may improve data efficiency", and "MTP may enable the model to pre-plan its representations for better prediction of future tokens."
+**The problem.** A next-token loss gives one training signal for each position. DeepSeek-V3 gives two reasons for MTP (§2.2): "an MTP objective densifies the training signals and may improve data efficiency", and "MTP may enable the model to pre-plan its representations for better prediction of future tokens." Note the "may" in both: these are the authors' motivations, not proven mechanisms.
 
-**The alternative.** Gloeckle et al. (2024, arXiv 2404.19737) predict $n$ future tokens with $n$ **independent heads** on a shared trunk. Each head guesses $t_{i+k+1}$ from $\mathbf{h}_i$ only.
+**Two ways to look further ahead.** The figure puts them side by side.
 
-**The choice of DeepSeek-V3.** The paper predicts the extra tokens "sequentially" and keeps "the complete causal chain at each prediction depth" (§2.2). Depth $k$ receives the *true* token $t_{i+k}$ as input, so it does not have to guess the tokens between. The paper says that this principle is "similar to that of EAGLE", a speculative-decoding draft model (notebook 19).
+![Parallel heads compared with sequential MTP modules](figures/10/mtp_vs_parallel.png)
 
-**At inference.** The main model works alone, so you can drop the modules. The modules can also act as a draft model for speculative decoding (§2.2 and §5.4.3). Section 8 measures this use on our model.
+Gloeckle et al. (2024, arXiv 2404.19737) predict $n$ future tokens with $n$ **independent heads** on a shared trunk (left). Each head guesses $t_{i+k+1}$ from $\mathbf{h}_i$ only. That is a hard question for head 3: the right $t_{i+3}$ depends a lot on which $t_{i+1}$ and $t_{i+2}$ actually came, and head 3 has to average over all the possibilities.
+
+DeepSeek-V3 predicts the extra tokens "sequentially" and keeps "the complete causal chain at each prediction depth" (§2.2), on the right. Depth $k$ receives the *true* token $t_{i+k}$ as input, so it doesn't have to guess the tokens between. Its question is narrower ("given everything up to $t_{i+k}$, what's next?"), so it is a well-posed prediction rather than a blurred average. The paper says that this principle is "similar to that of EAGLE", a speculative-decoding draft model (notebook 19).
+
+The price is that depth $k$ can only run after depth $k-1$, so the depths are not parallel with each other. In training that hardly matters, because each depth is one block. At inference it matters more, which leads to the next point.
+
+**At inference.** The main model works alone, so you can drop the modules and pay nothing. Or you can keep them as a draft model for speculative decoding (§2.2 and §5.4.3): the depth-1 module guesses the token after next, and the main model checks it. Section 8 measures this use on our model.
 
 <details><summary>🧮 Deep dive: the index bookkeeping of eq. 24</summary>
 
 The paper counts tokens from 1. Its window is $t_1 \dots t_{T+1}$, and depth $k$ predicts $t_{2+k} \dots t_{T+1}$: that is $T - k$ targets. In the code, the window is `tokens[:, 0:T+1]`, the main head predicts `tokens[:, 1:T+1]` (T targets), and depth $k$ predicts `tokens[:, k+1:T+1]` (T−k targets). `objectives.mtp_total_loss` uses these slices.
 
-The cost: each depth adds one Transformer block and the projection $M_k$. Embedding and head are shared. For a trunk of $n$ layers with $D = 1$, the block compute grows by about $1/n$, plus the cost of a second softmax over the vocabulary. In the tiny model of Section 7, the measured time per step grows more than this, because on a CPU the many small operations of a tiny model cost more than the arithmetic.
+The cost: each depth adds one Transformer block and the projection $M_k$. Embedding and head are shared, so the large vocabulary matrices are not copied. For a trunk of $n$ layers with $D = 1$, the block compute grows by about $1/n$, plus the cost of a second softmax over the vocabulary. In the tiny model of Section 7, the measured time per step grows more than this, because on a CPU the many small operations of a tiny model cost more than the arithmetic.
 
 </details>
 
@@ -202,7 +228,9 @@ The cost: each depth adds one Transformer block and the projection $M_k$. Embedd
 ---
 ## 4. Masked diffusion language models (MDLM, LLaDA)
 
-A masked diffusion LM is a BERT-like model with full attention. Training masks a random fraction $t$ of the tokens. The model predicts all masked tokens at the same time. Generation starts from a sequence of only masks and reveals some tokens at each step.
+An AR model writes text the way you type: left to right, one character at a time, never going back. A masked diffusion LM writes more like a crossword: it starts with an empty grid of $L$ blanks and fills in a few squares at each step, in whatever order it is most sure about, looking at the filled squares on *both* sides.
+
+To learn this, it trains like BERT: take a clean text, blank out a random fraction $t$ of the tokens, and ask a full-attention network to predict all the blanks at once. The difference from BERT is in two details, the random $t$ and a weight $1/t$, and these two details turn a "fill the blanks" exercise into a real generative model with a likelihood bound.
 
 ### 📐 Notation
 
@@ -214,13 +242,25 @@ A masked diffusion LM is a BERT-like model with full attention. Training masks a
 | $p_\theta(\cdot \mid \mathbf{x}_t)$ | the mask predictor: one distribution over the vocabulary for each position | `(B, L, V)` |
 | $\mathcal{M}$ | the set of masked positions in $\mathbf{x}_t$ | |
 
-This is the linear schedule $\alpha_t = 1 - t$ of MDLM, the same as LLaDA eq. 3. The training loss is
+This is the linear schedule $\alpha_t = 1 - t$ of MDLM, the same as LLaDA eq. 3: at noise level $t$, a fraction $1 - t$ of the tokens survives. The figure shows one sentence at five noise levels.
+
+![The forward process at five noise levels](figures/10/masking_levels.png)
+
+At small $t$ the model sees almost the whole sentence and must fill one or two holes, which is easy. At $t = 1$ every token is a mask, and the model can only guess from the character frequencies. Training draws $t$ uniformly, so the model practises every difficulty from "one hole" to "write it all from nothing". The training loss is
 
 $$\mathcal{L}(\theta) = \mathbb{E}_{t \sim U(0,1)}\ \mathbb{E}_{\mathbf{x}_t}\Big[\frac{1}{t}\sum_{i \in \mathcal{M}} -\log p_\theta(x^i_0 \mid \mathbf{x}_t)\Big].$$
 
-LLaDA states that this loss "has been proven to be an upper bound on the negative log-likelihood of the model distribution" (§2.1, eq. 4). It is a **NELBO**: a negative evidence lower bound. Thus a diffusion LM reports "PPL ≤ 23.00", not "PPL = 23.00".
+LLaDA states that this loss "has been proven to be an upper bound on the negative log-likelihood of the model distribution" (§2.1, eq. 4). It is a **NELBO**: a negative evidence lower bound. This is why a diffusion LM reports "PPL ≤ 23.00", not "PPL = 23.00": an AR model can compute its likelihood exactly, while a diffusion model can only bound it from above.
 
-**SUBS** (MDLM §3.2.3) adds two rules to the network output. "Zero masking probabilities": the model never predicts `MASK`, so its logit is $-\infty$. "Carry-over unmasking": a token that is not masked stays the same. `objectives.subs_logits` applies the first rule. The sampler applies the second.
+Why the $1/t$? Look at what happens without it. A row with $t = 0.9$ has about 9 times as many masked tokens as a row with $t = 0.1$, so its sum of NLLs is about 9 times larger, and the high-noise rows would dominate the gradient. Dividing by $t$ (roughly, by the expected number of masks over $L$) puts the rows on an equal footing. The 🔬 test below shows that this is not just a heuristic: it is exactly the weight that makes the loss a likelihood bound.
+
+Here is one row computed by hand, with made-up probabilities, so you can see every step of Exercise 2b.
+
+![A worked NELBO for one row](figures/10/nelbo_worked.png)
+
+Only the three gray positions contribute. Their NLLs are $-\ln 0.5 = 0.69$, $-\ln 0.25 = 1.39$, and $-\ln 0.1 = 2.30$, which add up to 4.38 nats. Multiply by $1/t = 2$ and you get 8.76 nats, one Monte Carlo sample of the NELBO for this sequence. Divide by $L = 8$ for a loss per token: 1.10 nats.
+
+**SUBS** (MDLM §3.2.3) adds two rules to the network output. "Zero masking probabilities": the model never predicts `MASK`, so its logit is $-\infty$ (predicting a blank as the answer to a blank would be useless). "Carry-over unmasking": a token that is not masked stays the same, which is why the unmasked cells in the figure add 0. `objectives.subs_logits` applies the first rule. The sampler applies the second.
 
 ### ✍️ Exercise 2a ⭐ — the forward process
 
@@ -228,7 +268,7 @@ Make $\mathbf{x}_t$ from $\mathbf{x}_0$: replace each token with `mask_id`, inde
 
 ### ✍️ Exercise 2b ⭐⭐ — the NELBO for one batch
 
-Return the Monte Carlo estimate of $\mathcal{L}$ divided by $L$ (a loss per token): for each row, sum the NLL of the masked tokens, multiply by $1/t$, then take the mean over the batch and divide by $L$.
+Return the Monte Carlo estimate of $\mathcal{L}$ divided by $L$ (a loss per token): for each row, sum the NLL of the masked tokens, multiply by $1/t$, then take the mean over the batch and divide by $L$. This is the worked example above, done for every row at once.
 
 %% code
 def my_mask_tokens(x, t, mask_id, generator=None):
@@ -318,7 +358,13 @@ passed(2)
 %% md
 ### 🔬 Test the claim: the weight $1/t$ counts each masking level fairly
 
-**Claim.** With $L$ tokens and $k$ of them masked, the integral $\int_0^1 \frac{1}{t}\,P(|\mathcal{M}| = k \mid t)\,dt$ equals $\frac{1}{k}$. Thus the NELBO is the average NLL **per masked token**, summed over $k = 1 \dots L$. This is the loss of an *any-order autoregressive* model: predict the tokens one at a time in a random order. The deep dive gives the proof. The cell computes the integral numerically.
+**Claim.** With $L$ tokens and $k$ of them masked, the integral $\int_0^1 \frac{1}{t}\,P(|\mathcal{M}| = k \mid t)\,dt$ equals $\frac{1}{k}$. So, once you average over $t$, a situation with $k$ masks gets weight $1/k$: the NELBO is the average NLL **per masked token**, summed over $k = 1 \dots L$.
+
+Why is that interesting? Picture a model that writes the $L$ tokens one at a time in a random order. At the step where $k$ positions are still blank, it predicts one of them, picked at random, so its expected loss for that step is the *average* NLL over the $k$ blanks. Sum over the steps $k = L, L-1, \dots, 1$, and you get exactly the formula above. The NELBO is the loss of this *any-order autoregressive* model. The deep dive gives the proof; the figure shows the key integral for $L = 8$.
+
+![The 1/t weight turns k masks into weight 1/k](figures/10/nelbo_weight.png)
+
+Each curve is $\frac{1}{t}P(|\mathcal{M}| = k \mid t)$. The curve for $k = 1$ lives at small $t$ and $k = 8$ at $t$ near 1, but the area under curve $k$ is always $1/k$. (The right panel is the measurement of Section 8, where the same equality is checked on the trained model.) The cell computes the integrals numerically.
 
 <details><summary>🧮 Deep dive: from the 1/t weight to any-order autoregression</summary>
 
@@ -334,6 +380,8 @@ MaskGIT (Chang et al., 2022) trains without the $1/t$. LLaDA notes that such a l
 
 </details>
 
+The table below prints the integral and $1/k$ side by side. They agree to six digits; the tiny gap at $k = 1$ (0.999999) comes from starting the grid at $t = 10^{-7}$ instead of 0, where the integrand is largest.
+
 %% code
 from math import comb
 
@@ -348,9 +396,15 @@ for k in [1, 2, 3, 4, 8]:
 %% md
 ### Sampling: unmask a few tokens at each step
 
-Generation starts from $L$ masks. At each step, the model predicts all masked positions, samples one token for each, and **keeps** $n$ of them. The other positions stay masked. After `steps` steps, all $L$ tokens are revealed. `objectives.reveal_schedule(L, steps)` gives the $n$ of each step.
+Generation runs the forward process backwards. Start from $L$ masks. At each step, the model predicts all masked positions, samples one token for each, and **keeps** $n$ of them. The other positions go back to being masks. After `steps` steps, all $L$ tokens are revealed. `objectives.reveal_schedule(L, steps)` gives the $n$ of each step (for example, $L = 32$ in 8 steps keeps 4 per step).
 
-Which $n$ positions to keep? The theory says: random positions, because the forward process masks random positions. LLaDA keeps the positions where the sampled token has the **highest probability**. The paper calls this "low-confidence remasking": the low-confidence predictions go back to `MASK` (§2.4, after MaskGIT).
+The number of steps is the speed knob, and it has a catch. When one step reveals several tokens, each is sampled from its **own** distribution, independently of the others. The figure shows why that can go wrong.
+
+![Independent sampling of two masks can give a pair that never occurs](figures/10/parallel_conflict.png)
+
+Suppose the two blanks are always either "of" or "to". The model can know this perfectly and still give each blank a 50/50 marginal ("o" or "t" first, "f" or "o" second). Sampling both at once from these marginals gives "oo" or "tf" half the time. With one token per step, the second blank is sampled *after* the first is fixed, so the model sees "o_" and answers "f". This is why fewer steps should mean worse text, and Section 8 measures it.
+
+Which $n$ positions to keep? The theory says: random positions, because the forward process masks random positions. LLaDA instead keeps the positions where the sampled token has the **highest probability**. The paper calls this "low-confidence remasking": the low-confidence predictions go back to `MASK` (§2.4, after MaskGIT). The bet is that a confident guess is less likely to clash with the rest, and that the unsure positions get easier once their neighbours are filled in.
 
 ### ✍️ Exercise 3 ⭐⭐ — one unmasking step
 
@@ -359,7 +413,13 @@ One step does three things:
 2. Give each masked position a score: a uniform random number for `"random"`, or the probability of its sampled token for `"confidence"` (LLaDA).
 3. Reveal the `n_reveal` masked positions with the highest scores in each row. All other positions keep the value of `xt`.
 
-The check uses the same random generator as the reference and compares the results. Thus the random calls must come in the same order: first one `torch.multinomial` call for all `B × L` positions, then (for `"random"` only) one `torch.rand(B, L)`. Both calls use `generator`.
+The figure traces one step on 8 characters with 4 masks and `n_reveal = 2`.
+
+![One unmasking step with the confidence strategy](figures/10/unmask_step.png)
+
+Row 2 samples at every position, even the ones that are already known, because one vectorized call is simpler than selecting first; the gray samples are thrown away at the end. Row 3 gives the known positions a score of −1, which is below any probability, so `topk` in row 4 can only pick masked cells. The two most confident guesses (0.62 and 0.55) are kept; "r" and "m" go back to MASK and get another chance next step.
+
+The check uses the same random generator as the reference and compares the results. So the random calls must come in the same order: first one `torch.multinomial` call for all `B × L` positions, then (for `"random"` only) one `torch.rand(B, L)`. Both calls use `generator`.
 
 %% code
 def my_unmask_step(
@@ -440,11 +500,13 @@ passed(3)
 %% md
 ### 🧭 Why this design? Masked diffusion compared with BERT, MaskGIT, and AR
 
-**The problem.** An AR model writes left to right, one token for each forward pass. It cannot use the text that comes after a gap, and it cannot write several tokens in parallel. Masked diffusion removes both limits.
+**The problem.** An AR model writes left to right, one token for each forward pass. It can't use the text that comes after a gap, and it can't write several tokens in parallel. Masked diffusion removes both limits, at least in principle.
 
-**What changed from BERT.** BERT masks a fixed 15% of the tokens. LLaDA "employs a masking ratio that varies randomly between 0 and 1" (§2.1). With all ratios and the $1/t$ weight, the loss is a bound on the likelihood, so the model is a generative model. MDLM calls its objective "a mixture of classical masked language modeling losses" (abstract).
+**What changed from BERT.** BERT masks a fixed 15% of the tokens. A model trained only at 15% has never seen a sequence that is mostly blank, so it can't start from nothing. LLaDA "employs a masking ratio that varies randomly between 0 and 1" (§2.1). With all ratios and the $1/t$ weight, the loss is a bound on the likelihood, so the model is a generative model. MDLM calls its objective "a mixture of classical masked language modeling losses" (abstract), which is a fair description: one BERT loss for every masking ratio, mixed with the right weights.
 
-**What MDLM added.** Earlier discrete diffusion models (D3PM, SEDD) had more complex losses. MDLM uses the SUBS rules to derive a "simplified, Rao-Blackwellized objective" (abstract, §3.3) with less variance. On LM1B with the same 33B training tokens, MDLM reaches PPL ≤ 27.04, and an AR Transformer reaches 22.32 (Table 1). The paper reports that MDLM gets "within 14% of an AR baseline" there (§4.1).
+**What MDLM added.** Earlier discrete diffusion models (D3PM, SEDD) had more complex losses. MDLM uses the SUBS rules to derive a "simplified, Rao-Blackwellized objective" (abstract, §3.3) with less variance. On LM1B with the same 33B training tokens, MDLM reaches PPL ≤ 27.04, and an AR Transformer reaches 22.32 (Table 1). The paper reports that MDLM gets "within 14% of an AR baseline" there (§4.1). So even the best version still pays a likelihood gap.
+
+**Why the gap?** The any-order view of the 🔬 test explains it. An AR model learns one order, left to right, which suits text well. A diffusion model must learn every order with the same parameters, including orders like "write the last character first", which are much harder. Its capacity is spread over all of them.
 
 **Scale.** LLaDA trains an 8B model from scratch on 2.3T tokens (§1). The authors report that it is "competitive with strong LLMs like LLaMA3 8B in in-context learning" (abstract). LLaMA3 8B saw 15T tokens (Table 1 of LLaDA).
 
@@ -454,11 +516,13 @@ Section 8 tests two claims on our model: the cost of fewer sampling steps, and t
 ---
 ## 5. Block diffusion (BD3-LM)
 
-Masked diffusion has two problems at inference. It generates a **fixed length**, and it cannot use a **KV cache**: each step changes tokens everywhere, so each step must process the full sequence again. BD3-LM (Arriola et al., 2025) splits the sequence into blocks of $L'$ tokens. It is autoregressive over blocks, and it uses masked diffusion inside a block:
+Masked diffusion has two practical problems at inference. It generates a **fixed length** (you choose $L$ before you start), and it can't use a **KV cache**: with full attention, every token attends to every other, and each step changes tokens somewhere, so the keys and values of *every* position change and each step must process the full sequence again.
+
+BD3-LM (Arriola et al., 2025) takes the middle road. It splits the sequence into blocks of $L'$ tokens, writes the blocks left to right like an AR model, and uses masked diffusion *inside* each block:
 
 $$\log p_\theta(\mathbf{x}) = \sum_{b=1}^{B} \log p_\theta(\mathbf{x}^b \mid \mathbf{x}^{<b}),\qquad \text{each term with the diffusion NELBO.}$$
 
-The clean blocks before block $b$ are a normal causal context, so their keys and values can be cached. With $L' = 1$, block diffusion is AR. With $L' = L$, it is MDLM.
+Once a block is finished, it never changes again, so the blocks before block $b$ are a normal causal context whose keys and values can be cached. And you can keep adding blocks, so the length is free. The block size is a dial between the two worlds: with $L' = 1$ each "block" is one token and block diffusion is AR; with $L' = L$ there is one block and it is MDLM.
 
 ### 📐 Notation
 
@@ -469,20 +533,32 @@ The clean blocks before block $b$ are a normal causal context, so their keys and
 | $\mathbf{x}_t \oplus \mathbf{x}$ | the training input: the noisy sequence, then the clean sequence, length $2L$ |
 | $M_{\text{BD}}, M_{\text{OBC}}, M_{\text{BC}}$ | the three parts of the training mask (Suppl. B.6) |
 
-**Vectorized training.** A naive loop runs the network $B$ times, once for each block. BD3-LM runs **one** forward pass on $\mathbf{x}_t \oplus \mathbf{x}$ with a $2L \times 2L$ mask (§3.2, Suppl. B.6):
+**Training: the problem.** For the loss of block $b$, the network must see the *clean* blocks before $b$ and the *noisy* version of block $b$. The straightforward way is a loop: one forward pass per block, each with a longer clean prefix. The left half of the figure shows why that is wasteful.
+
+![Loop over blocks compared with one vectorized pass](figures/10/bd3_loop_vs_vectorized.png)
+
+Every pass recomputes the clean prefix from scratch: block 1 is processed in passes 2, 3, and 4. With 4 blocks that is 10 blocks of work; with the notebook's 8 blocks of 8 tokens it is $8 + 16 + \dots + 64 = 288$ tokens.
+
+**The trick.** Put the whole noisy sequence and the whole clean sequence side by side, $\mathbf{x}_t \oplus \mathbf{x}$, and run **one** forward pass of length $2L$ with a $2L \times 2L$ mask that lets each token see exactly what it would have seen in its own pass of the loop (§3.2, Suppl. B.6):
 
 $$M_{\text{full}} = \begin{bmatrix} M_{\text{BD}} & M_{\text{OBC}} \\ 0 & M_{\text{BC}} \end{bmatrix}$$
 
-* $M_{\text{BD}}$ (block-diagonal): a noisy token sees the noisy tokens of its own block.
-* $M_{\text{OBC}}$ (offset block-causal): a noisy token sees the clean tokens of the blocks **before** its block.
-* $M_{\text{BC}}$ (block-causal): a clean token sees the clean tokens of its own block and of the blocks before.
-* The bottom-left block is 0: clean tokens never see noisy tokens.
+![The BD3-LM training mask for n = 6 and L' = 2](figures/10/bd3_mask.png)
 
-Both halves use the position ids $0 \dots L-1$, so noisy token $i$ and clean token $i$ have the same position.
+Read the mask one quadrant at a time:
+
+* $M_{\text{BD}}$ (block-diagonal, yellow): a noisy token sees the noisy tokens of its own block. That's the "diffusion inside a block" part: full attention within the block.
+* $M_{\text{OBC}}$ (offset block-causal, orange): a noisy token sees the clean tokens of the blocks **strictly before** its block. "Offset" because the staircase is shifted by one block: noisy block 1 sees clean block 0, not clean block 1 (that would be the answer).
+* $M_{\text{BC}}$ (block-causal, green): a clean token sees the clean tokens of its own block and of the blocks before. This builds the clean context exactly as an AR pass over blocks would.
+* The bottom-left quadrant is 0: clean tokens never see noisy tokens. If they did, the clean context of later blocks would contain noise, and the result would differ from the loop.
+
+Now take row $x_{2t}$ in the figure. It reads $x_{2t}, x_{3t}$ (its own noisy block) and $x_0, x_1$ (clean block 0), which is exactly the input of pass 2 of the loop. Both halves use the position ids $0 \dots L-1$, so noisy token $i$ and clean token $i$ have the same position, and the network can't tell that it is in a packed pass.
+
+The cost: the pass is $2L$ long instead of $L$, so attention costs about 4 times as much as one plain pass. That is still cheaper than the loop, and the 🔬 test measures by how much.
 
 ### ✍️ Exercise 4 ⭐⭐⭐ — the BD3-LM training mask
 
-Return a boolean `(2n, 2n)` tensor $M_{\text{full}}$. Row $q$ is a query and column $k$ is a key. Index $q < n$ is noisy token $q$, and index $q \ge n$ is clean token $q - n$. Token $i$ is in block $\lfloor i / L' \rfloor$. Do it without a Python loop.
+Return a boolean `(2n, 2n)` tensor $M_{\text{full}}$, the mask of the figure. Row $q$ is a query and column $k$ is a key. Index $q < n$ is noisy token $q$, and index $q \ge n$ is clean token $q - n$. Token $i$ is in block $\lfloor i / L' \rfloor$. Do it without a Python loop. The check compares your mask with a loop over the definitions, and then checks that one packed pass gives the same logits as the loop over blocks. The cell also draws your mask, so you can compare it with the figure above.
 
 %% code
 def my_block_diffusion_mask(n, block_size, device=None):
@@ -507,7 +583,7 @@ def my_block_diffusion_mask(n, block_size, device=None):
     # <<<
 
 %% hint
-Each entry of the mask depends on only four facts: the block of the query, the block of the key, and whether each one is clean. Thus compute these facts once for each of the $2n$ indices (two 1-D tensors). Then broadcasting a column of query facts against a row of key facts gives a `(2n, 2n)` comparison in one operation, so that you need no loop. The block of index $q$ must use its position inside its own half, because both halves use the positions $0 \dots n-1$.
+Each entry of the mask depends on only four facts: the block of the query, the block of the key, and whether each one is clean. Thus compute these facts once for each of the $2n$ indices (two 1-D tensors). Then broadcasting a column of query facts against a row of key facts gives a `(2n, 2n)` comparison in one operation, so that you need no loop. The block of index $q$ must use its position inside its own half, because both halves use the positions $0 \dots n-1$: in the figure, $x_{2t}$ and $x_2$ are both in block 1.
 
 %% hint
 Each of the three parts is one comparison of the blocks ("same block", "key block before the query block", "same block or before"), AND one condition on the two clean flags (noisy to noisy, noisy to clean, clean to clean). The full mask is the OR of the three parts, because the parts cover different quadrants and never overlap.
@@ -583,7 +659,7 @@ plt.show()
 %% md
 ### 🔬 Test the claim: one vectorized pass is cheaper than a loop over the blocks
 
-**Claim.** The vectorized mask computes the loss of all $B$ blocks in one forward pass of length $2L$. The loop needs $B$ passes, and pass $b$ has length $(b+1)L'$. The cell measures both for $L = 64$ and $L' = 8$, with the same network.
+**Claim.** The vectorized mask computes the loss of all $B$ blocks in one forward pass of length $2L$. The loop needs $B$ passes, and pass $b$ (counting from 0) has length $(b+1)L'$. The cell measures both for $L = 64$ and $L' = 8$, with the same network: 128 tokens in one pass against 288 tokens in 8 passes.
 
 %% code
 def vectorized_logits(denoiser, xt, x0):
@@ -635,21 +711,29 @@ with torch.no_grad():
 del _denoiser
 
 %% md
-**Result.** The vectorized pass is faster, and it gives the same logits (the `assert`). The loop processes more tokens in total, because each pass repeats the clean context. With a KV cache at inference, the context is computed once.
+**Result.** The vectorized pass takes about half the time of the loop (101.0 ms against 215.4 ms in the solution run), and the `assert` shows it gives the same logits. The ratio is close to the ratio of tokens processed (128 against 288), because the loop spends most of its work recomputing the clean context. At inference the same waste disappears in a different way: the KV cache stores the context once, and each new block only attends to it.
 
 ### 🧭 Why this design? Interpolate between AR and diffusion
 
 **The problem.** BD3-LM names three limits of diffusion LMs (§1): fixed-length generation, no KV cache, and a likelihood gap to AR models. Block diffusion "overcomes key limitations of both approaches by supporting flexible-length generation and improving inference efficiency with KV caching and parallel token sampling" (abstract).
 
-**The evidence for the interpolation.** Smaller blocks give a better likelihood. On LM1B (Table 3, 65B tokens): AR 22.83, BD3-LM with $L'=4$ ≤ 28.23, $L'=8$ ≤ 29.83, $L'=16$ ≤ 30.60, MDLM ≤ 31.78. On OpenWebText (Table 4): AR 17.54, $L'=4$ ≤ 20.73, MDLM ≤ 22.98.
+**The evidence for the interpolation.** If block size is really a dial between AR and MDLM, the likelihood should move smoothly from one to the other as $L'$ grows. The paper's numbers do exactly that (left panel), and so do ours (right panel, from Section 8).
 
-**A surprise.** With $L' = 1$, the BD3-LM objective is "equivalent in expectation" to the AR loss (§4.2), but its PPL is ≤ 25.56 against 22.88 for AR (Table 1). The authors trace the gap to "high training variance": a random $t$ masks only half the tokens on average, so each batch gives gradients from fewer tokens. A schedule that always masks the single token closes the gap (22.88). Section 5 of the paper then uses "clipped" schedules $t \sim U[\beta, \omega]$ to reduce the variance for $L' > 1$. Our code keeps the plain $U(0,1)$ schedule.
+![Perplexity against block size, in BD3-LM and in our run](figures/10/bd3_interpolation.png)
+
+On LM1B (Table 3, 65B tokens): AR 22.83, BD3-LM with $L'=4$ ≤ 28.23, $L'=8$ ≤ 29.83, $L'=16$ ≤ 30.60, MDLM ≤ 31.78. On OpenWebText (Table 4): AR 17.54, $L'=4$ ≤ 20.73, MDLM ≤ 22.98. The trade-off is direct: a smaller block gives a better likelihood but fewer tokens to sample in parallel.
+
+**A surprise.** With $L' = 1$, the BD3-LM objective is "equivalent in expectation" to the AR loss (§4.2), so you'd expect the same perplexity. It isn't: ≤ 25.56 against 22.88 for AR (Table 1). The authors trace the gap to "high training variance": a random $t$ masks only half the tokens on average, so each batch gives gradients from fewer tokens. A schedule that always masks the single token closes the gap (22.88). The lesson is that "same expected loss" doesn't mean "same training": the noise in the gradient matters too. Section 5 of the paper then uses "clipped" schedules $t \sim U[\beta, \omega]$ to reduce the variance for $L' > 1$. Our code keeps the plain $U(0,1)$ schedule.
 
 **Why notebook 19 needs this.** DFlash (arXiv 2602.06036) is a speculative-decoding drafter built on "a lightweight block diffusion model for parallel drafting". It conditions the drafter on context features from the target model. `objectives.BlockDiffusionDenoiser.block_logits(ctx, noisy, cond)` has a `cond` argument for this: it adds one vector to the input embedding of each noisy token. Notebook 19 imports this class.
 
 %% md
 ---
 ## 6. LLM-JEPA: a loss in embedding space
+
+All the objectives so far score the model on exact tokens. That has a known weakness: two continuations that mean the same thing ("he left" and "he went away") are as different to a cross-entropy loss as two continuations that mean opposite things. JEPA (joint embedding predictive architecture) moves part of the loss into **embedding space**: instead of predicting the characters of the second half, the model predicts the *vector* that the second half maps to. If the embeddings capture meaning, the loss then rewards getting the meaning right, not the spelling.
+
+LLM-JEPA keeps the normal next-token loss and adds such an embedding term.
 
 ### 📐 Notation (LLM-JEPA §3.1, eq. 2)
 
@@ -663,7 +747,13 @@ $$\mathcal{L}_{\text{LLM-JEPA}} = \underbrace{\sum_{\ell=2}^{L}\mathcal{L}_{\tex
 | $d$ | "the cosine similarity", used as $1 - \cos$ | `objectives.jepa_loss` |
 | $\lambda$ | a weight, tuned with $k$ on a grid | `lam = 1.0` |
 
-To get both embeddings in **one** extra forward pass, the paper packs Text and Code into one sequence with a mask that is "causal per block, with number of blocks set to 2" (§3.2). Text and Code cannot see each other. Each view restarts its position ids at 0 in our code.
+**Getting two embeddings cheaply.** The JEPA term needs $\mathrm{Enc}(\text{Code})$ and $\mathrm{Pred}(\mathrm{Enc}(\text{Text}))$, which seems to need two more forward passes. The paper does it in **one**, by packing Text and Code into one sequence with a mask that is "causal per block, with number of blocks set to 2" (§3.2). You've already seen this trick in BD3-LM: put two sequences side by side and use the mask to keep them apart.
+
+![The LLM-JEPA packed pass and its two-view mask](figures/10/jepa_flow.png)
+
+The mask is two causal triangles on the diagonal, with nothing between them. So the [PRED] token sees all of Text but none of Code, and the last Code token sees all of Code but none of Text. Each view restarts its position ids at 0 in our code (the "pos" row), so Code looks to the network exactly as if it were a sequence on its own. The hidden state at [PRED] is the prediction, the hidden state at the last Code token is the target, and the loss compares their directions.
+
+Why append a [PRED] token instead of using the last Text token directly? The last Text token's state is also used for the next-token loss, which wants it to point at the next character. The [PRED] token gives the model a separate slot, with one more pass through every layer, to turn "what I've read" into "what the rest should mean".
 
 ### ✍️ Exercise 5a ⭐ — the two-view mask
 
@@ -671,7 +761,7 @@ Return a boolean `(n_text + n_code, n_text + n_code)` tensor, True = attend. Tex
 
 ### ✍️ Exercise 5b ⭐ — the JEPA loss
 
-Return $d = 1 - \cos$ between each row of `pred` and the same row of `target`, averaged over the batch.
+Return $d = 1 - \cos$ between each row of `pred` and the same row of `target`, averaged over the batch. The value is 0 when the two vectors point the same way, 1 when they are at a right angle, and 2 when they point in opposite directions. Their lengths don't count.
 
 %% code
 def my_two_view_mask(n_text, n_code, device=None):
@@ -706,7 +796,7 @@ def my_jepa_loss(pred, target):
     # <<<
 
 %% hint
-5a: The mask has four quadrants: Text to Text, Text to Code, Code to Text, and Code to Code. The two quadrants between the views must be all False, so that one packed pass gives the same embeddings as two separate passes. Thus start from an all-False tensor, and fill only the two quadrants on the diagonal. Each of them is a normal causal mask of its own size: a lower triangle (`tril`).
+5a: The mask has four quadrants: Text to Text, Text to Code, Code to Text, and Code to Code. The two quadrants between the views must be all False, so that one packed pass gives the same embeddings as two separate passes. Thus start from an all-False tensor, and fill only the two quadrants on the diagonal. Each of them is a normal causal mask of its own size: a lower triangle (`tril`), the two colored triangles of the JEPA figure.
 
 %% hint
 5b: The cosine of two vectors is their dot product after each vector gets the length 1. Thus normalize each row first (`F.normalize` on the feature dimension), then multiply the rows element by element and sum over the features. A matrix product would compute the cosine of every pair in the batch, but the loss needs only row $i$ with row $i$. Notebook 00, Exercise 1, computed the full matrix of cosines.
@@ -763,7 +853,7 @@ passed(5)
 %% md
 ### 🧭 Why this design? Prediction in embedding space
 
-**The problem.** In vision, JEPAs (I-JEPA, V-JEPA) predict the *embedding* of one view from another view, not the pixels. The paper reports that in vision "embedding-space training objectives, e.g., with Joint Embedding Predictive Architectures (JEPAs), are far superior to their input-space counterpart" (abstract). LLMs train only in input space (tokens). LLM-JEPA asks whether an LLM gains from an extra loss in embedding space.
+**The problem.** In vision, JEPAs (I-JEPA, V-JEPA) predict the *embedding* of one view from another view, not the pixels. Predicting every pixel forces a model to spend capacity on texture and noise that don't matter; predicting an embedding lets it ignore them. The paper reports that in vision "embedding-space training objectives, e.g., with Joint Embedding Predictive Architectures (JEPAs), are far superior to their input-space counterpart" (abstract). LLMs train only in input space (tokens). LLM-JEPA asks whether an LLM gains from an extra loss in embedding space.
 
 **The design choices (§3.1 and §4.3).**
 * Keep the next-token loss, to keep "the generative capabilities of LLMs" (§3.1).
@@ -773,13 +863,13 @@ passed(5)
 
 **The cost.** The JEPA term needs a second forward pass on Text ⊕ Code. The paper calls "the 2-fold increase in compute cost during training" its "primary bottleneck" (§6). §5.2 drops the JEPA term on a random fraction of the batches to save compute.
 
-**A gap in the objective.** Eq. 2 has no term that keeps the embeddings of different examples apart. Vision JEPAs use extra machinery against collapse, for example an EMA target encoder in I-JEPA. Here, the only force against collapse is the next-token loss. Section 8 measures what happens in a small model.
+**A gap in the objective.** Look at the loss again: it only asks that the prediction and the target point the same way. Nothing in eq. 2 says that the targets of *different* examples must point different ways. So there is a cheap way to score 0: map every Code, whatever it says, to the same vector, and make every prediction point there too. This is called **collapse**, and it is the classic failure of embedding-space objectives. Vision JEPAs use extra machinery against it, for example an EMA target encoder in I-JEPA. Here, the only force against collapse is the next-token loss, which needs the hidden states to differ. Section 8 measures whether that is enough in a small model.
 
 %% md
 ---
 ## 7. Train all objectives on the same data
 
-The function below trains the five models with the same backbone size, the same optimizer, the same learning-rate schedule, the same number of steps, and the same data stream. Each model starts from the same seed. The training cells use the reference functions in `llmlab.objectives`. They are the same as your exercise code.
+A fair comparison changes one thing at a time. So the function below trains the five models with the same backbone size, the same optimizer, the same learning-rate schedule, the same number of steps, and the same data stream, and each model starts from the same seed. The only differences are the ones in the table: the loss and the number of forward passes. The training cells use the reference functions in `llmlab.objectives`, which do the same as your exercise code.
 
 | Model | Loss per step | Forward passes per step |
 |---|---|---|
@@ -789,7 +879,7 @@ The function below trains the five models with the same backbone size, the same 
 | MDLM | NELBO per token | 1 |
 | BD3-LM, $L'=8$ | NELBO per token, vectorized | 1, of length $2L$ |
 
-**A warning about the budget.** On a CPU, each model has 2 layers and $d = 64$, and trains for 1500 steps of 64 windows of 32 characters (about 3M characters, about 3 epochs). This is far less than the papers use. The results show the trends at a very small scale. They do not predict the results at scale. The 🖥️ cell after the comparison runs the same code with a bigger budget.
+**A warning about the budget.** On a CPU, each model has 2 layers and $d = 64$, and trains for 1500 steps of 64 windows of 32 characters (about 3M characters, about 3 epochs). The papers train on billions or trillions of tokens. So read the results as trends at a very small scale; they don't predict the results at scale, and several papers report that the ranking changes with size. The 🖥️ cell after the comparison runs the same code with a bigger budget.
 
 %% code
 def train_all(
@@ -868,18 +958,20 @@ def train_all(
 models, sec_per_step = train_all()
 
 %% md
-The training losses are not comparable between the rows. MTP and LLM-JEPA add an extra term. MDLM and BD3-LM report a NELBO. Section 8 puts all models on one scale.
+Don't compare the training losses between the rows: they measure different things. MTP and LLM-JEPA add an extra term to the next-token loss, and MDLM and BD3-LM report a NELBO, which is an upper bound. Section 8 puts all models on one scale.
 
-**Cost.** Compare the `ms/step` column with the AR row. LLM-JEPA needs a second forward pass, so its step takes more time. The paper reports the same "2-fold increase in compute cost" (§6). MTP has more parameters (one more block and $M_1$), but inference with the main model alone uses only the AR parameters.
+**Cost.** Compare the `ms/step` column with the AR row (25 ms). LLM-JEPA needs a second forward pass, so its step takes more time (36 ms). The paper reports the same "2-fold increase in compute cost" (§6); our ratio is smaller, probably because the backward pass, the optimizer step, and the overhead of many small CPU operations take a share of each step that the second pass doesn't double. BD3-LM is the slowest (43 ms) because its single pass has length $2L$. MTP has more parameters (0.16M against 0.10M: one more block and $M_1$), but inference with the main model alone uses only the AR parameters.
 
 ---
 ## 8. Compare the objectives with `llmlab.eval`
 
-**One scale for all models.** For each validation window of 32 characters, each model gives a number of nats:
+**One scale for all models.** To compare objectives that train on different losses, we need a number that means the same thing for every model: how many bits does the model need to encode a validation text? For each validation window of 32 characters, each model gives a number of nats:
 * AR, MTP, and LLM-JEPA: the exact $-\log p(\mathbf{x})$ with the causal model. The first character uses the unigram frequency, so that all models score all 32 characters (`objectives.ar_nll`).
 * MDLM and BD3-LM: the NELBO, an **upper bound** on $-\log p(\mathbf{x})$, with 16 stratified values of $t$ (`objectives.mdlm_nelbo`, `BlockDiffusionDenoiser.nelbo`).
 
-`llmlab.eval.bits_per_byte` turns the total into bits per character (the text is ASCII, so one character is one byte). `llmlab.eval.bootstrap_ci` gives a 95% interval over the 256 windows. The last column is the **paired** difference to AR on the same windows, which removes the variation between windows.
+`llmlab.eval.bits_per_byte` turns the total into bits per character (the text is ASCII, so one character is one byte). `llmlab.eval.bootstrap_ci` gives a 95% interval over the 256 windows.
+
+The last column is the **paired** difference to AR on the same windows. Pairing matters because some windows are simply harder than others (a list of names is harder than "the the"). That variation widens both models' intervals, so two intervals can overlap even when one model is better on almost every window. The difference on the same window cancels the window's difficulty, and its interval is much narrower.
 
 %% code
 T_EVAL, N_EVAL = 32, 256
@@ -932,13 +1024,17 @@ plt.tight_layout()
 plt.show()
 
 %% md
-**Result.** See the table. After 1500 steps, the three causal models are within about 0.1 bits per character of each other. The two diffusion models are clearly worse, and BD3-LM with $L'=8$ is better than MDLM. This order agrees with Table 3 of BD3-LM: smaller blocks are closer to AR. The size of the gap is much larger here than in the papers, because our budget is tiny. The papers also show that the gap shrinks with more training: in MDLM Table 1, it is ≤ 27.04 against 22.32 after 33B tokens, and ≤ 23.00 against 20.86 after 327B tokens. Do not read the diffusion numbers as "diffusion is that much worse".
+**Result.** The figure plots the table: the left panel is bits per character with its 95% interval, the right panel the paired difference to AR.
 
-The MTP and LLM-JEPA rows show the paired difference to AR. If the interval contains 0, this experiment cannot tell the objective apart from AR. This is the result for MTP. LLM-JEPA is slightly worse than AR here: the interval is above 0. Its views are two halves of a random window, not two views of the same knowledge (the 🔬 test on LLM-JEPA below shows what the model learned instead). One seed and 1500 steps of a 0.1M-parameter model cannot show a small effect. Gloeckle et al. report that MTP models "are worse than the baseline for small model sizes, but outperform the baseline at scale" (Figure 3).
+![Bits per character of the five models, and the paired difference to AR](figures/10/bits_measured.png)
+
+After 1500 steps, the three causal models are within about 0.1 bits per character of each other (2.710 to 2.828). The two diffusion models are clearly worse, and BD3-LM with $L'=8$ (≤ 3.692) is better than MDLM (≤ 4.072). This order agrees with Table 3 of BD3-LM: smaller blocks are closer to AR. The size of the gap is much larger here than in the papers, because our budget is tiny and the diffusion models have to learn every order of the text. The papers also show that the gap shrinks with more training: in MDLM Table 1, it is ≤ 27.04 against 22.32 after 33B tokens, and ≤ 23.00 against 20.86 after 327B tokens. Don't read the diffusion numbers as "diffusion is that much worse".
+
+Now the right panel. If a paired interval contains 0, this experiment can't tell the objective apart from AR. That is the result for MTP (−0.013, interval [−0.033, +0.007]). LLM-JEPA is slightly worse than AR here: its interval, [+0.084, +0.125], is entirely above 0. Its views are two halves of a random window, not two views of the same knowledge, and the 🔬 test on LLM-JEPA below shows what the model learned instead. One seed and 1500 steps of a 0.1M-parameter model can't show a small effect either way. Gloeckle et al. report that MTP models "are worse than the baseline for small model sizes, but outperform the baseline at scale" (Figure 3).
 
 ### 🔬 Test the claim: the MDLM NELBO equals the loss of any-order autoregression
 
-The deep dive in Section 4 proves that the NELBO equals the expected loss of a model that reveals the tokens one at a time, in a random order. The cell estimates the second quantity with the trained MDLM: 4 random orders, 32 forward passes each, on 64 windows. Two different estimators of one number must agree, within their noise.
+The deep dive in Section 4 proves that the NELBO equals the expected loss of a model that reveals the tokens one at a time, in a random order. A proof is about the exact expectation; the code uses Monte Carlo estimates, so it's worth checking that the two really meet. The cell estimates the any-order loss directly with the trained MDLM: 4 random orders, 32 forward passes each, on 64 windows. It also computes the NELBO with 64 values of $t$. Two different estimators of one number must agree, within their noise.
 
 %% code
 @torch.no_grad()
@@ -972,12 +1068,18 @@ print(f"any-order AR NLL : {_any_order_bits:.3f} bits/char")
 print(f"NELBO (64 t)     : {_nelbo_bits:.3f} bits/char")
 
 %% md
-**Result.** The two estimates agree to within about 1%. Thus the NELBO is the loss of a model that writes the tokens in a random order. The AR model trains on one order only: left to right. The diffusion model must learn all orders with the same parameters, and most orders are harder than left to right for text.
+**Result.** The two estimates agree to within about 1% (4.170 and 4.186 bits per character; the right panel of the 1/t figure in Section 4). So the NELBO really is the loss of a model that writes the tokens in a random order. This is also the clearest explanation of the gap to AR in the table above. The AR model trains on one order only, left to right. The diffusion model must learn all orders with the same parameters, and most orders are harder than left to right for text: guessing the last letter of a word before its first one is hard.
 
 %% md
 ### 🔬 Test the claim: the MTP module is a good draft model
 
 **Claim.** DeepSeek-V3 reports that "the acceptance rate of the second token prediction ranges between 85% and 90%", which gives "1.8 times TPS" (§5.4.3).
+
+**How the draft is used.** In normal decoding, one forward pass of the main model gives one token. With the MTP module, the same pass also gives a guess of the token after it, for free. The next pass then checks the guess.
+
+![Greedy self-speculation with the depth-1 module, and the measured rates](figures/10/mtp_draft.png)
+
+If the main model, now looking at the true $t_{i+1}$, would pick the same $t_{i+2}$ as the draft, the draft is accepted and that pass has produced two tokens. If not, the draft is thrown away and nothing is lost but a little compute. So the speed-up depends on one number, the **acceptance rate**.
 
 **The test.** On real validation text, depth 1 at row $i$ guesses $t_{i+2}$ from $\mathbf{h}_i$ and the true $t_{i+1}$. The main model at row $i+1$ gives its own greedy choice for $t_{i+2}$. With greedy verification, a draft is accepted when the two choices agree (the draft of $t_{i+1}$ is the main model's own token in real decoding). The cell measures how often they agree, and the top-1 accuracy of each.
 
@@ -996,13 +1098,15 @@ print(f"MTP depth 1, top-1 accuracy of t_(i+2)  : {draft_accuracy:.1%}")
 print(f"agreement of depth 1 with the main model: {agreement:.1%}")
 
 %% md
-**Result.** Depth 1 is more accurate than the main model, because it receives one more true token as input. The agreement is the acceptance rate of greedy self-speculation. It is lower than the 85–90% of DeepSeek-V3: our model is tiny, trained for 1500 steps, and works on characters. Notebook 19 explains why the speed-up depends on this rate.
+**Result.** Depth 1 is slightly *more* accurate than the main model (48.3% against 45.2%), which may surprise you, since it predicts further ahead. But it isn't guessing blind: it receives the true $t_{i+1}$ as input, which the main model at row $i$ doesn't have. That is the causal chain at work.
+
+The agreement, 77.8%, is the acceptance rate of greedy self-speculation (the right panel of the figure above). It's much higher than either accuracy, because the draft only has to match the main model's choice, not the true text, and both models make similar mistakes. It's still lower than the 85–90% of DeepSeek-V3: our model is tiny, trained for 1500 steps, and works on characters. Notebook 19 explains why the speed-up depends on this rate.
 
 ### 🔬 Test the claim: fewer sampling steps give worse text
 
-**Claim.** In LLaDA, "the total number of sampling steps is a hyperparameter, which naturally provides LLaDA with a trade-off between efficiency and sample quality" (§2.4). When a step reveals several tokens, the model samples them **independently**, so two tokens can disagree with each other.
+**Claim.** In LLaDA, "the total number of sampling steps is a hyperparameter, which naturally provides LLaDA with a trade-off between efficiency and sample quality" (§2.4). When a step reveals several tokens, the model samples them **independently**, so two tokens can disagree with each other (the "of"/"to" figure of Section 4).
 
-**The test.** Generate 64 samples of 32 characters with MDLM and BD3-LM, with different numbers of forward passes. The trained AR model is the judge: it gives the bits per character of each sample. A lower number means "more like Shakespeare" to the judge. The AR samples are a reference, but the AR model judges its own samples, so its row has an advantage.
+**The test.** Generate 64 samples of 32 characters with MDLM and BD3-LM, with different numbers of forward passes. We need a judge of quality, and the best one we have is the trained AR model: it gives the bits per character of each sample, and a lower number means "more like Shakespeare" to the judge. The AR samples are a reference, but the AR model judges its own samples, so its row has an unfair advantage.
 
 %% code
 @torch.no_grad()
@@ -1048,18 +1152,24 @@ for name, passes, samples in rows:
     print(f"{name:20s} {passes:14d} {judge(samples):16.2f}   {first_sample!r}")
 
 %% md
-**Result.** For each sampler, compare the rows with many and with few forward passes. The judge gives more bits per character to the samples with fewer passes. For the same number of passes, low-confidence remasking gives text that the judge prefers.
+**Result.** The plot shows the table: each line is one sampler, from many passes (right) to few (left).
 
-**A limit of this test.** A judge that likes common text also likes repetitive text. Confidence remasking tends to pick easy, frequent characters first (spaces, `e`, newlines). Thus part of its advantage can be lower diversity, not better text. Read the samples, not only the numbers.
+![Judge bits per character against the number of forward passes](figures/10/sampling_measured.png)
+
+Every line rises to the left: fewer passes give text that the judge likes less. MDLM with confidence goes from 4.75 at 32 passes to 6.67 at 2 passes. At every budget, low-confidence remasking (blue) is below random positions (orange). BD3-LM at 32 passes (3.79) is the best diffusion sampler, which fits its better likelihood; at 8 passes it is about level with MDLM confidence (5.73 against 5.68), because it must then reveal 2 of its 8 tokens per step inside each block.
+
+**A limit of this test.** A judge that likes common text also likes repetitive text. Confidence remasking tends to pick easy, frequent characters first (spaces, `e`, newlines). So part of its advantage can be lower diversity, not better text: the first MDLM-confidence sample at 32 passes is `'ot ett t on te et tet ert enre r'`, which is low in bits but hardly Shakespeare. Read the samples, not only the numbers.
 
 ### 🔬 Test the claim: a diffusion LM uses the text after a gap
 
-**Claim.** An AR model reads only the left context. A masked diffusion model attends in both directions (LLaDA §3.3 studies the "reversal curse" with this argument).
+**Claim.** An AR model reads only the left context. A masked diffusion model attends in both directions, so it should be able to use what comes after a gap (LLaDA §3.3 studies the "reversal curse" with this argument).
 
 **The test.** Cut a gap of 6 characters out of each validation window, at positions 13 to 18. Fill the gap in three ways, and count the correct characters:
 1. The AR model, greedy, from the left context only.
 2. MDLM with the left context only (the right side is masked too).
 3. MDLM with both sides.
+
+The figure shows what each one sees, on the example window that the cell prints. Comparing 2 with 3 isolates the effect of the right side, because the model is the same and only its input changes.
 
 %% code
 @torch.no_grad()
@@ -1114,11 +1224,17 @@ print("MDLM   :", repr(with_gap_filled(example, both_fill)))
 print("AR     :", repr(with_gap_filled(example, ar_fill)))
 
 %% md
-**Result.** For MDLM, the text after the gap helps: it fills more of the gap correctly with both sides than with the left context only. The right side often contains the end of the word that the gap cut.
+**Result.**
 
-But the AR model with the left context only is still the best of the three. Our AR model is much better trained than our MDLM (compare the bits per character in Section 7), and this advantage is larger than the gain from the right context. Thus the test shows the mechanism, not a win of diffusion. LLaDA reports its reversal result at 8B scale, where the two models are closer. BD3-LM cannot use the right context at all: its blocks are causal, so a block never sees the blocks after it.
+![The gap test: what each model sees, and the measured accuracy](figures/10/gap_fill.png)
+
+For MDLM, the text after the gap helps: it fills 15.6% of the gap correctly with both sides, against 10.5% with the left context only. The right side often contains the end of the word that the gap cut. In the example, the model with both sides sees "RUCHIO:" and writes "..⏎⏎ACRUCHIO", which gets the two newlines right: in this text, a capitalised speaker's name followed by ":" starts a line, and only the right side shows that a name is coming.
+
+But the AR model with the left context only is still the best of the three (20.3%). Our AR model is much better trained than our MDLM (compare the bits per character in Section 7), and this advantage is larger than the gain from the right context. So the test shows the mechanism, not a win of diffusion. LLaDA reports its reversal result at 8B scale, where the two models are closer. BD3-LM cannot use the right context at all: its blocks are causal, so a block never sees the blocks after it.
 
 ### 🔬 Test the claim: does the JEPA term make Text predict Code?
+
+A low JEPA loss could mean two very different things: the model really predicts what the Code half is about, or it has collapsed (Section 6) and maps everything to one vector. The loss alone can't tell them apart, so we measure two more things.
 
 **The test.** For the AR model and the LLM-JEPA model, compute $\mathrm{Pred}(\mathrm{Enc}(\text{Text}))$ and $\mathrm{Enc}(\text{Code})$ on 256 validation windows, and measure:
 * the JEPA loss $1 - \cos$ (low = the prediction points the same way as the target),
@@ -1159,9 +1275,15 @@ for name in ["AR", "LLM-JEPA"]:
     print(f"{name:9s} {jepa:10.4f} {mean_pairwise_cos:21.3f} {retrieval:16.1%}")
 
 %% md
-**Result.** The LLM-JEPA model drives its JEPA loss almost to 0. But the Code embeddings of different windows have a cosine near 1: the model maps every window to almost the same direction. The retrieval stays at chance level. The JEPA term was solved by **collapse**, not by prediction. The next-token loss did not prevent the collapse. A possible reason: all embeddings share one large direction, and the output head can still use the small differences that are left.
+**Result.**
 
-This is a small model trained from scratch, with views (two halves of a random window) that are not "two views of the same knowledge". The paper fine-tunes pretrained models on data with real pairs. Thus this test does not refute the paper. It shows that eq. 2 alone does not prevent collapse, and that the JEPA loss value alone is not a good signal of success. Check the spread of the embeddings too.
+![JEPA collapse: Code embeddings of AR and LLM-JEPA, and the three measurements](figures/10/jepa_collapse.png)
+
+The LLM-JEPA model drives its JEPA loss almost to 0 (0.0080, against 0.8731 for AR). It looks like a success until you read the next column: the Code embeddings of different windows have a mean cosine of 0.985, so the model maps every window to almost the same direction (the sketch on the left draws this in 2-D). The retrieval is 0.0%, no better than the chance level of 0.4%. The JEPA term was solved by **collapse**, not by prediction.
+
+The next-token loss did not prevent the collapse. A possible reason, which we haven't tested: all embeddings share one large direction, and the output head can still use the small differences that are left on top of it.
+
+This is a small model trained from scratch, with views (two halves of a random window) that are not "two views of the same knowledge". The paper fine-tunes pretrained models on data with real pairs. So this test does not refute the paper. It shows that eq. 2 alone does not prevent collapse, and that the JEPA loss value alone is not a good signal of success. Check the spread of the embeddings too.
 
 %% code gpu
 # Needs 1 NVIDIA GPU (an L40 with 48 GB is more than enough). About 15 to 30 minutes.
@@ -1187,6 +1309,8 @@ for name in ["AR", "LLM-JEPA"]:
 | **Masked diffusion** | parallel generation, bidirectional context, any order | MDLM: within 14% of AR perplexity on LM1B (≤ 27.04 against 22.32). LLaDA 8B on 2.3T tokens is competitive with LLaMA3 8B on many tasks, and does better on reversal (poem completion: 45.6 against 34.3 for GPT-4o, Table 4). | Always a likelihood gap to AR at the same data. Few steps cost quality (our test). On the forward poem task LLaDA scores 51.8 and GPT-4o 82.7. Full attention means no KV cache. |
 | **Block diffusion** | most of the parallelism, with a KV cache and any length | BD3-LM Tables 3 and 4: smaller blocks close most of the gap (OWT: ≤ 20.73 at $L'=4$ against 17.54 for AR). | Still a gap. Training costs more (the input has length $2L$). The quality depends on the noise schedule (§5). It gives up bidirectional infilling across blocks. |
 | **LLM-JEPA** | better representations and better fine-tuned accuracy | Large gains on two-view fine-tuning tasks (NL-RX-SYNTH, Spider, GSM8K, Figure 1). Five seeds and paired t-tests. Pretraining on NL-RX-SYNTH: 54.38% → 60.59% (Table 2). | The gains on general tasks are small: HellaSwag 69.40 → 70.51 (p = 0.0136), GSM8K with Qwen3-1.7B 44.32 → 45.00 (Table 4 and 5). About 2× training compute. Two more hyperparameters ($k$, $\lambda$) that need a grid search (§6). No term against collapse (our test). |
+
+Notice a pattern in the last column: every objective's strongest evidence comes from a large run, and every one has a caveat that our small run reproduced. That is a good reason to treat each of them as a bet with a known price, not as a free upgrade over next-token prediction.
 
 **What the industry uses (as of the papers cited here).** MTP is part of a frontier recipe: DeepSeek-V3 trains with it and uses it for speculative decoding. Masked and block diffusion are an active research line with 8B-scale models. Their strongest practical use today is as a **draft model** for an AR target: DFlash (notebook 19) does exactly this with block diffusion. LLM-JEPA is a 2025 research proposal with evidence mainly from fine-tuning 1B to 8B models.
 

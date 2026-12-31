@@ -1,7 +1,9 @@
 %% md
 # 00 — Math and notation primer
 
-This notebook gives you the math that the rest of the series uses. Each idea comes back many times in later notebooks, so the notebook also fixes the notation.
+Every later notebook in this series leans on a small toolkit: dot products and matrix shapes, softmax, cross-entropy, and the chain rule. This notebook builds each one from scratch, with pictures and small numbers you can check by hand. It also fixes the notation, so a symbol here means the same thing in notebook 01 and in notebook 25.
+
+You don't need to memorise anything. The goal is that, when notebook 01 writes `Q @ K.transpose(-2, -1)` or `F.cross_entropy(logits, targets)`, you can picture what happens to every number.
 
 | # | Exercise | Difficulty | Used again in |
 |---|---|---|---|
@@ -14,13 +16,13 @@ This notebook gives you the math that the rest of the series uses. Each idea com
 ### How the notebooks work
 * ✍️ **Exercise cells** contain `# TODO` comments and `raise NotImplementedError`. Replace the `raise` line with your code.
 * ✅ The **check cell** after each exercise tests your code.
-* 💡 The **Hint** dropdowns help when you are stuck. The **Solution** dropdown is the last resort.
+* 💡 The **Hint** dropdowns help when you're stuck. The **Solution** dropdown is the last resort.
 * Each major idea has four parts: 📐 **Notation**, 🧭 **Why this design?**, 🧮 **Deep dive** (collapsed), and 🔬 **Test the claim**.
 
 %% md
 ## 0. Setup
 
-`llmlab.env.setup()` keeps all downloads inside the `data/` folder of this repository, sets the random seeds, and selects a device (CUDA, then Neuron, then CPU). Every notebook in the series starts with it.
+Every notebook in the series starts with `llmlab.env.setup()`. It keeps all downloads inside the `data/` folder of this repository, sets the random seeds so that your numbers match the ones in the text, and picks a device (CUDA, then Neuron, then CPU).
 
 %% code
 import math
@@ -38,6 +40,8 @@ device = setup(seed=0)
 ---
 ## 1. Vectors, matrices, and shapes
 
+Almost everything a Transformer does is a matrix product. The hard part is rarely the arithmetic; it's keeping track of which dimension meets which. So we start with the picture that the rest of the series relies on.
+
 ### 📐 Notation
 
 | Symbol | Meaning | Shape |
@@ -49,9 +53,41 @@ device = setup(seed=0)
 | $\lVert\mathbf{x}\rVert = \sqrt{\mathbf{x}\cdot\mathbf{x}}$ | length (L2 norm) | `()` |
 | $\cos(\mathbf{x},\mathbf{y}) = \dfrac{\mathbf{x}\cdot\mathbf{y}}{\lVert\mathbf{x}\rVert\,\lVert\mathbf{y}\rVert}$ | cosine similarity, from −1 to 1 | `()` |
 
-A linear layer computes $\mathbf{y} = \mathbf{x}W + \mathbf{b}$ with $W$ of shape `(d_in, d_out)`. PyTorch stores `nn.Linear.weight` with the shape `(d_out, d_in)` and computes `x @ weight.T`. The math is the same. Only the stored layout is different.
+### A matrix product is a grid of dot products
 
-The dot product measures how much two vectors point in the same direction, multiplied by their lengths. Attention (notebook 01) uses the dot product to decide which tokens are related.
+Here is the one picture to keep in your head. To get entry $(i, k)$ of $C = AB$, take row $i$ of $A$, take column $k$ of $B$, multiply them pair by pair, and add up:
+
+![A 2x3 matrix times a 3x2 matrix: row 1 of A meets column 1 of B to give the entry 13 at row 1, column 1](figures/00/matmul_rows_cols.png)
+
+Look at the highlighted row and column on the left: $0 \cdot 0 + 1 \cdot 1 + 3 \cdot 4 = 13$. Every entry of $C$ is one dot product like this, so a product of an `(n, k)` and a `(k, m)` matrix computes all $n \cdot m$ dot products at once. That's also why the inner sizes must agree: the $k$ numbers of a row need $k$ partners in the column. The right panel shows the batched version that PyTorch uses everywhere. Extra leading dimensions just mean "do this many independent products side by side".
+
+### A linear layer, and why PyTorch stores it transposed
+
+A linear layer computes $\mathbf{y} = \mathbf{x}W + \mathbf{b}$ with $W$ of shape `(d_in, d_out)`. PyTorch stores `nn.Linear.weight` with the shape `(d_out, d_in)` and computes `x @ weight.T`. The math is the same; only the stored layout is different.
+
+![The same linear layer as y = x W and as y = x @ weight.T, with each output as one dot product](figures/00/linear_layout.png)
+
+The figure shows why the PyTorch layout is natural: row $j$ of `weight` is exactly the set of weights that output $j$ uses, so $y_j = \mathbf{x} \cdot \texttt{weight}[j] + b_j$. When you later read "the row of $W_U$ for token 42", this is the row it means.
+
+### Dot products and cosines
+
+The dot product measures how much two vectors point the same way, multiplied by their lengths. Attention (notebook 01) uses it to decide which tokens are related: a query and a key with a large dot product "match".
+
+Sometimes the lengths get in the way. If you want to know only whether two vectors point in the same direction, divide out the lengths, and you get the cosine. A neat consequence: if you first scale every row to length 1, a plain matrix product gives you all the cosines.
+
+![Rows of A and B drawn as arrows, scaled to length 1, and the 3x2 matrix of cosines from one product](figures/00/cosine_example.png)
+
+Read the result matrix $S$ row by row. `A[0] = (1, 0)` points the same way as `B[0] = (2, 0)`, so their cosine is 1, even though `B[0]` is twice as long: the cosine ignores length. `A[1] = (1, 1)` sits at 45° from both rows of `B`, and $\cos 45° = 0.707$. The last row is the awkward case. `A[2] = (0, 0)` has no direction at all, and dividing by its length would be $0/0$. We decide that its cosines are 0.
+
+That decision costs something. The cosine of a zero vector isn't really 0, it's undefined; we pick 0 because it's harmless downstream and NaN isn't. And the cosine throws away length on purpose. Attention uses the raw dot product, so in notebook 01 a long key gets larger scores, positive or negative.
+
+### Dividing each row by its own length
+
+The normalisation step is a small trap. You need one length per row, and the division must line up each length with its own row:
+
+![Dividing a (2, 3) matrix by norms of shape (2, 1) works; norms of shape (2,) line up against the wrong dimension](figures/00/keepdim.png)
+
+On the left, the norms have shape `(2, 1)`, so they stretch along the row and each row gets divided by its own length. On the right, the norms have shape `(2,)`. PyTorch lines shapes up from the right (more on this rule below), so `(2,)` meets the 3 columns of `A`. Here that's an error. If `A` were square, it would silently divide each **column** by the wrong length, which is much worse.
 
 ### ✍️ Exercise 1 ⭐ — cosine similarity for two sets of vectors
 
@@ -74,13 +110,13 @@ def cosine_matrix(A, B, eps=1e-8):
     # <<<
 
 %% hint
-The cosine is the dot product of the two vectors after you divide each vector by its length. Thus, if you first scale each row of `A` and of `B` to the length 1, only dot products remain. Entry `(i, j)` of a matrix product is the dot product of row `i` of the first matrix with column `j` of the second. Thus one matrix multiplication gives all $n \cdot m$ dot products at the same time.
+The cosine is just the dot product of the two vectors after each one is scaled to length 1. So if you first scale every row of `A` and of `B` to length 1, only dot products remain. And entry `(i, j)` of a matrix product is the dot product of row `i` of the first matrix with column `j` of the second, which is why one matrix multiplication gives all $n \cdot m$ of them at once (the third figure above).
 
 %% hint
-Each row must be divided by its own length, so you need one length for each row, with the shape `(n, 1)`. Then broadcasting divides each row of the `(n, d)` matrix by its own length. `A.norm(dim=-1)` gives the shape `(n,)`. The argument `keepdim=True` keeps the reduced dimension as size 1. Without it, broadcasting matches `(n,)` against the last dimension `d`, which is wrong.
+Each row must be divided by its own length, so you need one length per row, with the shape `(n, 1)`. Broadcasting then divides each row of the `(n, d)` matrix by its own length. `A.norm(dim=-1)` gives the shape `(n,)`; the argument `keepdim=True` keeps the reduced dimension as size 1. Without it, broadcasting lines `(n,)` up against the last dimension `d`, which is the wrong one (the `keepdim` figure above).
 
 %% hint
-A zero row has the length 0, and `0 / 0` is NaN. If you make each length at least `eps` (for example with `clamp_min`), then a zero row stays a zero row, and its dot products are 0. The other rows do not change, because their lengths are much larger than `eps`.
+A zero row has length 0, and `0 / 0` is NaN. If you make each length at least `eps` (for example with `clamp_min`), then a zero row divided by `eps` stays a zero row, and its dot products are 0. The other rows don't change, because their lengths are far larger than `eps`.
 
 %% code
 # ✅ Check Exercise 1
@@ -103,15 +139,23 @@ passed(1)
 
 **Claim.** If the entries of $\mathbf{x}$ and $\mathbf{y}$ are independent with mean 0, then $\cos(\mathbf{x},\mathbf{y})$ has mean 0 and a standard deviation of about $1/\sqrt{d}$.
 
-This fact explains two later results:
+Here's the intuition. The dot product is a sum of $d$ terms $x_i y_i$, each positive or negative at random, so most of them cancel and the sum grows only like $\sqrt d$. The product of the two lengths grows like $d$. Their ratio, the cosine, therefore shrinks like $\sqrt d / d = 1/\sqrt d$. In a few thousand dimensions, two random directions are almost always close to 90° apart:
+
+![Histograms of the cosine of random pairs for d = 4, 64, and 4096, with lines at plus and minus 1/sqrt(d)](figures/00/cosine_concentration.png)
+
+In 4 dimensions the cosine can be anything; by 4096 it's squeezed into a thin spike around 0. This fact explains two later results:
 * In notebook 01, attention divides by $\sqrt{d_k}$. The reason is the same $\sqrt{d}$ growth of a dot product.
 * A model with $d = 4096$ can store many more "almost independent" directions than it has dimensions. Notebook 24 (sparse autoencoders) uses this result.
+
+Keep in mind what the claim doesn't say: it's about **random** vectors. Trained embeddings aren't random, and related tokens can have a large cosine in any dimension.
 
 <details><summary>🧮 Deep dive: why the standard deviation is 1/√d</summary>
 
 Let $x_i, y_i$ be independent with mean 0 and variance 1. Then $\mathbb{E}[x_i y_i] = 0$ and $\operatorname{Var}(x_i y_i) = \mathbb{E}[x_i^2]\,\mathbb{E}[y_i^2] = 1$. The dot product is a sum of $d$ independent terms, so its variance is $d$ and its standard deviation is $\sqrt d$. Each length $\lVert\mathbf{x}\rVert = \sqrt{\sum x_i^2}$ is close to $\sqrt d$ when $d$ is large (law of large numbers). Thus $\cos \approx (\text{a value with std }\sqrt d)/(\sqrt d\cdot\sqrt d)$, which has a standard deviation of $1/\sqrt d$.
 
 </details>
+
+The cell below measures the standard deviation for six dimensions, with 500 × 500 random pairs each.
 
 %% code
 dims = [4, 16, 64, 256, 1024, 4096]
@@ -135,7 +179,11 @@ plt.tight_layout()
 plt.show()
 
 %% md
+**Result.** The measured standard deviation sits on top of $1/\sqrt d$ at every size: 0.5003 against 0.5000 at $d = 4$, and 0.0157 against 0.0156 at $d = 4096$. On the log-log plot, the two lines are indistinguishable. The deep-dive argument isn't just roughly right; it's right to three digits.
+
 ### Shape rules for matrix multiplication and broadcasting
+
+You've seen what one matrix product computes. In real code the tensors have four or five dimensions, and the question becomes which dimensions take part. Two rules answer it.
 
 **Matrix multiplication** `A @ B` contracts the last dimension of `A` with the second-to-last dimension of `B`:
 
@@ -143,12 +191,18 @@ plt.show()
 (..., n, k) @ (..., k, m) -> (..., n, m)
 ```
 
-The leading dimensions (`...`) are batch dimensions. They follow the broadcasting rules.
+The leading dimensions (`...`) are batch dimensions, as in the right panel of the first figure. They follow the broadcasting rules.
 
-**Broadcasting** compares two shapes from the right:
-1. Two sizes are compatible if they are equal or if one of them is 1.
+**Broadcasting** is how PyTorch combines two tensors of different shapes, for example when it adds a bias of shape `(d,)` to activations of shape `(B, T, d)`. It compares the two shapes from the right:
+1. Two sizes are compatible if they're equal or if one of them is 1.
 2. A missing dimension counts as size 1.
 3. Each dimension of size 1 is repeated to the size of the other tensor. No memory is copied.
+
+![a of shape (2, 1) plus b of shape (3,) gives a (2, 3) table of all sums; below, three shape alignments, one of them an error](figures/00/broadcasting.png)
+
+The top row is a worked example. `b` has shape `(3,)`, which counts as `(1, 3)`; `a` is `(2, 1)`. Each size-1 dimension stretches to match the other tensor, and the result is a `(2, 3)` table with `a[t, 0] + b[s]` in entry `[t, s]`. The pale cells are only in the picture: PyTorch doesn't copy anything, it just reads the same numbers again (with a stride of 0). The bottom row shows the alignment step for three cases. The middle one fails because, from the right, 4 and 3 differ and neither is 1.
+
+This convenience has a cost: a broadcast never complains when two sizes happen to match by accident. The `keepdim` figure above showed such a case. When a result looks wrong, print the shapes first.
 
 | `a.shape` | `b.shape` | result of `a + b` |
 |---|---|---|
@@ -169,7 +223,20 @@ The leading dimensions (`...`) are batch dimensions. They follow the broadcastin
 
 ### `einsum`: name every index
 
-`torch.einsum` takes a string that names each index of each input. An index that is missing from the output is summed. This notation is the same as the index notation in the papers, so the series uses it often.
+Code built from `@`, `.transpose`, and `.view` hides which dimension meets which. In 4-D attention code, a wrong transpose often gives a tensor with the right shape and the wrong values, and nothing warns you.
+
+`torch.einsum` makes you say it out loud. You give it a string that names each dimension of each input with a letter. The rule is short: a letter that appears after `->` is kept as a dimension of the result; a letter that's missing after `->` is summed away. This is the same index notation that papers use, so the series uses it often.
+
+![The same x = (1, 2) and y = (3, 4) give a scalar with "i,i->", a table with "i,j->ij", and a row sum with "ij->j"](figures/00/einsum_small.png)
+
+The figure uses the same two vectors twice. With `"i,i->"`, the shared letter `i` disappears, so the entries are multiplied in pairs and summed: $1 \cdot 3 + 2 \cdot 4 = 11$. With `"i,j->ij"`, both letters survive, so nothing is summed and every pair gets its own entry. Only the output letters changed. Four cases cover everything:
+
+| Where a letter is | What `einsum` does | Example |
+|---|---|---|
+| in two inputs and in the output | a batch dimension: the inputs are paired, not summed | `b` in `"bnk,bkm->bnm"` |
+| in two inputs, not in the output | a contraction: multiply and sum | `j` in `"ij,jk->ik"` |
+| in one input and in the output | a free index: each value gets its own output entry | `i` and `j` in `"i,j->ij"` |
+| in one input, not in the output | a sum along this dimension | `i` in `"ij->j"` |
 
 | Operation | Math | `einsum` |
 |---|---|---|
@@ -180,7 +247,13 @@ The leading dimensions (`...`) are batch dimensions. They follow the broadcastin
 
 ### ✍️ Exercise 2 ⭐⭐ — four contractions with `einsum`
 
-Write each function with **one** call to `torch.einsum`. The docstring of each function gives the input shapes, the output shape, and the formula for one output entry. Do not use `@`, `.T`, or a Python loop.
+Write each function with **one** call to `torch.einsum`. The docstring of each function gives the input shapes, the output shape, and the formula for one output entry. Don't use `@`, `.T`, or a Python loop.
+
+Of the four, the attention scores (2b) matter most, because notebook 01 is built on them. Here is what that contraction does for one batch item and one head:
+
+![For one (b, h): q of shape (T, d) and k of shape (S, d) give scores of shape (T, S), with d summed away](figures/00/attention_scores_einsum.png)
+
+Each query row meets each key row, and the shared letter `d` is summed: that's one dot product per cell of the `(T, S)` score table. The letters `b` and `h` are in both inputs and in the output, so they're batch dimensions: head 3 of item 0 only ever meets head 3 of item 0. And because `einsum` matches dimensions by letter, `k` can stay in its stored `(S, d)` layout. With `@`, you'd have to transpose it first.
 
 %% code
 def batched_matmul(A, B):
@@ -222,13 +295,13 @@ def bilinear(x, W, y):
     # <<<
 
 %% hint
-First write the formula for one output entry with explicit sums, for example $C_{bnm} = \sum_k A_{bnk} B_{bkm}$. The `einsum` string is this formula without the $\sum$: each input gets one letter for each of its dimensions, and the output indices come after `->`. An index that is in the inputs but not after `->` is summed, so you never write the sum yourself.
+Start from the formula for one output entry, with the sums written out, for example $C_{bnm} = \sum_k A_{bnk} B_{bkm}$. The `einsum` string is that formula with the $\sum$ deleted: each input gets one letter per dimension, and the output letters come after `->`. A letter that's in the inputs but not after `->` is summed, so you never write the sum yourself.
 
 %% hint
-The same letter in two inputs means "the same position in this dimension". Thus a shared index that you keep in the output (the batch index, or $b$ and $h$ in 2b) is a batch dimension, and a shared index that you drop is a contraction. In 2b, $k$ is stored as `(S, d)` and not as `(d, S)`. This does not matter, because `einsum` matches dimensions by letter, not by position. Thus no transpose is necessary.
+The same letter in two inputs means "the same position along this dimension". So a shared letter that you keep in the output (the batch index, or $b$ and $h$ in 2b) is a batch dimension, and a shared letter that you drop is a contraction. In 2b, $k$ is stored as `(S, d)`, not `(d, S)`. That doesn't matter, because `einsum` matches dimensions by letter, not by position, so no transpose is needed (the last figure above).
 
 %% hint
-An index that is in only one input and also in the output is not summed and not shared, so each pair of values gets its own output entry. This is the outer product (2c). `einsum` also accepts more than two inputs, so that a chain such as $x W y$ (2d) is one sum over two indices, with no intermediate tensor in your code.
+A letter that's in only one input and also in the output is neither summed nor shared, so each pair of values gets its own output entry. That's the outer product (2c), the middle panel of the `einsum` figure. `einsum` also accepts more than two inputs, so a chain such as $x W y$ (2d) becomes one sum over two indices, with no intermediate tensor in your code.
 
 %% code
 # ✅ Check Exercise 2
@@ -254,7 +327,7 @@ passed(2)
 ---
 ## 2. Softmax, temperature, and log-sum-exp
 
-A language model outputs one real number for each token in the vocabulary. These numbers are the **logits**. Softmax changes the logits into a probability distribution.
+At every position, a language model outputs one real number for each token in the vocabulary: the **logits**. They can be anything from $-\infty$ to $+\infty$, but to sample a token or to compute a loss we need probabilities, which are positive and add up to 1. Softmax is the bridge.
 
 ### 📐 Notation
 
@@ -266,13 +339,19 @@ A language model outputs one real number for each token in the vocabulary. These
 | $\tau > 0$ | temperature. Sampling uses $\operatorname{softmax}(\mathbf{z}/\tau)$. | scalar |
 | $\operatorname{LSE}(\mathbf{z}) = \log \sum_j e^{z_j}$ | log-sum-exp, the log of the softmax denominator | scalar |
 
-Two facts make softmax easy to compute safely:
+### Softmax in two steps
+
+The formula does two things. `exp` turns every logit into a positive number, and dividing by the sum makes the numbers add up to 1:
+
+![Logits (2, 1, 0), then exp gives (7.389, 2.718, 1.000), then dividing by 11.107 gives (0.665, 0.245, 0.090)](figures/00/softmax_steps.png)
+
+Look at the ratio of the first two probabilities: $0.665 / 0.245 = 2.718 = e$. A gap of 1 between two logits always becomes a factor of $e$ between their probabilities, whatever the logits are. So only the **differences** between logits matter, and that gives us the first of two facts that make softmax easy to compute safely:
 * **Shift invariance:** $\operatorname{softmax}(\mathbf{z} - c) = \operatorname{softmax}(\mathbf{z})$ for each constant $c$.
 * **Log-softmax:** $\log \operatorname{softmax}(\mathbf{z})_i = z_i - \operatorname{LSE}(\mathbf{z})$.
 
 ### 🔬 Test the claim: the naive formula fails
 
-In float32, `exp(x)` is `inf` when $x > 88.7$. A logit of 100 is normal at the start of training or after you divide by a small temperature.
+The formula above is fine on paper and fragile in a computer. In float32, `exp(x)` is `inf` when $x > 88.7$. A logit of 100 is normal at the start of training or after you divide by a small temperature. The cell below feeds the logits 1000, 1001, 1002 to the formula as written.
 
 %% code
 def naive_softmax(z):
@@ -287,6 +366,20 @@ largest_float32 = torch.finfo(torch.float32).max
 print("largest x with finite exp(x) in float32 ≈", math.log(largest_float32))
 
 %% md
+**Result.** The naive version returns three NaNs. `exp(1000)` is `inf`, and `inf / inf` is NaN. The frustrating part is that the right answer isn't extreme at all: `torch.softmax` gives 0.0900, 0.2447, and 0.6652, the same probabilities as $\mathbf{z} = (2, 1, 0)$ in reverse order, because only the differences matter. The overflow is purely an artefact of the order of operations.
+
+### The fix: subtract the largest logit first
+
+Shift invariance lets us subtract any constant from all the logits for free. The smart choice is the largest logit, $c = \max_j z_j$. Then the largest exponent is $e^0 = 1$, and every other one lies between 0 and 1, so nothing can overflow:
+
+![Left: exp overflows float32 past 88.7. Middle: z minus its max gives exps between 0 and 1. Right: a -inf logit gets probability 0](figures/00/stable_softmax.png)
+
+The middle panel is the worked example. After subtracting $c = 1002$, the exponents are $(-2, -1, 0)$, the exps are $(0.135, 0.368, 1.000)$ with sum 1.503, and dividing gives exactly `torch.softmax`'s answer. For LSE you have to add $c$ back, because LSE isn't shift invariant: $\operatorname{LSE}(\mathbf{z}) = c + \log 1.503 = 1002.408$.
+
+The right panel shows a bonus. Attention masks a position by setting its logit to $-\infty$, and the shifted formula handles that with no special code: the max is 3, $e^{-\infty - 3} = 0$, so the masked entry gets probability exactly 0.
+
+What the shift doesn't fix: if **every** entry of a row is $-\infty$, the max is $-\infty$ too, and $-\infty - (-\infty)$ is NaN. That's why the exercise assumes at least one finite entry per row.
+
 ### ✍️ Exercise 3 ⭐⭐ — a stable softmax and log-sum-exp
 
 Write `stable_logsumexp` and `stable_softmax` from the two facts above. Both functions work along the dimension `dim` of a tensor `z` of any shape.
@@ -323,13 +416,13 @@ def stable_softmax(z, dim=-1):
     # <<<
 
 %% hint
-`exp` overflows only when its input is large. Shift invariance lets you subtract any constant $c$ from all logits of a row, and the softmax does not change. If $c$ is the largest logit of the row, then each exponent is at most $e^0 = 1$, so no value can overflow. For LSE, the same shift gives $\operatorname{LSE}(\mathbf{z}) = c + \operatorname{LSE}(\mathbf{z} - c)$, so you must add $c$ back at the end.
+`exp` only overflows when its input is large. Shift invariance lets you subtract any constant $c$ from all logits of a row without changing the softmax. If $c$ is the largest logit of the row, every exponent is at most $e^0 = 1$, so nothing can overflow. For LSE, the same shift gives $\operatorname{LSE}(\mathbf{z}) = c + \operatorname{LSE}(\mathbf{z} - c)$, so you must add $c$ back at the end.
 
 %% hint
-The maximum and the sum must be one value for each row, and the row is the dimension `dim`. If you keep this dimension as size 1 (`keepdim=True` in `amax` and in `sum`), then broadcasting subtracts and divides correctly for any `dim`. `torch.max` returns two tensors (the values and the indices), so `amax` is simpler here. Only `stable_logsumexp` must remove `dim` from its result, at the end (for example with `squeeze`).
+The maximum and the sum must be one value per row, and "the row" is the dimension `dim`. If you keep that dimension as size 1 (`keepdim=True` in `amax` and in `sum`), broadcasting subtracts and divides correctly for any `dim`, for the same reason as in Exercise 1. `torch.max` returns two tensors (the values and the indices), so `amax` is simpler here. Only `stable_logsumexp` must remove `dim` from its result, at the very end (for example with `squeeze`).
 
 %% hint
-You do not need special code for `-inf`. If at least one entry of the row is finite, the maximum $c$ is finite, and $e^{-\infty - c} = 0$. Thus the masked entry adds 0 to the sum and gets the probability 0. If you replace `-inf` with a large negative number, the probability is small, but not exactly 0.
+You don't need special code for `-inf`. If at least one entry of the row is finite, the maximum $c$ is finite, and $e^{-\infty - c} = 0$. So the masked entry adds 0 to the sum and gets probability 0. If you replaced `-inf` with a large negative number instead, the probability would be small but not exactly 0.
 
 %% code
 # ✅ Check Exercise 3
@@ -367,17 +460,33 @@ Thus softmax is the gradient of a smooth max. A hard max has the gradient one-ho
 
 </details>
 
+### LSE is a smooth max, and softmax is its slope
+
+The deep dive packs a lot into a few lines, so here it is as a picture, with two logits $(x, 0)$:
+
+![Left: LSE(x, 0) runs between max(x, 0) and max + log 2. Right: its slope is a smooth S-curve, while the slope of max jumps from 0 to 1](figures/00/lse_smooth_max.png)
+
+On the left, LSE hugs the hard maximum, never below it and never more than $\log V = \log 2$ above it. On the right are the slopes. The slope of the hard max is a step: 0 on one side, 1 on the other, and no information about how close the call was. The slope of LSE is softmax, a smooth curve that's never exactly flat. That's the property training needs, as the next section argues.
+
 ### 🧭 Why softmax?
 
-The network needs a map from any real vector to a probability distribution. The map must be differentiable, positive, and must keep the order of the logits.
-* **Hard max (argmax):** not differentiable, so there is no gradient signal.
-* **Normalize by the sum ($z_i/\sum z_j$):** fails for negative logits.
-* **Sparsemax** (Martins and Astudillo, 2016): gives exact zeros. Some attention research uses it, but its gradient is zero for all tokens outside the support.
+The network needs a map from any real vector to a probability distribution. The map must be differentiable, positive, and must keep the order of the logits. The candidates fail in instructive ways:
+* **Hard max (argmax):** not differentiable, so there's no gradient signal (the step in the right panel above).
+* **Normalize by the sum ($z_i/\sum z_j$):** fails for negative logits, which would give negative "probabilities".
+* **Sparsemax** (Martins and Astudillo, 2016): gives exact zeros. Some attention research uses it, but its gradient is zero for all tokens outside the support, so those tokens can't learn their way back in.
 * **Softmax:** the gradient of LSE (see the deep dive). Its log has the simple form $z_i - \operatorname{LSE}$, so the cross-entropy loss and its gradient are cheap (Section 3). Softmax is also the standard link function for a categorical distribution in statistics.
+
+The price of softmax is that it's never exactly sparse: every token keeps some probability, however tiny. For sampling, that's what temperature and the truncation tricks of notebook 17 deal with.
 
 ### 🔬 Test the claim: temperature moves between argmax and uniform
 
-When $\tau \to 0$, $\operatorname{softmax}(\mathbf{z}/\tau)$ becomes one-hot on the argmax. When $\tau \to \infty$, it becomes uniform. Notebook 17 uses temperature for sampling.
+Dividing the logits by $\tau$ multiplies every gap between them by $1/\tau$. A small $\tau$ makes the gaps huge, so the largest logit takes everything. A large $\tau$ shrinks the gaps toward 0, so all tokens look alike:
+
+![softmax(z / tau) for z = (2, 1, 0) as tau goes from 0.05 to 100: one-hot at small tau, uniform 1/3 at large tau](figures/00/temperature_curves.png)
+
+With $\mathbf{z} = (2, 1, 0)$, the top token's probability goes from 0.867 at $\tau = 0.5$ to 0.665 at $\tau = 1$, 0.506 at $\tau = 2$, and 0.367 at $\tau = 10$, on its way to $1/3$. So when $\tau \to 0$, $\operatorname{softmax}(\mathbf{z}/\tau)$ becomes one-hot on the argmax; when $\tau \to \infty$, it becomes uniform. Notice what temperature never does: the curves never cross, so the order of the tokens, and the greedy (argmax) choice, stays the same at every $\tau > 0$. Notebook 17 uses temperature for sampling.
+
+The cell below shows the same effect as bar charts, for five logits and five temperatures.
 
 %% code
 z = torch.tensor([2.0, 1.0, 0.5, 0.0, -1.0])
@@ -392,8 +501,12 @@ plt.tight_layout()
 plt.show()
 
 %% md
+**Result.** At $\tau = 0.1$ the leftmost bar takes almost all the mass, at $\tau = 10$ the five bars are nearly level, and in between the shape changes smoothly while the order of the bars never does.
+
 ---
 ## 3. Probability, entropy, cross-entropy, and KL divergence
+
+We now have probabilities. The next question is how to score them. A model that says "the next token is *cat*" with 90% confidence should lose more when it's wrong than one that said 30%. Counting correct guesses can't see that difference. Information theory gives us the right tool, and it turns out to be exactly the loss that every language model trains on.
 
 ### 📐 Notation
 
@@ -406,10 +519,32 @@ plt.show()
 | $\log$ | the natural log. The unit is **nats**. With $\log_2$ the unit is **bits**. 1 nat = 1.4427 bits. |
 | $0 \log 0$ | defined as 0 |
 
-The three quantities have one identity:
+### The idea: surprise is −log of the probability
+
+Call the **surprise** of an outcome $-\log q_i$, where $q_i$ is the probability you gave it. All three quantities in the table are averages of surprise:
+
+![Left: the curve -log q, from 0 at q = 1 up to infinity at q = 0. Right: H(p) = 0.693 and H(p, q) = 0.916 = H(p) + KL, with KL = 0.223](figures/00/surprise_kl.png)
+
+The left panel shows why this definition is a good one. An outcome you were sure of ($q = 1$) costs nothing. Every halving of the probability adds the same $\log 2 = 0.693$ nats (1 bit), and an outcome you said was impossible costs infinitely much. So confident mistakes are punished hard, which is what we wanted.
+
+The right panel is a worked example: the first row of the check cell of Exercise 4, with $p = (0.5, 0.5, 0)$ and $q = (0.4, 0.4, 0.2)$.
+* $H(p) = 0.5 \cdot 0.693 + 0.5 \cdot 0.693 + 0 = 0.693$. (The third outcome never happens, so $0 \log 0 = 0$ drops it.)
+* $H(p, q) = 0.5 \cdot 0.916 + 0.5 \cdot 0.916 + 0 \cdot 1.609 = 0.916$, because $-\log 0.4 = 0.916$.
+* $D_{\mathrm{KL}}(p\Vert q) = 0.916 - 0.693 = 0.223$.
+
+The model $q$ wastes 0.2 of its probability on outcome 2, which never occurs. So it gives the real outcomes less than $p$ does, and it pays 0.223 extra nats on every sample. That stacking is the one identity that ties the three together:
 $$H(p, q) = H(p) + D_{\mathrm{KL}}(p\,\Vert\,q).$$
 
-The training loss of a language model is a cross-entropy. The target $p$ is one-hot on the true next token $y$. Thus the loss is $-\log q_y$, the **negative log-likelihood** of the true token.
+KL looks like a distance, but it isn't one: $D_{\mathrm{KL}}(p\Vert q) \ne D_{\mathrm{KL}}(q\Vert p)$ in general. In the example, $D_{\mathrm{KL}}(q\Vert p)$ is infinite, because $q$ puts probability 0.2 where $p$ has 0. So the order of the arguments matters, and notebook 22 is careful to use $D_{\mathrm{KL}}(\pi\,\Vert\,\pi_{\text{ref}})$.
+
+### The training loss: cross-entropy against a one-hot target
+
+The training loss of a language model is a cross-entropy. At each position, the target $p$ is one-hot on the true next token $y$, so the sum keeps a single term, and the loss is $-\log q_y$: the **negative log-likelihood** of the true token. Combine that with the log-softmax identity of Section 2, and you never need the softmax at all:
+$$-\log q_y = -(z_y - \operatorname{LSE}(\mathbf{z})) = \operatorname{LSE}(\mathbf{z}) - z_y.$$
+
+![Three rows of logits with their targets: the LSE of each row, minus the logit of the true token, gives the loss of each row, then the mean](figures/00/cross_entropy_gather.png)
+
+Row 0 uses the same numbers as the check cell of Exercise 5, $\mathbf{z} = (1, 2, 0.5)$ and $y = 1$. Its LSE is $\log(2.718 + 7.389 + 1.649) = \log 11.756 = 2.464$, the true logit is 2, and the loss is 0.464. You can double-check: $\operatorname{softmax}(\mathbf{z})_1 = 7.389 / 11.756 = 0.629$, and $-\log 0.629 = 0.464$. For a batch, each row needs just one LSE and one "gathered" logit, and the loss is the mean. With $V = 50\,257$, skipping the other $V - 1$ probabilities is a real saving.
 
 ### ✍️ Exercise 4 ⭐⭐ — entropy, cross-entropy, and KL
 
@@ -455,13 +590,13 @@ def cross_entropy_from_logits(logits, targets):
     # <<<
 
 %% hint
-The plain formula `p * p.log()` gives `0 * (-inf) = NaN` for each outcome with $p_i = 0$. The math says that this term is 0, so you need an operation that knows the rule $0 \log 0 = 0$. `torch.xlogy(x, y)` computes $x \log y$ and returns 0 when $x = 0$, also when $y = 0$. This is exactly the term of each sum in this exercise.
+The plain formula `p * p.log()` gives `0 * (-inf) = NaN` for each outcome with $p_i = 0$. The math says that term is 0, so you need an operation that knows the rule $0 \log 0 = 0$. `torch.xlogy(x, y)` computes $x \log y$ and returns 0 when $x = 0$, even when $y = 0$, which is exactly the term of each sum in this exercise.
 
 %% hint
-Write KL as one sum of two terms, $p_i \log p_i - p_i \log q_i$, so that each term is an `xlogy`. If you compute `xlogy(p, p / q)` instead, then $p_i = 0$ and $q_i = 0$ gives `0 / 0 = NaN` inside the call, and `xlogy` cannot repair it.
+Write KL as one sum of two terms, $p_i \log p_i - p_i \log q_i$, so that each term is an `xlogy`. If you compute `xlogy(p, p / q)` instead, then $p_i = 0$ and $q_i = 0$ give `0 / 0 = NaN` inside the call, before `xlogy` gets a chance to apply its rule.
 
 %% hint
-For 4c, the target $p$ is one-hot, so the sum $-\sum_i p_i \log q_i$ keeps only one term: $-\log q_y = \operatorname{LSE}(\mathbf{z}) - z_y$. Thus you do not need the full softmax. You need two things for each row: the LSE of the row, and the logit of the true token. To select one entry from each row with an index tensor, use `logits.gather(1, ...)` or "advanced indexing" with a row index and a column index. `logits[:, targets]` is wrong: it selects all `N` columns for each row, so its shape is `(N, N)`.
+For 4c, the target $p$ is one-hot, so the sum $-\sum_i p_i \log q_i$ keeps only one term: $-\log q_y = \operatorname{LSE}(\mathbf{z}) - z_y$. So you don't need the full softmax, just two numbers per row: the LSE of the row and the logit of the true token (the figure above). To pick one entry from each row with an index tensor, use `logits.gather(1, ...)` or "advanced indexing" with a row index and a column index. Watch out: `logits[:, targets]` is wrong, because it selects all `N` target columns for every row, so its shape is `(N, N)`.
 
 %% code
 # ✅ Check Exercise 4
@@ -495,13 +630,24 @@ passed(4)
 %% md
 ### Why the next-token loss is the negative log-likelihood
 
-A language model gives the probability of a sequence $x_0, x_1, \dots, x_{T-1}$ with the chain rule of probability:
+Why should a language model be trained on exactly this loss? Because of how it assigns probability to a whole text. It does it with the chain rule of probability, one token at a time:
 $$q_\theta(x_0, \dots, x_{T-1}) = \prod_{t=0}^{T-1} q_\theta(x_t \mid x_{<t}).$$
-Here $\theta$ is the set of model weights and $x_{<t}$ is the prefix $x_0, \dots, x_{t-1}$.
+Here $\theta$ is the set of model weights and $x_{<t}$ is the prefix $x_0, \dots, x_{t-1}$. For the text "the cat sat":
 
-**Maximum likelihood** selects the $\theta$ that gives the training data the highest probability. The log changes the product into a sum. A minus sign changes "maximize" into "minimize":
+```
+position t   prefix x_<t     the model predicts    probability of the true token
+0            (empty)         "the"                 q(the)
+1            the             "cat"                 q(cat | the)
+2            the cat         "sat"                 q(sat | the cat)
+
+q(the cat sat) = q(the) · q(cat | the) · q(sat | the cat)
+```
+
+Each factor is one softmax output of the model, at one position.
+
+**Maximum likelihood** picks the $\theta$ that gives the training data the highest probability. A product of thousands of numbers below 1 underflows any float, so we take the log, which turns the product into a sum of $T$ terms. A minus sign turns "maximize" into "minimize", and dividing by $T$ makes it an average:
 $$\mathcal{L}(\theta) = -\frac{1}{T}\sum_{t=0}^{T-1} \log q_\theta(x_t \mid x_{<t}).$$
-Each term is the cross-entropy between a one-hot target and the model distribution at position $t$. This is the loss that `F.cross_entropy` computes in every training loop of this series.
+Each term is the cross-entropy between a one-hot target and the model distribution at position $t$. This is the loss that `F.cross_entropy` computes in every training loop of this series. As a bonus, one sequence of length $T$ gives $T$ loss terms, so the model learns from every position in parallel.
 
 <details><summary>🧮 Deep dive: minimizing cross-entropy gives the data distribution (Gibbs' inequality and the MLE of a categorical)</summary>
 
@@ -515,9 +661,19 @@ Equality holds only when $q = p$.
 
 </details>
 
+### What the best model looks like
+
+The deep dive proves that the loss is lowest when the model's probabilities equal the frequencies in the data. Here is the smallest example that shows it. You flip a coin four times and see heads, heads, heads, tails. A model that says "heads with probability $q_0$" has the mean loss $-\tfrac{1}{4}(3 \log q_0 + \log(1 - q_0))$:
+
+![Left: the mean loss of four coin flips against q0, lowest at q0 = 3/4. Right: the learned probabilities match the sample frequencies, not the hidden distribution](figures/00/mle_frequencies.png)
+
+On the left, $q_0 = 0.5$ is too unsure (loss 0.693), and $q_0 = 0.9$ is too sure: the one tails flip costs it $-\log 0.1 = 2.303$ nats (loss 0.655). The minimum is at $q_0 = 3/4$, the frequency of heads, with loss 0.562, which is exactly the entropy of $(0.75, 0.25)$. That's Step 2 of the deep dive: at the minimum, the KL term is 0.
+
+The right panel previews the next cell, and its point is a limitation. The minimum gives the frequencies of the **training sample**, not the true distribution behind it. With a finite sample, they differ: the hidden probability of outcome 1 is 0.25, but the model learns 0.267, because that's what the 2000 samples showed.
+
 ### 🔬 Test the claim: gradient descent on the cross-entropy finds the frequencies
 
-The cell takes 2000 samples from a hidden distribution. It then trains free logits with your `cross_entropy_from_logits`. The learned probabilities must be equal to the sample frequencies (Step 3), and the loss must go down to the entropy of the samples (Step 2).
+The cell takes 2000 samples from a hidden distribution. It then trains free logits with your `cross_entropy_from_logits`. The learned probabilities must equal the sample frequencies (Step 3), and the loss must go down to the entropy of the samples (Step 2).
 
 %% code
 torch.manual_seed(0)
@@ -545,10 +701,14 @@ print(
 )
 
 %% md
+**Result.** The learned softmax matches the sample frequencies to every printed digit, (0.5, 0.267, 0.1285, 0.0675, 0.037), and the final loss, 1.2667 nats, equals the entropy of those frequencies. Both predictions of the deep dive hold. Nothing told the optimiser about frequencies; minimising the cross-entropy found them on its own.
+
 ### Two numbers to remember for later notebooks
 
-* **A uniform model has the loss $\log V$.** If the model gives each of the $V$ tokens the probability $1/V$, the loss is $-\log(1/V) = \log V$. For the GPT-2 vocabulary ($V = 50\,257$) this is 10.82 nats. A new model at step 0 starts near this value. If your loss at step 0 is far from $\log V$, examine the initialization.
-* **Perplexity** is $e^{\mathcal{L}}$. A model with perplexity 20 is as uncertain as a uniform choice between 20 tokens. Notebook 04 explains why perplexity values from different tokenizers cannot be compared, and gives bits-per-byte as the fix.
+* **A uniform model has the loss $\log V$.** If the model gives each of the $V$ tokens the probability $1/V$, the loss is $-\log(1/V) = \log V$. For the GPT-2 vocabulary ($V = 50\,257$) this is 10.82 nats. A freshly initialised model at step 0 should start near this value. If your loss at step 0 is far from $\log V$, look at the initialization before anything else.
+* **Perplexity** is $e^{\mathcal{L}}$. A model with perplexity 20 is as uncertain as a uniform choice between 20 tokens. Notebook 04 explains why perplexity values from different tokenizers can't be compared, and gives bits-per-byte as the fix.
+
+The cell below computes $\log V$ and checks the first claim on an untrained output layer.
 
 %% code
 V = 50257
@@ -566,10 +726,20 @@ print(
 )
 
 %% md
+**Result.** $\log V = 10.825$ nats (15.617 bits), and the untrained linear head gives a loss of 10.822. Small random weights make all logits nearly equal, so the model starts out almost exactly uniform. The rule carries over to any vocabulary: notebook 03 uses $V = 1024$, so its loss at step 0 should be near $\ln 1024 = 6.93$.
+
 ---
 ## 4. The chain rule and autograd
 
-Training needs the gradient of the loss with respect to millions of weights. **Automatic differentiation** (autograd) computes all of them in one backward pass through the **computation graph**. In this section you write a small autograd engine. It is a scalar version of `torch.autograd`, in the style of Karpathy's micrograd.
+Training needs the gradient of the loss with respect to every weight, and a model has millions of them. Working out each derivative by hand is out of the question, and nudging each weight separately to see what happens would take millions of forward passes per step.
+
+**Automatic differentiation** (autograd) gets all of them in one backward pass. During the forward pass, it records each operation as a node of a **computation graph**. Then it walks the graph backward from the loss, applying the chain rule at each node. In this section you write a small autograd engine. It's a scalar version of `torch.autograd`, in the style of Karpathy's micrograd.
+
+Here's the smallest graph that shows every idea, $L = a \cdot b + a$ with $a = 2$ and $b = 3$:
+
+![The graph of L = a*b + a: values flow forward, and each operation sends a gradient back to its inputs; a.grad = 1 + 3 = 4](figures/00/autograd_simple.png)
+
+Follow the red labels from right to left. The `+` node passes its gradient unchanged to both inputs, so `c` and `a` each receive 1. The `*` node sends each input the **other** input's value times its own gradient: `a` receives $b \cdot 1 = 3$ and `b` receives $a \cdot 1 = 2$. Now notice that `a` is used twice, so it receives two contributions, and its gradient is their sum: $1 + 3 = 4$. Check it with calculus: $\partial L/\partial a = b + 1 = 4$ and $\partial L/\partial b = a = 2$.
 
 ### 📐 Notation
 
@@ -580,14 +750,28 @@ Training needs the gradient of the loss with respect to millions of weights. **A
 | local derivative $\partial v / \partial u$ | the derivative of one operation with respect to one input. For $v = a \cdot b$: $\partial v/\partial a = b$. |
 | upstream gradient | $\partial L / \partial v$, which arrives at $v$ from the nodes after it |
 
-**The multivariable chain rule.** If $u$ is used by several nodes $v_1, \dots, v_k$, then
+**The multivariable chain rule.** The figure's "a is used twice" is the general rule. If $u$ is used by several nodes $v_1, \dots, v_k$, then
 $$\frac{\partial L}{\partial u} = \sum_{j=1}^{k} \frac{\partial L}{\partial v_j}\,\frac{\partial v_j}{\partial u}.$$
-Gradients **accumulate**. For this reason the engine uses `+=` and not `=`. It is also the reason that PyTorch needs `optimizer.zero_grad()` before each step.
+Gradients **accumulate**. That's why the engine uses `+=` and not `=`, and it's also the reason PyTorch needs `optimizer.zero_grad()` before each step: otherwise this step's gradient adds onto the last one.
 
 **The backward pass:**
 1. Sort the nodes in topological order, so that each node comes after its parents.
 2. Set `L.grad = 1`.
 3. Go through the nodes in **reverse** order. Each node adds (upstream gradient × local derivative) to the `grad` of each parent.
+
+The order in step 3 matters. A node may pass its gradient on only once its own gradient is complete, that is, once every node that uses it has reported. Here's the trace for the graph above, with the topological order `a, b, c, L`:
+
+| step | what the node adds to its parents | `a.grad` | `b.grad` | `c.grad` | `L.grad` |
+|---|---|---|---|---|---|
+| start | every grad is 0 | 0 | 0 | 0 | 0 |
+| set `L.grad = 1` | $\partial L/\partial L = 1$ | 0 | 0 | 0 | 1 |
+| `L._backward` (+) | `c.grad += 1`, `a.grad += 1` | 1 | 0 | 1 | 1 |
+| `c._backward` (*) | `a.grad += 3 · 1`, `b.grad += 2 · 1` | 4 | 2 | 1 | 1 |
+| `b`, `a` | leaves: nothing to do | 4 | 2 | 1 | 1 |
+
+If `c` ran before `L`, `c.grad` would still be 0, and `a` and `b` would receive nothing from it. And if the second step used `=` instead of `+=`, `a.grad` would end at 3. Those are the two classic bugs, and the check cell is built to catch both.
+
+What autograd doesn't do: it never finds a formula for the derivative. It computes the numeric value of the gradient at the current inputs, and nothing else.
 
 ### ✍️ Exercise 5 ⭐⭐⭐ — write `Value`
 
@@ -609,6 +793,12 @@ The API of a node:
 * `node._backward()` adds the part of `node.grad` that goes to each parent into `parent.grad`. It reads `node.grad` when you call it, not when the node is made.
 
 `backward()` is called on the output node $L$. When it returns, each node in the graph has its correct `grad`.
+
+The check cell compares your engine with `torch.autograd` on a bigger graph, in which `a` takes part in three operations (one of them, $a \cdot a$, uses it twice) and `b` in three. Here it is, with the value and the gradient that each node should end up with:
+
+![The computation graph of the check cell, with the data and grad of every node; a.grad = -4.2201 and b.grad = -0.7935](figures/00/autograd_check_graph.png)
+
+Look at the leaf `a` on the left. Its four uses send it $0.6604$ (through $a \cdot b$), $-0.8805$ (through $a^2$), and $-4$ (through $a \cdot a$, which uses `a` twice), and the sum is $-4.2201$. If any of these contributions overwrote another instead of adding to it, the check would fail.
 
 %% code
 class Value:
@@ -764,16 +954,16 @@ class Value:
         return Value(other) / self
 
 %% hint
-Each `_backward` is one term of the chain rule: the parent gets (upstream gradient) × (local derivative). The upstream gradient is `out.grad`, and the local derivative comes from the table. Use `+=` and not `=`, because a parent can be used by several nodes. Each of these nodes adds its own term of the sum $\sum_j \frac{\partial L}{\partial v_j}\frac{\partial v_j}{\partial u}$. In the check cell, `a` is used three times, so `=` gives a wrong `a.grad`.
+Each `_backward` is one term of the chain rule: the parent gets (upstream gradient) × (local derivative). The upstream gradient is `out.grad`, and the local derivative comes from the table. Use `+=` and not `=`, because a parent can be used by several nodes, and each of them adds its own term of the sum $\sum_j \frac{\partial L}{\partial v_j}\frac{\partial v_j}{\partial u}$. In the check cell, `a` is used by three operations, so `=` gives a wrong `a.grad`.
 
 %% hint
-The closure can read the values of the forward pass, because it is defined inside the operation: `self`, `other`, `out`, and `k`. For `exp`, the local derivative $e^x$ is the forward result, so `out.data` already has it, and you do not compute `exp` a second time. For `x ** k`, `k` is a plain number, not a node. Thus only `self` gets a gradient.
+The closure can read the values of the forward pass, because it's defined inside the operation: `self`, `other`, `out`, and `k` are all in scope. For `exp`, the local derivative $e^x$ is the forward result itself, so `out.data` already holds it, and you don't need to compute `exp` a second time. For `x ** k`, `k` is a plain number, not a node, so only `self` gets a gradient.
 
 %% hint
-In `backward`, a node can send its gradient to its parents only when its own `grad` is complete. Its `grad` is complete when all nodes that use it are done. A topological order puts each node after its parents, so the reversed order puts each node after all nodes that use it. A depth-first search makes this order: a recursive function first visits all parents of a node, then appends the node. The output node is appended last.
+In `backward`, a node may send its gradient to its parents only when its own `grad` is complete, which is when every node that uses it is done. A topological order puts each node after its parents, so the **reversed** order puts each node after all the nodes that use it. A depth-first search builds this order: a recursive function first visits all the parents of a node, then appends the node. The output node ends up last.
 
 %% hint
-The `visited` set is necessary, because the same node can be reached on several paths (`a` in the check cell). If the list contains a node two times, its `_backward` runs two times, and it adds its gradient to its parents two times. The values are then too large, and the check against `torch.autograd` fails.
+The `visited` set is necessary, because the same node can be reached along several paths (`a` in the check cell). If the list contains a node twice, its `_backward` runs twice and adds its gradient to its parents twice. The gradients come out too large, and the check against `torch.autograd` fails.
 
 %% code
 # ✅ Check Exercise 5: compare with torch.autograd on an expression that uses `a` three times
@@ -822,11 +1012,15 @@ print(
 )
 
 %% md
-The last test shows an important result. **The gradient of the cross-entropy with respect to the logits is $\operatorname{softmax}(\mathbf{z}) - \text{onehot}(y)$.** The gradient is bounded between −1 and 1, and it is zero only when the model gives the true token the probability 1.
+The last test hides an important result. **The gradient of the cross-entropy with respect to the logits is $\operatorname{softmax}(\mathbf{z}) - \text{onehot}(y)$.**
+
+![softmax(z) = (0.2312, 0.6285, 0.1402) minus onehot(1) gives the gradient (+0.2312, -0.3715, +0.1402)](figures/00/ce_gradient.png)
+
+Read it as instructions for a gradient-descent step, which moves each logit against its gradient. The true token gets pushed **up** by $1 - q_y = 0.3715$, and every other token gets pushed **down** by its own probability, so a wrong token that took a lot of probability gets the biggest push. The pushes add up to 0, which makes sense: softmax ignores a shift of all logits, so there's nothing to gain by moving them together. The gradient is always between −1 and 1, and it's zero only when the model gives the true token probability 1. That boundedness is one reason softmax with cross-entropy trains so stably.
 
 ### 🔬 Test the claim: a finite-difference gradient check
 
-The central difference $\dfrac{f(x+h) - f(x-h)}{2h}$ has an error of order $h^2$. It is a good way to test a new backward function. When $h$ is too small, the floating-point rounding error becomes larger than the formula error.
+How do you know a new backward function is right? Compare it with the slope you can measure directly. The central difference $\dfrac{f(x+h) - f(x-h)}{2h}$ has an error of order $h^2$, so it gets very accurate as $h$ shrinks, up to a point. When $h$ is too small, $f(x+h)$ and $f(x-h)$ agree in almost every digit, and their difference is mostly floating-point rounding. The cell below tries six step sizes.
 
 %% code
 def f(v):
@@ -850,15 +1044,27 @@ for h in [1e-1, 1e-2, 1e-3, 1e-4, 1e-6, 1e-9]:
     print(f"h = {h:.0e}   finite difference = {finite_diff:.10f}   error = {error:.2e}")
 
 %% md
+**Result.** Both effects show up in the printed errors:
+
+![The error of the central difference against h: it falls as h squared down to h = 1e-6, then rises again as rounding takes over](figures/00/finite_difference_error.png)
+
+From $h = 10^{-1}$ to $10^{-4}$, each 10× smaller step makes the error 100× smaller (6.15e-03, 6.21e-05, 6.21e-07, 6.21e-09): that's the $h^2$ law. The best agreement, 2.58e-10, is at $h = 10^{-6}$. At $h = 10^{-9}$ the error is back up to 1.57e-08, because rounding has taken over. So when you gradient-check, pick a moderate $h$, and expect agreement to about 6 to 9 digits, not to all of them.
+
 ### 🧭 Why reverse mode?
 
-A function $f:\mathbb{R}^n \to \mathbb{R}^m$ has a Jacobian of size $m \times n$. Autograd has two modes:
+A function $f:\mathbb{R}^n \to \mathbb{R}^m$ has a Jacobian of size $m \times n$: one row per output, one column per input. Autograd can fill it in two ways:
 * **Forward mode** pushes one input direction through the graph. One pass gives one **column** of the Jacobian. You need $n$ passes for the full gradient.
 * **Reverse mode** (backpropagation) pulls one output direction back through the graph. One pass gives one **row**.
 
-A loss has $m = 1$ output and $n$ = millions of weights. Thus reverse mode gets the full gradient in one backward pass, at a cost of about 2–3 forward passes (Baydin et al., 2018, "Automatic Differentiation in Machine Learning: a Survey", Section 3). The price is memory: reverse mode keeps the intermediate values of the forward pass until the backward pass uses them. Notebook 15 trades this memory back for compute with activation checkpointing.
+![A loss has a Jacobian of one row: forward mode fills it one entry per pass, reverse mode fills it in one pass; measured times on the right](figures/00/forward_reverse.png)
+
+A loss has $m = 1$ output and $n$ = millions of weights, so its whole Jacobian is a single row. Reverse mode gets it in one backward pass, at a cost of about 2–3 forward passes (Baydin et al., 2018, "Automatic Differentiation in Machine Learning: a Survey", Section 3).
+
+The price is memory: reverse mode has to keep the intermediate values of the forward pass until the backward pass uses them (every `out.data` that a `_backward` closure reads). Notebook 15 trades this memory back for compute with activation checkpointing.
 
 ### 🔬 Test the claim: forward mode costs n passes, reverse mode costs one
+
+The cell computes the gradient of a small two-layer function of $n = 300$ inputs both ways, checks that the two gradients agree, and times them.
 
 %% code
 import warnings
@@ -923,9 +1129,11 @@ print(
 )
 
 %% md
+**Result.** In this run, reverse mode took 0.77 ms and forward mode took 136.7 ms for its 300 passes (the right panel of the figure above), about 100× slower. The exact ratio changes from run to run, but the order of magnitude follows $n$: forward mode's cost grows with the number of inputs, and a real model has millions of them.
+
 ### Train something with your engine
 
-The cell fits a line $y = wx + b$ to noisy points with your `Value` class and plain gradient descent. This is the same loop as in all later notebooks: forward, loss, zero the gradients, backward, update.
+Now put your engine to work. The cell fits a line $y = wx + b$ to noisy points with your `Value` class and plain gradient descent. Look at the structure of the loop, because every later notebook repeats it: forward, loss, zero the gradients, backward, update.
 
 %% code
 import random
@@ -954,6 +1162,8 @@ assert abs(w.data - 2) < 0.1, "w must be close to 2"
 assert abs(b.data - 1) < 0.1, "b must be close to 1"
 
 %% md
+**Result.** The loss drops from 2.44 at step 0 to 0.01149 by step 50 and stays there, with $w = 2.002$ and $b = 0.981$, close to the true 2 and 1. The remaining loss is the noise in the data, which no line can fit. Your 100-line engine just trained a model.
+
 ---
 ## 5. Notation sheet for the series
 
@@ -996,4 +1206,4 @@ All later notebooks use these symbols. The same table is in `NOTATION.md` at the
 | Next-token loss | It is the negative log-likelihood. A uniform model has the loss $\log V$. |
 | Autograd | Sort the graph, then apply the chain rule in reverse. Gradients accumulate. |
 
-**Next:** notebook 01 uses all of these ideas to build a Transformer.
+**Next:** notebook 01 uses all of these ideas to build a Transformer. When it writes `Q @ K.transpose(-2, -1) / math.sqrt(d_k)`, you'll recognise the grid of dot products, the $\sqrt{d}$ growth from Section 1, and the softmax of Section 2.

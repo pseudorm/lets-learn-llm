@@ -1,14 +1,14 @@
 %% md
 # 02 — Tokenization: byte-level BPE from scratch
 
-A language model does not read text. It reads a list of integers, the **token ids**. The tokenizer turns text into ids and ids back into text. It is the first and the last step of every model in this series.
+A language model never sees text. It sees a list of integers, the **token ids**, and the tokenizer is the piece that turns text into ids and ids back into text. It's the first and the last step of every model in this series, so it's worth understanding properly.
 
-The tokenizer has a large effect on the model:
-* It sets the vocabulary size $V$, and thus the size of the embedding table and of the output head.
-* It sets how many tokens a text needs, and thus the cost of training and inference per byte of text.
-* It explains some strange errors: bad arithmetic, bad spelling, and a higher price for some languages.
+The tokenizer quietly decides a lot about the model:
+* It sets the vocabulary size $V$, and so the size of the embedding table and of the output head.
+* It sets how many tokens a text needs, and so the cost of training and inference for each byte of text.
+* It explains some strange failures: bad arithmetic, bad spelling, and a higher price for some languages.
 
-In this notebook you build the GPT-2 tokenizer yourself. At the end, your encoder gives **exactly** the same ids as OpenAI's `tiktoken`.
+In this notebook you build the GPT-2 tokenizer yourself. By the end, your encoder gives **exactly** the same ids as OpenAI's `tiktoken`.
 
 | # | Exercise | Difficulty | Used again in |
 |---|---|---|---|
@@ -23,15 +23,15 @@ In this notebook you build the GPT-2 tokenizer yourself. At the end, your encode
 ### How the notebooks work
 * ✍️ **Exercise cells** contain `# TODO` comments and `raise NotImplementedError`. Replace the `raise` line with your code.
 * ✅ The **check cell** after each exercise tests your code.
-* 💡 The **Hint** dropdowns help when you are stuck. The **Solution** dropdown is the last resort.
+* 💡 The **Hint** dropdowns help when you're stuck. The **Solution** dropdown is the last resort.
 * Each major idea has four parts: 📐 **Notation**, 🧭 **Why this design?**, 🧮 **Deep dive** (collapsed), and 🔬 **Test the claim**.
 
 %% md
 ## 0. Setup
 
-`setup()` must run before the first `import tiktoken`. It points the `tiktoken` cache to `data/tiktoken`, where the files for `gpt2`, `cl100k_base`, and `o200k_base` are already stored.
+`setup()` has to run before the first `import tiktoken`, because it points the `tiktoken` cache at `data/tiktoken`, where the files for `gpt2`, `cl100k_base`, and `o200k_base` are already stored. If `tiktoken` were imported first, it would look for its files in its default cache instead.
 
-The cell also loads TinyShakespeare (about 1.1 MB). The last 10% is the **validation** text. No tokenizer in this notebook trains on it.
+The cell also loads TinyShakespeare (about 1.1 MB). We keep the last 10% as **validation** text, and no tokenizer in this notebook ever trains on it. That way, every compression number we measure is on text the tokenizer hasn't seen.
 
 %% code
 import math
@@ -68,7 +68,11 @@ print(text[:200])
 ---
 ## 1. Why tokenize at all?
 
-A model needs a fixed, finite set of input symbols. There are three obvious choices for a symbol:
+A model needs a fixed, finite set of input symbols: it has one embedding row per symbol, and one output score per symbol. So the first design question is what a "symbol" should be. There are three obvious choices, and here is one line of the play cut in all three ways:
+
+![One line cut into characters, words, and GPT-2 tokens](figures/02/three_units.png)
+
+Each box is one step the model has to process. Characters (top) need a tiny vocabulary, but 50 steps for this one line, and attention costs grow with $T^2$. Words (middle) need only 11 steps, but every word must already be in the vocabulary. Subwords (bottom) land in between: 12 steps, and the rare word `famish` doesn't fail, it just falls back to two known pieces, ` fam` and `ish`. Notice also that the space belongs to the word after it (` are`, not `are`). Section 3 explains why.
 
 | Unit | Vocabulary | Sequence length | Problem |
 |---|---|---|---|
@@ -78,7 +82,7 @@ A model needs a fixed, finite set of input symbols. There are three obvious choi
 
 ### 🔬 Test the claim: words have an open vocabulary, characters give long sequences
 
-The cell counts the different characters and the different words in the training text. Then it counts the validation words that the training text does not contain. A word-level model cannot represent these words.
+How bad is the "open vocabulary" problem in practice? The cell counts the different characters and the different words in the training text, and then counts the validation words that the training text never contains. A word-level model simply can't represent those words.
 
 %% code
 # A "word" is a run of letters, a run of digits, or one punctuation mark.
@@ -103,14 +107,16 @@ print(
 )
 
 %% md
-The result has three numbers to remember:
-* 65 characters are enough for this text, but each character is one step for the model.
-* A word vocabulary needs more than 12,000 entries, and about 5% of the words in the validation text are still unknown.
-* GPT-2 tokens are between the two: about 1.3 tokens for each word, and no unknown words.
+Three numbers come out of this, and they're the whole argument for subwords:
+* 65 characters are enough for this text, but then each character is one step for the model.
+* A word vocabulary needs more than 12,000 entries, and still about 5% of the words in the validation text are unknown. Many of them are names (`ALONSO`, `ARIEL`), exactly the words a model most needs to copy correctly.
+* GPT-2 tokens sit between the two: about 1.3 tokens for each word, and no unknown words at all.
 
 ### UTF-8: the bytes under the text
 
-A Python `str` is a list of Unicode **code points**. A file or a network message stores **bytes**. UTF-8 encodes each code point as 1 to 4 bytes:
+"No unknown words" is a strong claim. How can a tokenizer *guarantee* it can encode any string? The answer is to start one level below characters, at bytes.
+
+A Python `str` is a list of Unicode **code points**, but a file or a network message stores **bytes**. UTF-8 is the rule that turns each code point into 1 to 4 bytes:
 
 | Code points | Bytes | Examples |
 |---|---|---|
@@ -119,7 +125,13 @@ A Python `str` is a list of Unicode **code points**. A file or a network message
 | U+0800 – U+FFFF | 3 | `中`, `あ`, `अ` |
 | U+10000 – U+10FFFF | 4 | emoji: `🤗` |
 
-A **byte-level** tokenizer starts from the 256 possible byte values. It can encode every string, and it never needs an `<unk>` token.
+How does a reader of the bytes know where one character stops and the next begins? The first few bits of each byte say so:
+
+![The bits of 1-, 2-, 3- and 4-byte UTF-8 characters](figures/02/utf8_bits.png)
+
+Look at the red bits. A start byte begins with `0` (a 1-byte character), `110` (2 bytes), `1110` (3), or `11110` (4). Every other byte of a character begins with `10` (orange), so it can never be mistaken for the start of a new character. The blue bits are the code point itself: for `é`, the bits `00011` and `101001` together are 233 = U+00E9.
+
+A **byte-level** tokenizer starts from the 256 possible byte values. Any string is a list of bytes, so it can encode every string, and it never needs an `<unk>` token. Keep the byte layout in mind, though: a token is just a run of bytes, so nothing stops a token from ending after the start byte of a character and before its continuation bytes. Section 2 shows real GPT-2 tokens that do exactly that.
 
 %% code
 for char in ["A", "é", "Ж", "中", "अ", "🤗"]:
@@ -139,12 +151,18 @@ print(
 print("GPT-2 ids, NFC:", gpt2.encode(nfc), " NFD:", gpt2.encode(nfd))
 
 %% md
-The last line shows a trap. Two strings that look the same can give different bytes and thus different tokens. Some tokenizers normalize the text first. For example, SentencePiece uses an NFKC-based normalization by default. The `tiktoken` tokenizers do not normalize: they encode the bytes exactly as they are.
+The last line of the output shows a trap. Two strings that *look* identical can be different code points, and so different bytes and different tokens:
+
+![NFC and NFD forms of é: different code points, bytes, and GPT-2 ids](figures/02/nfc_nfd.png)
+
+NFC writes `é` as one code point, which GPT-2 knows as a single token (2634). NFD writes it as a plain `e` followed by a combining accent, and GPT-2 needs three tokens. To the model these are unrelated inputs. Some tokenizers normalize the text first to avoid this: SentencePiece, for example, uses an NFKC-based normalization by default. The `tiktoken` tokenizers don't normalize; they encode the bytes exactly as they are. That's simpler and lossless, but it means the same visible text can cost a different number of tokens.
 
 ---
 ## 2. Byte-pair encoding (BPE) from scratch
 
-BPE starts from the bytes. It then repeats one step: find the most frequent pair of adjacent tokens, and replace each occurrence with one new token. The list of merges, in the order of training, *is* the tokenizer.
+Bytes can encode everything, but they give long sequences: the validation text has 111,540 characters, and one step per byte is a lot. We want a vocabulary of a size that *we* choose, filled with the pieces that occur most often.
+
+BPE gets there with one greedy step, repeated: find the most frequent pair of adjacent tokens, and replace each occurrence with one new token. Why the most frequent pair? Each occurrence of a pair costs two steps; after the merge it costs one. So the most frequent pair saves the most steps, and BPE is a greedy compressor: each merge makes the text as short as one merge can. The list of merges, in the order of training, *is* the tokenizer.
 
 ### 📐 Notation
 
@@ -169,9 +187,20 @@ A small example: training on `aaabdaaabac` with ids for each letter.
 | 2 | `(a, b)` → `Y` | `Z Y d Z Y a c` |
 | 3 | `(Z, Y)` → `X` | `X d X a c` |
 
+The table only shows the winner of each step. Here is the same run with every pair count, so you can see *why* each pair wins (`Z`, `Y`, `X` are the ids 256, 257, 258; red outlines mark the occurrences that get merged):
+
+![BPE training trace on aaabdaaabac with the pair counts at each step](figures/02/bpe_trace.png)
+
+Three things to notice:
+* **The counts change after every merge.** At step 0 the pair `Za` doesn't exist; at step 1 it has the count 2. So training has to count the pairs again at each step. That's Exercise 3.
+* **Ties happen, and need a rule.** At step 1, `ab` and `Za` both have the count 2. We pick the smaller pair in Python tuple order, `(97, 98) < (256, 97)`, so that everyone gets the same merges.
+* **A merged token can merge again.** `X` holds 4 bytes after only 3 merges. Long tokens grow out of short ones, and each merge saves exactly as many tokens as its count: 11 → 9 → 7 → 5.
+
+**What BPE doesn't do.** It doesn't look at meaning, only at counts. It doesn't search for the best segmentation of a word; the result comes from a fixed list of greedy steps. And it never forgets a merge: a token stays in the vocabulary even when later merges use up all its occurrences (Section 7 counts such tokens).
+
 ### ✍️ Exercise 1 ⭐ — count adjacent pairs
 
-Return a dict that maps each adjacent pair `(ids[i], ids[i+1])` to its count. The function can add into an existing dict `counts`, and it can add `freq` for each occurrence. Training uses both options: each chunk is counted once and weighted by its frequency.
+Return a dict that maps each adjacent pair `(ids[i], ids[i+1])` to its count. The function can add into an existing dict `counts`, and it can add `freq` for each occurrence instead of 1. Training uses both options: each chunk is counted once and weighted by how often it occurs, and all chunks add into one dict.
 
 %% code
 def get_pair_counts(ids, counts=None, freq=1):
@@ -192,10 +221,10 @@ def get_pair_counts(ids, counts=None, freq=1):
     # <<<
 
 %% hint
-The default is `counts=None`, not `counts={}`, because Python makes a default value only one time, when it defines the function. If the default is a dict, then all calls without `counts` add into the same dict, and the counts of one call stay in the next call. The last assert of the check finds this error.
+The default is `counts=None`, not `counts={}`, because Python creates a default value only once, when it defines the function. If the default were a dict, every call without `counts` would add into that same dict, and the counts of one call would leak into the next. The last assert of the check catches exactly this.
 
 %% hint
-A list of length $T$ has $T - 1$ adjacent pairs. If you put the list next to the same list shifted by one position, then each position gives one pair. `zip` stops at the end of the shorter list, so a list with 0 or 1 ids gives no pairs and needs no special case.
+A list of length $T$ has $T - 1$ adjacent pairs. If you line the list up next to itself shifted by one position, each position gives one pair. `zip` stops at the end of the shorter list, so a list with 0 or 1 ids gives no pairs and needs no special case.
 
 %% code
 # ✅ Check Exercise 1
@@ -214,7 +243,11 @@ passed(1)
 %% md
 ### ✍️ Exercise 2 ⭐ — merge a pair
 
-Replace each occurrence of `pair` in `ids` with `new_id`. Scan from left to right. After a match, skip both ids. Thus `[a, a, a]` with the pair `(a, a)` becomes `[new_id, a]`.
+Replace each occurrence of `pair` in `ids` with `new_id`. The subtle part is overlap: in `[a, a, a]` there are two overlapping `(a, a)` pairs, but only one can be merged, because the middle `a` can't belong to two tokens. The rule is to scan from left to right and, after a match, skip both ids:
+
+![The left-to-right scan of merge on a a a b](figures/02/merge_scan.png)
+
+At position 0 the scan finds `a, a`, writes `Z`, and jumps two positions. The middle `a` is now used up, so the scan resumes at position 2, where `a, b` doesn't match. The result is `[Z, a, b]`, not `[a, Z, b]`. Training and encoding both rely on this exact rule, so your `merge` has to follow it.
 
 %% code
 def merge(ids, pair, new_id):
@@ -242,10 +275,10 @@ def merge(ids, pair, new_id):
     # <<<
 
 %% hint
-The step through the list is not constant. After a match, the next free id is two positions later, because the two ids of the pair become one. After no match, it is one position later. A `for` loop has a fixed step, so a `while` loop with your own index is easier here.
+The step through the list isn't constant. After a match, the next free id is two positions later, because the two ids of the pair become one. After no match, it's one position later. A `for` loop has a fixed step, so a `while` loop with your own index is the natural fit here.
 
 %% hint
-At the last position there is no next id. If you read `ids[position + 1]` there, then Python raises `IndexError`. Test that a next id exists before you compare it. The check calls `merge` with a list of 1 id to find this error.
+At the last position there's no next id. If you read `ids[position + 1]` there, Python raises `IndexError`. So test that a next id exists before you compare it. The check calls `merge` on a list of 1 id to catch this.
 
 %% code
 # ✅ Check Exercise 2
@@ -269,7 +302,13 @@ passed(2)
 
 The input is a `Counter` that maps each chunk (as `bytes`) to its frequency. The output is the dict of merges `{(a, b): new_id}`, with `new_id` = 256, 257, … in training order.
 
-A chunk that occurs 1000 times is stored once with the weight 1000. This makes training much faster. Section 3 explains where the chunks come from. For now, the whole text is one chunk.
+Why chunks with frequencies, rather than one long text? Text repeats itself. A chunk that occurs 1000 times is stored once with the weight 1000, so each counting pass touches it once instead of 1000 times, and training gets much faster. Section 3 explains where the chunks come from; for now, the whole text is one chunk.
+
+Here's what the weights do, on the example of Sennrich et al. (2016) that the check uses. There are 4 different chunks: `low` ×5, `lower` ×2, `newest` ×6, `widest` ×3. A pair inside a chunk counts once for each occurrence of the chunk, so `(e, s)` gets 6 from `newest` plus 3 from `widest`, which is 9:
+
+![The first 5 training steps of the Sennrich example, with the weighted pair counts](figures/02/sennrich_steps.png)
+
+Look at step 1: `e + s` and `s + t` both have 9, and the tie rule picks `(101, 115)` because it's smaller than `(115, 116)`. Then look at step 2: the pair `s + t` is gone, because every `s` is now inside `es`, but a new pair `es + t` appears with the same count 9. So `est` becomes the token 257. By the end of the 10 merges of the check, `newest` and `widest` are single tokens.
 
 **Tie rule.** If two pairs have the same count, select the smaller pair in Python tuple order. With this rule, your result is equal to the reference in `llmlab.tokenizer`.
 
@@ -304,13 +343,13 @@ def train_bpe(chunks, n_merges):
     return merges
 
 %% hint
-Count the pairs again at each step, with a new empty dict. A merge changes the pairs: the pair `(a, b)` disappears, and new pairs with the new id appear next to it. If you keep the counts of the step before, then they describe ids that no longer exist. Exercise 1 already lets you add the counts of all chunks into one dict, with the frequency of each chunk as `freq`.
+Count the pairs again at each step, starting from a new empty dict. A merge changes the pairs: the pair `(a, b)` disappears, and new pairs with the new id appear next to it. If you keep the counts of the step before, they describe ids that no longer exist. Exercise 1 already lets you add the counts of all chunks into one dict, with the frequency of each chunk as `freq`.
 
 %% hint
-One `min` call gives both parts of the tie rule, if its key is a tuple. Python compares tuples element by element, so a key of (minus the count, the pair) puts the highest count first, and for equal counts the smallest pair. If you use `max` on the count only, then a tie goes to the first pair in the dict, and the check against the reference fails.
+One `min` call can apply both parts of the tie rule, if its key is a tuple. Python compares tuples element by element, so a key of (minus the count, the pair) puts the highest count first and, for equal counts, the smallest pair. If you use `max` on the count only, a tie goes to whichever pair the dict happens to hold first, and the check against the reference fails.
 
 %% hint
-After you select the best pair, apply it to the ids of every chunk with `merge`, and store the result. If you do not store the merged ids, then the next step counts the same pairs again and selects the same pair again.
+After you select the best pair, apply it to the ids of every chunk with `merge`, and store the result. If you don't store the merged ids, the next step counts the same pairs again and picks the same pair again, forever.
 
 %% code
 # ✅ Check Exercise 3
@@ -335,7 +374,7 @@ assert _merges == reference_train(
 passed(3)
 
 %% md
-Train 256 merges on the first 20,000 characters, with the whole text as one chunk. Then look at the first merges.
+Now let's see what BPE learns on real text. The cell trains 256 merges on the first 20,000 characters, with the whole text as one chunk, and prints the first and the longest tokens.
 
 %% code
 def show(token_bytes):
@@ -360,15 +399,15 @@ print("first 20 tokens :", [show(vocab_one_chunk[i]) for i in range(256, 276)])
 print("longest tokens  :", sorted(token_texts, key=len)[-8:])
 
 %% md
-The first merges are common English pieces: `e `, `th`, `t `, `ou`. Many tokens contain a space or a newline in the middle. The longest tokens even join the end of a line to the name of the next speaker. Section 3 explains why that is a bad use of the vocabulary.
+The first merges are what you'd expect from English: `e `, `th`, `t `, `ou`. But look closer. Many tokens contain a space or a newline *in the middle*, and the longest tokens even glue the end of a line to the name of the next speaker (`.\n\nFirst Citizen:\n`). BPE did its job, compressing this text as well as its greedy merges can, but the vocabulary is spent on accidents of the layout. Section 3 explains why that's a bad use of the vocabulary, and how to prevent it.
 
 <details><summary>🧮 Deep dive: the cost of training, and the incremental algorithm in <code>llmlab.tokenizer</code></summary>
 
 Let $U$ be the number of different chunks and $\bar\ell$ their mean length. Your `train_bpe` counts all pairs again at each step, so it costs $O(M \cdot U \bar\ell)$ operations.
 
-Most chunks do not contain the best pair, so most of this work is wasted. `llmlab.tokenizer.train_merges` keeps two structures:
+Most chunks don't contain the best pair, so most of this work is wasted. `llmlab.tokenizer.train_merges` keeps two structures:
 1. The pair counts, which it updates only for the chunks that contain the merged pair.
-2. A max-heap of `(-count, pair)` with "lazy deletion": an entry whose count is not current is skipped when it comes to the top.
+2. A max-heap of `(-count, pair)` with "lazy deletion": an entry whose count is out of date is skipped when it comes to the top.
 
 Each step then costs time in proportion to the occurrences of the merged pair. The result is exactly the same, because the heap uses the same order `(-count, pair)` as your `min`. The reference trains 16,000 merges on the full TinyShakespeare in less than a second (Section 7).
 
@@ -376,12 +415,22 @@ Each step then costs time in proportion to the occurrences of the merged pair. T
 
 ### ✍️ Exercise 4 ⭐⭐ — encode
 
-To encode one chunk:
+Training gave us a list of merges, not a dictionary of words. A new text will contain words that training never saw, such as `lowest`. The encoder must split them the same way training would have, because otherwise the model sees id sequences that it never learned from.
+
+The rule that does this is simple. To encode one chunk:
 1. Start from its bytes, as ids.
 2. Find the adjacent pair with the **lowest rank** (the merge that training learned first).
 3. Merge it. Repeat until no adjacent pair is in `merges`.
 
-`byte_to_id` maps each byte to its id. For your own tokenizer it is `range(256)`, so byte `b` has id `b`. Exercise 7 uses a different map.
+Here it is on `lowest`, with the 10 merges of the Sennrich example. The small number between two tokens is the rank of that pair, and `–` means the pair isn't a merge:
+
+![Encoding the unseen word lowest: the lowest-rank pair is merged at each step](figures/02/encode_lowest.png)
+
+The encoder merges `es` (256) first, even though `lo` (258) is further left, because training learned `es` earlier. After four merges it reaches `low` + `est`, two tokens that training built from `low`, `lower`, `newest`, and `widest`. That's the point: an unseen word is cut into pieces the model has seen many times.
+
+**What the encoder doesn't do.** It doesn't search for the fewest tokens, and it doesn't grab the longest matching token from the left. It only replays the training order, so some words get a split that isn't the shortest possible one.
+
+`byte_to_id` maps each byte to its id. For your own tokenizer it's `range(256)`, so byte `b` has id `b`. Exercise 7 needs a different map.
 
 `encode` splits the text into chunks with a regex `pattern`. If `pattern` is `None`, the whole text is one chunk.
 
@@ -429,13 +478,13 @@ def encode(text, merges, pattern=None, byte_to_id=range(256)):
     # <<<
 
 %% hint
-At each step, you need only the one adjacent pair that training learned first, because that merge comes first when you replay the training (the deep dive after the check cell gives the proof). Thus each step is a search for a minimum over the adjacent pairs, with the rank as the key. A chunk has much fewer pairs than `merges` has entries, so this is much faster than a loop over all $M$ merges.
+At each step you need only one adjacent pair: the one that training learned first, because that merge would come first if you replayed the training (the deep dive after the check cell proves this). So each step is a search for a minimum over the adjacent pairs, with the rank as the key. A chunk has far fewer pairs than `merges` has entries, so this is much faster than a loop over all $M$ merges.
 
 %% hint
-Some adjacent pairs are not in `merges` and have no rank. If you give them the rank `float("inf")`, then the minimum search can treat all pairs the same way. Then one test after the search tells you when to stop: if even the lowest pair is not in `merges`, then no merge is possible.
+Some adjacent pairs aren't in `merges`, so they have no rank. If you give them the rank `float("inf")`, the minimum search can treat all pairs the same way. Then one test after the search tells you when to stop: if even the lowest pair isn't in `merges`, no merge is possible.
 
 %% hint
-For `encode`, a chunk is a `str`, but `encode_chunk` needs `bytes`, because BPE works on the UTF-8 bytes. Encode each chunk alone and join the lists. If you join the bytes of the chunks first, then a merge can cross a chunk boundary, and the check with a pattern fails.
+In `encode`, a chunk is a `str`, but `encode_chunk` needs `bytes`, because BPE works on the UTF-8 bytes. Encode each chunk on its own and join the lists. If you join the bytes of the chunks first, a merge can cross a chunk boundary, and the check with a pattern fails.
 
 %% code
 # ✅ Check Exercise 4
@@ -460,18 +509,26 @@ passed(4)
 %% md
 <details><summary>🧮 Deep dive: why "lowest rank first" gives the same result as replaying the training</summary>
 
-Training learned the merges in the order $r = 256, 257, \dots$. One way to encode is to replay this order: for each merge, replace all its occurrences in the chunk.
+Training learned the merges in the order $r = 256, 257, \dots$. The obvious way to encode is to replay this order: for each merge, replace all its occurrences in the chunk.
 
-Most merges change nothing, because their pair is not in the chunk. The first merge that changes something is the present pair with the lowest rank $r$. After it, all new pairs contain the new token $c = r$. A merge that uses $c$ was learned after $c$ existed, so its rank is higher than $r$. Thus no pair with a rank below $r$ can appear later. The next merge that changes something is again the present pair with the lowest rank. This is exactly your loop.
+Most merges change nothing, because their pair isn't in the chunk. The first merge that changes something is the present pair with the lowest rank $r$. After it, every *new* pair contains the new token $c = r$. A merge that uses $c$ was learned after $c$ existed, so its rank is higher than $r$. Thus no pair with a rank below $r$ can appear later, and the next merge that changes something is again the present pair with the lowest rank. That's exactly your loop.
+
+On `lowest`, the replay tests all 10 merges in order, and only 256 (`es`), 257 (`est`), 258 (`lo`), and 259 (`low`) change anything. Your loop does just those 4 merges and gets the same result. With 50,000 merges, the difference is large.
 
 </details>
 
 ### ✍️ Exercise 5 ⭐ — decode
 
+Decoding is the easy direction, once you see that each token is a little binary tree of merges whose leaves are bytes:
+
+![Merge trees: the token aaab of the small example, and the GPT-2 token " resolved"](figures/02/merge_trees.png)
+
+On the left is `X` = 258 from the small example: `vocab[258] = vocab[256] + vocab[257] = b"aa" + b"ab"`. On the right is a real GPT-2 token, ` resolved` (id 12939): 9 bytes, built by 8 merges. To know the bytes of a node, you need the bytes of its two children first. Their ranks are always lower, so if you fill the table in rank order, the children are always ready.
+
 1. `build_vocab(merges)` gives the bytes of each id: $\text{vocab}[c] = \text{vocab}[a] + \text{vocab}[b]$ for each merge $(a, b) \to c$, in rank order.
 2. `decode(ids, vocab)` joins the bytes and decodes them as UTF-8.
 
-A token can end in the middle of a multi-byte character. Decode with `errors="replace"`, so that an incomplete character becomes `�` (U+FFFD) and does not raise an error.
+A token can end in the middle of a multi-byte character. Decode with `errors="replace"`, so that an incomplete character becomes `�` (U+FFFD) instead of raising an error.
 
 %% code
 def build_vocab(merges):
@@ -499,10 +556,10 @@ def decode(ids, vocab):
     # <<<
 
 %% hint
-A token of rank $c$ is made of two tokens that existed before it, so their ranks are lower than $c$. If you build the tokens in the order of their rank, then both parts are always ready. A dict keeps the order of insertion, not the order of rank, so sort the merges by their new id first.
+A token of rank $c$ is made of two tokens that existed before it, so their ranks are lower than $c$. If you build the tokens in rank order, both parts are always ready. A dict keeps the order of insertion, not the order of rank, so sort the merges by their new id first.
 
 %% hint
-Join the bytes of all tokens first, and decode the result one time. If you decode each token alone, then a character that two tokens share (an emoji, for example) becomes two `�` characters, and `decode(encode(s))` does not give `s`.
+Join the bytes of all tokens first, and decode the result once. If you decode each token on its own, a character that two tokens share (an emoji, for example) becomes two `�` characters, and `decode(encode(s))` doesn't give back `s`.
 
 %% code
 # ✅ Check Exercise 5
@@ -519,7 +576,7 @@ passed(5)
 %% md
 ### 🔬 Test the claim: one GPT-2 token can be half a character
 
-`tiktoken` gives the bytes of each token with `decode_single_token_bytes`. The emoji `🤗` has 4 bytes, and GPT-2 splits it into tokens that are not valid UTF-8 alone. For this reason, a server that streams text (notebook 16) must keep the bytes of an incomplete character until the next token completes it.
+Remember the UTF-8 layout: a character can be several bytes, and a token is just a run of bytes. So does BPE ever cut a character in two? `tiktoken` gives the bytes of each token with `decode_single_token_bytes`, so we can check. The emoji `🤗` has 4 bytes. If GPT-2 splits it into tokens that aren't valid UTF-8 on their own, then a server that streams text (notebook 16) can't print each token as it arrives: it has to hold back the bytes of an incomplete character until the next token completes it.
 
 %% code
 for sample in ["🤗", " 你好", " Привет"]:
@@ -529,6 +586,12 @@ for sample in ["🤗", " 你好", " Привет"]:
     print(f"{sample!r:10} ids {ids} bytes {token_bytes} -> one by one: {one_by_one}")
 
 %% md
+Here is the output drawn against the bytes:
+
+![GPT-2 token boundaries against UTF-8 character boundaries for the emoji and for Привет](figures/02/split_characters.png)
+
+Red tokens are not valid UTF-8 on their own. None of the three emoji tokens is: the first covers `F0 9F`, a start byte and one continuation byte, and the other two are lone continuation bytes. Only all three together form the character. In ` Привет`, the first token is the space plus the start byte of `П`, so `П` is split across two tokens; the remaining letters each happen to be one token.
+
 ### 🧭 Why BPE, and why byte-level?
 
 **BPE comes from data compression.** Gage (1994) used it to compress files. Sennrich et al. (2016, "Neural Machine Translation of Rare Words with Subword Units", Section 3.2) used it to build a subword vocabulary for translation. Their problem was the open vocabulary of Section 1: a translation model must also copy and translate rare words and names. Their merges stay inside a word: they never cross a word boundary.
@@ -536,16 +599,18 @@ for sample in ["🤗", " 你好", " Привет"]:
 **Alternatives:**
 * **WordPiece** (Schuster and Nakajima, 2012), used by BERT. It selects the merge that increases the likelihood of the training data most, not the most frequent pair.
 * **Unigram LM** (Kudo, 2018). It starts with a large vocabulary and removes tokens. It can give several segmentations of one word, with probabilities.
-* **SentencePiece** (Kudo and Richardson, 2018) is a library for BPE and Unigram. It treats the space as a normal symbol (`▁`), so it does not need language-specific word splitting.
+* **SentencePiece** (Kudo and Richardson, 2018) is a library for BPE and Unigram. It treats the space as a normal symbol (`▁`), so it doesn't need language-specific word splitting.
 
-**Byte-level BPE** (Radford et al., 2019, "Language Models are Unsupervised Multitask Learners", Section 2.2). BPE on Unicode code points needs a base vocabulary of all code points that occur. The paper gives more than 130,000 for this. A byte base needs only 256 symbols, and it can encode every string. The paper also reports a problem: plain byte-level BPE learns many variants of one word, for example `dog.`, `dog!`, `dog?`. Their fix is to stop merges across character categories. Section 3 shows how.
+**Byte-level BPE** (Radford et al., 2019, "Language Models are Unsupervised Multitask Learners", Section 2.2). BPE on Unicode code points needs a base vocabulary of all code points that occur, and the paper says that would be more than 130,000 symbols. A byte base needs only 256, and it can encode every string. The paper also reports a problem with plain byte-level BPE: it learns many variants of one word, such as `dog.`, `dog!`, `dog?`, which wastes vocabulary. Their fix is to stop merges across character categories. Section 3 shows how.
 
 ---
 ## 3. Regex pre-tokenization
 
-Before BPE, the text is split into **chunks** with a regular expression. Each chunk is encoded alone, so a token can never contain the end of one chunk and the start of the next.
+The fix is to build walls before BPE runs. A regular expression first splits the text into **chunks**, and each chunk is encoded on its own, so a token can never contain the end of one chunk and the start of the next. On `First Citizen:\n\nBefore we proceed`, the GPT-2 pattern gives the chunks `First`, ` Citizen`, `:`, `\n`, `\n`, `Before`, ` we`, ` proceed`. BPE still learns whatever it likes *inside* a chunk, but `e ` can no longer be a token, because the space always starts the next chunk.
 
-The table and the next cell give the patterns of GPT-2 and of GPT-4 (`cl100k_base`), exactly as `tiktoken` uses them. The cell compares them with the patterns inside `tiktoken`.
+The walls do a second job too: the text becomes a `Counter` of repeated chunks (` we` occurs many times, but is counted once with its frequency), which is the form Exercise 3 already trains on, and the reason training gets fast.
+
+The table and the next cell give the patterns of GPT-2 and of GPT-4 (`cl100k_base`), exactly as `tiktoken` uses them. The cell checks them against the patterns stored inside `tiktoken`.
 
 | Part | GPT-2 | GPT-4 (`cl100k_base`) |
 |---|---|---|
@@ -555,7 +620,9 @@ The table and the next cell give the patterns of GPT-2 and of GPT-4 (`cl100k_bas
 | Punctuation | an optional space, then other characters | the same, then any newlines |
 | Spaces | `\s+(?!\S)`: a run of spaces, but the last space goes to the next word | the same, and newlines are kept as their own chunks |
 
-The `\p{L}` class means "any letter in any script", and `\p{N}` means "any number". The `++` and `?+` forms are possessive quantifiers: they make the match faster and do not change the result here.
+The `\p{L}` class means "any letter in any script", and `\p{N}` means "any number". The `++` and `?+` forms are possessive quantifiers: they make the match faster and don't change the result here.
+
+The rule `\s+(?!\S)` is the hardest to read. `(?!\S)` means "the next character is not a non-space", so a run of spaces stops one space short of a word, and that last space joins the word. On `the   king said` (three spaces), GPT-2 gives `['the', '  ', ' king', ' said']`. That's why ` king` is the same chunk whether one space or three come before it, and the model sees the same token for the word in both cases.
 
 %% code
 GPT2_PATTERN = r"""'(?:[sdmt]|ll|ve|re)| ?\p{L}++| ?\p{N}++| ?[^\s\p{L}\p{N}]++|\s++$|\s+(?!\S)|\s"""
@@ -571,21 +638,25 @@ for name, pattern in patterns.items():
     print(f"{name:7}", regex.findall(pattern, sample))
 
 %% md
-Look at the differences:
-* The contraction rule of GPT-2 is lowercase only. Thus `'LL` becomes two chunks, `'` and `LL`. GPT-4 keeps `'LL` as one chunk.
-* `o200k_base` keeps a contraction with its word: `I'LL` and ` it's` are one chunk each.
-* GPT-2 keeps ` 1234567` as one chunk. GPT-4 splits it into `123`, `456`, `7`. Section 9 shows the effect on arithmetic.
-* `o200k_base` also splits `HelloWorld` into `Hello` and `World`. Its letter rule uses upper case and lower case classes.
+The three patterns agree on most chunks and differ in a few telling places:
+
+![The chunks of the gpt2, cl100k, and o200k patterns on the same sample](figures/02/pattern_compare.png)
+
+Look at the orange chunks:
+* The contraction rule of GPT-2 is lowercase only, so `'LL` falls apart into `'` and `LL`. GPT-4 keeps `'LL` as one chunk.
+* `o200k_base` goes further and keeps a contraction with its word: `I'LL` and ` it's` are one chunk each.
+* GPT-2 keeps ` 1234567` as one chunk. GPT-4 splits it into `123`, `456`, `7`. Section 9 shows what this does to arithmetic.
+* `o200k_base` also splits `HelloWorld` into `Hello` and `World`, because its letter rule uses upper-case and lower-case classes.
 * In all three patterns, the space before a word belongs to the word: ` say`, not `say`.
 
 ### 🔬 Test the claim: pre-tokenization keeps the vocabulary clean and makes training fast
 
-The cell trains 256 merges on the same 100,000 characters three times:
+Section 2 claimed that without walls, BPE wastes vocabulary on tokens like `e `. Let's measure it. The cell trains 256 merges on the same 100,000 characters three times:
 1. Without pre-tokenization: the whole text is one chunk.
 2. With the GPT-2 pattern.
 3. With the GPT-4 pattern.
 
-For each tokenizer, it counts the learned tokens that cross a boundary: a letter followed by a non-letter, or a non-space followed by a space. It also measures the compression on the validation text.
+For each tokenizer, it counts the learned tokens that cross a boundary (a letter followed by a non-letter, or a non-space followed by a space), times the training, and measures the compression on the validation text.
 
 %% code
 # A boundary: a letter then a non-letter, a non-letter then a letter, or a non-space
@@ -615,23 +686,29 @@ for name, pattern in [("none", None), ("gpt2", GPT2_PATTERN), ("gpt4", GPT4_PATT
     print(f"      examples of crossing tokens: {crossing[:10]}")
 
 %% md
-The numbers support three claims:
-* **A cleaner vocabulary.** Without pre-tokenization, many tokens join two words, such as `e ` or `d `. With a pattern, the only crossing tokens are the ones that the pattern permits: contractions (`'s`), and punctuation with a newline in GPT-4 (`:\n`).
-* **Faster training.** The text has many repeated words. With chunks, about 3,600 different chunks are counted once each, with their frequency. Training on one long chunk is slower, and the difference grows with the size of the text.
+![The three measurements: crossing tokens, training time, and compression](figures/02/pretokenize_results.png)
+
+The numbers back up three claims:
+* **A cleaner vocabulary.** Without pre-tokenization, 117 of the 256 tokens join two words or a word and a space, such as `e ` or `d `. With a pattern, the only crossing tokens are the ones the pattern permits: contractions (`'s`), and, in GPT-4, punctuation with a newline (`:\n`).
+* **Faster training.** The text has many repeated words. With chunks, about 3,600 different chunks are each counted once, with their frequency. Training on one long chunk is slower, and the gap grows with the size of the text.
 * **Almost no change in compression.** The compression changes by only a few percent. The GPT-4 pattern is the best of the three here, because it lets punctuation and newlines join, and newlines are frequent in a play.
 
-The tokens that cross boundaries are also bad for the model. The token `e ` holds the end of a word and a space. The model must then learn the same word in two forms: with and without the space token.
+So the walls cost almost nothing in compression. What do they buy the model? Here is one validation line encoded by the "no split" and the GPT-2 tokenizers from this cell:
+
+![The same validation line tokenized without and with pre-tokenization](figures/02/pretokenize_walls.png)
+
+Without walls, the word `Good` ends in the token `ood␣`, with the space glued on, and `neighbour` ends in `our␣`. With walls, every space starts a new chunk, so the word pieces are the same wherever the word appears. A token like `e ` forces the model to learn each word in two forms, with and without the space attached; the walls take that burden away.
 
 ---
 ## 4. Special tokens
 
 A **special token** is a control symbol, for example `<|endoftext|>`. GPT-2 puts it between documents. Chat models use other special tokens to mark the roles of a conversation (notebook 21).
 
-A special token is not learned by BPE. It gets a fixed id, and the encoder finds it **before** pre-tokenization. Its text never goes through the merges.
+A special token isn't learned by BPE. It gets a fixed id, and the encoder finds it **before** pre-tokenization, so its text never goes through the merges.
 
 ### 🧭 Why must user text not produce special tokens?
 
-Assume that an application puts user text into a prompt. If the user types the string `<|endoftext|>`, and the encoder turns it into the real special token, the user controls the structure of the input. For a chat model, the user can then write a fake system message or a fake reply. This is a form of prompt injection at the tokenizer level.
+Picture an application that pastes user text into a prompt. If the user types the string `<|endoftext|>` and the encoder turns it into the real special token, the user now controls the *structure* of the input, not just its content. For a chat model, they can write a fake system message or a fake reply. This is a form of prompt injection at the tokenizer level.
 
 `tiktoken` blocks this by default:
 * `allowed_special`: the special strings that become their special id. The default is an empty set.
@@ -653,13 +730,23 @@ print("as ordinary text :", as_ordinary[4:12], "... (no id 50256)")
 print("as special token :", as_special[3:6], "... (id 50256 =", gpt2.eot_token, ")")
 
 %% md
+The two paths look like this. Both decode back to the same text; only the structure the model sees is different:
+
+![The same user text encoded as ordinary text and with the real special token](figures/02/special_paths.png)
+
+As ordinary text (top), `.<|endoftext|>` becomes 7 normal tokens, which the model reads as characters that happen to look like a tag. With the special token allowed (bottom), it becomes one id, 50256, which the model reads as "this document ends here".
+
 ### ✍️ Exercise 6 ⭐⭐ — special tokens with an allowed set
 
 Write `encode_with_special` with the default rules of `tiktoken`:
 1. If the text contains a special string that is **not** in `allowed`, raise `ValueError`.
 2. Split the text on the allowed special strings. Each allowed special string becomes its id. Each other part goes to `encode_ordinary`.
 
-`regex.split` with a group in the pattern keeps the separators: `regex.split("(X)", "aXb")` gives `["a", "X", "b"]`. If one special string is a prefix of another one, the longer string must win.
+Here's the data flow on a short text, with `E` standing for `<|endoftext|>`:
+
+![The test, the split, and the ids of encode_with_special on a E b E E](figures/02/special_split.png)
+
+`regex.split` with a group in the pattern keeps the separators: `regex.split("(X)", "aXb")` gives `["a", "X", "b"]`. Notice the gray empty parts: two adjacent separators leave an empty string between them, and so does a separator at the end. If one special string is a prefix of another one, the longer string must win.
 
 %% code
 def encode_with_special(text, special_tokens, allowed, encode_ordinary):
@@ -695,10 +782,10 @@ def encode_with_special(text, special_tokens, allowed, encode_ordinary):
     # <<<
 
 %% hint
-Do the test for disallowed strings first, on the full text, before you encode anything. A disallowed string must stop the encoding, so that no partial result reaches the model. This also handles the default case: if `allowed` is empty, then every special string in the text is an error.
+Do the test for disallowed strings first, on the full text, before you encode anything. A disallowed string must stop the encoding, so that no partial result reaches the model. This also covers the default case: if `allowed` is empty, every special string in the text is an error.
 
 %% hint
-One regular expression can find all allowed strings at once, if you join them with `|`. Escape each string with `regex.escape` first, because `|` in `<|endoftext|>` is the "or" operator of a regular expression. Without the escape, the pattern matches the wrong text. A regex tries the alternatives from left to right, so put the longer strings first.
+One regular expression can find all allowed strings at once, if you join them with `|`. Escape each string with `regex.escape` first, because the `|` inside `<|endoftext|>` is the "or" operator of a regular expression, and without the escape the pattern matches the wrong text. A regex tries the alternatives from left to right, so put the longer strings first; that's what makes the longest string win.
 
 %% hint
 The result of `regex.split` with a group alternates between text and separators, and it can contain empty strings (for example, between two adjacent special tokens). The test "is this part in `allowed`?" is easier to read than a test of the position. An empty part gives no ids, so you can skip it.
@@ -738,12 +825,18 @@ passed(6)
 ---
 ## 5. Load the real GPT-2 tokenizer into your code
 
-`tiktoken` stores a tokenizer as a dict `mergeable_ranks` that maps the bytes of each token to its rank (its id). It does not store the merge pairs. The encoder of `tiktoken` uses this rule:
+You now have a complete tokenizer. Can it run OpenAI's GPT-2 vocabulary? Almost, but `tiktoken` stores a tokenizer in a different form: a dict `mergeable_ranks` that maps the bytes of each token to its rank (its id). It stores the *result* of each merge, not the two parts. Its encoder uses this rule:
 
 > Look at each pair of adjacent parts. If the concatenation of the two parts is a token, its rank is the rank of the pair. Merge the pair with the lowest rank. Repeat.
 
-This is your `encode_chunk`, if `merges` contains each pair of tokens whose concatenation is a token. Two details are different from your own tokenizer:
-* The 256 single bytes do not have the ids 0…255. In GPT-2, `b"!"` has the id 0 and the byte `0x00` has the id 188. This is the reason for the `byte_to_id` argument.
+This is your `encode_chunk`, provided `merges` contains each pair of tokens whose concatenation is a token. The figure shows how to get such pairs from the ranks, and the encoder running on them:
+
+![The three cuts of " the" into two tokens, and the encode trace of " the"](figures/02/ranks_to_merges.png)
+
+On the left, ` the` (rank 262) has three cuts in which both halves are tokens: ` ` + `the`, ` t` + `he`, and ` th` + `e`. Each cut becomes a pair in `merges`, and all three map to 262. On the right, your encoder runs on the four bytes of ` the`: it merges ` t` (256), then `he` (258), then ` t` + `he` (262). Only one of the three cuts is used here, but it doesn't matter which, because they all give the same id.
+
+Two details differ from your own tokenizer:
+* The 256 single bytes don't have the ids 0…255. In GPT-2, `b"!"` has the id 0 and the byte `0x00` has the id 188. That's what the `byte_to_id` argument is for.
 * The GPT-2 vocabulary has 50,257 ids: 256 bytes, 50,000 merges, and `<|endoftext|>` = 50256.
 
 ### ✍️ Exercise 7 ⭐⭐⭐ — make your encoder give the same ids as `tiktoken`
@@ -778,13 +871,13 @@ def merges_from_ranks(ranks):
     # <<<
 
 %% hint
-The rule of `tiktoken` asks one question: "is the concatenation of two adjacent parts a token, and what is its rank?" Your `encode_chunk` asks "is this pair of ids in `merges`?" The two questions give the same answer if `merges` contains every cut of every token into two tokens. Thus you do not need to know which cut training used. Each cut gets the same rank, so the order of the merges does not change.
+The rule of `tiktoken` asks one question: "is the concatenation of two adjacent parts a token, and what's its rank?" Your `encode_chunk` asks "is this pair of ids in `merges`?" The two questions give the same answer if `merges` contains every cut of every token into two tokens. So you don't need to know which cut training actually used. Each cut gets the same rank, so the order of the merges doesn't change.
 
 %% hint
-A cut of a token of $n$ bytes is a position from 1 to $n - 1$. For each cut, you need two facts about each part: is it a token, and what is its rank? `ranks.get(part)` gives both facts in one lookup, because it returns `None` for bytes that are not a token.
+A cut of a token of $n$ bytes is a position from 1 to $n - 1$. For each cut, you need two facts about each part: is it a token, and what's its rank? `ranks.get(part)` gives both in one lookup, because it returns `None` for bytes that aren't a token.
 
 %% hint
-For decoding, you do not need `build_vocab`, because `ranks` already maps the bytes of each token to its id. Your `decode` needs the inverse map, from the id to the bytes.
+For decoding, you don't need `build_vocab`, because `ranks` already maps the bytes of each token to its id. Your `decode` needs the inverse map, from the id to the bytes.
 
 %% code
 # ✅ Check Exercise 7: your encoder against tiktoken on varied text
@@ -872,13 +965,13 @@ for name, enc in [("gpt2", gpt2), ("cl100k_base", cl100k)]:
 passed(7)
 
 %% md
-Your code of about 40 lines gives exactly the same tokens as the GPT-2 and GPT-4 tokenizers. The test texts include code, digits, 10 languages, emoji, and random bytes.
+Your code of about 40 lines gives exactly the same tokens as the GPT-2 and GPT-4 tokenizers. The test texts include code, digits, 10 languages, emoji, and random bytes, so this isn't a lucky match on easy English: the algorithm really is the same.
 
 <details><summary>🧮 Deep dive: the 50,000 "true" merges of GPT-2</summary>
 
 Your `merges` has more entries than the 50,000 merges of GPT-2, because many tokens have several splits. For example, ` the` can be ` t` + `he`, or ` th` + `e`. All splits get the same rank, so they give the same result as the rule of `tiktoken`.
 
-The original GPT-2 release also had a file `merges.txt` with exactly one pair for each token. You can get this pair back from the ranks. Run BPE on the bytes of the token of rank $r$, with only the merges of rank $< r$. The token was made by one merge, so this BPE run stops at exactly two parts. `llmlab.tokenizer.merges_from_ranks` uses this method. The next cell shows that both forms give the same ids.
+The original GPT-2 release also had a file `merges.txt` with exactly one pair for each token. You can get this pair back from the ranks. Run BPE on the bytes of the token of rank $r$, with only the merges of rank $< r$. The token was made by one merge, so this BPE run stops at exactly two parts. `llmlab.tokenizer.merges_from_ranks` uses this method (the tree of ` resolved` in Section 2 was built with it). The next cell shows that both forms give the same ids.
 
 </details>
 
@@ -902,11 +995,11 @@ print("first 12 GPT-2 merges:", [show(gpt2_id_to_bytes[r]) for r in range(256, 2
 ---
 ## 6. Speed: your code, `tiktoken`, and Hugging Face `tokenizers`
 
-Your encoder is correct, but it is pure Python. `tiktoken` is written in Rust. Hugging Face `tokenizers` is also written in Rust, and it can **train** a tokenizer too.
+Your encoder is correct, but it's pure Python. `tiktoken` is written in Rust. Hugging Face `tokenizers` is also written in Rust, and it can **train** a tokenizer too.
 
 The cell measures the time to encode the full TinyShakespeare (1.1 MB) with GPT-2:
 * Your `encode`.
-* `llmlab.tokenizer.BPETokenizer`: the same algorithm with a cache. Text has many repeated chunks, so the cache prevents most of the work.
+* `llmlab.tokenizer.BPETokenizer`: the same algorithm with a cache. Text has many repeated chunks, so the cache skips most of the work.
 * `tiktoken`, on one thread and on 8 threads (`encode_ordinary_batch`).
 
 %% code
@@ -948,11 +1041,13 @@ for name, seconds in [
     )
 
 %% md
-The cache makes the Python encoder about 4 times faster on this text, because most chunks are repeated words. `tiktoken` is still faster, and it can use many threads. For the large datasets of notebooks 03 and 05, use `tiktoken` or a Rust tokenizer, not pure Python.
+![Encoding throughput of the four encoders](figures/02/encode_speed.png)
+
+All four give the same ids, at very different speeds (the axis is logarithmic). The cache makes the Python encoder about 4 times faster on this text, because most chunks are repeated words. `tiktoken` is still faster, and it scales with threads. For the large datasets of notebooks 03 and 05, use `tiktoken` or a Rust tokenizer, not pure Python.
 
 ### Train the same tokenizer with Hugging Face `tokenizers`
 
-The cell trains a byte-level BPE with a vocabulary of 4,096 on the train text in two ways:
+Does a production trainer learn the same thing as ours? The cell trains a byte-level BPE with a vocabulary of 4,096 on the train text in two ways:
 * `llmlab.tokenizer.BPETokenizer` with the GPT-2 pattern.
 * Hugging Face `tokenizers` with `ByteLevel` pre-tokenization. This pre-tokenizer uses the GPT-2 pattern.
 
@@ -1036,12 +1131,18 @@ print(
 print("Hugging Face shows bytes as characters:", hf.encode(" the king").tokens)
 
 %% md
-Both trainers learn the same set of tokens, and they split the validation text into the same pieces. Some token ids are different. When two pairs have the same count, each library has its own tie rule, so the merge order is different in those places. The same set of merges still gives the same pieces here.
+Both trainers learn the same set of tokens, and they split the validation text into the same pieces. Some token ids differ, though. When two pairs have the same count, each library has its own tie rule, so the merge order differs in those places. The same *set* of merges still gives the same pieces here, which tells you the ids are labels while the merges are the real content.
 
-The training times are close, because this text has only a few thousand different chunks. On a corpus of gigabytes, the Rust trainer is much faster, and it also runs on many threads.
+The training times are close because this text has only a few thousand different chunks. On a corpus of gigabytes, the Rust trainer is much faster, and it also runs on many threads.
 
 ---
 ## 7. The vocabulary size: parameters against sequence length
+
+How big should $V$ be? A larger vocabulary makes tokens longer, which sounds like pure gain, but $V$ also appears twice inside the model:
+
+![Where V appears in a model: the embedding table and the output head](figures/02/vocab_in_model.png)
+
+The ids pick rows out of the embedding table $E$ of shape `(V, d)`: a lookup, so no FLOPs, but $V d$ parameters. At the end, the output head of shape `(d, V)` turns each position into $V$ scores, which costs about $2 V d$ FLOPs for every token. Everything in between (the $L$ blocks) doesn't depend on $V$ at all.
 
 ### 📐 Notation
 
@@ -1053,11 +1154,13 @@ The training times are close, because this text has only a few thousand differen
 | $2 V d$ | embedding + output head. With **weight tying** (Press and Wolf, 2017), the head uses the embedding matrix, and the cost is $V d$. |
 | $c(V)$ | compression: bytes for each token on a fixed text |
 
-A larger $V$ gives longer tokens, so a text needs fewer tokens. A shorter sequence costs less compute, and more text fits in the context window. But each new token costs $d$ (or $2d$) parameters, and the softmax over $V$ costs about $2 V d$ FLOPs for each token. Rare tokens also get few training examples.
+So here's the trade. A larger $V$ gives longer tokens, so a text needs fewer of them: a shorter sequence costs less compute, and more text fits in the context window. But each new token costs $d$ (or $2d$) parameters, and the softmax over $V$ costs about $2 V d$ FLOPs for each token. Rare tokens also get few training examples, so their embeddings are poorly trained.
 
 ### 🔬 Test the claim: compression grows with $V$, but each doubling gives less
 
-The cell trains one tokenizer with 16,384 tokens on the train text. The first $V - 256$ merges of this tokenizer are the tokenizer of size $V$, so the cell can test many sizes from one training run. It measures the compression on the validation text.
+The intuition is that the first merges replace very frequent pairs and save many tokens, while later merges replace rarer pieces and save fewer. But every merge costs the same: one more row in the table and one more column in the head.
+
+To measure this, the cell trains one tokenizer with 16,384 tokens on the train text. The first $V - 256$ merges of this tokenizer *are* the tokenizer of size $V$, so one training run gives us every smaller size for free. It measures the compression on the validation text.
 
 %% code
 start = time.perf_counter()
@@ -1087,11 +1190,17 @@ for name, enc in [("gpt2", gpt2), ("cl100k_base", cl100k), ("o200k_base", o200k)
     )
 
 %% md
-Two results:
-* Each doubling of $V$ gives a smaller gain in compression. The gain from 256 to 512 is large. The gain from 8,192 to 16,384 is small.
-* Our tokenizer with 16k tokens compresses this text better than `o200k_base` with 200k tokens. Our tokenizer trained on Shakespeare. The large tokenizers spend their vocabulary on code, other languages, and modern text. A tokenizer fits the data that it trained on.
+![Bytes per token against V, and the gain from each doubling](figures/02/compression_vs_vocab.png)
 
-The cell after this one also counts the tokens that never occur when the training text is encoded. A merge can make a token that later merges always absorb. For example, `ou` is an early merge. Later merges turn it into ` you`, `our`, ` thou`, and more, so `ou` alone never remains. A model gets no training signal for such a token. Section 9 returns to this point.
+Two results:
+* Each doubling of $V$ gives a smaller gain in compression (right panel). Going from 256 to 512 almost doubles the bytes per token (+99.3%); going from 8,192 to 16,384 adds only 4.5%. Meanwhile the embedding and head parameters double every time.
+* Our tokenizer with 16k tokens compresses this text better than `o200k_base` with 200k tokens (left panel). Ours trained on Shakespeare; the large tokenizers spend their vocabulary on code, other languages, and modern text. A tokenizer fits the data it trained on.
+
+There's a second, quieter cost. The next cell counts the learned tokens that never occur when the training text is encoded. How can that happen? A merge can create a token that later merges always absorb:
+
+![The token ou is created early, and later merges absorb all its occurrences](figures/02/absorbed_token.png)
+
+`ou` is one of the first merges (id 259), because it's frequent in `you`, `your`, `thou`, and `our`. But later merges such as ` you` and ` thou` use `ou` as a part, and every occurrence of `ou` in the text ends up inside one of the later tokens built from it. When the 16k tokenizer encodes the training text, `ou` alone occurs 0 times. It still occupies a row of the embedding table, and a model would get no training signal for it. Section 9 comes back to this.
 
 %% code
 train_id_counts = Counter(big.encode(train_text))
@@ -1105,9 +1214,9 @@ print(
 %% md
 ### 🔬 Test the claim: the compute for each byte of text has a minimum
 
-The compute that a model spends to read one byte is (FLOPs for each token) / (bytes for each token). For a model with $L$ layers, the forward pass costs about $2N$ FLOPs for each token, with $N \approx 12 L d^2$ non-embedding parameters. The output head adds about $2 V d$ FLOPs. (Notebook 15 derives these counts.) This simple estimate ignores attention, which also becomes cheaper with shorter sequences.
+The fair way to compare vocabularies is the compute a model spends to read one byte: (FLOPs for each token) / (bytes for each token). For a model with $L$ layers, the forward pass costs about $2N$ FLOPs for each token, with $N \approx 12 L d^2$ non-embedding parameters, and the output head adds about $2 V d$ FLOPs. (Notebook 15 derives these counts.) This simple estimate ignores attention, which also gets cheaper with shorter sequences.
 
-The cell uses a GPT-2-small shape, $L = 12$ and $d = 768$, with the measured compression.
+The cell uses a GPT-2-small shape, $L = 12$ and $d = 768$, with the compression we just measured. As a worked example: the body costs $2N = 2 \cdot 12 \cdot 12 \cdot 768^2 \approx 169.9$ MFLOPs per token for every $V$. At $V = 256$ the head adds only 0.39 MFLOPs, but each token is one byte, so a byte costs 170.3 MFLOPs. At $V = 8{,}192$ the head adds 12.58 MFLOPs (7% more per token), but each token now covers 3.594 bytes, so a byte costs only 50.8 MFLOPs.
 
 %% code
 L = 12
@@ -1139,25 +1248,33 @@ plt.tight_layout()
 plt.show()
 
 %% md
-With these numbers, the compute for each byte decreases fast at small $V$, and then it starts to increase again: the head cost $2Vd$ grows linearly, but the compression grows slowly. The minimum is at a middle value of $V$.
+![Body and head MFLOPs per byte for each vocabulary size](figures/02/flops_per_byte.png)
 
-The best $V$ for a real model depends on more than this estimate: the size of the model (a larger $d$ makes each token more expensive), the training data, and the number of languages. The trend in recent models is to larger vocabularies: GPT-2 used about 50k tokens, GPT-4 about 100k (`cl100k_base`), and GPT-4o about 200k (`o200k_base`).
+Read the bars from left to right. The blue part (the body) shrinks as the compression grows, fast at first and then slowly. The red part (the head) grows linearly with $V$. At small $V$, the blue part dominates and a bigger vocabulary is a big win; by 16,384 the head grows faster than the body shrinks, and the total starts to rise again. With these numbers, the minimum is at $V = 8{,}192$.
+
+Don't read too much into the exact position of that minimum. The best $V$ for a real model depends on more than this estimate: the size of the model (a larger $d$ makes each extra token more expensive), the training data, and the number of languages. The trend in recent models is towards larger vocabularies: GPT-2 used about 50k tokens, GPT-4 about 100k (`cl100k_base`), and GPT-4o about 200k (`o200k_base`).
 
 ---
 ## 8. Fertility: the same text costs more in some languages
 
-The tokenizers of OpenAI learned most of their merges from English text. A text in another language then needs more tokens. This matters for three reasons:
+The tokenizers of OpenAI learned most of their merges from English text. A text in another language then needs more tokens, and that matters for three reasons:
 * An API bills for each token.
 * The context window holds less text.
 * The model spends more compute for each word.
 
-Rust et al. (2021, "How Good is Your Tokenizer?") use **fertility**, the mean number of tokens for each word. Petrov et al. (2023, "Language Model Tokenizers Introduce Unfairness Between Languages") measure the token counts of the same text in many languages.
+To see the mechanism, here is the start of the same sentence in English and Russian, with the oldest and the newest tokenizer:
+
+![The same sentence in English and Russian with gpt2 and o200k_base](figures/02/fertility_tokens.png)
+
+The English words are one token each in both tokenizers. In `gpt2`, the Russian words fall apart into single letters and even half letters (red): each Cyrillic letter is 2 bytes in UTF-8, and `gpt2` has few merges for them, so 4 words cost 32 tokens. `o200k_base` has learned Russian pieces, and the same words cost 6 tokens.
+
+Rust et al. (2021, "How Good is Your Tokenizer?") measure this with **fertility**, the mean number of tokens for each word. Petrov et al. (2023, "Language Model Tokenizers Introduce Unfairness Between Languages") measure the token counts of the same text in many languages.
 
 ### 🔬 Test the claim: the same article needs many more tokens in some languages
 
-The text is Article 1 of the Universal Declaration of Human Rights in 10 languages. The cell uses three tokenizers: `gpt2` (2019), `cl100k_base` (GPT-4, 2023), and `o200k_base` (GPT-4o, 2024). Chinese and Japanese do not separate words with spaces, so the cell does not give a word count for them. Amharic separates words with the character `፡`.
+The text is Article 1 of the Universal Declaration of Human Rights in 10 languages. The cell uses three tokenizers: `gpt2` (2019), `cl100k_base` (GPT-4, 2023), and `o200k_base` (GPT-4o, 2024). Chinese and Japanese don't separate words with spaces, so the cell gives no word count for them. Amharic separates words with the character `፡`.
 
-The translations are not word-for-word equal, so a small difference between two languages has no meaning. A difference of 2× or more does.
+The translations aren't word-for-word equal, so a small difference between two languages means nothing. A difference of 2× or more does.
 
 %% code
 encodings = {"gpt2": gpt2, "cl100k_base": cl100k, "o200k_base": o200k}
@@ -1213,9 +1330,9 @@ plt.tight_layout()
 plt.show()
 
 %% md
-The table and the plot show these results:
-* With `gpt2`, Hindi and Amharic need about 9 times as many tokens as English. Russian and Yoruba need about 5 times as many. These ratios are much larger than the differences in the number of characters.
-* Each newer tokenizer decreases the gap. With `o200k_base`, Spanish, Chinese, and Swahili are close to English, and Hindi is less than 2×.
+The table and the plot show three things:
+* With `gpt2`, Hindi and Amharic need about 9 times as many tokens as English, and Russian and Yoruba about 5 times as many. These ratios are much larger than the differences in the number of characters, so it isn't that the translations are longer: the tokenizer simply has few merges for these scripts.
+* Each newer tokenizer narrows the gap. With `o200k_base`, Spanish, Chinese, and Swahili are close to English, and Hindi is less than 2×.
 * Amharic (Ge'ez script) and Yoruba (Latin letters with many tone marks) stay expensive in all three. These languages have less text on the web than the others, so the tokenizer training probably spent few merges on them. In `gpt2`, Amharic needs about one token for each byte: the tokenizer has almost no merges for the script.
 
 ---
@@ -1223,11 +1340,11 @@ The table and the plot show these results:
 
 ### Digits
 
-The GPT-2 pattern keeps a run of digits as one chunk, and BPE then splits it with merges learned from frequent numbers. The GPT-4 pattern first splits each run into groups of 1 to 3 digits, from left to right.
+The GPT-2 pattern keeps a run of digits as one chunk, and BPE then splits it with merges learned from whatever numbers were frequent in the training data. The GPT-4 pattern first splits each run into groups of 1 to 3 digits, from left to right, so BPE only ever sees short groups.
 
 ### 🔬 Test the claim: GPT-2 splits numbers of the same length in many different ways
 
-The cell encodes 1,000 random 6-digit numbers. For each number, it records the length of each token, for example `(3, 3)` for `123` `456`.
+If the split is regular, the model can learn that "the second token is the thousands". If it isn't, every number is a new puzzle. The cell encodes 1,000 random 6-digit numbers and records the length of each token, for example `(3, 3)` for `123` `456`.
 
 %% code
 def token_texts(enc, text):
@@ -1256,13 +1373,19 @@ for sample in ["12345 + 67890 = 80235", "1,234,567", "2024"]:
     )
 
 %% md
-With GPT-2, one token can hold different place values. In `12345` the token `45` holds the tens and the units. In `1234567` it holds the thousands and the hundreds. The model must learn the place value from context. Also, 223 of the 1,000 strings `000` to `999` are not one GPT-2 token. With GPT-4, every 6-digit number has the same split, and every 3-digit string is one token.
+![How gpt2 and cl100k_base split 1,000 random 6-digit numbers](figures/02/digit_splits.png)
 
-The GPT-4 split goes from left to right, so the groups do not line up with the thousands of a number of 7 digits (`123` `456` `7`). Singh and Strouse (2024, "Tokenization counts: the impact of tokenization on arithmetic in frontier LLMs") report that GPT-3.5 and GPT-4 add numbers more accurately when commas force the groups to go from right to left. The `1,234,567` line shows this effect on the tokens: with commas, the groups are the thousands.
+GPT-2 splits these numbers of the same length in 12 different ways; `cl100k_base` always splits them 3 + 3. Why does this hurt? Because with GPT-2, one token can hold different place values:
+
+![The GPT-2 token 45 holds different place values in different numbers](figures/02/digit_places.png)
+
+In `12345`, the token `45` holds the tens and the units. In `1234567`, the same token holds the thousands and the hundreds. (The split of `12345` is in the output above; `token_texts(gpt2, "1234567")` gives `['123', '45', '67']`.) So the model must work out the place value of each token from context. Also, 223 of the 1,000 strings `000` to `999` aren't one GPT-2 token. With GPT-4, every 6-digit number has the same split, and every 3-digit string is one token.
+
+The GPT-4 split isn't perfect either. It goes from left to right, so for a 7-digit number the groups don't line up with the thousands (`123` `456` `7`, bottom row). Singh and Strouse (2024, "Tokenization counts: the impact of tokenization on arithmetic in frontier LLMs") report that GPT-3.5 and GPT-4 add numbers more accurately when commas force the groups to go from right to left. The `1,234,567` line of the output shows this effect on the tokens: with commas, the groups are the thousands.
 
 ### Spelling
 
-A frequent word is one token. The model receives one id, not the letters. To answer "how many r's are in strawberry?", the model must have learned the spelling of the token ` strawberry` from other text.
+A frequent word is one token, so the model receives one id, not the letters. To answer "how many r's are in strawberry?", the model must have learned the spelling of the token ` strawberry` from other text, because the letters are simply not in its input.
 
 ### 🔬 Test the claim: the letters of most frequent words are hidden
 
@@ -1285,11 +1408,11 @@ print(
 )
 
 %% md
-The same word also has different tokens with a different case, or with and without a space before it. The model must learn that ` strawberry`, `strawberry`, and ` STRAWBERRY` are the same word.
+For most common words the letters are hidden: 855 of the 1,000 most frequent lowercase words of Shakespeare are one `cl100k` token. And the same word gets different tokens with a different case, or with and without a space before it: ` strawberry` is one token, `strawberry` is three, and ` STRAWBERRY` is four. The model has to learn that all of these are the same word.
 
 ### Glitch tokens: tokens that the model never learned
 
-Section 7 showed tokens that the training text never uses. A larger version of this problem exists in real models. Rumbelow and Watkins (2023, "SolidGoldMagikarp (plus, prompt generation)") found tokens that made GPT-3 models give strange outputs. A known example is ` SolidGoldMagikarp`, a Reddit user name. The usual explanation has two parts. The name was frequent in the data that trained the tokenizer, so it became one token. The model then saw it rarely in its own training data, so its embedding stayed almost untrained. Land and Bartolo (2024, "Fishing for Magikarp") give methods to find such under-trained tokens automatically.
+Section 7 showed tokens, like `ou`, that the training text never uses. Real models have a larger version of this problem. Rumbelow and Watkins (2023, "SolidGoldMagikarp (plus, prompt generation)") found tokens that made GPT-3 models give strange outputs. A known example is ` SolidGoldMagikarp`, a Reddit user name. The usual explanation has two parts. The name was frequent in the data that trained the tokenizer, so it became one token. The model then saw it rarely in its own training data, so its embedding stayed almost untrained. Land and Bartolo (2024, "Fishing for Magikarp") give methods to find such under-trained tokens automatically.
 
 %% code
 for name, enc in encodings.items():
@@ -1297,21 +1420,26 @@ for name, enc in encodings.items():
     print(f"{name:12} {len(pieces)} token(s): {pieces}")
 
 %% md
+`gpt2` has the whole name as one token; the newer tokenizers split it into five ordinary pieces, so they can't have this particular glitch.
+
 ---
 ## 10. Tokenizer-free models: the Byte Latent Transformer
 
-A model can read bytes directly. ByT5 (Xue et al., 2022) did this, but each byte is one step, so the sequences are several times longer than with subword tokens. MEGABYTE (Yu et al., 2023) groups the bytes into **patches** of a fixed size, and a large model works on the patches.
+Every problem in Sections 8 and 9 comes from a fixed vocabulary. So why not drop the tokenizer and read bytes directly? ByT5 (Xue et al., 2022) did this, but each byte is one step, so the sequences are several times longer than with subword tokens. MEGABYTE (Yu et al., 2023) groups the bytes into **patches** of a fixed size, and a large model works on the patches. But a fixed size spends the same compute on an easy run of bytes as on a hard one.
 
 The **Byte Latent Transformer** (BLT, Pagnoni et al., 2024, "Byte Latent Transformer: Patches Scale Better Than Tokens") makes patches of different sizes:
+
+![The data flow of the Byte Latent Transformer](figures/02/blt_flow.png)
+
 1. A small byte-level language model predicts the next byte. Its entropy $H(x_i)$ tells how hard the byte $x_i$ is to predict.
 2. A new patch starts where the entropy is more than a threshold. A hard part of the text (the start of a word) gets small patches. An easy part (the end of a word) joins one long patch.
 3. A small local encoder turns the bytes of each patch into one vector. A large "latent" transformer works on the patch vectors. A small local decoder predicts the bytes.
 
-Thus the model spends more compute where the text is hard to predict, and there is no fixed vocabulary. The paper reports a FLOP-controlled scaling study up to 8B parameters, in which BLT matches models that use the Llama 3 tokenizer.
+So the model spends more compute where the text is hard to predict, and there's no fixed vocabulary at all. The paper reports a FLOP-controlled scaling study up to 8B parameters, in which BLT matches models that use the Llama 3 tokenizer.
 
 ### 🔬 Test the claim: entropy patches start where the text becomes hard to predict
 
-BLT uses a small transformer to get the entropy. This cell uses a much simpler model: a table of next-byte counts for each 3-byte context, from the train text. The idea of the patches is the same.
+BLT uses a small transformer to get the entropy. This cell uses a much simpler model: a table of next-byte counts for each 3-byte context, from the train text. The model is crude, but the idea of the patches is the same.
 
 %% code
 CONTEXT = 3  # bytes of context
@@ -1365,7 +1493,13 @@ for threshold in [1.5, 2.0, 2.5, 3.0]:
     )
 
 %% md
-A higher threshold gives longer patches. The patches often start at the first letters of a word, where the next byte is hard to guess. The end of a word, which the first letters make predictable, joins the same patch. For comparison, our BPE tokenizers in Section 7 gave about 3 to 4 bytes for each token on this text.
+Here is the entropy of each byte at the start of the validation text, with the threshold 3.0 bits:
+
+![Next-byte entropy on the start of the validation text, with the patches at 3.0 bits](figures/02/blt_entropy.png)
+
+After `Goo`, the training text always continues with `d`, so $H = 0$ and the `d` joins the current patch. After `od ` (the end of `Good` and a space), many words can follow, so $H = 4.49$ bits and a new patch starts at `m`. The red bars are exactly the patch starts of the output for 3.0 bits: `GREMIO:\n`, `Good `, `morrow, `, `neighbour `, `Baptista.`.
+
+A higher threshold gives longer patches. The patches tend to start at the first letter of a word, where the next byte is hard to guess, and the rest of the word, which the first letters make predictable, joins the same patch. For comparison, our BPE tokenizers in Section 7 gave about 3 to 4 bytes for each token on this text, roughly what this crude model reaches at 3.0 bits.
 
 ---
 ## 11. The reference tokenizer: `llmlab.tokenizer`

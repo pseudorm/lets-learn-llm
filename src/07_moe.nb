@@ -1,9 +1,9 @@
 %% md
 # 07 — Mixture of Experts
 
-A dense model uses all of its weights for each token. A **Mixture-of-Experts (MoE)** model replaces the feed-forward network (FFN) of a block with many small FFNs, the **experts**. A small **router** selects a few experts for each token. Thus the model can have many parameters, but each token uses only a small part of them.
+About two thirds of the weights of a standard transformer block sit in its feed-forward network (FFN): $8d^2$ of $12d^2$, with a hidden width of $4d$. A dense model runs every one of those weights on every token. That makes "more parameters" and "more compute per token" the same thing. A **Mixture-of-Experts (MoE)** layer pulls them apart. It replaces the one FFN of a block with many smaller FFNs, the **experts**, and adds a small **router** that sends each token to only a few of them. The model can then hold many parameters, while each token pays for only a small slice of them.
 
-In this notebook you build each part of a modern MoE layer. Then you train small MoE models on CPU, compare them with dense models, and simulate expert parallelism across several processes.
+That one idea raises a chain of engineering problems, and this notebook works through them in order. How does the router choose, and how does it learn? What happens when too many tokens want the same expert? How do you stop the router from sending everything to a few favourites? And when the experts don't fit on one device, how do the tokens get to them and back? You build each part of a modern MoE layer, train small MoE models on a CPU against dense ones, and simulate expert parallelism across several processes.
 
 | # | Exercise | Difficulty | Used again in |
 |---|---|---|---|
@@ -22,7 +22,7 @@ In this notebook you build each part of a modern MoE layer. Then you train small
 
 **Main sources.** Shazeer et al., 2017 (sparsely-gated MoE). Lepikhin et al., 2020 (GShard). Fedus, Zoph, and Shazeer, 2021 (Switch Transformer). Zoph et al., 2022 (ST-MoE). Dai et al., 2024 (DeepSeekMoE). Wang et al., 2024 (Auxiliary-Loss-Free Load Balancing). DeepSeek-AI, 2024 (DeepSeek-V3). The full list is at the end.
 
-The experiments use `llmlab.moe`. This module contains the same functions as the solutions of the exercises. The full notebook runs on a CPU in about four minutes.
+The experiments use `llmlab.moe`, which contains the same functions as the solutions of the exercises. The full notebook runs on a CPU in about four minutes.
 
 %% md
 ## 0. Setup
@@ -49,19 +49,25 @@ device = setup(seed=0)
 ---
 ## 1. The big picture: many experts, few active
 
-In a dense block, the FFN processes each token with the same weights:
+In a dense block, the FFN processes every token with the same weights:
 
 ```
 x ─► FFN ─► y
 ```
 
-In an MoE block, the router gives a score to each of the $E$ experts. The token goes to the $k$ experts with the highest scores. The output is a weighted sum of the $k$ expert outputs:
+An MoE block keeps the same position in the block, and the same input and output shapes, but changes what happens inside. The router gives a score to each of the $E$ experts. The token goes to the $k$ experts with the highest scores, and the output is a weighted sum of those $k$ expert outputs:
 
 ```
             ┌─► expert 0 ─┐
 x ─► router ├─► expert 3 ─┼─► g₀·FFN₀(x) + g₃·FFN₃(x) ─► y        (k = 2 of E = 8 experts)
             └   (6 idle)  ┘
 ```
+
+Here's what that looks like for a batch of six tokens. Each token draws two lines, one to each of its chosen experts, and the line width is the weight (the **gate**) that the router gives that expert:
+
+![Six tokens through a dense FFN and through an MoE layer with 8 experts and top-2 routing](figures/07/moe_overview.png)
+
+Look at what changes between the two panels. On the left, every token touches every weight of the FFN. On the right, each token touches only 2 of the 8 experts, so it costs about as much as two small dense FFNs, whatever the value of $E$. But different tokens pick different experts, so the batch as a whole uses most of them, and all 8 must be loaded in memory. One expert in this batch (shown faded) gets no token at all, which hints at the balance problem of Section 4.
 
 ### 📐 Notation
 
@@ -84,7 +90,21 @@ The layer computes
 $$\mathbf{y}_t = \sum_{i \in \mathcal{T}_t} g_{t,i}\, \mathrm{FFN}_i(\mathbf{u}_t).$$
 This is Eq. 2 of the Switch Transformer paper. The block adds $\mathbf{y}_t$ to the residual stream, as in a dense block.
 
-**Total and active parameters.** All $E$ experts are in memory, so the **total** parameter count grows with $E$. One token uses only $k$ experts, so its compute grows with $k$, not with $E$. The parameters that one token uses are the **active** parameters. DeepSeek-V3 has 671B total parameters and 37B active parameters (DeepSeek-V3, §4.2).
+**Total and active parameters.** All $E$ experts are in memory, so the **total** parameter count grows with $E$. One token uses only $k$ experts, so its compute grows with $k$, not with $E$. The parameters that one token actually uses are its **active** parameters. DeepSeek-V3 has 671B total parameters and 37B active parameters (DeepSeek-V3, §4.2): each token touches about one eighteenth of the model.
+
+You can count this by hand for the layers of the next cell, with $d = 64$. One `Expert(d, d_e)` has two weight matrices, $d \times d_e$ and $d_e \times d$, and no bias. A matrix multiplication costs 2 FLOPs (a multiply and an add) per weight per token:
+
+```
+layer                   weights in memory          weights one token uses        FLOPs/token
+dense, d_e = 128        2·64·128        =  16,384  16,384                        2 · 16,384
+MoE, 8 x 128, k = 1     8·16,384 + 512  = 131,584  16,384 + 512 (router 64·8)    2 · 16,896
+MoE, 8 x 128, k = 2     the same        = 131,584  2·16,384 + 512                2 · 33,280
+dense, d_e = 1024       2·64·1024       = 131,072  131,072                       2 · 131,072
+```
+
+The memory column grows with $E$; the FLOPs column grows with $k$.
+
+**What MoE doesn't do.** It doesn't make the model smaller in memory: all $E$ experts have to live on some device (Section 8). It doesn't make attention cheaper, because only the FFN is sparse. And it doesn't make moving tokens to their experts free, a cost that a FLOP count can't see (Sections 7 and 8).
 
 ### 🔬 Test the claim: the FLOPs of a token grow with $k$, not with $E$
 
@@ -106,12 +126,28 @@ for name, layer in layers.items():
     print(f"{name:22s} {n_par:11,d} {fc.get_total_flops() / len(x):16,.0f}")
 
 %% md
-**Result.** The MoE layer with $k = 1$ has 8 times the parameters of the small dense FFN. Its FLOPs per token are almost the same: the only extra cost is the router (2 · 64 · 8 = 1024 FLOPs). With $k = 2$, the FLOPs double. The dense FFN of width 1024 has the same parameters as the MoE layer and 8 times its FLOPs.
+**Result.** The measured numbers match the hand count exactly:
 
-The counter sees only matrix multiplications. It does not count the cost to sort the tokens by expert, and on real hardware this cost is not zero. Section 7 measures the wall-clock time.
+![Parameters and FLOPs per token of the four layers, as measured by the cell above](figures/07/params_vs_flops.png)
+
+Read the two panels side by side. The MoE layer with $k = 1$ has 8 times the parameters of the small dense FFN, yet its FLOPs per token are almost the same; the only extra is the router (2 · 64 · 8 = 1024 FLOPs). With $k = 2$ the FLOPs double, because each token now runs two experts. The dense FFN of width 1024 has the same parameters as the MoE layer and 8 times its FLOPs. So in the left panel the MoE layer looks like the big model, and in the right panel it looks like the small one.
+
+The counter sees only matrix multiplications. It doesn't count the work of sorting tokens by expert, and on real hardware that isn't free. Section 7 measures the wall-clock time.
 
 ---
 ## 2. The router
+
+The router has to do two jobs for every token, and they pull in different directions. It must **select** $k$ experts, which is a hard, discrete choice. And it must give each selected expert a **weight**, which has to be a smooth number so that a gradient can flow back and teach the router. The top-$k$ router uses one score for both jobs: the *rank* of the score selects, and the *value* of the score weights.
+
+Here's a small case you can follow by hand: four tokens, four experts, $k = 2$.
+
+![Top-2 routing of 4 tokens over 4 experts: logits, softmax scores, gates and indices, and a bias that changes the choice of token 0](figures/07/topk_gate_matrix.png)
+
+Follow token 0 (the top row). Its logits $(2, 1, 0, -1)$ become the softmax scores $(0.64, 0.24, 0.09, 0.03)$. The two largest (red) are experts 0 and 1, so `idx[0] = [0, 1]` and the gates are the scores themselves, $0.64$ and $0.24$. With `normalize=True` they're divided by their sum, $0.88$, which gives $0.73$ and $0.27$. Notice that `idx` and `gates` both have shape `(N, k)`: column $j$ is the token's $j$-th choice, its **slot** $j$.
+
+Now look at the right-hand panel. A small bias $b = (0, 0, 0.2, 0)$ is added to the scores *only for the ranking*. Expert 2 now ranks second ($0.09 + 0.2 = 0.29 > 0.24$), so it replaces expert 1 in the selection. But its gate is still its own score, $0.09$, not $0.29$. The bias changes **which** experts work, not **how much** each output counts. Section 5 builds a whole balancing method on this separation.
+
+With `score="sigmoid"`, each score is $\sigma(z_i)$ on its own; for token 0 that gives $(0.88, 0.73, 0.50, 0.27)$. These scores don't sum to 1, which is why DeepSeek-V3 normalizes the selected gates.
 
 ### ✍️ Exercise 1 ⭐ — top-k routing
 
@@ -140,13 +176,13 @@ def route_topk(logits, k, normalize=False, bias=None, score="softmax"):
     # <<<
 
 %% hint
-The router needs two different numbers for each expert: one number to rank the experts, and one number to weight the output. Usually they are the same score. The bias of Section 5 must change only the ranking, because a bias in the gate value changes the output of the model. Thus keep two tensors: the scores, and the scores used for the selection.
+The router needs two different numbers for each expert: one to rank the experts and one to weight the output. Usually they're the same score. The bias of Section 5, though, must change only the ranking, because a bias inside the gate value would change the output of the model. So keep two tensors: the scores, and the scores used for the selection.
 
 %% hint
-`torch.topk` finds the $k$ largest values along one dimension, for all rows in one call. It returns the values and the indices. The values come from the selection scores, so you cannot use them as gates if a bias is present. Take the gates from the unbiased scores at the selected indices. `torch.gather` reads one entry for each index along a dimension.
+`torch.topk` finds the $k$ largest values along one dimension, for all rows in one call, and returns both the values and the indices. The values come from the *selection* scores, so you can't use them as gates when a bias is present. Instead, take the gates from the unbiased scores at the selected indices. `torch.gather` reads one entry per index along a dimension, which is exactly that.
 
 %% hint
-If you divide the gates by their sum, keep the dimension (`keepdim=True`), so that the `(N, 1)` sum broadcasts over the $k$ columns. Without it, the `(N,)` sum broadcasts against the wrong dimension, or it raises a shape error.
+If you divide the gates by their sum, keep the dimension (`keepdim=True`) so that the `(N, 1)` sum broadcasts over the $k$ columns. Without it, the `(N,)` sum broadcasts against the wrong dimension, or raises a shape error.
 
 %% code
 # ✅ Check Exercise 1
@@ -194,17 +230,25 @@ passed(1)
 %% md
 ### 🧭 Why this design? Top-k, and the value of k
 
-**The problem.** The router must be sparse: a token that uses all $E$ experts costs $E$ times the compute. But a hard choice has no gradient. The router learns only through the gate values, because $\mathbf{y}_t = \sum g_{t,i}\mathrm{FFN}_i(\mathbf{u}_t)$ is differentiable in $g$ (Switch, §2.1: "the gate value $p_i(x)$ in Equation 2 permits differentiability of the router").
+**The problem.** The router must be sparse, because a token that uses all $E$ experts costs $E$ times the compute. But a hard choice has no gradient: nudging a logit slightly doesn't change which experts win. The router learns only through the gate values, because $\mathbf{y}_t = \sum g_{t,i}\mathrm{FFN}_i(\mathbf{u}_t)$ is differentiable in $g$ (Switch, §2.1: "the gate value $p_i(x)$ in Equation 2 permits differentiability of the router"). In words: if expert 3's output helped this token, the gradient raises $g_{t,3}$, which raises expert 3's logit, which makes expert 3 more likely to win next time.
 
 **The alternatives.**
-* **Noisy top-k** (Shazeer et al., 2017, §2.1): add trained Gaussian noise to the logits, then keep the top $k$. The authors "conjectured that routing to $k > 1$ experts was necessary in order to have non-trivial gradients to the routing functions" (quoted in Switch, §2.1).
+* **Noisy top-k** (Shazeer et al., 2017, §2.1): add trained Gaussian noise to the logits, then keep the top $k$. The authors "conjectured that routing to $k > 1$ experts was necessary in order to have non-trivial gradients to the routing functions" (quoted in Switch, §2.1). The intuition: with two experts, the router can learn by comparing them.
 * **Top-1** (Switch, §2.1): one expert for each token. The authors show that this "simplification preserves model quality, reduces routing computation and performs better". It also halves the expert batch.
-* **Top-n with n > 1 at a larger scale** (ST-MoE, §5.2): with 1B-FLOP-matched models, top-2 is slightly better than top-1 at the same capacity factor (Table 8: −1.375 against −1.378 negative log perplexity at a capacity factor of 1.25). The speed difference was "negligible" at this scale. ST-MoE thus revises the Switch recommendation.
-* **Expert choice** (Zhou et al., 2022): each expert selects its top tokens instead. The load is balanced by construction, but the choice of a token depends on the other tokens in the batch. In a decoder this leaks information about future tokens (Wang et al., 2024, §3, Table 1).
+* **Top-n with n > 1 at a larger scale** (ST-MoE, §5.2): with 1B-FLOP-matched models, top-2 is slightly better than top-1 at the same capacity factor (Table 8: −1.375 against −1.378 negative log perplexity at a capacity factor of 1.25). The speed difference was "negligible" at this scale. So ST-MoE revises the Switch recommendation.
+* **Expert choice** (Zhou et al., 2022): turn the choice around, and let each expert select its top tokens. The load is balanced by construction, but now whether a token is picked depends on the other tokens in the batch. In a decoder, those include future tokens, so the choice leaks information about the future (Wang et al., 2024, §3, Table 1).
 
 **What won.** Token-choice top-$k$ with a softmax or sigmoid score. DeepSeek-V3 uses $k = 8$ of 256 routed experts, with sigmoid scores and normalized gates (§2.1.2 and §4.2).
 
 ### ✍️ Exercise 2 ⭐⭐ — combine the expert outputs
+
+Now that every token has its experts and gates, the layer has to actually run the experts. The simple way runs all $E$ experts on all $N$ tokens and multiplies most of the results by zero. That costs $E$ times the useful work, and it throws away the whole point of MoE. The sparse way turns the routing table inside out: instead of "which experts does each token want?", ask "which tokens does each expert get?".
+
+![moe_combine on 4 tokens, k = 2, E = 3: each expert gathers its rows, runs once, and index_add_ adds the gated outputs back into y](figures/07/combine_scatter.png)
+
+Read the figure from left to right. For expert 0, find every place where `idx == 0`: token 0 in slot 0, token 1 in slot 1, and token 3 in slot 0. Gather those rows of `x` into one `(3, d)` block, run the expert once on the block, and multiply each output row by its own gate (`gates[0, 0]`, `gates[1, 1]`, `gates[3, 0]`). Then write each row back into the row of `y` that its token owns. The three experts together process 3 + 3 + 2 = 8 rows, which is $kN$; the brute-force version processes $E \cdot N = 12$.
+
+The last step is where it's easy to slip. Every token appears in **two** experts' lists, so its row of `y` receives two contributions from two different loop iterations. The write-back has to *add*, not overwrite.
 
 Write `moe_combine`. For each expert, find the (token, slot) pairs that selected it. Run the expert on these tokens only. Then add `gate × output` into the rows of these tokens.
 
@@ -235,13 +279,13 @@ def moe_combine(x, idx, gates, experts, keep=None):
     return y
 
 %% hint
-The goal is sparse compute: each expert must see only its own tokens, so that the cost grows with $k$ and not with $E$. Thus first find, for this expert, the (token, slot) pairs where `idx` equals the expert number and `keep` is true. A boolean mask of shape `(N, k)` describes these pairs.
+The goal is sparse compute: each expert must see only its own tokens, so that the cost grows with $k$ and not with $E$. So first find, for this expert, the (token, slot) pairs where `idx` equals the expert number and `keep` is true. A boolean mask of shape `(N, k)` describes exactly these pairs.
 
 %% hint
-You need the token numbers to read the rows of `x`, and the slot numbers to read the correct gate. `nonzero(as_tuple=True)` converts the mask into these two index vectors. Then one call of the expert on the selected rows processes all its tokens at once.
+You need the token numbers to read the rows of `x`, and the slot numbers to read the right gate (a token's gate for this expert sits in the slot where it chose this expert). `nonzero(as_tuple=True)` turns the mask into these two index vectors. Then one call of the expert on the selected rows processes all of its tokens at once.
 
 %% hint
-Write the result back with `index_add_` along dimension 0, because it adds each output row into the row of its token. An assignment `y[token_ids] = ...` overwrites the contribution of an earlier expert, so a token with $k = 2$ keeps only one expert. Inside one expert, a token appears at most once, because the $k$ indices of one row are different.
+Write the result back with `index_add_` along dimension 0, because it adds each output row into the row of its token. An assignment `y[token_ids] = ...` would overwrite the contribution of an earlier expert, so a token with $k = 2$ would keep only one of its experts. Inside one expert a token appears at most once, because the $k$ indices of one row are all different, so `index_add_` never has to add two rows from the same call into one place.
 
 %% code
 # ✅ Check Exercise 2: compare with a brute-force version that runs every expert on every token
@@ -268,12 +312,18 @@ with torch.no_grad():
 passed(2)
 
 %% md
-The brute-force version runs all $E$ experts on all tokens and multiplies most results by zero. Your version runs each expert only on its own tokens. This is the "sparse" in a sparse MoE. Production kernels do the same work with one **grouped GEMM**: they sort the tokens by expert and run all experts in one kernel (notebook 12).
+That loop is the "sparse" in a sparse MoE. Production kernels do the same work without the Python loop: they sort the tokens by expert, so that each expert's rows are contiguous, and run all experts in one **grouped GEMM** (notebook 12).
 
 ---
 ## 3. Expert capacity and token dropping
 
-Accelerators prefer static shapes. A TPU program in the Switch paper compiles each tensor shape before it runs, but the router decides the number of tokens for each expert at run time. The fix is a fixed **expert capacity**: a buffer of $C$ rows for each expert.
+The loop above lets each expert take as many rows as the router sends it. That's fine in PyTorch on a CPU, but accelerators prefer static shapes. A TPU program in the Switch paper compiles each tensor shape before it runs, and the router only decides at run time how many tokens each expert gets. So the expert's input can't have a size that depends on the data.
+
+The fix is to give every expert a fixed-size buffer of $C$ rows, its **expert capacity**. If more than $C$ assignments arrive, the extra ones are **dropped**. If fewer arrive, the leftover rows are padding, and the expert computes on them anyway. Here's a tiny case with 8 tokens and 4 experts:
+
+![A capacity of C = 2 rows per expert: experts 0 and 1 overflow and drop tokens, experts 2 and 3 have padded rows](figures/07/capacity_buffer.png)
+
+The capacity is the mean load, $kN/E = 2$, times a **capacity factor** CF (here 1.0). Expert 1 gets four tokens and keeps the first two; expert 3 gets none and still computes on two empty rows. That's the deal capacity makes: the shapes are static, and in return you pay with dropped tokens on busy experts *and* wasted compute on idle ones. A larger CF drops fewer tokens but adds more padding everywhere.
 
 ### 📐 Notation
 
@@ -284,13 +334,26 @@ Accelerators prefer static shapes. A TPU program in the Switch paper compiles ea
 | position | the row of an assignment in the buffer of its expert, 0, 1, 2, … |
 | dropped | an assignment with position $\ge C$. Its expert does not process it. |
 
-A dropped token is not lost. The residual connection still carries it to the next layer (Switch, §2.2). If a token loses all $k$ assignments, the MoE layer adds 0 for it.
+A dropped token isn't lost. The residual connection still carries it to the next layer (Switch, §2.2); it just misses this layer's FFN update. If a token loses all $k$ of its assignments, the MoE layer adds 0 for it, and the token passes through the layer unchanged:
 
-**The priority order.** GShard Algorithm 1 first gives each token its first choice, in token order. Then it gives the second choices. Thus a token loses its second choice before another token loses its first choice. The positions follow this **slot-major** order: all slot-0 assignments in token order, then all slot-1 assignments.
+```
+token t ──┬──────────────────────────────► + ──► to the next layer
+          └─► MoE: all k slots dropped ─► 0 ┘
+```
+
+**The priority order.** When an expert overflows, who gets dropped? GShard Algorithm 1 first gives each token its first choice, in token order, and only then gives out the second choices. The effect is that a token loses its second choice before any other token loses its first choice, which is fair: a second choice usually has a smaller gate, so losing it hurts less. The positions therefore follow a **slot-major** order: all slot-0 assignments in token order, then all slot-1 assignments.
 
 ### ✍️ Exercise 3 ⭐⭐ — the position of each assignment in its expert buffer
 
+The position of an assignment is a running count: how many earlier assignments (in slot-major order) went to the same expert. With a Python loop that's easy, and the check cell has one. Without a loop it needs a trick: give each expert its own column in a one-hot matrix, then a cumulative sum down the rows counts every expert at once. Here it is on the example of the check cell, `idx = [[0, 1], [0, 2], [0, 1], [3, 0]]`:
+
+![expert_positions step by step: slot-major order, one-hot, cumulative sum, gather, and the positions in shape (N, k)](figures/07/positions_cumsum.png)
+
+Follow expert 0 (blue). In slot-major order it's chosen at rows 0, 1, 2 (the first choices of tokens 0, 1, 2) and again at row 7 (the *second* choice of token 3). Its running count goes 1, 2, 3, …, 4, so its positions are 0, 1, 2, and 3. Each row reads only the count in its own expert's column (the colored cell), minus 1. With $C = \lceil 2 \cdot 4 / 4 \rceil = 2$, two assignments are dropped: token 2 loses its first choice, because expert 0 is already full after tokens 0 and 1, and token 3 loses its second choice but keeps expert 3. The result, reshaped back to `(N, k)`, is `[[0, 0], [1, 0], [2, 1], [0, 3]]`, the `_expected` of the check.
+
 Write `expert_positions(idx, n_experts)` without a Python loop. It returns `pos` `(N, k)`, the row of each assignment in the buffer of its expert, in slot-major order. Then `keep = pos < C`.
+
+**What capacity doesn't do.** It doesn't send a dropped token to another expert, and it doesn't make the router more balanced. It only cuts the overflow off at a fixed size.
 
 %% code
 def capacity(n_tokens, n_experts, k, capacity_factor):
@@ -316,13 +379,13 @@ def expert_positions(idx, n_experts):
     # <<<
 
 %% hint
-The position is a running count: "how many earlier assignments went to the same expert". A running count without a loop is a cumulative sum. Thus first put the assignments in a list in the priority order (slot-major). `idx` is token-major, so its transpose, flattened, has the correct order.
+The position is a running count: "how many earlier assignments went to the same expert". A running count without a loop is a cumulative sum. So first lay the assignments out in a list in priority order (slot-major). `idx` is token-major (row $t$ holds the $k$ choices of token $t$), so its transpose, flattened, has the order you need.
 
 %% hint
-One cumulative sum must count all experts at once, so give each expert its own column: a one-hot matrix `(k*N, E)`. After the cumulative sum down the rows, column $e$ at row $j$ is the number of assignments to expert $e$ in rows $0 \dots j$. Each row needs only the entry of its own expert, and `gather` along dimension 1 reads exactly this entry.
+One cumulative sum must count all experts at once, so give each expert its own column: a one-hot matrix `(k*N, E)`. After the cumulative sum down the rows, column $e$ at row $j$ is the number of assignments to expert $e$ in rows $0 \dots j$. Each row needs only the entry of its own expert, and `gather` along dimension 1 reads exactly that entry.
 
 %% hint
-The count at row $j$ includes row $j$ itself, so subtract 1 to start the positions at 0. At the end, undo the transpose: reshape to `(k, N)` first, then transpose to `(N, k)`. If you reshape directly to `(N, k)`, the shape is correct but the slots of different tokens mix.
+The count at row $j$ includes row $j$ itself, so subtract 1 to start the positions at 0. At the end, undo the transpose: reshape to `(k, N)` first, then transpose to `(N, k)`. If you reshape straight to `(N, k)`, the shape is right but the slots of different tokens get mixed, because the flat list holds all slot-0 entries first.
 
 %% code
 # ✅ Check Exercise 3: compare with a loop in the order of GShard Algorithm 1
@@ -354,7 +417,15 @@ passed(3)
 %% md
 ### 🔬 Test the claim: with random routing, a capacity factor of 1.25 drops almost nothing at 4096 tokens
 
-The cell routes $N$ tokens with random logits, so each expert gets $kN/E$ assignments on average. Then it measures the fraction of dropped assignments for several capacity factors. The column "predicted" uses the normal approximation of the deep dive.
+How big must CF be? Even a perfectly fair router doesn't hand each expert exactly $N/E$ tokens: the loads scatter randomly around the mean. Drops happen when a load scatters above $C$. The key fact is that the mean grows with $N$, but the scatter (the standard deviation $\sigma$) grows only with $\sqrt{N}$. So a fixed CF is a much bigger safety margin for a big batch than for a small one. With $E = 8$ and $k = 1$:
+
+```
+                  mean load N/E    σ       C at CF 1.25    margin C - mean
+N = 256                32         5.3           40           8   = 1.5 σ
+N = 4096              512        21.2          640         128   = 6.0 σ
+```
+
+A margin of 1.5 $\sigma$ is crossed fairly often; a margin of 6 $\sigma$ almost never is. The cell below routes $N$ tokens with random logits, so that each expert gets $kN/E$ assignments on average, and measures the fraction of dropped assignments for several capacity factors. The column "predicted" uses the normal approximation of the deep dive.
 
 <details><summary>🧮 Deep dive: the expected drop rate of random routing</summary>
 
@@ -407,24 +478,54 @@ for cf in [1.0, 1.25, 2.0]:
     print(f"  CF {cf:4.2f}: dropped {drop_fraction(idx, E, cf):.1%}")
 
 %% md
-**Result.** The measured drop rates agree with the prediction. With 4096 tokens, a capacity factor of 1.0 drops less than 2% and 1.25 drops nothing. With 256 tokens, the same factors drop more. Random routing is the best case. The skewed router drops 32% at $\text{CF} = 1$ and still 6% at $\text{CF} = 2$, because its busiest expert gets 2.5 times its share.
+**Result.** The measured drop rates agree with the prediction:
 
-Thus capacity alone cannot fix an unbalanced router. It only limits the damage. Sections 4 and 5 make the router balanced.
+![Left: the load distribution of one expert for 256 and 4096 tokens. Right: measured and predicted drop rates against the capacity factor](figures/07/drop_rate.png)
+
+The left panel shows why. For 4096 tokens the load of an expert is a narrow spike around the mean, and almost none of it reaches past $C$ at CF 1.25 (the shaded tail is too thin to see). For 256 tokens the same distribution is four times wider, and a visible tail spills over. In numbers: with 4096 tokens, a capacity factor of 1.0 drops less than 2% and 1.25 drops nothing; with 256 tokens, the same factors drop more (6.67% and 0.43%).
+
+Random routing is the best case, though. A trained router has favourites, and then capacity looks much worse:
+
+![The skewed router of the cell: the load of each expert against the capacity at CF 1.0, 1.25, and 2.0](figures/07/skewed_capacity.png)
+
+The skewed router drops 32% at $\text{CF} = 1$ and still 6% at $\text{CF} = 2$, because its busiest expert gets 2.5 times its share (1269 against a mean of 512). At CF 1.0, experts 5, 6, and 7 drop 162 + 404 + 757 = 1323 tokens, which is the 32.3%. Meanwhile experts 0 to 4 sit on empty buffer rows (gray). Raising CF lifts the line for **every** expert, so it buys back some of the dropped tokens by adding even more padding to the idle ones.
+
+So capacity alone can't fix an unbalanced router; it only limits the damage. Sections 4 and 5 make the router balanced.
 
 ### 🧭 Why this design? Capacity factor, and dropless MoE
 
 * **The trade-off** (Switch, §2.2 and Figure 3). A larger CF drops fewer tokens, but it pads every expert buffer, so it costs compute, memory, and communication. Switch reports that dropped tokens are "typically < 1%" with the auxiliary loss, and that Switch models "perform better at lower capacity factors (1.0, 1.25)" on a speed-quality basis.
 * **Quality against speed** (ST-MoE, §5.2). A larger train and eval CF improves quality a little (Table 8). On TPUs, CF 2.0 instead of 1.25 increased the step time by 7% for ST-MoE-L and by 14% for ST-MoE-32B (Table 9). ST-MoE keeps 1.25 for its largest model.
-* **No dropping.** DeepSeek-V3 balances the load well enough that it "does not drop any tokens during training" or inference (§2.1.2, "No Token-Dropping"). Libraries with variable-size grouped GEMMs (for example MegaBlocks, Gale et al., 2022) remove the fixed buffer.
+* **No dropping.** DeepSeek-V3 balances the load well enough that it "does not drop any tokens during training" or inference (§2.1.2, "No Token-Dropping"). Libraries with variable-size grouped GEMMs (for example MegaBlocks, Gale et al., 2022) remove the fixed buffer altogether.
 
-**A causality detail.** With capacity, the slot-1 decision of a token depends on the slot-0 choices of later tokens in the batch. This is a small leak of future information in a decoder. ST-MoE found that a router that ranks tokens by their scores over the whole batch "learns to cheat by using future token information" in the decoder (Appendix D). The slot-major order of this notebook leaks much less, but not zero.
+**A causality detail.** With capacity, whether a token keeps its slot-1 choice depends on the slot-0 choices of *later* tokens in the batch. In a decoder, that's a small leak of future information. ST-MoE found that a router that ranks tokens by their scores over the whole batch "learns to cheat by using future token information" in the decoder (Appendix D). The slot-major order of this notebook leaks much less, but not zero.
 
 ---
 ## 4. The load-balancing loss and the router z-loss
 
 ### The problem: routing collapse
 
-Shazeer et al. observed that the router "tends to converge to a state where it always produces large weights for the same few experts. This imbalance is self-reinforcing, as the favored experts are trained more rapidly and thus are selected even more" (2017, §4). The experiment at the end of this section shows this collapse in a small model.
+Why would a router end up as skewed as the one above? Because the training signal rewards it. Shazeer et al. observed that the router "tends to converge to a state where it always produces large weights for the same few experts. This imbalance is self-reinforcing, as the favored experts are trained more rapidly and thus are selected even more" (2017, §4). The loop has no brake:
+
+```
+expert 5 gets a few more tokens ──► expert 5 gets more gradient steps ──► expert 5 becomes better
+        ▲                                                                         │
+        │                                                                         ▼
+the router selects expert 5 more ◄── the loss decreases when the router sends tokens to expert 5
+```
+
+In the short term, a token really is better off at the expert that's already the best, so the language-model loss alone pushes toward collapse. The idle experts get no tokens, so they never get better, and you've paid memory for experts that do nothing. The experiment at the end of this section shows the collapse in a small model.
+
+The fix is to add a second loss that rewards balance. The catch is that the load itself, "how many tokens went to expert $i$", comes from the hard top-$k$ choice, so it has no gradient. The balance loss gets around this by multiplying two quantities, each used for what it can do:
+
+```
+logits z ──► softmax ──► s (N, E) ──► mean over tokens ──► P (E,)    ──┐
+                           │                                           ├──► E · Σ f_i P_i
+                           └──► top-k ──► idx ──► count / kN ──► f (E,) ┘
+                                       no gradient on this path
+```
+
+The load $f_i$ says **how hard** to push on expert $i$, and the probability $P_i$ is **where** the push enters the router.
 
 ### 📐 Notation
 
@@ -441,10 +542,28 @@ The total loss is $\mathcal{L} = \mathcal{L}_{\text{CE}} + \alpha\,\mathcal{L}_{
 
 With perfectly uniform routing, $f_i = P_i = 1/E$ and $\mathcal{L}_{\text{bal}} = E \cdot E \cdot \frac{1}{E^2} = 1$. If all tokens go to one expert with probability 1, then $\mathcal{L}_{\text{bal}} = E$. The factor $E$ keeps the value of the loss the same for every number of experts (Switch, §2.2).
 
+Here's a small unbalanced case: $E = 4$, $k = 1$, $N = 4$ tokens. Two tokens go to expert 0, one each to experts 1 and 2, and none to expert 3. The mean probabilities are $P = (0.4, 0.3, 0.2, 0.1)$:
+
+![The balance loss on 4 tokens and 4 experts: the load f, the mean probability P, and the gradient E·f_i on each P_i](figures/07/balance_loss_example.png)
+
+The loss is $4 \cdot (0.5 \cdot 0.4 + 0.25 \cdot 0.3 + 0.25 \cdot 0.2 + 0) = 1.30$, above the uniform value 1. Its gradient with respect to $P_i$ is just $E f_i$ (the right panel), so the optimizer pushes $P_0$ down twice as hard as $P_1$ and $P_2$, and doesn't push $P_3$ at all. Because each token's scores are a softmax, probability that leaves expert 0 has to go somewhere, including to the idle expert 3. The deep dive after the exercise shows that the only resting point of this push is uniform routing.
+
+**The second loss, the z-loss, has a different job.** A softmax doesn't change when all logits of a token move by the same amount, so the router is free to let its logits drift large without any change to the routing:
+
+```
+logits of one token     softmax scores            LSE(z)     LSE(z)²  = z-loss of this token
+(2, 1, 0)               (0.665, 0.245, 0.090)       2.41         5.8
+(102, 101, 100)         (0.665, 0.245, 0.090)     102.41     10487.3
+```
+
+The two rows route identically; only the z-loss tells them apart. The log-sum-exp is close to the largest logit, so $\mathcal{L}_z$ is roughly the square of the largest logit. The 🧭 section after the exercise explains why large logits are dangerous in bfloat16.
+
 ### ✍️ Exercise 4 ⭐⭐ — the two auxiliary losses
 
 * 4a: `load_balancing_loss(probs, idx, n_experts)`. `probs` `(N, E)` are softmax scores (rows sum to 1). `idx` `(N, k)` are the selected experts. The loss is $\mathcal{L}_{\text{bal}}$ of the table. $f$ counts all $kN$ assignments.
 * 4b: `router_z_loss(logits)`. The loss is $\mathcal{L}_z$ of the table, computed in float32 for each input dtype.
+
+**What the balance loss doesn't do.** It doesn't force each batch to be balanced. It only adds a push, with the weight $\alpha$. A small $\alpha$ pushes too little, and a large $\alpha$ starts to fight the language-model loss (Section 5 is about exactly this).
 
 %% code
 def load_balancing_loss(probs, idx, n_experts):
@@ -471,13 +590,13 @@ def router_z_loss(logits):
     # <<<
 
 %% hint
-For 4a, the loss multiplies a count by a probability. The count $f_i$ comes from the hard top-$k$ choice, so it has no gradient. Thus the gradient reaches the router only through $P_i$, and that is the design: a large $f_i$ makes the optimizer push $P_i$ down. Count the assignments with `torch.bincount` over all $kN$ entries of `idx`. Give it `minlength`, because an expert with zero tokens must still have an entry.
+For 4a, the loss multiplies a count by a probability. The count $f_i$ comes from the hard top-$k$ choice, so it has no gradient; the gradient reaches the router only through $P_i$. That's the design: a large $f_i$ makes the optimizer push $P_i$ down harder. Count the assignments with `torch.bincount` over all $kN$ entries of `idx`, and give it `minlength`, because an expert with zero tokens must still get an entry (otherwise `f` is shorter than `P`).
 
 %% hint
 For 4a, $f$ is a fraction of the $kN$ assignments, not of the $N$ tokens. If you divide by $N$, the values of $f$ sum to $k$, and uniform routing with $k = 2$ gives 2 instead of 1. The check against the reference uses $k = 2$, so it finds this error. `bincount` returns integers, so convert the counts to the dtype of `probs`, so that $f \cdot P$ has one dtype.
 
 %% hint
-For 4b, `logits.exp()` overflows to `inf` for large logits, and this is the case that the z-loss must handle. `torch.logsumexp` subtracts the maximum first, so it is stable (notebook 00, Exercise 3). Convert to float32 before the log-sum-exp, because bfloat16 rounding is the problem that the z-loss fights.
+For 4b, `logits.exp()` overflows to `inf` for large logits, and large logits are exactly the case that the z-loss exists to handle. `torch.logsumexp` subtracts the maximum first, so it stays finite (notebook 00, Exercise 3). Convert to float32 before the log-sum-exp, because bfloat16 rounding is the very problem that the z-loss fights; computing the loss in bfloat16 would measure it with the broken ruler.
 
 %% code
 # ✅ Check Exercise 4
@@ -530,9 +649,15 @@ passed(4)
 
 **The problem.** ST-MoE trained large sparse models that sometimes diverged. The router already computed in float32 (Switch, §2.4, "selective precision"), but "at the largest scales, we find this is insufficient" (ST-MoE, §3.3).
 
-**The argument** (ST-MoE, §3.4). bfloat16 has 7 mantissa bits, so its rounding error grows with the size of a number. An error of 0.5 in a logit is an error of $e^{0.5}$ in an exponential. A rounding error "does not change the ordering of probabilities within a softmax", but it can "drastically change the probability that scales the expert output". Footnote 7 gives an example: ten logits of 128 and one logit of 128.5. In bfloat16 the softmax output of the largest logit changes from about 0.142 to about 0.091.
+**The argument** (ST-MoE, §3.4). bfloat16 keeps 8 significant bits (7 stored mantissa bits plus one implicit bit), so each power of 2 holds only 128 different numbers. The same *relative* precision is a much larger *absolute* error for a large number:
 
-**The alternatives** (ST-MoE, §3.3, Table 4). Tighter update clipping made training stable but "at a catastrophic loss of quality". Clipping the logits "occurs after any roundoff errors". The z-loss stabilized all 3 runs and slightly improved quality.
+![Left: the bfloat16 numbers near 1 and near 128. Right: the measured gate error and the z-loss against the logit scale](figures/07/zloss_bf16.png)
+
+Near 1 the bfloat16 numbers are 0.0078 apart; near 128 they're 1.0 apart (0.5 just below 128). So a logit of 1.3 rounds to 1.297, an error of 0.003, while a logit of 128.5 rounds to 128, an error of 0.5. The softmax exponentiates, so an error of 0.5 in a logit becomes a factor $e^{0.5} = 1.65$ in one exponential. ST-MoE puts it this way: a rounding error "does not change the ordering of probabilities within a softmax", but it can "drastically change the probability that scales the expert output". Footnote 7 gives an example: ten logits of 128 and one logit of 128.5. In bfloat16 the softmax output of the largest logit changes from about 0.142 to about 0.091.
+
+The right panel is the measurement of the cell below. Notice that the gate error and the z-loss rise together as the logits grow. That's what makes the z-loss a useful handle: by keeping $\mathcal{L}_z$ small, the model keeps its logits in the range where bfloat16 is accurate.
+
+**The alternatives** (ST-MoE, §3.3, Table 4). Tighter update clipping made training stable but "at a catastrophic loss of quality". Clipping the logits "occurs after any roundoff errors", so it is too late. The z-loss stabilized all 3 runs and slightly improved quality.
 
 ### 🔬 Test the claim: bfloat16 rounding changes the gates more as the logits grow
 
@@ -573,17 +698,17 @@ for scale in [1, 4, 16, 64, 256]:
     )
 
 %% md
-**Result.** The footnote is correct: bfloat16 rounds 128.5 to 128, and the probability changes from 0.142 to 0.091. With random logits, the gate error grows with the logit scale, from 0.3% to more than 20%. The top-1 expert almost never changes (0.17% of the tokens, the near-ties, at every scale). The z-loss grows with the square of the scale. Thus a small z-loss keeps the logits in the range where bfloat16 is accurate.
+**Result.** The footnote checks out: bfloat16 rounds 128.5 to 128, and the probability changes from 0.142 to 0.091. With random logits, the gate error grows with the logit scale, from 0.3% to more than 20% (the right panel of the figure above). The top-1 expert almost never changes (0.17% of the tokens at every scale, the near-ties), which is ST-MoE's point: the *ranking* survives the rounding, but the *gate values* don't. The z-loss grows with the square of the scale. So a small z-loss keeps the logits in the range where bfloat16 is accurate.
 
 ### 🔬 Test the claim: without balancing, the router collapses
 
-The cell trains a 2-layer character GPT on Tiny Shakespeare. Each FFN is an MoE layer with 8 experts and $k = 1$. It trains four versions for 300 steps each:
+Now the feedback loop from the start of this section, in a real (small) model. The cell trains a 2-layer character GPT on Tiny Shakespeare. Each FFN is an MoE layer with 8 experts and $k = 1$. It trains four versions for 300 steps each:
 * No balancing.
 * The balance loss with $\alpha = 10^{-2}$ (Switch).
 * The balance loss and the z-loss with $c_z = 10^{-3}$ (ST-MoE).
 * The bias method of Section 5 with $\gamma = 3\cdot 10^{-3}$. This $\gamma$ is larger than the $10^{-3}$ of DeepSeek-V3, because the run has only 300 steps.
 
-The cell records **MaxVio** $= \max_i \text{load}_i / \overline{\text{load}} - 1$ (Wang et al., 2024, Eq. 4) at each step. MaxVio is 0 for a perfect balance. MaxVio is 7 if one expert gets all tokens.
+The cell records **MaxVio** $= \max_i \text{load}_i / \overline{\text{load}} - 1$ (Wang et al., 2024, Eq. 4) at each step. It asks: how much more than its fair share does the busiest expert get? MaxVio is 0 for a perfect balance, and 7 if one expert gets all tokens.
 
 %% code
 text = tiny_shakespeare()
@@ -682,22 +807,36 @@ plt.tight_layout()
 plt.show()
 
 %% md
-**Result.** Without balancing, the router collapses: some experts get almost no tokens, and MaxVio stays high. Both balancing methods bring MaxVio far down. The z-loss makes the router z-loss several times smaller. The bias method balances without any loss term.
+**Result.** Without balancing, the router collapses. Here is the load of the 8 experts of layer 0 at the end of each run:
 
-The validation losses are close to each other after 300 steps, and the collapsed model even has the lowest one. This small run cannot show a quality difference. The cost of a collapse is in the hardware: with expert parallelism, the busiest expert sets the speed of the layer, and an idle expert wastes its memory. Wang et al. (2024, Table 2) report one at the 1B scale: a validation perplexity of 9.56 with the balance loss and 9.50 with the bias, with MaxVio 0.72 and 0.04 on the validation set.
+![The load of each expert of layer 0 after 300 steps, for the four versions](figures/07/load_after_training.png)
+
+In the left panel, two experts take 1507 + 1833 of the 4096 assignments, about 82%, and one expert gets 6. That's the self-reinforcing loop, and MaxVio stays high all through training (2.42 over the last 50 steps). Both balancing methods bring MaxVio far down and spread the load around the mean. The z-loss makes the router z-loss several times smaller (0.87 against 5.43). The bias method balances without any loss term.
+
+Now the surprise: the validation losses are close to each other after 300 steps, and the collapsed model even has the lowest one. This small run can't show a quality difference, and it would be wrong to read it as "collapse is fine". The cost of a collapse shows up in the hardware. With expert parallelism, the busiest expert sets the speed of the whole layer, and an idle expert wastes its memory. Wang et al. (2024, Table 2) report a comparison at the 1B scale: a validation perplexity of 9.56 with the balance loss and 9.50 with the bias, with MaxVio 0.72 and 0.04 on the validation set.
 
 ---
 ## 5. Auxiliary-loss-free balancing (DeepSeek-V3)
 
 ### The problem with the balance loss
 
-The balance loss is a second objective. Its gradient goes into the router together with the gradient of the language-model loss. Wang et al. call it an **interference gradient**: "a small α causes routing collapse … while a large α keeps load balance under control but notably degrades the model performance" (2024, §2.2 and Figure 2).
+The balance loss works, but it's a second objective competing with the first. Its gradient flows into the router weights together with the gradient of the language-model loss, so the router can't fully follow either one. Wang et al. call it an **interference gradient**: "a small α causes routing collapse … while a large α keeps load balance under control but notably degrades the model performance" (2024, §2.2 and Figure 2). There is no $\alpha$ that gives you both.
 
 ### The idea
 
-Add a bias $b_i$ to each score, only for the top-$k$ selection (DeepSeek-V3, Eq. 16):
+What if the balance correction never touched the gradient at all? Remember the bias of Exercise 1: it changes which experts are selected without changing the gate values. DeepSeek-V3 adds a bias $b_i$ to each score, only for the top-$k$ selection (DeepSeek-V3, Eq. 16):
 $$g'_{t,i} = \begin{cases} s_{t,i}, & s_{t,i} + b_i \in \operatorname{Topk}(\{s_{t,j} + b_j\}, K_r), \\ 0, & \text{otherwise.}\end{cases}$$
-"The bias term is only used for routing. The gating value … is still derived from the original affinity score" (§2.1.2). After each step, decrease $b_i$ by $\gamma$ if expert $i$ is overloaded, and increase it by $\gamma$ if it is underloaded. DeepSeek-V3 calls $\gamma$ the **bias update speed** and uses $\gamma = 0.001$ for the first 14.3T tokens and 0 for the last 500B tokens (§4.2).
+"The bias term is only used for routing. The gating value … is still derived from the original affinity score" (§2.1.2). The bias isn't learned by backpropagation. After each step, the training loop just counts: it decreases $b_i$ by $\gamma$ if expert $i$ was overloaded, and increases it by $\gamma$ if it was underloaded. DeepSeek-V3 calls $\gamma$ the **bias update speed** and uses $\gamma = 0.001$ for the first 14.3T tokens and 0 for the last 500B tokens (§4.2).
+
+Here's where each method acts, side by side:
+
+![The balance loss sends a gradient into the router weights; the bias shifts the ranking before top-k and is updated by counting](figures/07/two_balancers.png)
+
+A good way to think about the bias is as a **price** on each expert. A busy expert gets more expensive (its bias goes down), so the tokens that were only mildly in favour of it switch to a cheaper expert. A token with a strong preference stays where it is. Here is that in a case small enough to follow: 4 tokens, 2 experts, $k = 1$, $\gamma = 0.1$. The scores never change; only the bias does.
+
+![Three bias updates on 4 tokens and 2 experts: the tokens with the closest scores move first](figures/07/bias_price_trace.png)
+
+At step 0 all four tokens prefer expert 0, so the load is (4, 0). Expert 0 gets a bias of $-0.1$ and expert 1 gets $+0.1$. That's enough to tip token 2, whose scores were the closest (0.56 against 0.44). At step 2, with $\pm 0.2$, token 1 tips too, and the load is (2, 2). Tokens 0 and 3 have strong preferences and stay at expert 0 throughout. Note that the gate of token 2 at step 2 is its own score for expert 1, 0.44, not the biased 0.64.
 
 ### 📐 Notation
 
@@ -725,7 +864,7 @@ def update_bias(bias, load, gamma):
     # <<<
 
 %% hint
-The rule uses only the sign of $\bar{c} - c_i$, not its size, so each expert moves by exactly $\gamma$ in each step. An expert with more than the mean load gets $-\gamma$, so the router selects it less often in the next step. `load` holds integer counts, and `mean()` is not defined for integer tensors. Thus convert `load` to the dtype of `bias` first.
+The rule uses only the sign of $\bar{c} - c_i$, not its size, so each expert moves by exactly $\gamma$ in each step. An expert with more than the mean load gets $-\gamma$, so the router selects it a little less often in the next step. `load` holds integer counts, and `mean()` isn't defined for integer tensors, so convert `load` to the dtype of `bias` first.
 
 %% code
 # ✅ Check Exercise 5
@@ -741,7 +880,7 @@ passed(5)
 %% md
 ### 🔬 Test the claim: the bias alone balances a fixed, skewed router
 
-The cell freezes a skewed router: 4096 tokens, 8 experts, $k = 2$, with logits that prefer the last experts. Nothing is trained. Only the bias changes, with $\gamma = 10^{-3}$. The cell also checks that the gates of each token are still its unbiased scores.
+The cell freezes a skewed router: 4096 tokens, 8 experts, $k = 2$, with logits that prefer the last experts. Nothing is trained. Only the bias changes, with $\gamma = 10^{-3}$. So if the load evens out, the bias alone did it. The cell also checks that the gates of each token are still its unbiased scores.
 
 %% code
 torch.manual_seed(0)
@@ -772,26 +911,36 @@ print("final bias:", [round(value, 3) for value in bias.tolist()])
 print("the gates are the unbiased scores of the selected experts: True")
 
 %% md
-**Result.** MaxVio falls from more than 1 to about 0.01 in 200 steps, and then it stays there. The final bias is negative for the popular experts and positive for the rare ones. The router itself did not change, and the gate values contain no bias. About two thirds of the tokens now use a different set of experts than the raw router selects. These are the tokens near the decision boundary.
+**Result.** MaxVio falls from more than 1 to about 0.01 in 200 steps, and then it stays there:
+
+![The load of the 8 experts during 300 bias updates, and the final bias of each expert](figures/07/bias_balancing_trace.png)
+
+In the left panel, the busiest experts come down to the mean one by one, the curve flattening from left to right. The right panel shows the final prices: the bias is negative for the popular experts (6 and 7) and positive for the rare ones. The router itself didn't change, and the gate values contain no bias. About two thirds of the tokens (66%) now use a different set of experts than the raw router selects; these are the tokens near a decision boundary, like token 2 in the small example.
+
+Notice also that the load doesn't settle at *exactly* the mean. The bias reacts to the last batch in fixed steps of $\gamma$, so it ends at MaxVio 0.013, not 0.
 
 ### 🧭 Why this design? Loss-free balancing
 
-* **No interference gradient.** The bias is not trained by backpropagation, so it adds no gradient to the language-model loss (Wang et al., 2024, §3 and Table 1).
+* **No interference gradient.** The bias isn't trained by backpropagation, so it adds no gradient to the language-model loss (Wang et al., 2024, §3 and Table 1).
 * **Causal.** The update uses the load of the previous batch, "since utilizing the load information of the current sequence will break the causal constraint of language modeling" (Wang et al., §3). Expert choice routing is balanced too, but it leaks future tokens (Table 1).
 * **The sign, not the size.** Wang et al. compared $b_i + u\operatorname{sign}(e_i)$ with $b_i + u\, e_i$. The sign rule with $u = 0.001$ gave a perplexity of 9.50, the best in their comparison (§4.3, Table 3).
-* **What it costs.** A small extra balance loss is still in DeepSeek-V3. A sequence-wise loss with $\alpha = 0.0001$ prevents "extreme imbalance within any single sequence" (§2.1.2, Eq. 17, and §4.2).
+* **What it costs.** It doesn't quite remove the balance loss. DeepSeek-V3 still keeps a small sequence-wise loss with $\alpha = 0.0001$ to prevent "extreme imbalance within any single sequence" (§2.1.2, Eq. 17, and §4.2). And the bias doesn't make any expert better at its tokens; it only moves tokens between them.
 * **The evidence.** DeepSeek-V3 compares the two methods on 15.7B and 228.7B MoE models (§4.5.2, Table 5). The loss-free version is better on most benchmarks, for example Pile-test BPB 0.724 against 0.727 for the small model. Both models use sigmoid scores with normalized gates.
 
 ---
 ## 6. Fine-grained experts and shared experts (DeepSeekMoE)
 
-DeepSeekMoE changes the experts themselves, not the router (Dai et al., 2024, §3).
+So far the experts themselves have been plain FFNs, and all the effort went into the router. DeepSeekMoE changes the experts instead (Dai et al., 2024, §3). Its two ideas are easiest to see as ways of cutting up the same block of hidden units:
 
-**Fine-grained expert segmentation** (§3.1). Split each expert into $m$ smaller experts with a hidden width of $d_e/m$. Activate $m$ times more experts, $mk$ instead of $k$. The total parameters and the FLOPs stay the same. But the number of possible expert combinations grows very fast. With $N = 16$ experts and top-2, there are $\binom{16}{2} = 120$ combinations. With each expert split into 4, there are $\binom{64}{8} = 4\,426\,165\,368$ combinations (§3.1).
+![The same 32 hidden units as 4 coarse experts, as 8 fine experts, and with one shared expert](figures/07/fine_grained.png)
 
-**Shared expert isolation** (§3.2). Make $K_s$ experts **shared**: every token uses them, without the router. Use $K_s$ fewer routed experts for each token, so that the compute stays the same. The shared experts learn the common knowledge. Thus the routed experts do not each store a copy of it (§3.2).
+**Fine-grained expert segmentation** (§3.1). Split each expert into $m$ smaller experts with a hidden width of $d_e/m$, and activate $m$ times more of them, $mk$ instead of $k$. In the figure, the total number of hidden units (32) and the active ones (8) stay the same, so the total parameters and the FLOPs stay the same. What changes is the *choice*. A token in the coarse layer has to take all 8 units of one expert, including units it doesn't need. In the fine layer it can combine half of one old expert with half of another, so each small expert can specialise in a narrower kind of token. The number of possible combinations grows very fast. With $N = 16$ experts and top-2, there are $\binom{16}{2} = 120$ combinations. With each expert split into 4, there are $\binom{64}{8} = 4\,426\,165\,368$ combinations (§3.1).
+
+**Shared expert isolation** (§3.2). Make $K_s$ experts **shared**: every token uses them, without the router. Use $K_s$ fewer routed experts for each token, so that the compute stays the same. The argument is about redundancy. Some knowledge is needed by every token (frequent words, grammar). Without a shared expert, every routed expert has to learn its own copy, so $E$ experts store $E$ copies. A shared expert stores it once, and the routed experts can spend their parameters on more specialised knowledge (§3.2).
 
 DeepSeek-V3 uses both. Each MoE layer has 1 shared expert and 256 routed experts with a hidden width of 2048. Each token activates 8 routed experts (§4.2).
+
+**What these ideas don't do.** They don't change the FLOPs or the total parameters of the experts, and they don't remove the balance problem: DeepSeek-V3 still uses the bias of Section 5 for its 256 routed experts. The router also grows, from $d \times E$ to $d \times mE$ weights.
 
 %% code
 print(f"C(16, 2) = {math.comb(16, 2):,d}   C(64, 8) = {math.comb(64, 8):,d}")
@@ -804,7 +953,7 @@ print(
 %% md
 ### 🔬 Test the claim: finer experts learn more at the same parameters and FLOPs
 
-The task tests memory: 4096 random inputs, each with a random label from 128 classes. A model can solve it only if it stores the pairs in its weights. The model is one MoE layer with a residual connection, a LayerNorm, and a linear head. All three versions have 65,536 expert parameters and 4,096 active expert parameters for each token:
+The task tests memory: 4096 random inputs, each with a random label from 128 classes. A model can solve it only by storing the pairs in its weights, so it measures how much the experts can hold, and how flexibly the router can use them. The model is one MoE layer with a residual connection, a LayerNorm, and a linear head. All three versions have 65,536 expert parameters and 4,096 active expert parameters for each token:
 
 | Version | Experts | Width | Active |
 |---|---|---|---|
@@ -812,7 +961,7 @@ The task tests memory: 4096 random inputs, each with a random label from 128 cla
 | fine-grained ($m = 4$) | 64 routed | 16 | top-4 |
 | fine-grained + 1 shared | 1 shared + 63 routed | 16 | shared + top-3 |
 
-The cell trains each version for 500 steps with 2 seeds and the bias method. The final training loss shows how many pairs the model stores. The router of the fine-grained version is larger (64 × 32 instead of 16 × 32 weights). The cell reports it.
+The cell trains each version for 500 steps with 2 seeds and the bias method. The final training loss shows how many pairs the model stores. The router of the fine-grained version is larger (64 × 32 instead of 16 × 32 weights), and the cell reports it.
 
 %% code
 d, n_cls, n_pairs = 32, 128, 4096
@@ -889,14 +1038,29 @@ for name, make in versions.items():
 print(f"(uniform guess: loss {math.log(n_cls):.2f}; {time.time() - t0:.0f} s)")
 
 %% md
-**Result.** At the same expert parameters and the same active parameters, the fine-grained version reaches about half the loss of the coarse version, with both seeds. The version with a shared expert is about as good as the fine-grained version.
+**Result.** At the same expert parameters and the same active parameters, the fine-grained version reaches about half the loss of the coarse version, with both seeds:
 
-**The honest part.** This task has no common knowledge: every label is random. Thus it tests only the flexibility of the routing, not the main argument for shared experts. The fine-grained router also has 1,536 more weights. These weights are few compared with the 65,536 expert weights, but they are not zero. DeepSeekMoE tests both ideas on language models: in its ablations, finer segmentation and a shared expert both improve the benchmark scores at equal total and active parameters (Dai et al., 2024, §4.4, Figure 3).
+![Final training loss of the three versions, for seed 0 and seed 1](figures/07/memorization_result.png)
+
+The version with a shared expert is about as good as the fine-grained version.
+
+**The honest part.** This task has no common knowledge: every label is random. So it tests only the flexibility of the routing, not the main argument for shared experts, and it's no surprise that the shared expert doesn't help here. The fine-grained router also has 1,536 more weights. These are few compared with the 65,536 expert weights, but they aren't zero. DeepSeekMoE tests both ideas on language models: in its ablations, finer segmentation and a shared expert both improve the benchmark scores at equal total and active parameters (Dai et al., 2024, §4.4, Figure 3).
 
 ---
 ## 7. MoE compared with dense models
 
-The main claim of MoE: at the same compute per token, more parameters give a better model. Switch reports up to a 7x pre-training speedup over a FLOP-matched T5 baseline (§1 and §3.2). The other side: at the same **total** parameters, a dense model is better, because it uses all of its weights for each token.
+The main claim of MoE: at the same compute per token, more parameters give a better model. Switch reports up to a 7x pre-training speedup over a FLOP-matched T5 baseline (§1 and §3.2). The other side of the coin: at the same **total** parameters, a dense model is better, because it uses all of its weights on every token. So the fair question isn't "is MoE better than dense?" but "better at which equal cost?". An MoE model sits between two dense models, and each comparison holds a different cost fixed:
+
+```
+                        FLOPs per token          parameters in memory
+dense-small             small  ─┐                small
+MoE 8 × 128, top-1      small  ─┘ equal          large  ─┐
+dense-large             large                    large  ─┘ equal
+
+expected validation loss:   dense-large  <  MoE  <  dense-small
+```
+
+MoE buys quality with memory, not with compute.
 
 ### 🔬 Test the claim: a small MoE GPT against two dense GPTs
 
@@ -936,9 +1100,13 @@ for name, cfg in configs.items():
 print(f"({time.time() - t0:.0f} s)")
 
 %% md
-**Result.** Early in training, the MoE model is the worst of the three, because each expert sees only about one eighth of the tokens. Late in training, it passes dense-small, which has the same active parameters. Dense-large has the same total parameters and 8 times the FLOPs of the MoE layer. It is the best of the three.
+**Result.** The order at the end is the expected one, but the route there is interesting:
 
-**The honest part.** The differences are a few hundredths of a nat, and they depend on the seed. In three seeds that we ran while we wrote this notebook, the MoE model beat dense-small at step 1500 each time, by 0.01 to 0.07 nats. Dense-large was better than the MoE model in two of the three seeds. On a CPU, the MoE model is also slower than dense-small, although it has almost the same FLOPs: the loop over the experts and the sort of the tokens cost time. The 🖥️ cell that follows runs the same comparison at a larger scale.
+![Validation loss of the three GPTs at steps 375, 750, 1125, and 1500, and the cost that each comparison holds fixed](figures/07/moe_vs_dense.png)
+
+Early in training, the MoE model is the worst of the three, because each expert sees only about one eighth of the tokens and so learns more slowly at first. Late in training, it passes dense-small, which has the same active parameters (1.848 against 1.877 at step 1500). Dense-large has the same total parameters and 8 times the FLOPs of the MoE layer, and it's the best of the three.
+
+**The honest part.** The differences are a few hundredths of a nat, and they depend on the seed. In three seeds that we ran while we wrote this notebook, the MoE model beat dense-small at step 1500 each time, by 0.01 to 0.07 nats. Dense-large was better than the MoE model in two of the three seeds. On a CPU, the MoE model is also slower than dense-small (44 s against 24 s), although it has almost the same FLOPs: the loop over the experts and the sort of the tokens cost time. The 🖥️ cell that follows runs the same comparison at a larger scale.
 
 %% code gpu
 # Needs: 1 CUDA GPU (an L40 is enough). Not timed. Each MoE run is slower than its FLOPs, because of the loop over experts.
@@ -1005,9 +1173,11 @@ for name, cfg in gpu_configs.items():
 ---
 ## 8. Expert parallelism: dispatch, all-to-all, combine
 
-A large MoE model does not fit on one device. **Expert parallelism (EP)** splits the experts over $W$ devices (ranks). Rank $r$ owns experts $r \cdot E/W, \dots, (r+1) \cdot E/W - 1$. The attention layers and the router are copied on each rank, and each rank processes its own tokens (data parallelism). Notebook 20 runs this layout in `vllm serve`.
+A large MoE model doesn't fit on one device, and the experts are most of its weight. **Expert parallelism (EP)** splits the experts over $W$ devices (ranks). Rank $r$ owns experts $r \cdot E/W, \dots, (r+1) \cdot E/W - 1$. The attention layers and the router are copied on each rank, and each rank processes its own tokens (data parallelism). Notebook 20 runs this layout in `vllm serve`.
 
-One MoE layer on rank $r$ has five steps:
+That creates a logistics problem. Each rank holds its own tokens, but the experts those tokens chose are mostly somewhere else. So every MoE layer has to ship token rows to the ranks that own their experts, run the experts there, and ship the outputs back. Here's the layout with $E = 8$ experts on $W = 4$ ranks, as in the check cell, and the five steps of one layer:
+
+![Expert parallelism on 4 ranks: what each rank holds, and the five steps of one MoE layer](figures/07/ep_steps.png)
 
 ```
 1. route    each rank routes its own tokens (local)
@@ -1016,6 +1186,8 @@ One MoE layer on rank $r$ has five steps:
 4. combine  all-to-all in the reverse direction: send the outputs back
 5. sum      each rank adds gate × output for its own tokens (local)
 ```
+
+Steps 1, 3, and 5 are local work, the same as in a single-device MoE layer. Steps 2 and 4 are the only moments where the ranks wait for each other, and in each of them every rank sends something to every rank (the crossing lines). The combine is the same exchange in reverse: each output row returns to the rank, and the position, that its token came from, so step 5 can reuse the token ids and gates of step 1.
 
 ### 📐 Notation
 
@@ -1027,7 +1199,21 @@ One MoE layer on rank $r$ has five steps:
 | `recv[dst][src]` | the rows that rank `dst` receives from rank `src` |
 | `traffic[src, dst]` | the number of rows in `send[src][dst]` |
 
-An **all-to-all** is a transpose of the list of lists: `recv[dst][src] = send[src][dst]`. GShard describes it: "AllToAll … logically splits the input of each participant along one dimension, then sends each piece to a different participant" (§3.3.1).
+### The dispatch plan
+
+Before rank `src` can send anything, it has to sort its assignments into one contiguous block per destination, because a collective sends "the first 3 rows to rank 0, the next 2 to rank 1", and so on. The destination of an assignment is just the rank that owns its expert. Here is the first case of the check cell, with `experts_per_rank = 2` and $W = 4$:
+
+![dispatch_plan on 8 assignments: the destination rank of each, a stable sort, and send_counts](figures/07/dispatch_plan.png)
+
+The expert ids `[5, 0, 3, 1, 4, 2, 0, 7]` divided by 2 give the destinations `[2, 0, 1, 0, 2, 1, 0, 3]`. A stable sort of the destinations gives `order = [1, 3, 6, 2, 5, 0, 4, 7]`: first the three assignments for rank 0, in their original order, then the two for rank 1, and so on. `send_counts = [3, 2, 2, 1]` tells the caller where to cut. It reads the rows of `x` in the order `order` and cuts them with `split([3, 2, 2, 1])`, so piece $r$ goes to rank $r$.
+
+### The all-to-all is a transpose
+
+After the plan, every rank holds $W$ pieces, one for each destination. Stack them into a table, one row per sender: that's `send`, with `send[src][dst]`. An **all-to-all** delivers every piece, so that each receiver holds one piece from every sender: `recv[dst][src] = send[src][dst]`. That's a transpose of the table. GShard describes it: "AllToAll … logically splits the input of each participant along one dimension, then sends each piece to a different participant" (§3.3.1).
+
+![The all-to-all as a transpose of the W x W table of pieces, with the row counts of the check cell](figures/07/all_to_all_transpose.png)
+
+The numbers in the cells are the row counts that the check of Exercise 6 prints. The diagonal pieces (purple) stay on their own rank; everything else crosses the network. A row of `send` sums to what one rank sends ($k$ times its tokens: 40 = 2 · 20 for rank 0), and a row of `recv` sums to what one rank has to compute in step 3.
 
 ### ✍️ Exercise 6 ⭐⭐⭐ — the dispatch plan and the all-to-all
 
@@ -1035,6 +1221,8 @@ An **all-to-all** is a transpose of the list of lists: `recv[dst][src] = send[sr
 * 6b: `all_to_all_lists(send)`. Simulate the all-to-all on a list of lists.
 
 The check runs your two functions inside `ref.ep_forward_sim`, which does the five steps for 4 simulated ranks. The result must be equal to the plain MoE layer on each rank.
+
+**What expert parallelism doesn't do.** It doesn't change the result (the check compares it with the plain layer), and it doesn't reduce the FLOPs. It splits the memory of the experts over the ranks, and it pays for that with two all-to-alls in every MoE layer.
 
 %% code
 def dispatch_plan(expert_idx, experts_per_rank, world_size):
@@ -1067,13 +1255,13 @@ def all_to_all_lists(send):
     # <<<
 
 %% hint
-For 6a, the caller sends one contiguous block of rows to each rank, so the assignments must be grouped by their destination. The destination of an assignment is the rank that owns its expert, and the experts are split into equal, consecutive groups. Thus a sort of the destination ranks gives the grouping, and the indices of the sort give `order`.
+For 6a, the caller sends one contiguous block of rows to each rank, so the assignments must be grouped by their destination. The destination of an assignment is the rank that owns its expert, and the experts are split into equal, consecutive groups, so an integer division gives it. A sort of the destination ranks then gives the grouping, and the indices that the sort returns are `order`.
 
 %% hint
-For 6a, the sort must be stable (`torch.sort(..., stable=True)`). If it is not stable, the order of the rows inside one destination is not defined. The output is still correct, because the combine step uses the same `order`. But a defined order makes the plan reproducible, and the check compares it with a fixed order. The caller cuts the sorted rows with `split(send_counts.tolist())`, so `send_counts` needs one entry for each rank, also for ranks with zero rows (`minlength`).
+For 6a, the sort must be stable (`torch.sort(..., stable=True)`). If it isn't, the order of the rows inside one destination isn't defined. The output of the layer would still be correct, because the combine step uses the same `order`, but a defined order makes the plan reproducible, and the check compares it with a fixed order. The caller cuts the sorted rows with `split(send_counts.tolist())`, so `send_counts` needs one entry for each rank, including ranks with zero rows (`minlength`); otherwise the pieces would go to the wrong ranks.
 
 %% hint
-For 6b, an all-to-all is a transpose of a $W \times W$ table. Entry `[src][dst]` of the input moves to entry `[dst][src]` of the output. Thus the outer loop of your result goes over the receivers, and the inner loop goes over the senders. If you swap the two loops, you return `send` unchanged, and the check with `["a", "b"], ["c", "d"]` finds it.
+For 6b, an all-to-all is a transpose of a $W \times W$ table: entry `[src][dst]` of the input moves to entry `[dst][src]` of the output. So the outer loop of your result goes over the receivers, and the inner loop goes over the senders. If you swap the two loops, you return `send` unchanged, and the check with `["a", "b"], ["c", "d"]` catches it.
 
 %% code
 # ✅ Check Exercise 6
@@ -1108,7 +1296,7 @@ print("traffic[src, dst] (rows):\n", traffic)
 %% md
 ### 🔬 Test the claim: the same computation in 4 real processes
 
-`ref.run_ep_gloo` starts 4 processes with `torch.distributed` and the `gloo` backend. Each process holds the full layer, but uses only its own experts. The processes exchange the counts with one `all_to_all_single`, then the token rows, then the outputs. A GPU cluster runs the same code with the `nccl` backend. The gloo warning about the hostname is harmless on a laptop.
+The simulation runs in one process, so it can't prove that the plan works with a real collective. `ref.run_ep_gloo` starts 4 processes with `torch.distributed` and the `gloo` backend. Each process holds the full layer, but uses only its own experts. The processes exchange the counts with one `all_to_all_single` (each rank must know how many rows to expect before they arrive), then the token rows, then the outputs. A GPU cluster runs the same code with the `nccl` backend. The gloo warning about the hostname is harmless on a laptop.
 
 %% code
 t0 = time.time()
@@ -1131,7 +1319,9 @@ print(
 )
 
 %% md
-**Result.** The 4 processes give the same output as the plain layer, up to float rounding, and the same traffic matrix as the simulation. Most rows leave their rank. With uniform routing over $W$ ranks, a fraction $(W-1)/W$ of the rows goes to another rank. Thus each MoE layer moves about $k$ rows of $d$ numbers for each token in each direction.
+**Result.** The 4 processes give the same output as the plain layer, up to float rounding, and the same traffic matrix as the simulation. Most rows leave their rank: in the transpose figure above, only the diagonal, 6 + 10 + 5 + 16 = 37 of the 140 rows, stays home, and the other 103 (74%) cross the network. With uniform routing over $W$ ranks, a fraction $(W-1)/W$ of the rows goes to another rank, here 75%. So each MoE layer moves about $k$ rows of $d$ numbers for each token in each direction.
+
+The traffic matrix also shows the balance problem from a new angle. The column sums, the rows each rank must process in step 3, are 26, 38, 43, and 33. Rank 2 has the most work, and the whole layer waits for it. This layer was built with `balance="none"`; with a collapsed router, one rank would do most of the work while the others idle.
 
 ### 🧭 Why this design? The cost of the all-to-all
 

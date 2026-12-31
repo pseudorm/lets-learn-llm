@@ -1,7 +1,7 @@
 %% md
 # 24 — Interpretability: logit lens, induction heads, probes, SAEs, steering
 
-A trained model is a large set of numbers. This notebook gives you six tools that read those numbers and change them on purpose. Each tool comes with a test that shows what it can find and what it cannot find.
+A trained model is a large pile of numbers, and nobody wrote down what they mean. This notebook gives you six tools for reading those numbers, and one for changing them on purpose. Each tool comes with an experiment that shows what it can find, and, just as important, what it can't.
 
 | # | Exercise | Difficulty | Used again in |
 |---|---|---|---|
@@ -19,7 +19,7 @@ A trained model is a large set of numbers. This notebook gives you six tools tha
 * 💡 The **Hint** dropdowns help when you are stuck. The **Solution** dropdown is the last resort.
 * Each major idea has four parts: 📐 **Notation**, 🧭 **Why this design?**, 🧮 **Deep dive** (collapsed), and 🔬 **Test the claim**.
 
-The main model is SmolLM2-135M. Section 3 also trains two tiny `llmlab.gpt.GPT` models. All experiments are small, so each result is a demonstration on one model and not a general law. The text says this again where it matters. The full notebook runs on a CPU in about three minutes with 2 threads.
+The main model is SmolLM2-135M, and Section 3 also trains two tiny `llmlab.gpt.GPT` models. Keep in mind that every experiment here is small: one model, a few hundred sentences, sometimes one prompt. So each result is a demonstration of an idea, not a general law, and the text reminds you of this where it matters. The full notebook runs on a CPU in about three minutes with 2 threads.
 
 %% md
 ## 0. Setup
@@ -44,7 +44,7 @@ from llmlab.hf import load_small_lm
 device = setup(seed=0)
 
 %% md
-SmolLM2-135M is a Llama-style model: 30 blocks, $d = 576$, 9 query heads and 3 key/value heads of size 64, RMSNorm, and a vocabulary of 49,152 tokens. Its input embedding and its output layer share one matrix. The text for the experiments is WikiText-2 (raw): the train split for fitting, and the test split for evaluation.
+SmolLM2-135M is a Llama-style model: 30 blocks, $d = 576$, 9 query heads and 3 key/value heads of size 64, RMSNorm, and a vocabulary of 49,152 tokens. Its input embedding and its output layer share one matrix, which will matter for the logit lens. The text for the experiments is WikiText-2 (raw): we fit things on the train split and evaluate on the test split.
 
 %% code
 lm, tokenizer = load_small_lm("smollm2-135m")
@@ -69,11 +69,17 @@ print("first tokens:", [tokenizer.decode(token) for token in train_ids[0, :12]])
 ---
 ## 1. The residual-stream view
 
-A pre-norm block does not replace its input. It adds two vectors to it:
+Before you can interpret anything, you need to decide *where* to look. A Transformer has activations everywhere: inside attention, inside the MLP, after each norm. Is there one place where everything the model knows passes through, in one format?
+
+There is, and it comes from a design choice you met in notebook 01. A pre-norm block doesn't replace its input. It computes two updates and **adds** them:
 
 $$\mathbf{x}^{(\ell+1)} = \mathbf{x}^{(\ell)} + \operatorname{attn}_\ell\big(\operatorname{norm}(\mathbf{x}^{(\ell)})\big) + \operatorname{mlp}_\ell\big(\operatorname{norm}(\ldots)\big).$$
 
-Thus the vector of a position is a running sum. Elhage et al. (2021, "A Mathematical Framework for Transformer Circuits") call this sum the **residual stream**. In their words, the parts of the model "communicate with each other by reading and writing to different subspaces of the residual stream" (Summary of Results). Each attention layer and each MLP reads the stream with a linear map, and writes its result back with a linear map.
+So the vector of a position is a running sum: the embedding, plus whatever each attention layer and each MLP decided to add. Elhage et al. (2021, "A Mathematical Framework for Transformer Circuits") call this sum the **residual stream**. A useful picture is a shared notebook passed down a line of 60 workers: each one reads it, and writes a note at the bottom, but nobody erases anything. In their words, the parts of the model "communicate with each other by reading and writing to different subspaces of the residual stream" (Summary of Results). Each attention layer and each MLP reads the stream with a linear map, and writes its result back with a linear map.
+
+![The residual stream as a running sum, the index of R, and where the hooks see it](figures/24/residual_hooks.png)
+
+The figure shows the index we use for the rest of the notebook. `R[i]` is the stream after $i$ blocks: `R[0]` is the embedding (what block 0 receives), `R[1]` is what block 0 hands on, and `R[L]` is what goes into the final norm. Watch the last one: Hugging Face's `hidden_states[L]` is taken *after* the final norm, so it is not `R[L]`.
 
 ### 📐 Notation
 
@@ -91,7 +97,9 @@ The index of `R` is the number of blocks that the vector went through. `R[0]` is
 
 ### Forward hooks
 
-A **forward hook** is a function that PyTorch calls after a module runs: `hook(module, inputs, output)`. If the hook returns a value, that value replaces the output. A **forward pre-hook** runs before the module: `hook(module, inputs)`. All tools in this notebook use hooks, so the model code does not change. A hook stays on the module until you call `handle.remove()`. A hook that you forget changes every later forward pass, so the code must remove it in a `finally` block.
+How do you read `R` without editing the model's code? PyTorch lets you attach a function to any module. A **forward hook** is called after the module runs, as `hook(module, inputs, output)`, and a **forward pre-hook** is called before it runs, as `hook(module, inputs)`. If a hook returns a value, that value replaces the output (or the inputs, for a pre-hook). So a hook can either just watch, or quietly change what flows through. Every tool in this notebook is built from hooks.
+
+The catch is that a hook stays on its module until you call `handle.remove()`. A hook you forget keeps firing on every later forward pass, and your next experiment silently runs on a modified model. That's why the code below always removes hooks in a `finally` block, which runs even when something raises.
 
 ### ✍️ Exercise 1 ⭐⭐ — collect the residual stream with hooks
 
@@ -187,7 +195,9 @@ passed(1)
 
 ### 🔬 Test the claim: the logits are a sum of the parts
 
-**Claim.** The input of the final norm is exactly the sum $\mathbf{x}^{(0)} + \sum_\ell \mathbf{a}^{(\ell)} + \sum_\ell \mathbf{m}^{(\ell)}$. If you fix the scale of the final RMSNorm, the logit of one token is also a sum: one term for the embedding and one term for each attention layer and each MLP. This method is **direct logit attribution**.
+If the stream is really a sum, two things should follow. First, the input of the final norm should equal $\mathbf{x}^{(0)} + \sum_\ell \mathbf{a}^{(\ell)} + \sum_\ell \mathbf{m}^{(\ell)}$ exactly, up to rounding. Second, and more useful: the logit of a token is (almost) a linear function of that sum, so it should split into one term per part. One term for the embedding, one for each of the 30 attention layers, one for each of the 30 MLPs: 61 terms that tell you who "voted" for the answer. This method is called **direct logit attribution**.
+
+The word "almost" hides one nonlinearity, the final RMSNorm. The deep dive shows how to get around it: freeze the norm's scale at the value from the real forward pass, and then everything is linear.
 
 <details><summary>🧮 Deep dive: why the logit is linear in the parts</summary>
 
@@ -235,11 +245,17 @@ print(
 )
 
 %% md
-**Result.** The sum of the parts matches the stream up to float32 rounding, and the 61 terms add up to the logit. For this prompt, one attention layer in block 23 writes the largest single term for " Paris". Many MLPs in the last blocks add smaller terms. One prompt cannot tell you what this attention layer does in general. Section 4 uses a causal method for the same prompt.
+**Result.** The sum of the parts matches the stream up to float32 rounding (an error of $2.4\times10^{-3}$ on entries as large as 578), and the 61 terms add up to the model's logit, 10.448. So the bookkeeping is exact. Here is who contributed:
+
+![The largest direct contributions to the logit of ' Paris'](figures/24/logit_attribution.png)
+
+Read the bars left to right as a running total. One attention layer, in block 23, writes the largest single term (+5.37). Then a row of MLPs in the last blocks (20 to 29) each add one or two more, and the remaining 53 parts together pull the total back down by about 5. So the answer isn't produced in one place: one attention layer seems to bring " Paris" in, and the late MLPs push it up.
+
+But be careful with what this shows. It's one prompt, and it counts only what each part writes *directly* to the output. An early layer that sets up block 23's attention gets no credit at all. So you can't conclude what attention 23 "does" in general. Section 4 comes back to this same prompt with a causal method.
 
 ### 🔬 Test the claim: the stream grows, and the first token is special
 
-The norm of the residual stream grows from block to block. Sun et al. (2024, "Massive Activations in Large Language Models") report a few huge activations at "the starting token" and at some delimiter tokens. They show that these activations act "as fixed but crucial bias terms". The cell measures the norm at position 0 and at the other positions of 32 WikiText sequences.
+Sun et al. (2024, "Massive Activations in Large Language Models") report a strange thing about trained LLMs: a few activations become huge, at "the starting token" and at some delimiter tokens, and these activations act "as fixed but crucial bias terms". If SmolLM2 does this, every tool below needs to know, because a single giant vector can dominate a mean, a norm, or a probe. The cell measures the norm at position 0 and at the other positions of 32 WikiText sequences.
 
 %% code
 R_train = interp.get_residuals(lm, train_ids[:32])  # (L+1, 32, T, d)
@@ -264,21 +280,33 @@ plt.tight_layout()
 plt.show()
 
 %% md
-**Result.** From index 3, the vector at position 0 is about 4 to 9 times longer than the vector at the other positions. From index 12 to index 24, it is more than 50 times longer, and almost all of its length is in one entry (the largest entry is about equal to the norm). The last block makes it short again. All later sections thus leave out position 0: the lenses, the probes, and the SAE do not use it, and the steering hook does not change it. The norm at the other positions also grows with depth. A lens must handle this growth.
+**Result.** SmolLM2 does it, and dramatically:
+
+![Measured norm of the stream at position 0 and at the other positions](figures/24/stream_norms.png)
+
+From index 3, the vector at position 0 is about 4 to 9 times longer than the vector at the other positions. From index 12 to index 24 it is more than 50 times longer (at index 12, about 144 times), and the dotted line shows why: almost all of that length sits in one entry, since the largest entry is about equal to the norm. Then the last block shrinks it again. A vector like this carries almost no information about the text; it behaves like a constant that the model leans on.
+
+So all later sections leave out position 0: the lenses, the probes, and the SAE do not use it, and the steering hook does not change it. The blue line matters too. The norm at the other positions also grows with depth, by more than 10 times from index 3 to index 30, so any tool that compares layers has to cope with vectors of very different sizes.
 
 ### 🧭 Why this design? The residual stream as the object of study
 
 **The problem.** A Transformer has millions of activations. An interpretability method needs a place where information from all layers meets in one format.
 
-**The choice.** Pre-norm blocks (notebook 01) add to one stream and never overwrite it. Thus each block reads the same $d$-dimensional space and writes into it. Elhage et al. use this fact to treat each attention head and each MLP as a separate term in a sum. The logit lens, probes, patching, SAEs, and steering in this notebook all work on this one space.
+**The choice.** Pre-norm blocks (notebook 01) add to one stream and never overwrite it. So every block reads the same $d$-dimensional space and writes into it. Elhage et al. use this fact to treat each attention head and each MLP as a separate term in a sum, and every tool in this notebook (logit lens, probes, patching, SAEs, steering) works on this one space.
 
-**The limits.** The stream is linear only in what is written into it. Each read goes through a norm and a nonlinear layer. Direct logit attribution thus misses the indirect effects. Elhage et al. also write that the residual stream has no privileged basis: a rotation of the stream, with the opposite rotation in the weights that read it, gives the same model. Section 5 tests this claim.
+**The limits.** The stream is linear only in what is *written* into it. Every *read* goes through a norm and a nonlinear layer, which is why direct logit attribution misses indirect effects. Elhage et al. also point out that the residual stream has no privileged basis: rotate the stream, apply the opposite rotation in every weight that reads it, and you get the same model. If that's true, the individual coordinates of the stream should mean nothing special. Section 5 tests this.
 
 ---
 ## 2. The logit lens and the tuned lens
 
-If each block makes a small change to the stream, then the stream in the middle layers can already contain a guess of the next token. The **logit lens** (nostalgebraist, 2020) reads this guess. It applies the final norm and the unembedding to an intermediate vector, as if the remaining blocks did nothing. Belrose et al. (2023, "Eliciting Latent Predictions from Transformers with the Tuned Lens", §2, Eq. 3) write it as
+Here is a tempting idea. If each block only nudges the stream, then halfway through the model the stream might already hold a rough guess of the next token. How could you read that guess? The model already has a machine that turns a stream vector into token scores: the final norm and the unembedding. So just feed it the intermediate vector, as if the remaining blocks did nothing. That's the **logit lens** (nostalgebraist, 2020).
+
+![The logit lens skips the remaining blocks; the tuned lens adds one affine map first](figures/24/logit_lens_shortcut.png)
+
+The red arrow is the shortcut. It costs nothing, and it trains nothing, so whatever it shows really is in the model. But it is only exact if the skipped blocks add (close to) nothing, and the rest of this section measures how wrong that assumption is. Belrose et al. (2023, "Eliciting Latent Predictions from Transformers with the Tuned Lens", §2, Eq. 3) write the lens as
 $$\operatorname{LogitLens}(\mathbf{h}_\ell) = \operatorname{LayerNorm}[\mathbf{h}_\ell]\,W_U.$$
+
+To measure "how far is the lens from the real answer", we need a distance between two distributions over 49,152 tokens. The usual one is the KL divergence $D_{KL}(p\,\|\,q)$: the extra surprise, in nats, that you get on average if the truth is $p$ (the model's final prediction) and you bet with $q$ (the lens). It is 0 only when the two are the same.
 
 ### ✍️ Exercise 2 ⭐ — the logit lens and the KL divergence
 
@@ -342,7 +370,7 @@ passed(2)
 %% md
 ### The logit lens on one prompt
 
-The cell prints the top token of the logit lens at each position, every third layer.
+Let's look before we measure. The cell prints the top token of the logit lens at each position of the Eiffel prompt, every third layer. Each row is one index $i$ of `R`, each column one position.
 
 %% code
 prompt_tokens = [tokenizer.decode(token) for token in prompt_ids[0]]
@@ -362,7 +390,9 @@ print(
 )
 
 %% md
-The row `i = 0` is the embedding. SmolLM2 ties the embedding and the unembedding, so the lens of an embedding often gives a token close to the input token. The last column is the position after "of". " Paris" climbs to the top only in the last few blocks. In the middle rows, the top tokens are mostly punctuation and common words.
+Start with the row `i = 0`, the raw embeddings. SmolLM2 ties the embedding and the unembedding, so reading an embedding through $W_U$ mostly gives back the input token itself (`'The'`, `' E'`, `' is'`). That's an artifact of the shared matrix, not a prediction.
+
+Now follow the last column, the position after "of", where the answer must appear. For most of the model the lens shows punctuation and common words (`','`, `' ('`), and " Paris" ranks thousands of tokens down (6,184 at $i = 12$). It climbs to rank 179 at $i = 24$, rank 2 at $i = 27$, and the top only at the end. So on this prompt, the lens sees the answer arrive in the last few blocks, and sees mostly noise before that. Is that a property of the model, or of the lens? The next cell measures it on 1,016 tokens.
 
 ### 🔬 Test the claim: the logit lens is far from the final prediction in the middle layers
 
@@ -390,17 +420,21 @@ for i, kl, agreement, same_as_input in lens_rows:
     print(f"{i:7d} {kl:24.2f} {agreement:20.1%} {same_as_input:20.1%}")
 
 %% md
-**Result.** In the middle of SmolLM2, the logit lens is more than 10 nats from the final prediction, and its top-1 token agrees with the final top-1 token for only a small fraction of the positions. Agreement grows in the last third. At index 0, the top-1 token is often the input token, which is the effect of the tied embeddings. In the middle layers, this effect is small for SmolLM2. Thus the plain logit lens tells you little about the middle of this model.
+**Result.** In the middle of SmolLM2, the logit lens is more than 10 nats away from the final prediction (between 14.6 and 19.1 nats for $i$ from 3 to 21), and its top-1 token agrees with the final top-1 for under 11% of the positions up to $i = 18$. Agreement only grows in the last third. At index 0 the top-1 token is the input token 75% of the time, which is the tied embeddings again; in the middle layers this effect almost disappears (about 1 to 2%).
+
+So for this model, the plain logit lens tells you very little about the middle. That could mean the middle layers don't "know" the answer yet. Or it could mean they know it, but in a form that the final readout can't read directly. The tuned lens is a way to tell these apart.
 
 ### The tuned lens
 
-Belrose et al. (§3) give two reasons for the failure. First, the later blocks add a large mean vector that the logit lens sets to zero. Second, the covariance of the stream drifts from layer to layer ("representation drift"), so a vector of block 6 is in a different basis from a vector of block 30. Their fix is one learned affine map per layer, the **translator**:
+Belrose et al. (§3) give two reasons why the logit lens fails. First, the later blocks add a large mean vector, and the logit lens implicitly sets it to zero. Second, the covariance of the stream drifts from layer to layer ("representation drift"): the directions that mean something at block 6 are not the same directions as at block 30, so reading block 6 with block 30's readout is like reading a map with the wrong legend.
+
+Their fix is to learn a translation per layer, one affine map called the **translator**:
 $$\operatorname{TunedLens}_\ell(\mathbf{h}_\ell) = \operatorname{LogitLens}(A_\ell \mathbf{h}_\ell + \mathbf{b}_\ell) \quad\text{(Eq. 8)}.$$
-They train each translator to minimize $D_{KL}(\text{final}\,\|\,\text{tuned lens})$ (Eq. 9), and they "initialized all translators to the identity transform" (§3). The KL loss is a distillation loss: the lens learns what the model predicts, not the true next token. Thus the lens cannot get extra information from the labels.
+They train each translator to minimize $D_{KL}(\text{final}\,\|\,\text{tuned lens})$ (Eq. 9), and they "initialized all translators to the identity transform" (§3), so training starts from the logit lens. Note what the target is: the model's own final prediction, not the true next token. The KL loss is a distillation loss. So the lens can't learn anything from the labels that the model doesn't already predict; it can only learn to *read* the model better.
 
 ### 🔬 Test the claim: a learned affine map closes most of the gap
 
-`interp.TunedLens` and `interp.train_tuned_lens` implement Eq. 8 and Eq. 9. The cell trains translators for 4 layers on 4,064 train tokens, for 40 steps each. Belrose et al. train for 250 steps of $2^{18}$ tokens. Thus this run is very small. The evaluation uses the test tokens.
+`interp.TunedLens` and `interp.train_tuned_lens` implement Eq. 8 and Eq. 9. The cell trains translators for 4 layers on 4,064 train tokens, for 40 steps each. Belrose et al. train for 250 steps of $2^{18}$ tokens, so this run is very small. The evaluation uses the test tokens.
 
 %% code
 LENS_LAYERS = [6, 12, 18, 24]
@@ -434,7 +468,13 @@ with torch.no_grad():
 del R_lens
 
 %% md
-**Result.** With the same unembedding, an affine map per layer cuts the KL to the final prediction by a factor of about 3 to 5 at each of the four layers. The tuned-lens KL also decreases with depth, as Belrose et al. find. This run is small, so the numbers are an upper bound on what a fully trained translator reaches. The main point: much of the "unreadable" middle of the model becomes readable after a change of basis.
+**Result.** Even this tiny training run makes a large difference:
+
+![Measured KL and top-1 agreement of the logit lens and the tuned lens, and the rank of ' Paris'](figures/24/lens_measured.png)
+
+Look at the left panel. With the same unembedding, one affine map per layer cuts the KL to the final prediction by a factor of about 3 to 5 at each of the four layers (19.14 → 4.31 nats at $i = 12$, for example). The tuned-lens KL also falls steadily with depth, as Belrose et al. find, which is what you'd expect if the model refines its guess block by block. The middle panel says the same thing in tokens: at $i = 6$ the tuned lens agrees with the final top-1 for 23.2% of the positions, against 3.7% for the logit lens.
+
+So much of the "unreadable" middle becomes readable after a change of basis: the information was there, written in a different format. This run is small, so these numbers are an upper bound on what a fully trained translator reaches.
 
 <details><summary>🧮 Deep dive: what the logit lens assumes</summary>
 
@@ -451,21 +491,25 @@ The translator is still a weak function: one linear map, trained only to copy th
 
 ### 🧭 Why this design? Logit lens, tuned lens, or a probe
 
-* **Logit lens:** no training, so it adds no information. It works well for GPT-2 and poorly for many other models (Belrose et al., §2).
-* **Tuned lens:** a little training, with the model's own predictions as the target. It measures "how far is layer $\ell$ from the final answer", with a fixed readout.
-* **Probe (Section 4):** training on a label that you choose. It can find any linearly decodable property, but it can also learn the task by itself. Section 4 tests this risk with a control task.
+These three tools sit on a scale from "trust nothing you trained" to "train whatever you need", and each step buys power at the cost of certainty.
+
+* **Logit lens:** no training, so it can't add information that isn't there. But it only works when the model's middle speaks the same "language" as its output: well for GPT-2, poorly for many other models (Belrose et al., §2).
+* **Tuned lens:** a little training, with the model's own predictions as the target. It answers "how far is layer $\ell$ from the final answer?", with a fixed readout.
+* **Probe (Section 4):** training on a label that *you* choose. It can find any linearly decodable property, but a flexible probe can also learn the task by itself. Section 4 tests this risk with a control task.
 
 ---
 ## 3. Induction heads
 
 ### The algorithm
 
-Olsson et al. (2022, "In-context Learning and Induction Heads") describe heads that complete the pattern "[A][B] … [A] → [B]". An induction head searches the context for an earlier copy of the current token, attends to the token that came **after** that copy, and copies it. They define an induction head by two properties on a repeated sequence of random tokens:
+Here's a skill you'd expect any language model to have. You read "Mr. Dursley ... Mr." and you guess "Dursley", because you saw that pair earlier in the text. Olsson et al. (2022, "In-context Learning and Induction Heads") found attention heads that do exactly this: they complete the pattern "[A][B] … [A] → [B]". An induction head searches the context for an earlier copy of the current token, attends to the token that came **after** that copy, and copies it to the output.
+
+They define an induction head by two properties, measured on a repeated sequence of random tokens:
 
 * **Prefix matching:** "The head attends back to previous tokens that were followed by the current and/or recent tokens."
 * **Copying:** "The head's output increases the logit corresponding to the attended-to token."
 
-A sequence of $n$ random tokens, repeated once, is the standard test. In the second copy, the token at position $t$ is the same as the token at $t-n$. An induction head at query $t$ attends to key $t-n+1$: the token after the earlier copy.
+Why random tokens? Because random tokens have no grammar and no meaning, so in the first copy nothing is predictable, and in the second copy *only* copying helps. If the sequence has $n$ random tokens repeated once, the token at position $t$ in the second copy equals the token at $t-n$. An induction head at query $t$ should then attend to key $t-n+1$: the token right after the earlier copy, which is the one to predict next.
 
 ### 📐 Notation
 
@@ -476,6 +520,12 @@ A sequence of $n$ random tokens, repeated once, is the standard test. In the sec
 | $A^{(\ell,h)}_{ts}$ | the attention weight of head $h$ in block $\ell$, from query $t$ to key $s$ | `(..., T, T)` |
 | induction score | $\frac1n\sum_{t=n}^{2n-1} A_{t,\,t-n+1}$ | `(...)` |
 | previous-token score | $\frac{1}{T-1}\sum_{t=1}^{T-1} A_{t,\,t-1}$ | `(...)` |
+
+Both scores ask the same kind of question: "for each query row, how much weight sits on one particular key?" They just pick a different key. The figure draws them for a tiny case, $n = 3$, with the sequence A B C A B C:
+
+![The entries of a 6x6 attention matrix that each score averages](figures/24/induction_pattern.png)
+
+The previous-token score reads the diagonal just below the main one: each token looking at its left neighbour. The induction score reads a diagonal that starts at row $n$ and is shifted $n-1$ to the left. Take row 3, the second "A": its earlier copy is at position 0, so the token to copy ("B") is at position 1. A perfect induction head would put all its weight on the red cells, and score 1. Gray cells are in the future, which a causal model can't see.
 
 ### ✍️ Exercise 3 ⭐ — the induction score and the previous-token score
 
@@ -550,7 +600,7 @@ passed(3)
 %% md
 ### Find the induction heads of SmolLM2
 
-The fused attention kernel does not return the weights, so `interp.hf_attention_patterns` runs the model once with eager attention and `output_attentions=True`. The test has 8 sequences of 50 random tokens, each repeated once.
+Now let's score every one of SmolLM2's $30 \times 9 = 270$ heads. One practical snag: the fast fused attention kernel never materializes the attention weights, so there is nothing to score. `interp.hf_attention_patterns` therefore runs the model once with eager attention and `output_attentions=True`. The test has 8 sequences of 50 random tokens, each repeated once.
 
 %% code
 N_REP = 50
@@ -595,11 +645,11 @@ plt.show()
 del patterns
 
 %% md
-The two strongest previous-token heads (in blocks 11 and 16) come before the top induction heads (in blocks 17 and 18). The two-head circuit of the deep dive needs this order. Other previous-token heads are in later blocks, and they cannot be part of this circuit.
+The scores are not spread out. A handful of heads stand out with induction scores of 0.66 to 0.93, all in blocks 17 and 18, and the two strongest previous-token heads (0.87 and 0.86) are in blocks 11 and 16. Notice the order: the previous-token heads come *before* the induction heads. That's what the two-head circuit in the deep dive below needs, because the induction head reads something the previous-token head wrote. Other previous-token heads sit in later blocks (19 and 22); they come too late to be part of this circuit.
 
 ### 🔬 Test the claim: the induction heads cause the copying
 
-**Claim.** A high attention score is correlation. If these heads copy the sequence, then a model without them must lose most of its ability to predict the second copy. `interp.ablate_heads` sets the output of the chosen heads to zero with a pre-hook on `o_proj`. The control removes the same number of random heads.
+**Claim.** A high attention score is a correlation: the head *looks* at the right token. It doesn't prove the head does the copying. If these heads really copy, then a model without them must lose most of its ability to predict the second copy. `interp.ablate_heads` sets the output of the chosen heads to zero with a pre-hook on `o_proj`. The control removes the same number of random heads, so that we can tell "these heads matter" apart from "removing any heads hurts".
 
 %% code
 def token_losses(logits, ids):
@@ -642,7 +692,11 @@ uniform_loss = math.log(lm.config.vocab_size)
 print(f"(uniform guess over the {lm.config.vocab_size:,} tokens: {uniform_loss:.2f})")
 
 %% md
-**Result.** On the first copy, the model cannot predict random tokens, so the loss is near the uniform guess. On the second copy, the loss is below 1 nat: the model copies. If you remove the top 3 induction heads, the loss on the second copy increases from 0.8 to about 3 nats. Without the top 5, it is about 9.5 nats, close to the uniform guess. If you remove the same number of random heads, it increases by at most about 0.3 nats. Thus the heads that the attention score finds also cause almost all of the copying in this test.
+**Result.** On the first copy, the model can't predict random tokens, so its loss (12.5 nats) is near, in fact a bit above, the uniform guess of 10.80. On the second copy the loss drops to 0.82 nats: the model copies. Remove the top 3 induction heads and the second-copy loss rises to about 3 nats. Remove the top 5 and it is 9.5 nats, close to the uniform guess: the copying is almost gone. Remove the same number of random heads and the loss rises by at most about 0.3 nats.
+
+So 5 heads out of 270 carry nearly all of the copying in this test, and they are exactly the heads that the attention score picked out. (The left panel of the figure in the next section plots this table.) But *how* can a head attend to "the token after the earlier copy"? That turns out to need two heads working together.
+
+![The two-head induction circuit](figures/24/induction_circuit.png)
 
 <details><summary>🧮 Deep dive: why an induction head needs two layers</summary>
 
@@ -656,9 +710,11 @@ Elhage et al. call step 2 **K-composition**: the key of a later head reads the o
 
 </details>
 
+In the figure, follow the numbers. At position $s$ the stream holds only "B", so a one-layer model has nothing to match "A" against. The previous-token head in layer 1 fixes that by copying "A" into position $s$'s stream; only then can the layer-2 key say "my previous token was A".
+
 ### 🔬 Test the claim: a two-layer model forms induction heads, a one-layer model does not
 
-The task: each row is a random block of $n$ tokens ($6 \le n \le 24$, 64 possible tokens), repeated to fill 64 positions. Once the first copy is complete, a model that copies can predict each token. The **copy loss** is the loss on these positions. A model that does not copy stays near $\ln 64 = 4.16$. The cell trains `llmlab.gpt.GPT` with 1 block and with 2 blocks ($d = 64$, 4 heads, MLPs included) for 1,200 steps each.
+The deep dive makes a sharp prediction, and it's cheap to test. The task: each row is a random block of $n$ tokens ($6 \le n \le 24$, 64 possible tokens), repeated to fill 64 positions. Once the first copy is complete, a model that copies can predict every token. The **copy loss** is the loss on these positions. A model that does not copy stays near $\ln 64 = 4.16$. The cell trains `llmlab.gpt.GPT` with 1 block and with 2 blocks ($d = 64$, 4 heads, MLPs included) for 1,200 steps each.
 
 %% code
 V_TOY, T_TOY = 64, 64
@@ -723,11 +779,17 @@ for n_layer, (model, copy_losses) in toy_runs.items():
         )
 
 %% md
-**Result.** The two-block model stays on a plateau near $\ln 64$ for a few hundred steps, then its copy loss drops fast and ends far below the plateau. This sudden drop is the "phase change" of Olsson et al., on a toy scale. After the drop, block 0 contains previous-token heads and the heads of block 1 have high induction scores: the two-head circuit of the deep dive. The one-block model improves slowly and ends far above the two-block model. Its induction scores are about 0.1, far below the scores above 0.8 of the two-block model. The one-block model has an MLP, so this result is close to, but not the same as, the attention-only claim. It is one seed.
+**Result.** The two-block model sits on a plateau near $\ln 64$ for a few hundred steps, then its copy loss drops fast and ends at 0.40. That sudden drop is the "phase change" of Olsson et al., on a toy scale: nothing, nothing, then the circuit clicks into place.
+
+![Ablation on SmolLM2, and the per-head scores of the two toy models](figures/24/induction_results.png)
+
+The right panel shows the circuit that formed. In the two-block model, block 0 has two previous-token heads (0.52 and 0.48), and all four heads of block 1 have induction scores above 0.8: the two-head circuit of the deep dive, found by gradient descent on its own. The one-block model improves slowly and ends at a copy loss of 2.99, and its induction scores are about 0.1, far below the 0.81 to 0.85 of the two-block model.
+
+Two caveats. The one-block model has an MLP, so this result is close to, but not the same as, the attention-only claim. And it's one seed.
 
 ### Your notebook-03 model
 
-Notebook 03 saves a 4-block GPT to `data/03_gpt_ckpt.pt`, after 400 steps (about 0.4M tokens). Olsson et al. find that induction heads form "in a narrow window early in training (roughly 2.5 to 5 billion tokens)" for their models. The cell tests the checkpoint, if it exists, with the same repeated random tokens.
+Notebook 03 saves a 4-block GPT to `data/03_gpt_ckpt.pt`, after 400 steps (about 0.4M tokens). Does it have induction heads? Olsson et al. find that induction heads form "in a narrow window early in training (roughly 2.5 to 5 billion tokens)" for their models, which is thousands of times more text. The cell tests the checkpoint, if it exists, with the same repeated random tokens.
 
 %% code
 checkpoint_path = repo_root() / "data" / "03_gpt_ckpt.pt"
@@ -765,18 +827,20 @@ else:
     print("data/03_gpt_ckpt.pt not found: run notebook 03 first.")
 
 %% md
-**Result.** The notebook-03 model has no induction head: the largest induction score is less than 0.05, close to the uniform value of about $1/45$, and the loss on the second copy is almost the same as on the first. 400 steps on Shakespeare are much too short for the phase change. The toy task of the previous cell forms the circuit fast because each training row rewards copying.
+**Result.** If you ran notebook 03, you should find that its model has no induction head: the largest induction score is less than 0.05, close to the uniform value of about $1/45$, and the loss on the second copy is almost the same as on the first. 400 steps on Shakespeare are much too short for the phase change. The toy task of the previous cell forms the circuit fast for a simple reason: every training row rewards copying, so the gradient pushes straight toward it.
 
 ### 🧭 Why this design? A behavioral definition of a mechanism
 
-Olsson et al. say that in large models with MLPs, "eigenvalue analysis are much more complicated", so they "define induction heads by their narrow empirical sequence copying behavior". The test with repeated random tokens removes every other cue: random tokens have no grammar and no meaning, so only copying can predict them. The ablation that you ran adds the causal half of the definition (copying), which the attention score alone does not show.
+You might ask why Olsson et al. define induction heads by behaviour ("attends here, copies that") rather than by their weights. The answer is that reading the weights stops working at scale: in large models with MLPs, "eigenvalue analysis are much more complicated", so they "define induction heads by their narrow empirical sequence copying behavior". The repeated-random-token test is what makes that definition clean: it removes every other cue, so only copying can predict the tokens. The ablation you just ran supplies the causal half of the definition (copying), which the attention score alone can't show.
 
 ---
 ## 4. Linear probes and activation patching
 
 ### Probes
 
-A **linear probe** is a linear classifier trained on frozen activations. If a probe predicts a property well, the property is linearly decodable from the stream. The task here: the sentence "The {noun} was {adjective}." with 40 positive and 40 negative adjectives and 10 nouns (800 sentences). The probe reads the stream at the last token (the period) and predicts the sentiment.
+Sections 2 and 3 asked about next-token predictions. But a model surely tracks other things too: is this sentence positive or negative? Is this word a noun? The simplest way to ask is to train a tiny classifier on the frozen activations, and see if it succeeds. That's a **linear probe**. If a linear probe predicts a property well, then the property is *linearly decodable* from the stream: some direction in the 576-dimensional space separates the classes.
+
+Our task: the sentence "The {noun} was {adjective}." with 40 positive and 40 negative adjectives and 10 nouns (800 sentences). The probe reads the stream at the last token, the period, and predicts the sentiment. Reading at the period is the interesting choice. The period itself carries no sentiment, so if the probe succeeds there, the model must have *moved* the sentiment of the adjective into the period's stream.
 
 ### 📐 Notation
 
@@ -912,7 +976,9 @@ passed(4)
 %% md
 ### 🔬 Test the claim: a probe can learn the task by itself
 
-**Claim.** Hewitt and Liang (2019, "Designing and Interpreting Probes with Control Tasks") warn that a probe with high accuracy can memorize the words instead of reading a property of the representation. They propose a **control task**: give each word type a random label, and train the same probe. "Selectivity is defined as the difference between linguistic task accuracy and control task accuracy."
+Your probe just scored 100% on adjectives it never saw. Impressive, but what exactly did it measure? A probe is a trained model in its own right, with 577 parameters per class. Given enough freedom, it can learn to recognise the training *words* instead of reading a property that the model computed.
+
+**Claim.** Hewitt and Liang (2019, "Designing and Interpreting Probes with Control Tasks") make this warning precise. Their remedy is a **control task**: give each word type a random label, and train the same probe. A random label has no meaning, so any accuracy on it measures how much the probe can memorize. "Selectivity is defined as the difference between linguistic task accuracy and control task accuracy."
 
 The cell measures three accuracies at each index $i$:
 * **held-out adjectives:** the real labels, tested on 20 adjectives that the training never saw. The probe cannot memorize these words.
@@ -959,21 +1025,32 @@ for i in range(0, 21, 2):
 
 %% md
 **Result.**
-* At index 0, the vector at the period is the embedding of "." for each sentence, so each probe is at chance (50%). This is a sanity check.
-* After a few blocks, the probe predicts the sentiment of adjectives that it never saw. Thus the model writes a sentiment signal into the period token, and the signal generalizes beyond the training words.
-* The control-task accuracy is also far above chance in many layers. A linear probe on 576 dimensions can memorize 60 adjectives. Thus a high accuracy on a split with known words proves little. The held-out-word split is the stronger test.
-* The mean-difference direction needs no training. It is weak in the early layers and close to the probe from the middle of the model. Section 6 uses this direction to steer, and notebook 25 uses the same method for refusal.
+
+![Probe accuracy on held-out adjectives, on the control task, and of the mean difference, per index](figures/24/probe_accuracy.png)
+
+* At index 0, the vector at the period is the embedding of "." for every sentence, so every method is at chance (50%). That's the sanity check.
+* After only 2 blocks, the probe predicts the sentiment of adjectives it never saw (89.5%, then above 92% from index 4). So the model writes a sentiment signal into the period token, and that signal generalizes beyond the training words.
+* Now the red line. The control-task accuracy is also far above chance in many layers, up to 91.3% at index 10, on labels that mean nothing. A linear probe on 576 dimensions can simply memorize 60 adjectives. So a high accuracy on a split with *known* words proves little. The held-out-word split is the stronger test, because memorizing can't help there.
+* The mean-difference direction needs no training at all. It is weak in the early layers (about 70%) and close to the probe from the middle of the model (96.5% at index 12). That matters later: Section 6 uses this direction to steer, and notebook 25 uses the same method to find refusal.
 
 ### Activation patching
 
-A probe shows that information is present. It does not show that the model **uses** it. **Activation patching** tests use. You run the model on a **corrupted** prompt, and you replace one activation with its value from a **clean** prompt. If the output moves to the clean answer, that activation carries the information that makes the difference. Heimersheim and Nanda (2024, "How to use and interpret activation patching", §2.3) call this direction **denoising** (clean → corrupt): it finds activations that are sufficient to restore the behavior. The opposite direction, **noising**, finds activations that are necessary.
+A probe shows that information is *present*. It doesn't show that the model *uses* it: the period might carry sentiment that no later layer ever reads. To test use, you have to intervene.
+
+**Activation patching** does this with two prompts that differ in one fact:
 
 | Prompt | Answer |
 |---|---|
 | clean: "The Eiffel Tower is in the city of" | " Paris" |
 | corrupt: "The Colosseum is in the city of" | " Rome" |
 
-Both prompts have 9 tokens, so the positions match. The metric is the logit difference $LD = z_{\text{Paris}} - z_{\text{Rome}}$ at the last position, normalized: $(LD_{\text{patched}} - LD_{\text{corrupt}})/(LD_{\text{clean}} - LD_{\text{corrupt}})$. A value of 1 means "fully restored", 0 means "no effect".
+You run the corrupt prompt, but at one place (one index $i$, one position) you swap in the vector from the clean run. Everything else stays corrupt. If the answer flips back towards " Paris", that one vector was enough to carry "we're talking about the Eiffel Tower" to the output.
+
+![Denoising: one clean vector of R is copied into the corrupt run](figures/24/patching_grid.png)
+
+Repeat this for every cell of the grid (31 indices × 9 positions) and you get a map of *where* and *when* the fact lives. Both prompts have 9 tokens, so the positions line up. Heimersheim and Nanda (2024, "How to use and interpret activation patching", §2.3) call this direction **denoising** (clean → corrupt): it finds activations that are sufficient to restore the behavior. The opposite direction, **noising**, patches corrupt values into the clean run, and finds activations that are necessary.
+
+We need one number per patch. The metric is the logit difference $LD = z_{\text{Paris}} - z_{\text{Rome}}$ at the last position, normalized: $(LD_{\text{patched}} - LD_{\text{corrupt}})/(LD_{\text{clean}} - LD_{\text{corrupt}})$. A value of 1 means "fully restored", 0 means "no effect".
 
 ### ✍️ Exercise 5 ⭐⭐ — patch one residual vector
 
@@ -1088,27 +1165,34 @@ for i in range(0, L + 1, 3):
     print(f"i = {i:2d}  " + " ".join(f"{value:5.2f}" for value in restored[i].tolist()))
 
 %% md
-**Result.**
-* In the early and middle blocks, only the positions of the subject change the answer. Most of the effect is at the second subject token ("iffel" / "osse"), and a smaller part is at the third one.
-* At some block in the last third, the effect moves to the last position, the position after "of". After this block, a patch at the subject positions does nothing, and a patch at the last position restores the clean answer.
-* The move tells you where and when the model copies the city from the subject to the prediction position. Attention must do this move, because only attention mixes positions. Section 1 found a large direct term from the attention layer of block 23.
+**Result.** The map tells a clear two-part story:
 
-Meng et al. (2022, "Locating and Editing Factual Associations in GPT") found in GPT models that the middle layers "are decisive when processing the last token of the subject name". In this prompt, the second subject token carries more than the last one. "E" plus "iffel" already names the tower, so the last token " Tower" adds little. One prompt pair is a demonstration, not a measurement of the model.
+![Measured restored fraction for each index and position](figures/24/patching_measured.png)
+
+* In the early and middle blocks, only the subject positions matter. Most of the effect is at the second subject token ("iffel" / "osse", up to 0.92 at $i = 21$), and a smaller part is at the third one ("Tower" / "um", about 0.15). In these blocks, patching any other position does nothing: those tokens are the same in both prompts, and the city hasn't been moved there yet.
+* Between $i = 21$ and $i = 24$, the effect jumps to the last position, the position after "of" (0.91 at $i = 24$). After that, a patch at the subject does nothing, and a patch at the last position restores the clean answer.
+* So the jump tells you *when* the model moves the city from the subject to the prediction position. Attention must do this move, because attention is the only part of a block that mixes positions. That fits Section 1, where the attention layer of block 23 wrote the largest direct term for " Paris".
+
+Meng et al. (2022, "Locating and Editing Factual Associations in GPT") found in GPT models that the middle layers "are decisive when processing the last token of the subject name". In our prompt, the second subject token carries more than the last one. That's plausible: "E" plus "iffel" already names the tower, so the last token " Tower" adds little. But one prompt pair is a demonstration, not a measurement of the model.
 
 ### 🧭 Why this design? Patching compared with probing and ablation
 
+Each of the three methods answers a different question, and each can fool you in its own way.
+
 * A **probe** shows that information is decodable. It can find information that the model never uses.
 * A **zero ablation** (Section 3) removes a part. It can push the model into states that it never sees in training, so a large effect can come from the broken state, not from the removed information.
-* **Patching** replaces an activation with a value from another real input. The model stays on real activations, and the clean/corrupt pair controls which information changes. The cost: the result depends on the pair that you choose (Heimersheim and Nanda, §2.3 and §3).
+* **Patching** replaces an activation with a value from another real input. The model stays on realistic activations, and the clean/corrupt pair controls exactly which information changes. The cost: the result depends on the pair you choose (Heimersheim and Nanda, §2.3 and §3).
 
 ---
 ## 5. Sparse autoencoders
 
 ### Superposition
 
-Section 4 found a sentiment direction. A model knows many more properties than it has dimensions. Elhage et al. (2022, "Toy Models of Superposition") show that "linear representations can represent more features than dimensions" when each feature is rare. Notebook 00 showed why this is possible: random directions in high dimensions are almost orthogonal. The cost is interference: one dimension of the stream then carries many features, so it is hard to read.
+Section 4 found a sentiment direction. But think about how many properties a model must track: sentiment, tense, topic, "inside a quote", "this is a French word", thousands of named entities... far more than 576. Where do they all fit?
 
-A **sparse autoencoder** (SAE) tries to undo the superposition. It learns many more directions than $d$ (an overcomplete dictionary) and explains each activation as a sum of only a few of them.
+Elhage et al. (2022, "Toy Models of Superposition") show that "linear representations can represent more features than dimensions" when each feature is rare. Notebook 00 showed why this is possible: in high dimensions, random directions are almost orthogonal, so you can pack in many more directions than dimensions and they barely overlap. The cost is interference. Each coordinate of the stream ends up carrying bits of many features, so no coordinate means one thing, and reading the stream coordinate by coordinate is hopeless.
+
+A **sparse autoencoder** (SAE) tries to undo the superposition. It learns many more directions than $d$ (an overcomplete dictionary) and explains each activation as a sum of only a few of them. The bet is that if you force each vector to be built from a handful of directions, those directions will line up with the features the model actually uses.
 
 ### 📐 Notation
 
@@ -1123,18 +1207,30 @@ A **sparse autoencoder** (SAE) tries to undo the superposition. It learns many m
 | $k$ | the number of nonzero latents of a TopK SAE | 32 here |
 | $L_0$ | the mean number of nonzero latents | |
 
+![The data flow of a TopK SAE, with shapes](figures/24/sae_flow.png)
+
+The figure shows the whole machine. The encoder maps one 576-dimensional vector to 2,304 scores; TopK keeps only the 32 largest and zeroes the rest; and the decoder rebuilds $\mathbf{x}$ as a weighted sum of 32 decoder rows. So each decoder row is a candidate "feature direction", and $z_j$ says how much of feature $j$ this token contains.
+
 **ReLU SAE** (Bricken et al., 2023, the baseline in Gao et al., 2024, Eq. 1):
 $$\mathbf{z} = \operatorname{ReLU}\big((\mathbf{x}-\mathbf{b}_{\text{pre}})W_{\text{enc}} + \mathbf{b}_{\text{enc}}\big), \qquad \hat{\mathbf{x}} = \mathbf{z}W_{\text{dec}} + \mathbf{b}_{\text{pre}}, \qquad \mathcal{L} = \lVert\mathbf{x}-\hat{\mathbf{x}}\rVert^2 + \lambda\lVert\mathbf{z}\rVert_1.$$
 
+Here sparsity comes from the penalty $\lambda\lVert\mathbf{z}\rVert_1$, which makes every active latent cost something. The TopK SAE gets sparsity a blunter way: it simply refuses to keep more than $k$ latents.
+
 **TopK SAE** (Gao et al., 2024, "Scaling and evaluating sparse autoencoders", §2.3, Eq. 2): keep only the $k$ largest pre-activations,
 $$\mathbf{z} = \operatorname{TopK}\big((\mathbf{x}-\mathbf{b}_{\text{pre}})W_{\text{enc}} + \mathbf{b}_{\text{enc}}\big), \qquad \mathcal{L} = \lVert\mathbf{x}-\hat{\mathbf{x}}\rVert^2.$$
-Gao et al. also apply a ReLU, "to guarantee activations to be non-negative" (footnote 5). The reconstruction quality is the **normalized MSE**: the MSE divided by the MSE of a predictor that always gives the mean activation (§2.1).
+Gao et al. also apply a ReLU, "to guarantee activations to be non-negative" (footnote 5). The reconstruction quality is the **normalized MSE**: the MSE divided by the MSE of a predictor that always gives the mean activation (§2.1). So 0 is perfect, and 1 is no better than guessing the average vector.
 
 ### ✍️ Exercise 6 ⭐⭐ — the TopK encoder
 
 Write `topk_relu(pre, k)`. For each row of `pre` (shape `(N, n)`), keep the `k` largest values, apply ReLU to them, and set all other entries to 0. This is $\operatorname{ReLU}(\operatorname{TopK}(\cdot))$ of the formula above.
 * No Python loop over the rows.
 * The gradient must flow to the kept entries, because the SAE trains through this function.
+
+Here is the whole operation on a small example, with $k = 3$:
+
+![ReLU(TopK(pre)) on a 2x8 example with k = 3](figures/24/topk_relu_example.png)
+
+The first row keeps 2.1, 1.2 and 0.8 and puts them back in columns 2, 5 and 0. The second row shows why the ReLU matters: its third-largest value is −0.1, which the ReLU turns into 0, so that row ends up with only 2 active latents. "At most $k$", not "exactly $k$".
 
 %% code
 def topk_relu(pre, k):
@@ -1196,7 +1292,13 @@ passed(6)
 %% md
 ### Train the SAE
 
-The data: the stream at index 13 (the output of block 12, the middle of the model) for 96 WikiText sequences, without position 0: 12,192 vectors. Gao et al. normalize the inputs to unit norm (§2.1). This cell scales all vectors by one constant, so that the mean norm is $\sqrt d$. Then a learning rate of $10^{-3}$ works. 90% of the vectors train the SAE, and 10% test it. The encoder starts as the transpose of the decoder, as Gao et al. recommend against dead latents (§2.4). Each run is 600 steps of 1,024 vectors, about 50 passes over the data. Real SAEs train on billions of tokens, so these features are rough.
+The data: the stream at index 13 (the output of block 12, the middle of the model) for 96 WikiText sequences, without position 0: 12,192 vectors. Leaving out position 0 matters here more than anywhere; one vector 100 times longer than the rest would swallow a large part of the reconstruction loss.
+
+A few training details, each with a reason:
+* Gao et al. normalize the inputs to unit norm (§2.1). This cell scales all vectors by one constant, so that the mean norm is $\sqrt d$; then a learning rate of $10^{-3}$ works.
+* 90% of the vectors train the SAE, and 10% test it.
+* The encoder starts as the transpose of the decoder, as Gao et al. recommend against dead latents (§2.4). A **dead latent** is one that never makes the top $k$; it gets no gradient, so it never gets a chance to become useful.
+* Each run is 600 steps of 1,024 vectors, about 50 passes over the data. Real SAEs train on billions of tokens, so expect these features to be rough.
 
 %% code
 SAE_I = 13
@@ -1234,7 +1336,11 @@ plt.tight_layout()
 plt.show()
 
 %% md
+The SAE rebuilds the held-out vectors with a normalized MSE of 0.233 from only 32 of 2,304 latents, and no latent is dead. Is that good? We need something to compare with.
+
 ### 🔬 Test the claim: TopK gives a better trade-off than an L1 penalty
+
+An SAE has two goals that pull against each other: rebuild $\mathbf{x}$ well, and use few latents. So "better" means a better trade-off: lower error at the same $L_0$.
 
 **Claim** (Gao et al., §2.3): TopK "empirically outperforms baseline ReLU autoencoders on the sparsity-reconstruction frontier". The L1 penalty also "introduces a bias of shrinking all positive activations toward zero". The cell trains ReLU SAEs with two values of $\lambda$, and TopK SAEs with two values of $k$, all with the same data, size, and steps. Compare the normalized MSE at a similar $L_0$.
 
@@ -1265,7 +1371,13 @@ plt.tight_layout()
 plt.show()
 
 %% md
-**Result.** The TopK SAE with $k = 16$ has a lower normalized MSE than the ReLU SAE with $\lambda = 2$, which uses almost 3 times as many active latents. The ReLU SAE with a similar $L_0$ ($\lambda = 4$) has a much higher error. Thus the TopK points are below and to the left of the ReLU points, which is the claim of Gao et al. on a small scale. The ReLU result depends on $\lambda$ and on the training length, and this cell tries only two values.
+**Result.**
+
+![Measured sparsity-reconstruction trade-off, and the L1 shrinkage](figures/24/sae_frontier.png)
+
+In the left panel, down is better (less error) and left is better (fewer latents). The TopK SAE with $k = 16$ has a lower normalized MSE (0.264) than the ReLU SAE with $\lambda = 2$ (0.350), even though the ReLU SAE uses almost 3 times as many active latents (45). The ReLU SAE with a similar $L_0$ ($\lambda = 4$, 10.9 latents) has a much higher error, 0.633. So the TopK points are below and to the left of the ReLU points, which is the claim of Gao et al., on a small scale. The ReLU result depends on $\lambda$ and on the training length, and this cell tries only two values.
+
+The right panel is the reason, worked out in the deep dive: under an L1 penalty, every active latent comes out too small by $\lambda/2$, and features weaker than $\lambda/2$ vanish entirely.
 
 <details><summary>🧮 Deep dive: why L1 shrinks the activations</summary>
 
@@ -1279,7 +1391,7 @@ TopK has no penalty in the loss. The sparsity comes from the selection of $k$ la
 
 ### Inspect the features
 
-The cell shows 8 random active features. For each feature: how often it is active, and the 3 contexts where it is the largest. The bracket marks the token at the position of the activation.
+Numbers like MSE say nothing about whether the features *mean* anything. So let's look. The cell shows 8 random active features: for each, how often it is active, and the 3 contexts where it is the largest. The bracket marks the token at the position of the activation.
 
 %% code
 def context(row_index, width=5):
@@ -1304,16 +1416,20 @@ for feature in alive_features[shuffled[:8]].tolist():
     )
 
 %% md
-Some features have a clear theme in their top contexts: one word, a group of related words, or a part of a long word. Other features have no clear theme. Another seed can give different features. A reading of the top examples is the usual first look, but it is a weak test: it shows only the largest activations.
+Some features have a clear theme in their top contexts: feature 1964 fires on "Arsen" (the start of "Arsenal"), feature 1245 on "designed"/"designs", feature 1591 on the period at the end of a sentence. Others, like feature 964, have no theme you can name. Another seed would give different features.
+
+Reading the top examples is the usual first look, but it's a weak test: it shows only the few largest activations, and your eye is good at finding a theme in any three examples. We need a number that we can compare across methods.
 
 ### 🔬 Test the claim: SAE features are more specific than the basis directions of the stream
 
-**Claim.** Bricken et al. and Templeton et al. report that SAE features are more "monosemantic" than the neurons of the model. A full test needs human or automated labels. The cell uses a simple proxy, **token purity**: for each direction, take its 20 largest activations, and measure the fraction that has the most common token of the 20. The cell compares the SAE features with three other sets of directions on the same vectors:
+**Claim.** Bricken et al. and Templeton et al. report that SAE features are more "monosemantic" than the neurons of the model. A full test needs human or automated labels. The cell uses a simple proxy, **token purity**: for each direction, take its 20 largest activations, and measure the fraction that has the most common token of the 20. A direction that fires only on "Arsen" scores 1; a direction that fires on 20 different tokens scores 0.05.
+
+The cell compares the SAE features with three other sets of directions on the same vectors:
 * **Basis directions:** each coordinate of the stream, in both signs.
 * **Random directions:** 2,304 random unit vectors.
 * **PCA directions:** the 576 principal components, in both signs.
 
-The claim of Elhage et al. that the stream has no privileged basis predicts that the basis directions are no better than random directions.
+This also tests a claim from Section 1. If the stream has no privileged basis (Elhage et al.), then its coordinates are just one arbitrary set of directions, and they should be no better than random directions.
 
 %% code
 def token_purity(activations):
@@ -1351,19 +1467,23 @@ for name, purity_values in purity.items():
 del R_sae, R_sae_chunks, pca_projections
 
 %% md
-**Result.** The SAE features have the highest token purity. The basis directions and the random directions are almost equal, as the "no privileged basis" claim predicts. The PCA directions are the least specific: they capture the largest variance, which is spread over many tokens. Token purity is a crude proxy. A feature for a concept (for example "a number in a date") is useful even with a low purity, so this test measures only one kind of specificity.
+**Result.** The SAE features have the highest token purity (a mean of 0.40, and 9.1% of them at 0.9 or above, against about 1% for every other set). The basis directions (0.25) and the random directions (0.27) are almost equal, just as the "no privileged basis" claim predicts: the stream's own coordinates are no more meaningful than random ones. The PCA directions are the least specific (0.16). That makes sense once you remember what PCA looks for: the directions of the largest variance, which are spread over many tokens by construction.
+
+Token purity is a crude proxy. A feature for a concept (for example "a number in a date") is useful even with a low purity, so this test measures only one kind of specificity.
 
 ### 🧭 Why this design? Dictionary learning on the residual stream
 
 * **The problem.** Neurons and stream coordinates are polysemantic. Bricken et al. (2023, "Towards Monosemanticity") trained an SAE with an L1 penalty on the MLP activations of a one-layer transformer to find features that one neuron cannot show.
-* **The scale-up.** Templeton et al. (2024, "Scaling Monosemanticity") trained SAEs with up to 34 million features on the residual stream of a middle layer of Claude 3 Sonnet. Gao et al. note that this 34-million-latent SAE had "only 12 million alive latents".
+* **The scale-up.** Templeton et al. (2024, "Scaling Monosemanticity") trained SAEs with up to 34 million features on the residual stream of a middle layer of Claude 3 Sonnet. Gao et al. note that this 34-million-latent SAE had "only 12 million alive latents": dead latents get worse as the dictionary grows.
 * **The TopK fix.** Gao et al. replace L1 by TopK. This sets $L_0$ directly, removes the shrinkage, and, with their initialization and an auxiliary loss, gives few dead latents.
-* **The open questions.** A low reconstruction error does not prove that the features are the features of the model. Newer work (transcoders, crosscoders, attribution graphs) changes what the dictionary reconstructs. These methods are outside this notebook.
+* **The open questions.** A low reconstruction error doesn't prove that the features are the model's own features; many different dictionaries can rebuild the same vectors. Newer work (transcoders, crosscoders, attribution graphs) changes what the dictionary reconstructs. These methods are outside this notebook.
 
 ---
 ## 6. Steering vectors
 
-If a property is a direction in the stream, then adding that direction during the forward pass must change the behavior. This method is **activation addition** (Turner et al., 2023, "Steering Language Models with Activation Engineering", ActAdd). Their Algorithm 1 runs a contrast pair of prompts $(p_+, p_-)$, takes the difference of the activations at layer $\ell$, multiplies it by an "injection coefficient" $c$, and adds it to the stream of the user prompt. Rimsky et al. (2024, "Steering Llama 2 via Contrastive Activation Addition") average the difference over many pairs, and add it "at all token positions after the user's prompt".
+Every tool so far has *read* the stream. Now turn the argument around. If a property really is a direction in the stream, then adding that direction during the forward pass should change the behaviour, without any training. That's the cleanest possible test of "this direction means X": push on it and see what happens.
+
+The method is **activation addition** (Turner et al., 2023, "Steering Language Models with Activation Engineering", ActAdd). Their Algorithm 1 runs a contrast pair of prompts $(p_+, p_-)$, takes the difference of the activations at layer $\ell$, multiplies it by an "injection coefficient" $c$, and adds it to the stream of the user prompt. Rimsky et al. (2024, "Steering Llama 2 via Contrastive Activation Addition") average the difference over many pairs, and add it "at all token positions after the user's prompt".
 
 ### 📐 Notation
 
@@ -1379,6 +1499,10 @@ If a property is a direction in the stream, then adding that direction during th
 Write the context manager `steering(model, layer, vector, coeff, start=1)`. Inside the `with` block, each forward pass adds `coeff * vector` to the output of block `layer`, at each position `>= start`.
 * Outside the `with` block, the model is the same as before, also if the block raises an exception.
 * `model.generate` uses a KV cache. After the prompt, each forward pass has only **one** new position, at index 0 of the tensor. If the tensor has one position, add the vector to it. Thus every generated token is steered.
+
+![Which positions the steering hook changes, in the prompt pass and in a decode step](figures/24/steering_hook.png)
+
+The two cases in the figure are the whole trick. On the prompt, the hook sees all $T$ positions and skips $t = 0$, because Section 1 showed that position 0 is the giant first-token vector that the model treats as a constant. During generation, the KV cache means each step sees a tensor with a single position, and that position sits at index 0 of the tensor even though it's a late token in the text. If you applied the "skip index 0" rule there, you would skip every generated token.
 
 %% code
 @contextmanager
@@ -1456,7 +1580,9 @@ passed(7)
 %% md
 ### A wedding vector
 
-Turner et al. use a "wedding" topic as their running example. The cell builds $\mathbf{v}$ from 6 sentences about weddings and 6 matched sentences about other topics. Each vector is the mean of the stream over the positions $t \ge 1$ of the sentence. The test: 12 neutral prompts, 30 sampled tokens each. A completion is a "hit" if it contains a wedding word (wedding, bride, groom, marri…, ceremony, honeymoon, vows).
+Turner et al. use a "wedding" topic as their running example, so we do too. The cell builds $\mathbf{v}$ from 6 sentences about weddings and 6 matched sentences about other topics. "Matched" is the important word: "I talk about weddings constantly" against "I talk about the weather constantly". The pairs share grammar, length and style, so the difference of their means should keep the wedding part and cancel most of the rest (the deep dive at the end of this section shows why). Each vector is the mean of the stream over the positions $t \ge 1$ of the sentence.
+
+The test: 12 neutral prompts, 30 sampled tokens each. A completion is a "hit" if it contains a wedding word (wedding, bride, groom, marri…, ceremony, honeymoon, vows).
 
 %% code
 WED_POS = [
@@ -1535,7 +1661,7 @@ def steer_kl(layer, v, c):
 %% md
 ### 🔬 Test the claim: the vector steers the topic, and a strong vector breaks the text
 
-**Claims.** Turner et al.: "intervening at the middle layers is most effective". A larger coefficient gives a stronger effect, but also changes the text that the model writes on other topics. The cell measures the hit rate and the KL divergence from the unsteered model on WikiText (a measure of the side effects) for 3 blocks and 2 coefficients.
+**Claims.** Turner et al.: "intervening at the middle layers is most effective". And there should be a trade-off: a larger coefficient pushes harder on the topic, but it is also a larger change to a model that was never trained to see it, so it should damage the text on other topics too. The cell measures two things for 3 blocks and 2 coefficients: the hit rate, and the KL divergence from the unsteered model on WikiText, which measures the side effects.
 
 %% code
 start_time = time.time()
@@ -1567,14 +1693,19 @@ print(
 
 %% md
 **Result.**
-* Without steering, no completion of the neutral prompts mentions a wedding.
-* With the vector, the hit rate increases at each block for at least one coefficient. The middle block gives the highest hit rate with readable text. The early block needs a vector that is large relative to the stream, and the text breaks before the topic changes.
-* A larger coefficient increases the KL on WikiText at each block. It does not always increase the hit rate, because the broken text contains fewer wedding words. Thus the vector also changes the predictions on text that has nothing to do with weddings. The completions show the same trade-off: at a strong setting, the text loses its grammar.
+
+![Wedding hit rate against the side effect, and the sentiment score against c](figures/24/steering_results.png)
+
+* Without steering, no completion of the neutral prompts mentions a wedding (0%).
+* With the vector, the hit rate rises at every block for at least one coefficient. The middle block gives the best result, top left in the left panel: block 12 with $c = 2$ gets 58% with a small side effect (KL 0.70), and the text stays readable ("the bride will arrive at the ceremony"). The early block is the odd one out: its vector is large relative to the stream ($|c\mathbf{v}|/|\mathbf{x}| = 1.27$ already at $c = 2$), and the text breaks before the topic changes.
+* Doubling the coefficient increases the KL on WikiText at every block, but it doesn't always increase the hit rate; at blocks 12 and 20 it *lowers* it, because the broken text contains fewer wedding words. So the vector also changes the predictions on text that has nothing to do with weddings, and too much of it breaks grammar first.
 * 12 prompts give a coarse hit rate: one completion is about 8 percentage points. Treat a difference of one or two completions as noise.
 
 ### 🔬 Test the claim: the probe direction of Section 4 is a steering direction
 
-The sentiment direction of Section 4 is the mean difference at the period of positive and negative sentences. If the model uses it, then adding it must make positive adjectives more likely after "The {noun} was". The metric: $\log\sum_{a\in\text{POS}} p(a) - \log\sum_{a\in\text{NEG}} p(a)$ for the first token of each adjective, averaged over the 10 nouns. The cell adds $c\,\mathbf{v}/\lVert\mathbf{v}\rVert \cdot \lVert\mathbf{x}\rVert$ at block 12, so $c$ is a fraction of the median norm of the stream.
+Section 4 found that a mean-difference direction at the period *separates* positive from negative sentences. Now we can ask the harder question: does the model *use* it? The sentiment direction is the mean difference at the period of positive and negative sentences. If the model reads it, then adding it should make positive adjectives more likely after "The {noun} was".
+
+The metric: $\log\sum_{a\in\text{POS}} p(a) - \log\sum_{a\in\text{NEG}} p(a)$ for the first token of each adjective, averaged over the 10 nouns. The cell adds $c\,\mathbf{v}/\lVert\mathbf{v}\rVert \cdot \lVert\mathbf{x}\rVert$ at block 12, so $c$ is a fraction of the median norm of the stream: $c = 1$ adds a vector as long as a typical stream vector.
 
 %% code
 SENT_I = 13  # R index 13 = output of block 12
@@ -1609,7 +1740,9 @@ for c in [-1.0, -0.5, -0.25, 0.0, 0.25, 0.5, 1.0]:
     print(f"{c:6.2f} {score:34.2f}")
 
 %% md
-**Result.** Between $c = -0.5$ and $c = 0.5$, the score increases with $c$: the positive adjectives become more likely when you add the direction, and less likely when you subtract it. At $|c| = 1$ the effect is a little smaller than at $|c| = 0.5$, so a larger vector does not give a larger effect. Thus the useful range of $c$ is small. The direction comes from the period token of complete sentences, and here it acts at the positions before the adjective. Thus the direction is not only a feature of one position. This is the method of notebook 25: Arditi et al. (2024) find a "refusal direction" as a difference of means, add it to make a model refuse, and remove it to stop refusals.
+**Result.** Between $c = -0.5$ and $c = 0.5$, the score rises with $c$ (from −1.43 to 2.80; see the right panel of the figure above): the positive adjectives become more likely when you add the direction, and less likely when you subtract it. So the direction isn't just decodable, it's causal. At $|c| = 1$ the effect is a little smaller than at $|c| = 0.5$, so a larger vector does not give a larger effect, and the useful range of $c$ is narrow.
+
+There's a second, quieter point. The direction comes from the period token of complete sentences, but here it acts at the positions *before* the adjective, and it still works. So the direction is not a feature of one position; it seems to be how the model represents sentiment in general at this layer. This is the method of notebook 25: Arditi et al. (2024) find a "refusal direction" as a difference of means, add it to make a model refuse, and remove it to stop refusals.
 
 <details><summary>🧮 Deep dive: why a difference of means is a good steering direction</summary>
 
@@ -1624,14 +1757,14 @@ A logistic-regression probe finds a direction that **separates** the classes. It
 ### 🧭 Why this design? Steering without training
 
 * **ActAdd** needs one forward pass per prompt and no gradient. It uses the model's own representation, so it works when you have no labeled data.
-* **Fine-tuning** changes the weights and the behavior in many places at once. A steering vector changes one direction at one layer, so you can turn it on and off, and measure its cost (the KL above).
-* **SAE features as steering vectors.** Templeton et al. steer with single SAE features. That method needs a trained SAE. The difference of means needs only two sets of prompts.
-* **The limits.** The coefficient and the layer need a search. A strong vector breaks the text, as the table shows. Turner et al. list this need for tuning as a limitation.
+* **Fine-tuning** changes the weights, and so the behavior in many places at once. A steering vector changes one direction at one layer, so you can turn it on and off, and measure its cost (the KL above).
+* **SAE features as steering vectors.** Templeton et al. steer with single SAE features. That method needs a trained SAE; the difference of means needs only two sets of prompts.
+* **The limits.** The coefficient and the layer need a search, and a strong vector breaks the text, as the table shows. Turner et al. list this need for tuning as a limitation.
 
 ---
 ## 7. 🖥️ A larger SAE on a GPU
 
-The CPU SAE has 2,304 latents and trains on 11k vectors. The cell trains a TopK SAE with 16,384 latents on about 1M residual vectors of SmolLM2-135M from the full WikiText-2 train split, and prints the same purity test. It uses the same `llmlab.interp` functions on CUDA.
+The CPU SAE has 2,304 latents and trains on 11k vectors, which is tiny by the standards of real SAE work. If you have a GPU, the cell trains a TopK SAE with 16,384 latents on about 1M residual vectors of SmolLM2-135M from the full WikiText-2 train split, and prints the same purity test, so you can see whether more data and more latents give more specific features. It uses the same `llmlab.interp` functions on CUDA.
 
 %% code gpu
 # Needs: 1 NVIDIA GPU (L40S, 48 GB). About 3 minutes.
@@ -1685,6 +1818,8 @@ lm.to("cpu")
 %% md
 ---
 ## 🎓 Summary
+
+Every tool in this notebook answers one narrow question, and the right column is as important as the middle one.
 
 | Tool | What it shows | What it does not show |
 |---|---|---|

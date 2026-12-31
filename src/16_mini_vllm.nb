@@ -1,19 +1,15 @@
 %% md
 # 16 — How vLLM works: build a mini-vLLM
 
-A model that generates text for one user is easy (notebook 01, Exercise 7). A server that generates text for a thousand users at the same time is a different problem. The GPU must stay busy, the KV cache must fit in memory, and a long prompt from one user must not freeze the stream of tokens for the others.
+Generating text for one user is easy: you did it in notebook 01, Exercise 7. Generating text for a thousand users at the same time is a different problem. The GPU has to stay busy, the KV cache of every user has to fit in memory, and a long prompt from one user must not freeze the stream of tokens that everyone else is watching.
 
-vLLM is the open-source server that most teams use for this. In this notebook you build the core of its V1 engine in plain PyTorch, one part at a time. Then you test two claims: the output is **the same** as plain generation, and the throughput is **higher** than with static batching.
+vLLM is the open-source server that most teams use for this job. In this notebook you build the core of its V1 engine in plain PyTorch, one part at a time, and then you test two claims about it. The first is that the output is **the same** as plain generation, token for token. The second is that the throughput is **higher** than with static batching.
 
-```
-  requests ─► Scheduler ──────────────► ModelRunner ─────────────────► Sampler ─► tokens
-              │ token budget per step    │ flatten the batch            │ greedy, top-k, top-p
-              │ prefill + decode mixed   │ slot_mapping, block tables   │ one seed per request
-              │ chunked prefill          │ paged attention (gather)     │
-              └─ KVCacheManager ◄────────┘
-                 16-token blocks, ref counts, prefix cache by hashes
-  EngineCore.step() = schedule → execute → update.  EngineCoreProc.run_busy_loop() calls it forever.
-```
+Here is the whole engine on one page. Each box is one section of this notebook, and one step of the engine passes through all of them from left to right:
+
+![The parts of one engine step: scheduler, model runner, sampler, and the KV cache manager below them](figures/16/engine_overview.png)
+
+The scheduler decides which tokens run in this step, and the KV cache manager tells it where their keys and values can go. The model runner packs those tokens into one tensor and runs the model, and the sampler picks the next token of each request. `EngineCore.step()` does schedule → execute → update once, and `EngineCoreProc.run_busy_loop()` calls it forever.
 
 | # | Exercise | Difficulty | vLLM file | Used again in |
 |---|---|---|---|---|
@@ -31,9 +27,9 @@ vLLM is the open-source server that most teams use for this. In this notebook yo
 * 💡 The **Hint** dropdowns help when you are stuck. The **Solution** dropdown is the last resort.
 * Each major idea has four parts: 📐 **Notation**, 🧭 **Why this design?**, 🧮 **Deep dive** (collapsed), and 🔬 **Test the claim**.
 
-The package `llmlab.minivllm` has the reference version of each part. Its files have the same split as vLLM, and the same class and method names where it is possible. Each exercise replaces one part of the package with your version, so the full engine runs with your code. Notebook 18 adds a CPU tier to `KVCacheManager`. The model is `HuggingFaceTB/SmolLM2-135M` (30 layers, GQA with 9 query heads and 3 key/value heads). The full notebook runs on a laptop CPU in about one minute.
+The package `llmlab.minivllm` has a reference version of each part. Its files are split the same way as vLLM's, and they use the same class and method names where possible, so you can read the real code afterwards and recognise it. Each exercise swaps one part of the package for your version, which means the full engine runs on your code by the end. (Notebook 18 adds a CPU tier to `KVCacheManager`.) The model is `HuggingFaceTB/SmolLM2-135M`: 30 layers, GQA with 9 query heads and 3 key/value heads. The full notebook runs on a laptop CPU in about one minute.
 
-The vLLM source paths in this notebook are from the tag **v0.36.0** (December 2026). The main sources are Kwon et al., 2023, "Efficient Memory Management for Large Language Model Serving with PagedAttention" (in this notebook, "PagedAttention §4.1" means Section 4.1 of that paper), and Agrawal et al., 2024, "Taming Throughput-Latency Tradeoff in LLM Inference with Sarathi-Serve" ("Sarathi-Serve §4.2").
+The vLLM source paths in this notebook are from the tag **v0.36.0** (December 2026). The two main papers are Kwon et al., 2023, "Efficient Memory Management for Large Language Model Serving with PagedAttention" (in this notebook, "PagedAttention §4.1" means Section 4.1 of that paper), and Agrawal et al., 2024, "Taming Throughput-Latency Tradeoff in LLM Inference with Sarathi-Serve" ("Sarathi-Serve §4.2").
 
 %% md
 ## 0. Setup
@@ -74,10 +70,12 @@ print(
 
 ### Two facts from earlier notebooks
 
-1. **A decode step is memory-bound.** To make one token, the model reads all its weights once. Notebook 11 measured that 16 tokens in one step cost much less than 16 steps of 1 token. Thus a server must put **many requests in each step**.
-2. **The KV cache is large and grows.** Each token of each request keeps a key and a value in each layer (notebook 06, Exercise 4b). The cache size depends on how long each request becomes, and the server cannot know this in advance.
+Everything in this notebook follows from two facts that you have already seen.
 
-The 🔬 cell measures fact 1 on this model. Each "decode" request has 1 token in the step.
+1. **A decode step is memory-bound.** To make one token, the model has to read all of its weights from memory once, and that reading, not the arithmetic, is what takes the time. Notebook 11 measured that 16 tokens in one step cost much less than 16 steps of 1 token. So if one step can make a token for many users at once, it should: a server wants **many requests in each step**.
+2. **The KV cache is large, and it grows.** Each token of each request keeps a key and a value in every layer (notebook 06, Exercise 4b). How big a request's cache gets depends on how long its answer turns out to be, and the server can't know that in advance.
+
+Fact 1 says "batch as much as you can". Fact 2 is what makes that hard: every request in the batch needs cache memory, and nobody knows how much. The 🔬 cell measures fact 1 on this model. Each "decode" request has 1 token in the step.
 
 %% code
 def decode_step_seconds(num_requests, repeats=3):
@@ -107,17 +105,39 @@ for num_requests in [1, 4, 16, 64]:
     )
 
 %% md
-**Result.** 64 requests in one step cost a few times the time of 1 request, not 64 times. Thus batching is the main source of throughput. The rest of this notebook is about how to batch well: which requests go into each step, and where their keys and values go.
+**Result.** One request takes about 56 ms per step, and 64 requests take about 166 ms: three times the cost for 64 times the work. So throughput goes from 18 to 386 tokens per second just by sharing the step.
+
+![Step time and throughput against the number of decode requests in one step, measured above](figures/16/decode_batching.png)
+
+The dashed line on the left is what 64 separate steps would cost. The gap between it and the measured line is the whole reason servers batch. The rest of this notebook is about how to batch *well*: which requests go into each step, and where their keys and values go.
 
 ### Static batching and continuous batching
 
-* **Static batching** takes a group of requests and runs them until the **longest** one finishes. A request that finishes early leaves an empty place in the batch. A new request must wait for the full group.
-* **Continuous batching** (iteration-level scheduling, Orca, Yu et al., 2022) decides again at **each step**. A finished request leaves at once, and a waiting request joins in the next step. PagedAttention §2.3 explains it: "After each iteration, completed requests are removed from the batch, and new ones are added."
+There are two ways to fill a batch, and they differ in when they let a request in.
 
-Continuous batching needs a KV cache that can grow and shrink for each request at any time. This is the job of the paged cache.
+* **Static batching** takes a group of requests and runs it until the **longest** one finishes. A request that finishes early leaves an empty seat in the batch, and a new request has to wait for the whole group.
+* **Continuous batching** (iteration-level scheduling, from Orca, Yu et al., 2022) decides again at **every step**. A finished request leaves at once, and a waiting request takes its seat in the next step. PagedAttention §2.3 puts it this way: "After each iteration, completed requests are removed from the batch, and new ones are added."
+
+Here are both on the same 24 requests, with at most 8 running at a time. It's the load of the 🔬 cell in Section 7, so you can compare it with the numbers measured there:
+
+![When each of 24 requests runs, under static and continuous batching](figures/16/batching_gantt.png)
+
+In the top panel, each group of 8 waits for its slowest member (red, 64 output tokens), so most seats are empty most of the time. In the bottom panel, a new bar starts as soon as an old one ends, and the same work takes 88 steps instead of 192.
+
+The catch is memory. Continuous batching needs a KV cache that can grow and shrink for each request at any moment, because requests join and leave at every step. Giving it that cache is the job of the paged cache in the next section.
 
 ---
 ## 2. The paged KV cache
+
+### The problem: how much room do you reserve?
+
+The simplest cache gives each request one contiguous strip of memory. The trouble is that the strip has to be big enough for the longest answer the request *might* give, because once other requests sit next to it, it can't grow. Most answers are much shorter than the maximum, so most of each strip sits empty:
+
+![Three requests stored contiguously with max-length reservations, and the same requests stored in 8-slot blocks](figures/16/fragmentation_layout.png)
+
+The top row is the contiguous layout: 55 tokens use all 120 slots, and there's no room for a fourth request. The bottom row stores the same 55 tokens in blocks of 8 slots. Each request takes a new block only when its last one is full, and the blocks of different requests are mixed together in whatever order they were taken. Only the light end of each request's *last* block is wasted, and 48 slots stay free for new requests.
+
+This is the idea of PagedAttention, and it is an old one: an operating system does the same thing with memory pages. A program sees one contiguous address space, but the pages behind it are scattered, and a page table translates between the two. Here a request sees its positions $0, 1, 2, \dots$ in order, the blocks behind them are scattered, and the **block table** of the request translates.
 
 ### 📐 Notation
 
@@ -131,7 +151,13 @@ Continuous batching needs a KV cache that can grow and shrink for each request a
 | slot of position $p$ | `block_table[p // b] * b + p % b`: the row in the cache seen as `(M*b, h_kv, d_k)` | $0 \dots Mb-1$ |
 | `slot_mapping` | the slots of all new tokens of a step | `(N,)` |
 
-Logical block $j$ of a request holds its positions $jb \dots jb+b-1$. The block table maps it to a physical block, which can be anywhere in the cache. This is the page table of an operating system, with tokens in place of bytes (PagedAttention §4.1).
+Logical block $j$ of a request holds its positions $jb \dots jb+b-1$. The block table maps it to a physical block, which can be anywhere in the cache: it's a page table with tokens in place of bytes (PagedAttention §4.1).
+
+To find where position $p$ lives, you need two coordinates: which of the request's blocks holds it, and where inside that block it sits. Each block holds exactly $b$ consecutive positions, so the first is $p \,/\!/\, b$ and the second is $p \bmod b$. Then the block table turns the logical block number into a physical one. If you view the cache of one layer as one long list of `M * b` rows, the **slot** of $p$ is just the row number:
+
+![Two requests, their logical blocks, and where their block tables put them in the physical cache](figures/16/block_table.png)
+
+Follow request A. Its positions 0 to 15 fill logical block 0, which the table maps to physical block 7, so position 0 lands in slot $7 \cdot 16 + 0 = 112$ and position 15 in slot 127. Position 16 is the first of logical block 1, which maps to physical block 2: slot $2 \cdot 16 + 0 = 32$. Notice that the slots of one request jump around, but the two requests never land in the same row. That is all Exercise 1 asks for.
 
 ### ✍️ Exercise 1 ⭐ — the slot of each token
 
@@ -187,9 +213,9 @@ passed(1)
 %% md
 ### 🔬 Test the claim: paging wastes less than one block for each request
 
-Older servers (FasterTransformer, the first Orca) reserved one contiguous region for each request, with room for the maximum length. PagedAttention §3 calls the unused part **internal fragmentation**, and §1 (with Fig. 2) reports that "only 20.4% - 38.2% of the KV cache memory is used to store the actual token states in the existing systems". With blocks, a request wastes at most $b-1$ slots: the empty end of its last block.
+Older servers (FasterTransformer, the first Orca) reserved one contiguous region for each request, with room for the maximum length, exactly like the top row of the figure above. PagedAttention §3 calls the unused part **internal fragmentation**, and §1 (with Fig. 2) reports that "only 20.4% - 38.2% of the KV cache memory is used to store the actual token states in the existing systems". With blocks, a request wastes at most $b-1$ slots, the empty end of its last block, however long its answer is.
 
-The cell takes 500 random requests (prompts of 20 to 400 tokens, outputs of 10 to 500 tokens, maximum length 2048). It compares the slots that each method reserves at the end of each request with the slots that hold a token.
+That's the claim; the cell checks it on numbers. It draws 500 random requests (prompts of 20 to 400 tokens, outputs of 10 to 500 tokens, maximum length 2048) and compares the slots each method has reserved when a request ends with the slots that actually hold a token.
 
 %% code
 _rng = random.Random(0)
@@ -215,23 +241,31 @@ for name, reserved_slots in rows:
     )
 
 %% md
-**Result.** The contiguous reservation uses about a quarter of its memory, in the range that PagedAttention reports. With 16-token blocks, about 98% of the reserved slots hold a token, so more than 4 times as many requests fit in the same memory. With block size 1 the waste is zero, but the next sections show why a block size of 1 is slow.
+**Result.** The contiguous reservation puts a token in only 22.4% of its slots, inside the range that PagedAttention reports. With 16-token blocks, 98.4% of the reserved slots hold a token, so 140 requests fit in the memory where only 32 fitted before: more than 4 times as many.
+
+![The measured share of useful slots, and the requests that fit, for each layout](figures/16/fragmentation_measured.png)
+
+Look at the right end of the plot too. The waste grows with the block size (93.3% at 64, 78.0% at 256), because the empty end of the last block can be up to $b - 1$ slots. Block size 1 wastes nothing at all, so why not use it? Because the attention kernel then has to look up every single key through the block table, and that is slow (the 🧮 deep dive of Section 3 explains why).
 
 ### 🧭 Why this design? Blocks of 16 tokens, and now 64
 
-**The problem.** A small block wastes less memory and lets more requests share prefixes. A large block lets the attention kernel read more keys at one time, and needs a shorter block table.
+**The problem.** The block size pulls in two directions. A small block wastes less memory, and it lets more requests share a prefix (only full blocks are shared, Section 4). A large block lets the attention kernel read more keys in one go, and it needs a shorter block table.
 
 **What the paper chose.** PagedAttention §7.2 tried block sizes from 1 to 256: "we find that the block size 16 is large enough to efficiently utilize the GPU and small enough to avoid significant internal fragmentation in most workloads. Accordingly, vLLM sets its default block size as 16."
 
-**What happened later.** In November 2026, vLLM changed the default (`--block-size`) to 64 tokens (pull request #63231, "Change default --block-size from 16 to 64"). In v0.36.0, `CacheConfig.DEFAULT_BLOCK_SIZE` is 64, and an attention backend can select a different size. This notebook keeps 16, the size of the paper. The 🔬 cell above shows the cost of 64: the waste goes from about 2% to about 7% in this trace.
+**What happened later.** In November 2026, vLLM changed the default (`--block-size`) to 64 tokens (pull request #63231, "Change default --block-size from 16 to 64"). In v0.36.0, `CacheConfig.DEFAULT_BLOCK_SIZE` is 64, and an attention backend can select a different size. This notebook keeps 16, the size of the paper. The 🔬 cell above shows what 64 costs in memory: the waste goes from about 2% to about 7% in this trace. Whether that is worth it depends on how much faster the kernel gets with larger blocks, which this CPU notebook can't measure.
 
 ---
 ## 3. Paged attention
 
-Each step, the model gets a **flat batch**: the new tokens of all scheduled requests, end to end, with no padding. A request in a prefill has many new tokens. A request in a decode has one. Each attention layer does two things:
+The paged cache saves memory, but it makes attention harder. In notebook 01, the keys of one sequence sat in one tensor, and causal attention was one matrix product with a triangular mask. Now the keys of a request are spread over blocks all across the cache, and one step mixes many requests of different lengths.
+
+So, each step, the model gets a **flat batch**: the new tokens of all scheduled requests, laid end to end, with no padding. A request in its prefill brings many new tokens, and a request in its decode brings one. (Section 6 builds this flat batch; Exercise 6 shows a real one.) Each attention layer then does two things:
 
 1. **Write.** It stores the keys and values of the new tokens at their slots (`slot_mapping`). vLLM does this with the kernel `reshape_and_cache_flash`. Here it is `mv.write_to_kv_cache`, one `index_copy_`.
-2. **Read.** Each query token reads the keys and values of **its own** request, at positions $\le$ its own position. The keys are in the blocks of the block table, in order.
+2. **Read.** Each query token reads the keys and values of **its own** request, at positions $\le$ its own position. Those keys are in the blocks of the request's block table, in order.
+
+The write comes first, so a prefill token can read the keys of the other new tokens of its own request in the same step.
 
 ### 📐 Notation
 
@@ -247,14 +281,26 @@ Each step, the model gets a **flat batch**: the new tokens of all scheduled requ
 
 ### ✍️ Exercise 2 ⭐⭐⭐ — paged attention in plain PyTorch
 
-A real kernel follows the block table inside the GPU program and never copies the blocks. In PyTorch you can **gather** the blocks of each request into a contiguous tensor, then call `F.scaled_dot_product_attention` with a mask. The plan has four parts:
+A real kernel follows the block table inside the GPU program and never copies a block. In PyTorch you can't write such a loop efficiently, so you take a detour: **gather** the blocks of each request into one contiguous tensor, which turns the problem back into ordinary batched attention, and then call `F.scaled_dot_product_attention` with a mask. The plan has four parts:
 
 1. **Gather.** Make, for each request $r$, a key tensor and a value tensor of length $S = $ `max_blocks * b`, where key $j$ is position $j$ of request $r$.
 2. **Pad the queries.** Put the flat queries into a tensor `(R, max_query_len, h, d_k)`, and keep the position of each query.
 3. **Mask.** Query (position $p$) of request $r$ can read key $j$ if $j \le p$ and $j <$ `seq_lens[r]`.
 4. **Attend and unpad.** Return a `(N, h, d_k)` tensor, in the order of the flat batch.
 
-The cell gives you two helper tensors: `request_of_token[t]` is the request of flat token $t$, and `index_in_request[t]` is its index among the new tokens of that request. `F.scaled_dot_product_attention` accepts `enable_gqa=True`: then 9 query heads can share 3 key/value heads.
+Let's walk through it with the three requests of the check cell below. The block size is 4. Request 0 has 3 tokens in the cache and 1 new one (a decode), request 1 has a 5-token prefill, and request 2 has 9 tokens in the cache and 4 new ones (a chunk of a longer prompt). Step 1 indexes the cache with the whole `(R, max_blocks)` block table at once:
+
+![block_tables indexes the cache; each request gets its blocks side by side, so key j is position j](figures/16/paged_gather.png)
+
+Indexing a `(M, b, h_kv, d)` cache with a `(3, 4)` table of block ids gives a `(3, 4, b, h_kv, d)` tensor: for each request, its 4 blocks in table order. Merging the two block axes into one gives `(3, 16, h_kv, d)`, and now the number in each cell is simply the position. Request 2's keys came from blocks 16, 7, 31, and 28, but after the gather they sit in order 0 to 12. The gray cells are the padding of the table, which points to block 0 and so holds some other request's keys. The mask must never let a query read them.
+
+Steps 2 and 3 handle the queries. The 10 flat queries are cut at `query_start_loc` and put into a `(3, 5)` grid of rows, one row per new token, with padding where a request has fewer than 5 new tokens. Then each row gets its mask:
+
+![The flat queries padded into one grid per request, and the mask j ≤ p and j < seq_len for each row](figures/16/ragged_mask.png)
+
+Each row is a staircase, as in ordinary causal attention, but the staircase starts at the query's real position. Request 2's first new token is at position 9, so it reads keys 0 to 9, including the 9 keys that earlier steps wrote. The padded rows read only key 0: an all-false row would make the softmax divide by zero. Their output is thrown away in step 4, so what they read doesn't matter.
+
+The cell gives you two helper tensors: `request_of_token[t]` is the request of flat token $t$, and `index_in_request[t]` is its index among the new tokens of that request. Together they name the row of each flat token in the padded grid. `F.scaled_dot_product_attention` accepts `enable_gqa=True`: then 9 query heads can share 3 key/value heads.
 
 %% code
 def my_paged_attention(q, k_cache, v_cache, md, positions, scale):
@@ -385,18 +431,24 @@ PagedAttention §4.1 writes the attention of query $\mathbf{q}_i$ as a sum over 
 
 $$A_{ij} = \frac{\exp(\mathbf{q}_i^\top K_j / \sqrt{d})}{\sum_{t=1}^{\lceil i/b \rceil} \exp(\mathbf{q}_i^\top K_t \mathbf{1} / \sqrt{d})}, \qquad \mathbf{o}_i = \sum_{j=1}^{\lceil i/b \rceil} V_j A_{ij}^\top.$$
 
-$A_{ij}$ is a row of $b$ weights for the keys of block $j$. The denominator sums over all keys of all blocks. Thus a kernel can load one block, compute its scores, and add its share to the output. It needs only the running maximum and the running sum of the softmax (the online softmax of FlashAttention, notebook 12). The blocks do not have to be next to each other in memory: the kernel reads the block table to find each one.
+$A_{ij}$ is a row of $b$ weights for the keys of block $j$, and the denominator sums over all keys of all blocks. The point of writing it this way is that the sum splits by block. A kernel can load one block, compute its scores, and add its share to the output, keeping only the running maximum and the running sum of the softmax (the online softmax of FlashAttention, notebook 12). Nothing in that loop needs the blocks to be next to each other in memory: the kernel reads the block table to find each one.
 
-**Our gather.** `k_cache[block_tables]` copies all blocks of all requests into a new tensor in each layer: $R \cdot$ `max_blocks` $\cdot\, b \cdot h_{kv} \cdot d_k$ numbers. That is the full context of each request, padded to the longest one. A real kernel reads each key once and writes nothing extra. On a GPU, our version is correct but slow for long contexts. vLLM V1 uses FlashAttention's variable-length kernel with a block table (`vllm/v1/attention/backends/flash_attn.py`), or FlashInfer, or a Triton kernel.
+**What our gather costs.** `k_cache[block_tables]` copies all blocks of all requests into a new tensor, in every layer: $R \cdot$ `max_blocks` $\cdot\, b \cdot h_{kv} \cdot d_k$ numbers. That's the full context of each request, padded to the longest one, so one long request makes every request in the step pay for its length. A real kernel reads each key once and writes nothing extra. On a GPU our version is correct but slow for long contexts. vLLM V1 uses FlashAttention's variable-length kernel with a block table (`vllm/v1/attention/backends/flash_attn.py`), or FlashInfer, or a Triton kernel.
 
-**Why the block size matters for speed.** A kernel reads a block as one unit. With $b = 1$, each key is a separate read through the block table, and the GPU gets short memory transfers. PagedAttention §7.2 measured this effect.
+**Why the block size matters for speed.** A kernel reads a block as one unit. With $b = 1$, each key is a separate read through the block table, so the GPU gets many short memory transfers instead of a few long ones, and short transfers use the memory bandwidth badly. PagedAttention §7.2 measured this effect.
 
 </details>
 
 ---
 ## 4. The KV cache manager and prefix caching
 
-The model runner owns the cache tensors. The **KV cache manager** owns only the bookkeeping: which block is free, which request owns which blocks, and which blocks hold a known prefix. It never touches a tensor.
+The model runner owns the cache tensors. The **KV cache manager** owns only the bookkeeping: which block is free, which request owns which blocks, and which blocks hold a prefix that a later request could reuse. It never touches a tensor. This split is why the manager is pure Python and runs on the CPU, while the tensors stay on the GPU.
+
+### The problem: the same prompt, computed again and again
+
+A chat server sends the same long system prompt in front of every question. Without help, each request computes the keys and values of that prompt from scratch, though they are exactly the same every time. The paged cache gives a cheap way out: if two requests start with the same tokens, their first blocks can be **the same physical blocks**. The second request just puts the first request's block ids into its own block table.
+
+The hard part is finding those blocks. The manager needs a key for a block that says "these tokens, at these positions, after this prefix". The answer is a hash, and a chained one.
 
 ### 📐 Notation
 
@@ -407,7 +459,13 @@ The model runner owns the cache tensors. The **KV cache manager** owns only the 
 | `cached_block_hash_to_block` | the map from a block hash to the block that holds those tokens |
 | $H_j$ | the hash of full block $j$ of a request: $H_j = \text{sha256}(H_{j-1}, \text{tokens}_j, \text{extra})$, with $H_{-1}$ a fixed constant |
 
-The vLLM design document for prefix caching says: "we hash each kv-cache block by the tokens in the block and the tokens in the prefix before the block". The parent hash $H_{j-1}$ carries the prefix. The extra keys hold the LoRA id, the hashes of images, and a `cache_salt`. vLLM puts the salt into the hash of the first block only, so that two users with different salts never share a block. vLLM also says: "We only cache full blocks."
+The vLLM design document for prefix caching says: "we hash each kv-cache block by the tokens in the block and the tokens in the prefix before the block". Hashing the whole prefix again for every block would be slow, so the chain does it in one step: the parent hash $H_{j-1}$ already stands for everything before block $j$.
+
+![Two requests with the same 32-token system prompt: equal hashes for the shared blocks, different ones after](figures/16/hash_chain.png)
+
+Requests A and B share their first 32 tokens, so their $H_0$ and $H_1$ are equal, and B can reuse A's two blocks. At block 2 the questions differ, so $H_2$ differs. And since $H_3$ would include $H_2$, every later hash differs too, even if the tokens of those later blocks happened to match. That's exactly right, because a key depends on all the tokens before it.
+
+The extra keys hold the LoRA id, the hashes of images, and a `cache_salt`. vLLM puts the salt into the hash of the first block only. Because of the chain, that's enough to make every block of the request different, so two users with different salts never share a block. vLLM also says: "We only cache full blocks." The last block of a request is still filling up, so its content isn't final yet.
 
 ### ✍️ Exercise 3 ⭐ — chained block hashes
 
@@ -461,11 +519,17 @@ assert (
 passed(3)
 
 %% md
-The last assertion is the reason for the chain. Keys and values depend on the position and on all earlier tokens. Two blocks with the same 16 tokens after different prefixes hold different keys, so they must get different hashes.
+The last assertion is the reason for the chain. Keys and values depend on the position and on all earlier tokens, so two blocks with the same 16 tokens after different prefixes hold different keys. A hash of the block's tokens alone would call them equal and hand one request the other's keys. The chain gives them different hashes.
 
 ### ✍️ Exercise 4 ⭐⭐ — the longest cached prefix
 
-When the scheduler admits a new request, it asks the manager: "which blocks of this prompt are in the cache already?" Write `get_computed_blocks(request)` in a subclass of `mv.KVCacheManager`. The specification:
+When the scheduler admits a new request, it asks the manager: "which blocks of this prompt are in the cache already?" Because the hashes are chained, the answer is always a prefix, and the search is a single walk from the left:
+
+![Walk the block hashes in order and stop at the first miss; and the cap that keeps one token to compute](figures/16/prefix_hit.png)
+
+Look at the bottom row: it is the subtle part. The model needs the logits of the *last* prompt token to pick the first output token, and it only gets logits for tokens it actually runs. So even when the whole prompt is cached, at least one token must be computed. Since the manager shares only whole blocks, a 32-token prompt reuses $\lfloor 31/16 \rfloor = 1$ block and computes the other 16 tokens again.
+
+Write `get_computed_blocks(request)` in a subclass of `mv.KVCacheManager`. The specification:
 
 * It returns the blocks of the **longest prefix** of the request whose full blocks are all in the cache, and the number of tokens in these blocks.
 * At least one token of the request must run through the model, because the logits of the last token give the first output token. Thus a hit covers at most `request.num_tokens - 1` tokens, in full blocks.
@@ -562,18 +626,24 @@ passed(4)
 %% md
 ### How the manager reuses and evicts blocks
 
-Read `llmlab/minivllm/kv_cache_manager.py`. It is about 200 lines. The life of a block:
+Read `llmlab/minivllm/kv_cache_manager.py`. It's about 200 lines. Once a block can be shared, "free" and "cached" stop being opposites: a block that no running request uses can still hold a prefix that the next request wants. The manager handles this with one reference count per block and one queue. The life of a block:
 
 1. **Allocate.** `allocate_slots` pops a block from the **front** of the free queue. If the block still has a hash from an earlier request, the manager removes the hash now (lazy eviction).
 2. **Cache.** When a block is full, `cache_full_blocks` gives it its hash $H_j$ and puts it into the map.
 3. **Share.** A new request with the same prefix "touches" the block: `ref_cnt` goes up by 1. If `ref_cnt` was 0, the block leaves the free queue.
-4. **Free.** When a request finishes, each of its blocks loses one reference. A block with `ref_cnt == 0` goes to the **back** of the free queue, **with its hash**. It is free, and its prefix is still cached until a new allocation takes it.
+4. **Free.** When a request finishes, each of its blocks loses one reference. A block with `ref_cnt == 0` goes to the **back** of the free queue, **with its hash**. It's free, and its prefix stays cached until a new allocation takes the block.
 
-The vLLM design document gives two rules for the order. Freed blocks "are added to the tail of the free queue in the *reverse* order", because the last block of a request has the longest prefix, and a long prefix is less likely to match again. The eviction is LRU: "When the head block (least recently used block) of the free queue is cached, we have to evict the block". `KVCacheManager.free` gives the blocks tail first for this reason.
+Here is that life, step by step. The figure script ran the real `KVCacheManager` with 6 blocks of 4 tokens: request A (10 tokens), then request B with the same first 8 tokens, then a request C with new content that needs 5 blocks:
+
+![The free queue and the blocks in use after each step of a run of the real KVCacheManager](figures/16/block_lifecycle.png)
+
+Follow blocks 0 and 1. A fills and hashes them (#). B reuses both, so their count goes to 2 and B allocates only block 3. When A finishes, blocks 0 and 1 stay in use, because B still holds them. When B finishes, they go to the back of the queue, still green: free, but still cached. Then C takes 5 blocks from the front. Block 1 gets C's tokens, so its old hash is evicted and C's hash replaces it. Block 0, the start of the shared prefix, was at the very back and survives.
+
+That order is deliberate, and the vLLM design document gives both rules. Freed blocks "are added to the tail of the free queue in the *reverse* order", because the last block of a request has the longest prefix, and a long prefix is the least likely to match again. And the eviction is LRU: "When the head block (least recently used block) of the free queue is cached, we have to evict the block". `KVCacheManager.free` gives the blocks tail first for this reason.
 
 ### 🔬 Test the claim: a shared system prompt is computed once
 
-Chat servers send the same long system prompt with each question. The cell sends one request first. Then it sends 7 more requests with the same system prompt and a different question. It counts the prompt tokens that the model must compute, with and without prefix caching.
+Back to the problem that started this section. The cell sends one request first, so that its system prompt lands in the cache. Then it sends 7 more requests with the same system prompt and a different question each, and it counts the prompt tokens that the model has to compute, with and without prefix caching.
 
 %% code
 system_prompt = tok(
@@ -617,7 +687,11 @@ for caching in [False, True]:
     )
 
 %% md
-**Result.** With prefix caching, the model computes only the question and the end of the last partial block of the system prompt. The time goes down too, but less than the token count: each request also has its decode steps, and each step has a fixed cost. The hit rate counts the first request too, which has no hit. vLLM reports the same two counters as the Prometheus metrics `vllm:prefix_cache_queries` and `vllm:prefix_cache_hits`. The GPU lab at the end reads them from a real server.
+**Result.** Without the cache, the 7 requests compute all 1057 prompt tokens. With it, they compute 161: each request's question, plus the tail of the system prompt that doesn't fill a whole block.
+
+![Prompt tokens computed and time for the 7 requests, with and without the prefix cache](figures/16/prefix_cache_measured.png)
+
+The time goes down too (2935 ms to 716 ms), but by less than the token count, because each request still has its decode steps, and each step has a fixed cost that no cache removes. The hit rate of 74% counts the first request too, which had nothing to hit. vLLM reports the same two counters as the Prometheus metrics `vllm:prefix_cache_queries` and `vllm:prefix_cache_hits`. The GPU lab at the end reads them from a real server.
 
 ---
 ## 5. The scheduler
@@ -633,13 +707,21 @@ for caching in [False, True]:
 | `long_prefill_token_threshold` | the most new tokens for one request in one step. 0 means no limit. |
 | `waiting`, `running` | the two queues. A new request starts in `waiting`. |
 
-The vLLM V1 scheduler has no prefill phase and no decode phase. A comment in `schedule()` (`vllm/v1/core/sched/scheduler.py`) says: "There's no "decoding phase" nor "prefill phase" in the scheduler. Each request just has the num_computed_tokens and num_tokens_with_spec." In each step, the scheduler gives each request some new tokens, so that `num_computed_tokens` catches up with `num_tokens`. A decode is 1 new token. A prefill is many. A chunk of a long prompt is some. This one rule covers continuous batching, chunked prefill, and prefix caching.
+You might expect a scheduler with two modes, one for prompts and one for generation. The vLLM V1 scheduler has neither. A comment in `schedule()` (`vllm/v1/core/sched/scheduler.py`) says: "There's no "decoding phase" nor "prefill phase" in the scheduler. Each request just has the num_computed_tokens and num_tokens_with_spec."
+
+The idea is that every request is just two counters: the tokens it has (`num_tokens`) and the tokens already in the cache (`num_computed_tokens`). In each step, the scheduler gives each request some new tokens, so that the second counter catches up with the first. A decode is the case where the gap is 1. A prefill is a big gap closed in one step. A chunk of a long prompt is a big gap closed in several steps. A prefix hit just starts `num_computed_tokens` above 0. This one rule covers continuous batching, chunked prefill, and prefix caching, with no special cases.
 
 ### 🧭 Why this design? Chunked prefill and stall-free batching
 
-**The problem.** Orca runs a full prefill in one step, together with the decodes. The first vLLM gave priority to prefills and ran them before the decodes. In both designs, a prompt of 8,000 tokens makes one step long. Each request in the decode phase waits for that step, so its stream of tokens stops. Sarathi-Serve §1 calls this a "generation stall": "Figure 1a shows that a generation stall in vLLM can last over several seconds."
+**The problem.** Orca runs a full prefill in one step, together with the decodes. The first vLLM gave priority to prefills and ran them before the decodes. Either way, a prompt of 8,000 tokens makes one step very long, and every request in its decode phase has to wait for that step. For the user, the stream of tokens just stops. Sarathi-Serve §1 calls this a "generation stall": "Figure 1a shows that a generation stall in vLLM can last over several seconds."
 
-**The solution.** In the words of the Sarathi-Serve abstract, it "introduces chunked-prefills which splits a prefill request into near equal sized chunks and creates stall-free schedules that adds new requests in a batch without pausing ongoing decodes". §4.1 and §4.2 give the details. The scheduler first gives one token to each running decode. Then it fills the rest of the **token budget** with prefill chunks. Each step has about the same cost, so no decode waits long. vLLM V1 has chunked prefill on by default (`enable_chunked_prefill=True`). §4.3 explains how to select the budget: a larger budget gives more throughput and longer steps.
+**The solution.** In the words of the Sarathi-Serve abstract, it "introduces chunked-prefills which splits a prefill request into near equal sized chunks and creates stall-free schedules that adds new requests in a batch without pausing ongoing decodes". §4.1 and §4.2 give the details. Each step has a **token budget**. The scheduler first gives one token to each running decode, and then fills what is left of the budget with prefill chunks:
+
+![The step after a 700-token prompt arrives, with a budget of 1024 and with a budget of 128](figures/16/scheduler_budget.png)
+
+With a budget of 1024, the whole 700-token prompt fits into one step, and that step is long. With a budget of 128, the 4 decodes take 4 tokens and the prompt gets the other 124. The long prompt now needs several steps, but no step is much longer than any other, so no decode waits long.
+
+**What it costs.** The prompt's first token comes later, because its prefill is spread over several steps, each shared with decodes. vLLM V1 has chunked prefill on by default (`enable_chunked_prefill=True`). §4.3 explains how to select the budget: a larger budget gives more throughput and longer steps.
 
 ### ✍️ Exercise 5 ⭐⭐⭐ — `schedule()` with a token budget
 
@@ -652,10 +734,12 @@ Write `schedule()` in a subclass of `mv.Scheduler`. It returns a `mv.SchedulerOu
 * `self.static_batch_is_closed()`: True if the static-batching baseline of Section 7 must admit no new request in this step. For continuous batching it is always False.
 * The plan: `out.num_scheduled_tokens` maps a request id to its new tokens, and `out.scheduled_requests` lists the requests in flat-batch order. `out.preempted` lists the requests that were preempted in this step.
 
-The algorithm of vLLM:
+The algorithm of vLLM has two loops, and the order between them is the stall-free rule from above:
 
 1. **The running requests first**, in queue order, until the budget is used. Skip a request that an earlier request of this loop preempted. If the current request itself is preempted, stop.
-2. **Then the waiting requests**, first come first served. Admit no new request if the static batch is closed, or if this step preempted a request, or if `running` already has `max_num_seqs` requests. Stop at the first request that does not fit in the pool.
+2. **Then the waiting requests**, first come first served. Admit no new request if the static batch is closed, or if this step preempted a request, or if `running` already has `max_num_seqs` requests. Stop at the first request that doesn't fit in the pool.
+
+Why "stop" rather than "skip" in the second loop? A smaller request further back might fit, but letting it jump the queue could starve a large request at the front forever. First come first served is the simple, fair choice.
 
 %% code
 class MyScheduler(mv.Scheduler):
@@ -768,17 +852,17 @@ assert _first_two_steps == [
 passed(5)
 
 %% md
-The printed lines show the four mechanisms with your scheduler. A small budget (16) needs more steps. The small pool (12 blocks) forces preemptions, and the tokens are still correct. Static batching never mixes a new prefill with old decodes.
+The printed lines show the mechanisms at work in your scheduler. With the default budget (512), all 12 prompts fit into the first step, so there are no mixed steps at all. A small budget (16) needs almost twice the steps (55 against 29), and 24 of them mix a prefill chunk with decodes. The small pool (12 blocks) forces 5 preemptions, and the tokens are still correct. Static batching never mixes a new prefill with old decodes, and it needs the most steps (76).
 
 ### Preemption: when the cache is full
 
-A request can grow until the pool has no free block. Then the scheduler must take blocks from somebody. With the default first-come-first-served policy, vLLM V1 preempts the **newest** running request (`self.running.pop()` in `schedule()`). It frees all its blocks, sets `num_computed_tokens = 0`, and puts it back at the front of `waiting`. When it runs again, its prompt and its output so far are one long prompt. The prefix cache often still has its blocks, so the recompute is short.
+Paging lets the server admit requests without knowing how long they will grow. The price of that optimism is that a request can grow until the pool has no free block. Then the scheduler has to take blocks from somebody. With the default first-come-first-served policy, vLLM V1 preempts the **newest** running request (`self.running.pop()` in `schedule()`), which has done the least work and so loses the least. It frees all its blocks, sets `num_computed_tokens = 0`, and puts it back at the front of `waiting`. When it runs again, its prompt and its output so far are treated as one long prompt. The prefix cache often still has its blocks, so the recompute is short.
 
-PagedAttention §4.5 compares two methods to recover a preempted request: **swapping** (copy the blocks to CPU memory) and **recomputation**. It notes that "recomputation latency can be significantly lower than the original latency", because all tokens of the request run in one prefill. Notebook 18 builds the swap method with a CPU tier.
+PagedAttention §4.5 compares two ways to recover a preempted request: **swapping** (copy the blocks to CPU memory) and **recomputation**. It notes that "recomputation latency can be significantly lower than the original latency", because all tokens of the request run in one prefill, which is much faster per token than the decodes that made them. Notebook 18 builds the swap method with a CPU tier.
 
 ### 🔬 Test the claim: chunked prefill stops the generation stall
 
-Four requests are in the decode phase. Then a request with a 700-token prompt arrives. The cell measures the time between two tokens (ITL, inter-token latency) of the four old requests, and the time to the first token (TTFT) of the new request. It does this twice: with a budget that takes the full prompt in one step, and with a budget of 128 tokens.
+Four requests are in their decode phase. Then a request with a 700-token prompt arrives. The cell measures the time between two tokens (ITL, inter-token latency) of the four old requests, which is what their users feel as a stall, and the time to the first token (TTFT) of the new request. It does this twice: with a budget that takes the full prompt in one step, and with a budget of 128 tokens.
 
 %% code
 short_prompts = [tok(f"Item {i}: the weather today is").input_ids for i in range(4)]
@@ -818,12 +902,24 @@ for name, budget in [("no chunks, budget 1024", 1024), ("chunks, budget 128", 12
     )
 
 %% md
-**Result.** Without chunks, the 700-token prefill runs in one step, and each old request waits for that full step: its largest gap between two tokens is the full prefill time. With a budget of 128, the prefill runs in chunks of 124 tokens (the budget minus the 4 decodes). Each chunk shares a step with the 4 decodes, so the largest gap is several times smaller. The median gap does not change, because most steps have no chunk. The TTFT of the long request changes little on this CPU: the chunks do the same prefill work in 6 steps. On a GPU, a small chunk uses the GPU less well than one large prefill, so the TTFT grows when the budget is too small. Sarathi-Serve §4.3 selects the budget for this trade-off.
+**Result.** Without chunks, the 700-token prefill runs in one step, and each old request waits for that whole step: its largest gap between two tokens is 2447 ms, the full prefill time. With a budget of 128, the prefill runs in chunks of 124 tokens (the budget minus the 4 decodes), and the largest gap drops to 653 ms, 3.7 times smaller.
+
+![The tokens of each engine step for both budgets, and the measured ITL and TTFT](figures/16/chunked_timeline.png)
+
+The left panels show the steps themselves (on a log scale, so that the 4-token decode steps stay visible). One 704-token step becomes five steps of 128 and one of 84. The median gap doesn't change (70 against 72 ms), because most steps have no chunk at all. The TTFT of the long request grows only a little on this CPU (2446 to 2639 ms): the chunks do the same prefill work in 6 steps. On a GPU, a small chunk uses the GPU less well than one large prefill, so the TTFT grows when the budget is too small. Sarathi-Serve §4.3 selects the budget for this trade-off.
 
 ---
 ## 6. The model runner: flatten the batch
 
-The scheduler returns a plan: `{request_id: number of new tokens}`. The model runner turns the plan into tensors for one forward pass with **no padding**. vLLM calls this "prepare inputs" (`GPUModelRunner.prepare_inputs` in `vllm/v1/worker/gpu/model_runner.py`).
+The scheduler returns a plan: `{request_id: number of new tokens}`. The model runner turns that plan into tensors for one forward pass with **no padding**. vLLM calls this "prepare inputs" (`GPUModelRunner.prepare_inputs` in `vllm/v1/worker/gpu/model_runner.py`).
+
+Why no padding? Think of a step with one decode (1 token) and one 500-token chunk. Padding them into a `(2, 500)` batch would run 499 useless tokens through every linear layer. But the linear layers and the MLP treat each token on its own anyway: only attention needs to know which tokens belong together. So the runner lays all new tokens end to end in one row of `N` tokens, and it hands attention a few small side tensors that say where each request starts and where its keys live. Here is a real step, printed by the check cell below:
+
+![One step as a flat row of 12 tokens: a decode and an 11-token chunk, with positions, slots, and query_start_loc](figures/16/flat_batch.png)
+
+Request 0 is decoding its token at position 3. Request 1 is a new 20-token prompt, and the budget of 12 leaves room for only its first 11 tokens. The positions restart at 0 for request 1, because a position counts inside its own request. The slots follow the block tables: request 0 owns block 0 (slot $0 \cdot 16 + 3 = 3$), and request 1 owns block 1 (slots 16 to 26). `query_start_loc = [0, 1, 12]` marks where each request starts and ends.
+
+The last row is the subtle one. Only request 0 samples. Request 1's last token in this step is position 10, and its logits would predict position 11, a prompt token that we already know. A request samples only when the step reaches its very last token.
 
 ### ✍️ Exercise 6 ⭐⭐ — `prepare_inputs`
 
@@ -948,18 +1044,18 @@ print(
 passed(6)
 
 %% md
-The printed step has one decode (request 0, position 3) and the first 11 tokens of a 20-token prompt (request 1). They are one flat row of 12 tokens. Only the decode samples, because the prompt has 9 more tokens to compute.
+The printed step is the one in the figure above: one decode (request 0, position 3) and the first 11 tokens of a 20-token prompt (request 1), in one flat row of 12 tokens. Only the decode samples, because the prompt still has 9 tokens to compute.
 
 ### The sampler
 
-The sampler (`llmlab/minivllm/sampler.py`, vLLM: `vllm/v1/worker/gpu/sample/sampler.py`) gets one row of logits for each request that samples. Each row has its own temperature, top-k, and top-p (notebook 17 explains these methods). A request with a `seed` gets its own random generator. Thus its tokens do not depend on the other requests in the batch. The 🔬 cell in Section 7 tests this.
+The sampler (`llmlab/minivllm/sampler.py`, vLLM: `vllm/v1/worker/gpu/sample/sampler.py`) gets one row of logits for each request that samples. Each row has its own temperature, top-k, and top-p (notebook 17 explains these methods), because each request came from a different user with different settings. A request with a `seed` gets its own random generator. If all requests drew from one shared generator, a request's random numbers would depend on how many other requests sampled before it in the same step. With its own generator, its tokens don't depend on the other requests in the batch. The 🔬 cell in Section 7 tests this.
 
 ---
 ## 7. The engine core
 
 ### ✍️ Exercise 7 ⭐ — one step
 
-`EngineCore.step()` in vLLM (`vllm/v1/engine/core.py`) has three parts: schedule, execute, update. Write the same with the parts of the mini-vLLM. The API:
+All the parts exist now, and the engine core only has to call them in order. `EngineCore.step()` in vLLM (`vllm/v1/engine/core.py`) has three parts: schedule, execute, update. It's short because the hard decisions are all in the scheduler. Write the same with the parts of the mini-vLLM. The API:
 
 * `self.scheduler.schedule()` returns the plan (your Exercise 5).
 * `self.model_runner.execute_model(plan, block_ids_of)` runs the model and returns `{request_id: sampled token}`. `block_ids_of` is `self.kv_cache_manager.get_block_ids`.
@@ -1029,11 +1125,11 @@ def run_busy_loop(self):
         self._process_engine_step()
 ```
 
-This is a shortened copy of the code in v0.36.0. `mv.EngineCoreProc` has the same loop. When there is no work, it blocks on the input queue. When there is work, it takes all new messages without a wait, steps once, and puts the outputs into the output queue. New requests thus join at the next step, which is continuous batching.
+This is a shortened copy of the code in v0.36.0, and `mv.EngineCoreProc` has the same loop. When there is no work, it blocks on the input queue, so an idle server uses no CPU. When there is work, it takes all new messages without waiting, steps once, and puts the outputs into the output queue. A request that arrives during a step is picked up right after it, and the scheduler can admit it in the very next step. That is continuous batching, seen from the outside.
 
 ### 🔬 Test the claim: the output is the same as plain generation
 
-The cell runs 6 prompts with `transformers` greedy generation (`hf.generate`, `do_sample=False`), one prompt at a time. Then it runs the same prompts through the mini-vLLM in four configurations. Each configuration changes how the work is split: small chunks, a small pool that forces preemptions, and a shared prefix in the cache.
+Everything so far changed *where* keys are stored and *when* tokens are computed. None of it should change *what* is computed. The cell tests that. It runs 6 prompts with `transformers` greedy generation (`hf.generate`, `do_sample=False`), one prompt at a time. Then it runs the same prompts through the mini-vLLM in four configurations, each of which splits the work differently: the default, small chunks, a small pool that forces preemptions, and a shared prefix in the cache.
 
 %% code
 prompts_text = [
@@ -1095,7 +1191,7 @@ example_text = prompts_text[1] + tok.decode(requests[1].output_token_ids)
 print("\nexample:", repr(example_text))
 
 %% md
-**Result.** Each configuration gives the same tokens as `transformers`, for each prompt. The paged cache, the chunks, and the preemptions change only **where** and **when** the keys and values are computed, not their values. These prompts are shorter than one block, so the "warm" run finds no full block to reuse. The next cell tests the prefix cache with long prompts.
+**Result.** Every configuration gives the same tokens as `transformers`, for every prompt: 6 of 6 each time. The step counts show how differently the work was split (24 steps by default, 32 with a budget of 8, 47 with 3 preemptions), and still the tokens are equal. The paged cache, the chunks, and the preemptions change only **where** and **when** the keys and values are computed, not their values. One thing didn't get tested: these prompts are shorter than one block, so the "warm" run finds no full block to reuse (0 cached tokens). The next cell tests the prefix cache with long prompts.
 
 %% code
 long_ids = [system_prompt + question for question in questions[:4]]
@@ -1112,11 +1208,13 @@ for tag, requests in [("cold", cold), ("warm", warm)]:
     )
 
 %% md
-In the cold run, the first request computes the system prompt, and the requests that are admitted in later steps can reuse its full blocks. In the warm run, each request reuses all full blocks of its own earlier copy. The tokens are the same in both runs.
+In the cold run, the first request computes the system prompt, and the requests admitted in later steps reuse its full blocks: 128 of 151 tokens each. In the warm run, each request reuses all full blocks of its own earlier copy: 144 tokens, which is $\lfloor 150/16 \rfloor = 9$ blocks, the most the cap of Exercise 4 allows. The tokens are the same in both runs.
 
-This equality has limits. In float32 on a CPU the logits agree to about $10^{-4}$ (Exercise 2), and greedy decoding keeps the same tokens. In bfloat16 on a GPU, a different batch can change the order of the additions in a matrix multiplication, and thus the last bits of a logit. If two tokens have almost the same logit, the greedy choice can then change. The GPU lab shows this effect.
+This equality has limits, and it's worth knowing where. In float32 on a CPU the logits agree to about $10^{-4}$ (Exercise 2 measured $5.5 \cdot 10^{-5}$), and greedy decoding keeps the same tokens. In bfloat16 on a GPU, a different batch can change the order of the additions inside a matrix multiplication, and so the last bits of a logit. If two tokens have almost the same logit, the greedy choice can then flip, and from there the two texts go their own ways. The GPU lab shows this effect.
 
 ### 🔬 Test the claim: a seed gives the same sample in any batch
+
+Greedy decoding has no randomness, so the test above says nothing about sampling. Here one story is sampled twice with the same seed: once alone, and once in a batch of 7 with a small budget, so that the steps, the chunks, and the neighbours all change.
 
 %% code
 story = tok("Once upon a time").input_ids
@@ -1137,11 +1235,13 @@ print("alone and in a batch of 7 with chunks: the same tokens?", alone == crowd)
 print(repr("Once upon a time" + tok.decode(alone)))
 
 %% md
+**Result.** The tokens are the same. The request's own generator produced the same random numbers in the same order, whatever else was in the batch.
+
 ### 🔬 Test the claim: continuous batching gives more throughput than static batching
 
-The cell sends 24 requests with prompts of 8 to 40 words and outputs of 4, 8, 16, or 64 tokens. Both runs use the same engine, the same budget, and at most 8 running requests. The only difference: static batching admits a new group of requests only when the full group is finished.
+This is the load of the figure in Section 1. The cell sends 24 requests with prompts of 8 to 40 words and outputs of 4, 8, 16, or 64 tokens. Both runs use the same engine, the same budget, and at most 8 running requests. The only difference is that static batching admits a new group of requests only when the whole group has finished.
 
-The most useful number is **output tokens for each step**. It does not depend on the speed of the machine. The wall-clock throughput depends on it, and on the cost of each step.
+The most useful number is **output tokens per step**, because it doesn't depend on the speed of the machine. The wall-clock throughput depends on it and on the cost of each step.
 
 %% code
 _rng = random.Random(0)
@@ -1194,31 +1294,24 @@ plt.tight_layout()
 plt.show()
 
 %% md
-**Result.** Continuous batching needs fewer than half the steps for the same work, because it keeps the batch close to its limit of 8 requests. Static batching starts with 8 requests, and then the batch empties while the longest request (64 tokens) runs alone: the plot shows the steps with 1 or 2 requests. The wall-clock throughput follows the number of steps, because a step with 8 decodes costs not much more than a step with 1 (Section 1).
+**Result.** Continuous batching needs 88 steps for the work that takes static batching 192, fewer than half, because it keeps the batch close to its limit of 8 requests (6.64 running on average, against 3.04). So it makes 6.91 output tokens per step instead of 3.17. Static batching starts each group with 8 requests, and then the batch empties while the longest request (64 tokens) runs alone: the plot shows long stretches with only 1 or 2 requests. These are the red bars running alone in the Gantt chart of Section 1. The wall-clock throughput (79.9 against 49.1 tokens/s) follows the number of steps, because a step with 8 decodes costs not much more than a step with 1.
 
-PagedAttention reports that vLLM "improves the throughput of popular LLMs by 2-4× with the same level of latency compared to the state-of-the-art systems, such as FasterTransformer and Orca" (abstract). That gain is from paging (more requests fit) and from continuous batching together, on GPUs, with long outputs. This CPU test shows only the batching part, at a small scale.
+PagedAttention reports that vLLM "improves the throughput of popular LLMs by 2-4× with the same level of latency compared to the state-of-the-art systems, such as FasterTransformer and Orca" (abstract). That gain comes from paging (more requests fit) and continuous batching together, on GPUs, with long outputs. This CPU test shows only the batching part, at a small scale, so read it as a direction, not a reproduction.
 
 ---
 ## 8. The path of one request
 
-`vllm serve` starts several processes. The vLLM architecture document (`docs/design/arch_overview`) describes them:
+So far everything ran in one Python process. A real server has to accept HTTP requests from many clients at once, and that is a different job from running the GPU. `vllm serve` starts several processes for this. The vLLM architecture document (`docs/design/arch_overview`) describes them:
 
 * The **API server process** "handles HTTP requests (e.g., the OpenAI-compatible API), performs input processing" and streams the results back. "It communicates with the engine core process(es) via ZMQ sockets."
 * The **engine core process** "runs the scheduler, manages KV cache, and coordinates model execution across GPU workers". "There is **1 engine core process per data parallel rank**."
 * The **GPU worker processes**: "There is **1 worker process per GPU**." With one GPU and no parallelism, vLLM selects the `uni` executor (`vllm/config/parallel.py`), and the worker runs inside the engine core process.
 
-```
- client ──HTTP──► API server process                                        engine core process
-                  ┌──────────────────────────────────────┐   ZMQ           ┌────────────────────────────────────┐
- POST /v1/        │ OpenAIServingCompletion               │  (msgpack)     │ input thread: socket → input_queue │
- completions ───► │   .create_completion                  │  ADD request   │ main thread: run_busy_loop()       │
-                  │ InputProcessor: tokenize              │ ─────────────► │   schedule → execute → update      │
-                  │ AsyncLLM.generate                     │                │ output thread: output_queue→socket │
-                  │   → AsyncMPClient.add_request_async   │ ◄───────────── │        │ execute_model              │
- ◄── stream ───── │ OutputProcessor: detokenize, stop     │ EngineCoreOutputs      ▼                           │
-                  └──────────────────────────────────────┘                │ Worker → GPUModelRunner → GPU      │
-                                                                           └────────────────────────────────────┘
-```
+Between them, the two processes run the whole path of a request:
+
+![The API server process and the engine core process, with the parts of each and the ZMQ messages between them](figures/16/process_architecture.png)
+
+The left box is everything that touches text: HTTP, tokenization, detokenization, stop strings. The right box is everything that touches tensors: the busy loop you just wrote, and the worker that runs the model. The two talk only through ZMQ messages, a request going in and new token ids coming out.
 
 Step by step, for one request in v0.36.0:
 
@@ -1231,11 +1324,11 @@ Step by step, for one request in v0.36.0:
 7. `update_from_output` makes `EngineCoreOutputs`. The output thread (`process_output_sockets`) sends them on a ZMQ `PUSH` socket to the client's `PULL` socket.
 8. In the API server, `process_outputs_socket` reads them, the `OutputProcessor` (`vllm/v1/engine/output_processor.py`) detokenizes the new tokens and checks the stop strings, and the HTTP handler streams the text.
 
-**Why separate processes?** Python runs one thread at a time for Python code. Tokenization, HTTP, and detokenization are Python work. In one process, they would delay the busy loop, and the GPU would wait. With separate processes, the API server prepares the next requests while the engine core runs the GPU.
+**Why separate processes?** Python runs only one thread at a time for Python code (the GIL), so threads don't help here. Tokenization, HTTP, and detokenization are all Python work. In one process, they would take turns with the busy loop, and every millisecond spent tokenizing would be a millisecond the GPU waits for its next step. With separate processes, the API server prepares the next requests while the engine core keeps the GPU busy. The cost is that every request and every batch of new tokens has to be encoded, sent through a socket, and decoded again.
 
 ### 🔬 Test the claim: the engine core in its own process, behind ZMQ
 
-`mv.zmq_server.EngineCoreClient` starts `run_engine_core` in a new process. The process has an input thread, the busy loop in its main thread, and an output thread, the same as vLLM. The sockets use the `ipc://` transport: a socket file in `.cache/`, not a network port. The model is the small random model, so the process starts fast.
+`mv.zmq_server.EngineCoreClient` starts `run_engine_core` in a new process. The process has an input thread, the busy loop in its main thread, and an output thread, the same three as the right box of the figure. If the tokens that come back through the sockets equal naive generation, then the process boundary changed nothing. The sockets use the `ipc://` transport: a socket file in `.cache/`, not a network port. The model is the small random model, so the process starts fast.
 
 %% code
 from llmlab.minivllm.zmq_server import EngineCoreClient
@@ -1272,7 +1365,7 @@ print("socket addresses:", client.input_addr, client.output_addr)
 ---
 ## 9. Map to the real code
 
-Each part of `llmlab.minivllm` and the vLLM v0.36.0 file that does the same work. The vLLM files are much larger, because they also support spec decoding, hybrid models, multimodal inputs, LoRA, KV connectors, pipeline parallelism, and CUDA graphs.
+Here is each part of `llmlab.minivllm` next to the vLLM v0.36.0 file that does the same work, so you can read the real code with a map. The vLLM files are much larger, because they also support spec decoding, hybrid models, multimodal inputs, LoRA, KV connectors, pipeline parallelism, and CUDA graphs.
 
 | mini-vLLM | What it does | vLLM V1 file | Main vLLM names |
 |---|---|---|---|
@@ -1339,7 +1432,7 @@ del llm, gpu_model  # free the 3 GB KV cache before vllm serve starts
 torch.cuda.empty_cache()
 
 %% md
-The second cell installs vLLM, starts `vllm serve` with the same model, and checks the output against `transformers`. Both use bfloat16 on the GPU. The comparison counts the prompts whose greedy text is identical. A difference after a few tokens is possible (see the limits in Section 7).
+The second cell installs vLLM, starts `vllm serve` with the same model, and checks its output against `transformers`. Both use bfloat16 on the GPU. The comparison counts the prompts whose greedy text is identical. Don't be surprised by a difference after a few tokens: that is the bfloat16 effect from the limits in Section 7, not a bug.
 
 %% code gpu
 # Needs: 1 CUDA GPU, internet access to PyPI (vLLM and its CUDA wheels, several GB) and the Hugging Face Hub.
@@ -1512,7 +1605,7 @@ serve_log.close()
 del hf_gpu
 
 %% md
-**What to expect.** vLLM must be much faster than the mini-vLLM on the same GPU. The main reasons are in the "What the mini-vLLM leaves out" list: CUDA graphs remove the cost of launching hundreds of small kernels in each decode step, the FlashAttention kernel reads the blocks in place, and asynchronous scheduling hides the Python time of the scheduler. The shared-prefix run must show a high prefix hit rate: 512 of the 768 prompt tokens are the same in each request.
+**What to expect.** vLLM should be much faster than the mini-vLLM on the same GPU, although they share the same design. The difference is engineering, and the main reasons are in the "What the mini-vLLM leaves out" list: CUDA graphs remove the cost of launching hundreds of small kernels in each decode step, the FlashAttention kernel reads the blocks in place, and asynchronous scheduling hides the Python time of the scheduler. The shared-prefix run should show a high prefix hit rate, because 512 of the 768 prompt tokens are the same in each request. It stays below 100%, because the random part of each prompt is different, and the first requests find nothing in the cache yet.
 
 ---
 ## 🎓 Summary
@@ -1526,7 +1619,7 @@ del hf_gpu
 | Model runner | One flat batch with no padding: `input_ids`, `positions`, `slot_mapping`, `block_tables`, `query_start_loc`. | Only the last token of a finished prefill or a decode samples. |
 | Engine core | `schedule → execute → update` in a busy loop, in its own process behind ZMQ. | The same tokens as naive generation in each configuration. More output tokens for each step than static batching. |
 
-**Next:** notebook 17 explains the sampling methods of the sampler, and quantizes the weights and the KV cache. Notebook 18 adds a CPU tier to `KVCacheManager`, so that evicted prefix blocks can come back without a recompute. Notebook 19 adds speculative decoding to the engine. Notebook 20 runs `vllm serve` on two nodes, and splits prefill and decode.
+**Next.** Notebook 17 explains the sampling methods of the sampler, and quantizes the weights and the KV cache. Notebook 18 adds a CPU tier to `KVCacheManager`, so that evicted prefix blocks can come back without a recompute. Notebook 19 adds speculative decoding to the engine. Notebook 20 runs `vllm serve` on two nodes, and splits prefill and decode.
 
 ### Sources
 * Kwon et al., 2023, "Efficient Memory Management for Large Language Model Serving with PagedAttention" (SOSP 2023, arXiv 2309.06180). Abstract, §1, §2.3, §3, Fig. 2, §4.1, §4.5, §7.2.

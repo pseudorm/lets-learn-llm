@@ -1,7 +1,9 @@
 %% md
 # 17 — Sampling and quantization
 
-A served model does two things after the forward pass. It turns the logits into one token (sampling), and it stores its weights and its KV cache in as few bits as possible (quantization). Both change what the user gets. This notebook builds both from scratch on SmolLM2-135M and measures each change with perplexity.
+A trained model only gives you a vector of scores for the next token. Before a user sees anything, a serving system has to make two more decisions. First, which token to actually emit: the **sampler** turns the logits into one token, and the rules it uses decide whether the text is boring, creative, or nonsense. Second, how to fit the model into memory and make it fast: **quantization** stores the weights and the KV cache in 8, 4, or even 2 bits instead of 16 or 32.
+
+Neither decision is neutral. A sampler changes the distribution the model learned, and a quantizer changes the model itself. So in this notebook we build both from scratch on SmolLM2-135M, and we measure every change, mostly with perplexity on WikiText-2. The recurring question is: what does this trick buy, and what does it cost?
 
 | # | Exercise | Difficulty | Used again in |
 |---|---|---|---|
@@ -20,7 +22,7 @@ A served model does two things after the forward pass. It turns the logits into 
 * 💡 The **Hint** dropdowns help when you are stuck. The **Solution** dropdown is the last resort.
 * Each major idea has four parts: 📐 **Notation**, 🧭 **Why this design?**, 🧮 **Deep dive** (collapsed), and 🔬 **Test the claim**.
 
-All quantizers in this notebook are **fake quantizers**: they round a tensor to the grid of the format, then return float32 values. This measures the loss of quality exactly. It does not measure speed, because a CPU has no INT4 or FP4 kernels. The 🖥️ cells at the end measure speed on an L40S. The full notebook runs on a CPU in about six minutes with 2 threads, and faster with more cores.
+One honest caveat up front. All quantizers here are **fake quantizers**: they round a tensor to the grid of the format, then hand back float32 values. That measures the loss of quality exactly, because the numbers the model computes with are exactly the rounded ones. But it tells you nothing about speed, since a CPU has no INT4 or FP4 kernels. The 🖥️ cells at the end measure speed on an L40S. The full notebook runs on a CPU in about six minutes with 2 threads, and faster with more cores.
 
 %% md
 ## 0. Setup
@@ -44,9 +46,9 @@ from llmlab.hf import load_small_lm
 device = setup(seed=0)
 
 %% md
-The model is SmolLM2-135M: 30 layers, $d = 576$, 9 query heads and 3 key/value heads of size 64, and a vocabulary of 49,152 tokens. The evaluation text is the test split of WikiText-2 (raw), the standard perplexity text of the GPTQ and AWQ papers. The calibration text for GPTQ and AWQ comes from the train split, so that the method never sees the evaluation text.
+The model is SmolLM2-135M: 30 layers, $d = 576$, 9 query heads and 3 key/value heads of size 64, and a vocabulary of 49,152 tokens. We evaluate on the test split of WikiText-2 (raw), the standard perplexity text of the GPTQ and AWQ papers. GPTQ and AWQ also need some "calibration" text to look at; it comes from the train split, so a method never gets to peek at the text it's scored on.
 
-`Q.window_nll` returns the NLL of each window of 512 tokens. Thus two methods can be compared window by window with a paired bootstrap (notebook 04).
+Small differences in perplexity can be noise, so we keep more than one number. `Q.window_nll` returns the NLL of each window of 512 tokens separately. Two methods see the same 16 windows, so we can compare them window by window with a paired bootstrap (notebook 04) and get a confidence interval for the ratio, not just a point estimate.
 
 %% code
 lm, tok = load_small_lm("smollm2-135m")
@@ -88,12 +90,18 @@ print(
 
 ## 1. From logits to one token
 
-The model gives a vector of logits $\mathbf{z}$ for the next position. The sampler changes $\mathbf{z}$ in a fixed order, then draws one token. The order in vLLM (`vllm/v1/worker/gpu/sample/sampler.py`) is:
+The model gives a vector of logits $\mathbf{z}$ for the next position, one score for each of the 49,152 tokens. The simplest samplers are the two extremes: always take the argmax (greedy), or draw from $\operatorname{softmax}(\mathbf{z})$ as it is (pure sampling). Holtzman et al. (2020) showed that both go wrong, in opposite ways: greedy text repeats itself, and pure sampling drifts into nonsense. Everything a real sampler does sits between these two.
+
+It helps to see a sampler as a short pipeline. Each stage takes the `(V,)` logits and returns new `(V,)` logits, and only the last stage draws a token. The order in vLLM (`vllm/v1/worker/gpu/sample/sampler.py`) is:
+
+![The sampler pipeline of vLLM: penalties, temperature, min-p, top-k and top-p, then the draw](figures/17/sampler_pipeline.png)
 
 1. Logits processors: logit bias, then the **penalties** (Section 2).
 2. **Temperature**: $\mathbf{z} / \tau$. A temperature of 0 means greedy: take the argmax.
 3. **min-p**.
 4. **top-k** and **top-p**, then the random draw.
+
+The first two stages change the *size* of logits: a penalty lowers some, a temperature above 1 flattens all of them. The filters never change a size; they only decide which tokens survive, and they remove the rest by setting their logits to $-\infty$. Keep that order in mind, because it matters later: a filter sees the logits *after* the temperature.
 
 ### 📐 Notation
 
@@ -107,15 +115,29 @@ The model gives a vector of logits $\mathbf{z}$ for the next position. The sampl
 | $p_{\text{top}}$ | top-p: keep the smallest set with probability $\ge p_{\text{top}}$ | $(0, 1]$ |
 | $p_{\text{base}}$ | min-p: keep token $i$ if $p_i \ge p_{\text{base}} \cdot p_{(1)}$ | $[0, 1]$ |
 
-Each filter sets the removed logits to $-\infty$. The softmax then gives them probability 0 and renormalizes the others.
+Each filter sets the removed logits to $-\infty$. The softmax then gives them probability 0 and renormalizes the others, so the survivors keep their relative odds.
 
-* **top-k** keeps the $k$ largest logits (Fan et al., 2018, as cited by Holtzman et al., 2020, §3.2).
-* **top-p** (nucleus) keeps the tokens $(1) \dots (m)$, with the smallest $m$ such that $\sum_{j \le m} p_{(j)} \ge p_{\text{top}}$ (Holtzman et al., 2020, §3.1).
-* **min-p** keeps $\{i : p_i \ge p_{\text{base}}\, p_{(1)}\}$ (Nguyen et al., 2025, §3.1, Eq. 1 and 2).
+The three filters ask three different questions about the same sorted list of probabilities:
+
+* **top-k** asks "how many?": keep the $k$ largest logits (Fan et al., 2018, as cited by Holtzman et al., 2020, §3.2).
+* **top-p** (nucleus) asks "how much mass?": keep the tokens $(1) \dots (m)$, with the smallest $m$ such that $\sum_{j \le m} p_{(j)} \ge p_{\text{top}}$ (Holtzman et al., 2020, §3.1).
+* **min-p** asks "how close to the best?": keep $\{i : p_i \ge p_{\text{base}}\, p_{(1)}\}$ (Nguyen et al., 2025, §3.1, Eq. 1 and 2).
+
+The difference shows up as soon as you try them on two kinds of position: one where the model is sure of the next token, and one where many tokens are plausible.
+
+![top-k, top-p, and min-p on a peaked and a flat distribution of 10 tokens](figures/17/three_filters.png)
+
+Look down each column. top-k keeps 3 tokens in both rows, whether the model is sure or not: that's too few for the flat row and arguably too many for the peaked one. top-p adapts (5 tokens, then 8), but on the peaked row it still keeps the 0.04 token, because the tail is needed to reach 90 % of the mass. min-p draws its line at a tenth of the top token: high when the model is sure (0.062, 3 tokens), low when it isn't (0.016, all 10). That "the threshold follows the confidence" property is the whole argument for min-p, and the 🔬 cell below tests it on the real model.
 
 ### ✍️ Exercise 1 ⭐ — the three filters
 
 Each function takes logits of shape `(..., V)` and returns logits of the same shape. Work along the last dimension.
+
+top-k and min-p are one comparison each. top-p is the tricky one, because the rule lives in the *sorted* order but the answer must be in the *token* order. Here is the whole computation on 5 tokens with $p_{\text{top}} = 0.8$, in the variable names of the cell:
+
+![The top-p mask step by step: sort, mass before each token, compare, then scatter back to token order](figures/17/top_p_steps.png)
+
+Two details carry the exercise. The comparison uses the mass *before* each token, so the token that crosses the threshold (0.15, with 0.70 before it) stays, which is what "the smallest set with at least $p_{\text{top}}$" means. And the last step undoes the sort: `remove_sorted[j]` belongs to token `sorted_ids[j]`, so token 0 and token 2 are the ones removed.
 
 %% code
 NEG_INF = -float("inf")
@@ -211,10 +233,12 @@ passed(1)
 %% md
 ### 🔬 Test the claim: min-p adapts to the confidence of the model, top-p does not survive a high temperature
 
-Nguyen et al. (2025, §3.3) claim that min-p stays coherent at high temperatures, because its threshold scales with $p_{(1)}$. The cell runs SmolLM2 on 1,022 positions of WikiText-2. For each filter and temperature, it measures:
+Nguyen et al. (2025, §3.3) claim that min-p stays coherent at high temperatures, because its threshold scales with $p_{(1)}$. Why would temperature be the stress test? A temperature $\tau > 1$ divides all logits, which flattens the distribution: the top token loses probability and the tail gains it. A filter that measures "mass" (top-p) then needs ever more tokens to reach its 90 %, while a filter that measures "relative to the top" (min-p) only cares about ratios, which shrink more gently.
+
+The cell runs SmolLM2 on 1,022 positions of WikiText-2. For each filter and temperature, it measures:
 * **kept**: the mean number of tokens that the filter keeps, at positions where the model is confident ($p_{(1)} > 0.5$ at $\tau = 1$) and where it is not.
-* **P(junk)**: the probability that the sampler draws a token that the model itself gives less than 0.001 at $\tau = 1$.
-* **recall**: how often the true next token of the text survives the filter.
+* **P(junk)**: the probability that the sampler draws a token that the model itself gives less than 0.001 at $\tau = 1$. This is our stand-in for "nonsense".
+* **recall**: how often the true next token of the text survives the filter. A filter that removes the right answer is too aggressive.
 
 The filters apply after the temperature, in the vLLM order.
 
@@ -257,29 +281,32 @@ for tau in [1.0, 1.5, 2.0]:
         )
 
 %% md
-**Result.**
-* With no filter, the tail of tokens below 0.001 holds a large part of the probability, and the share grows quickly with the temperature.
-* **top-k** keeps 40 tokens at each position, whether the model is sure or not. Its recall is the same at each temperature.
-* **top-p** adapts to the confidence at $\tau = 1$: it keeps few tokens where the model is sure. But at $\tau = 2$ the distribution is so flat that 90 % of the mass needs thousands of tokens, and most draws come from the junk tail.
-* **min-p** keeps only a few tokens where the model is sure, and more where it is not, at each temperature. At $\tau = 2$ its junk probability stays small. The price is a lower recall at $\tau = 1$: it removes the true token more often than top-p does.
+**Result.** The table is easier to read as a picture (numbers copied from the output above):
 
-Thus the claim holds on this model. "Fewer junk tokens" is not the same as "better text": Nguyen et al. measure quality with benchmarks and human ratings, which this cell does not do.
+![Tokens kept and P(junk) against temperature for each filter, measured on SmolLM2](figures/17/filters_vs_temperature.png)
+
+* With no filter, the tail of tokens below 0.001 is not negligible at all: together those tokens get 13.7 % of the draws at $\tau = 1$, and 78 % at $\tau = 2$. This is Holtzman's "each tail token is unlikely, but the tail together is likely", measured.
+* **top-k** is the flat orange line: 40 tokens everywhere, whether the model is sure or not. Its recall is the same at each temperature.
+* **top-p** adapts to the confidence at $\tau = 1$ (24.5 tokens where the model is sure, 568.7 where it isn't). But the blue line explodes with temperature: at $\tau = 2$ the distribution is so flat that 90 % of the mass needs thousands of tokens, and its P(junk) of 0.759 is barely better than no filter.
+* **min-p** stays low in the left panel (1.5 to 4.7 tokens where the model is sure) and grows where the model is unsure, at each temperature. At $\tau = 2$ its junk probability stays small (0.035). The price is a lower recall at $\tau = 1$ (0.692 against 0.911 for top-p): it removes the true token more often.
+
+So the claim holds on this model. But be careful what it shows: "fewer junk tokens" is not the same as "better text". Nguyen et al. measure quality with benchmarks and human ratings, which this cell does not do.
 
 ### 🧭 Why this design? Truncation, and its order with the temperature
 
-**The problem.** Holtzman et al. (2020, §1 and §3) show that pure sampling gives incoherent text, and that greedy and beam search give repetitive text. The tail of the distribution is the cause of the first problem: each tail token is unlikely, but the tail together is likely.
+**The problem.** Holtzman et al. (2020, §1 and §3) show that pure sampling gives incoherent text, and that greedy and beam search give repetitive text. The tail of the distribution causes the first problem: each tail token is unlikely, but the tail together is likely, so over a few hundred tokens you're almost sure to draw a few bad ones, and one bad token can derail everything after it.
 
-**The alternatives.**
-* **top-k** (Fan et al., 2018) cuts the tail with a fixed size. A fixed $k$ is too small for a flat distribution and too large for a peaked one.
-* **top-p** (Holtzman et al., 2020, §3.1) cuts with a fixed mass. It adapts, but only through the cumulative sum.
+**The alternatives.** All three cut the tail; they differ in where they put the cut.
+* **top-k** (Fan et al., 2018) cuts with a fixed size. A fixed $k$ is too small for a flat distribution and too large for a peaked one.
+* **top-p** (Holtzman et al., 2020, §3.1) cuts with a fixed mass. It adapts, but only through the cumulative sum, and a flat distribution makes that sum grow slowly.
 * **min-p** (Nguyen et al., 2025, §3.1) cuts relative to the top token. The paper recommends $p_{\text{base}}$ from 0.05 to 0.1 (§3.4).
 
-**The order matters.** Nguyen et al. (Appendix C.2) report that the Hugging Face version that they first used applied the temperature after the truncation. Then a high temperature cannot add tail tokens, and the methods look alike. vLLM applies the temperature first. The installed `transformers` also puts its temperature warper first in the list (`generation/utils.py`, `_get_logits_processor`).
+**The order matters.** Nguyen et al. (Appendix C.2) report that the Hugging Face version that they first used applied the temperature after the truncation. Think about what that does: the filter has already chosen its tokens on the $\tau = 1$ distribution, so a high temperature can only reshuffle the survivors and can't let any tail token back in. All the methods then look alike. vLLM applies the temperature first. The installed `transformers` also puts its temperature warper first in the list (`generation/utils.py`, `_get_logits_processor`).
 
 ---
 ## 2. Repetition, frequency, and presence penalties
 
-Greedy decoding of a small model often falls into a loop. Penalties lower the logits of tokens that already occur. vLLM implements three (`vllm/model_executor/layers/utils.py`, `apply_penalties`):
+Greedy decoding of a small model often falls into a loop. The mechanism is simple: once a sentence has appeared, the context now contains it, the model finds it even more likely, and it writes it again. Filters can't fix this, because the looping token is the *top* token, which every filter keeps. A penalty attacks the loop directly: it lowers the logits of tokens that have already occurred. vLLM implements three (`vllm/model_executor/layers/utils.py`, `apply_penalties`):
 
 | Penalty | Default (off) | Counts tokens in | Rule |
 |---|---|---|---|
@@ -287,7 +314,15 @@ Greedy decoding of a small model often falls into a loop. Penalties lower the lo
 | frequency $\alpha_f$ | 0.0 | the output only | $z_i \leftarrow z_i - \alpha_f \cdot c_i$ |
 | presence $\alpha_p$ | 0.0 | the output only | $z_i \leftarrow z_i - \alpha_p \cdot [c_i > 0]$ |
 
-Here $c_i$ is the number of times token $i$ occurs in the output so far. The vLLM source says: "We follow the definition in OpenAI API" for the frequency and presence penalties. The repetition penalty comes from CTRL (Keskar et al., 2019, §4.1), which divides the logit by $\theta$. vLLM and `transformers` multiply a negative logit by $r$ instead, so that the penalty always lowers the logit.
+Here $c_i$ is the number of times token $i$ occurs in the output so far. The vLLM source says: "We follow the definition in OpenAI API" for the frequency and presence penalties. The repetition penalty comes from CTRL (Keskar et al., 2019, §4.1), which divides the logit by $\theta$.
+
+The three differ in two ways: what they count, and how they act. Here are five tokens with made-up logits, where t0 is in the prompt, t1 in the prompt and once in the output, and t2 twice in the output:
+
+![The repetition, frequency, and presence penalties on five tokens](figures/17/penalties_toy.png)
+
+The repetition penalty *scales* each seen logit, so it touches t0 (prompt only) as well. Frequency and presence *subtract*, and they count only the output, so t0 doesn't move. Frequency charges t2 twice as much as t1, because t2 occurred twice; presence charges both the same, because it only asks "has it occurred?".
+
+The cross on t1 shows a trap. CTRL's rule divides by $\theta$, but dividing a *negative* logit by 1.5 moves it toward 0 and makes the token *more* likely (−1 becomes −0.67). vLLM and `transformers` therefore multiply a negative logit by $r$ instead (−1 becomes −1.5), so the penalty always lowers the logit.
 
 ### ✍️ Exercise 2 ⭐⭐ — the three penalties
 
@@ -362,7 +397,7 @@ passed(2)
 %% md
 ### 🔬 Test the claim: penalties stop greedy loops, but they also punish normal text
 
-The first cell generates 120 tokens greedily with `Q.generate` (a loop over the KV cache of `transformers` that calls the same sampler steps as above). The metric is the share of distinct 4-grams: 1.0 means that no 4-gram occurs twice.
+There are two sides to this claim, so there are two cells. The first cell checks that a penalty breaks the loop: it generates 120 tokens greedily with `Q.generate` (a loop over the KV cache of `transformers` that calls the same sampler steps as above). The metric is the share of distinct 4-grams: 1.0 means that no 4-gram occurs twice, and a loop drives it toward 0.
 
 %% code
 prompt = tok("The history of the city of London").input_ids
@@ -380,9 +415,9 @@ for name, sp in [
     )
 
 %% md
-Greedy decoding repeats one sentence. Each penalty removes the loop. Sampling with min-p does not loop either.
+Greedy decoding repeats one sentence ("It is a city that has been the scene of many great events..." twice in 45 tokens, 0.20 distinct 4-grams). Each penalty removes the loop. Sampling with min-p doesn't loop either, without any penalty: randomness alone breaks the feedback.
 
-A penalty is also a change of the model distribution. Real text repeats tokens ("the", "of", names). The next cell scores 894 tokens of WikiText-2 with teacher forcing. At each position, it applies the penalty with the context so far as the history. For the presence penalty, the whole context counts as "output" here. A higher perplexity means that the penalty fights the real text.
+Now the other side. A penalty is also a change of the model distribution, and real text repeats tokens all the time ("the", "of", the name of the article's subject). So how much does a penalty fight text that is *supposed* to repeat? The next cell scores 894 tokens of WikiText-2 with teacher forcing. At each position, it applies the penalty with the context so far as the history. For the presence penalty, the whole context counts as "output" here. A higher perplexity means that the penalty pushes the model away from the real text.
 
 %% code
 window_logits = window_logits.float()  # (2, 512, V), the windows of Section 1
@@ -413,16 +448,28 @@ for name, penalty_kwargs in [
     print(f"{name:16s} perplexity of real text {math.exp(total_nll / n_scored):7.2f}")
 
 %% md
-**Result.** A repetition penalty of 1.3 removes the greedy loop. On real text, it almost triples the perplexity: real text uses its earlier tokens again, and the penalty divides each of their logits. A presence penalty of 0.5 costs about 5 %, and 1.5 costs about 27 %. Keskar et al. (2019, §4.1) recommend $\theta \approx 1.2$ "with greedy sampling", not with random sampling. A sampler with min-p needs a weaker penalty or none.
+**Result.** Both sides of the trade-off in one picture (numbers from the two cells above):
+
+![Distinct 4-grams of generated text, and perplexity of real text under each penalty](figures/17/penalty_tradeoff.png)
+
+A repetition penalty of 1.3 removes the greedy loop. On real text, it almost triples the perplexity (18.39 to 52.42): real text uses its earlier tokens again, and the penalty divides each of their logits. The presence penalty is gentler because it subtracts a constant instead of scaling: 0.5 costs about 5 %, and 1.5 costs about 27 %.
+
+So a penalty is a blunt tool: it can't tell a loop from a legitimate repeat. Keskar et al. (2019, §4.1) recommend $\theta \approx 1.2$ "with greedy sampling", not with random sampling. A sampler with min-p needs a weaker penalty or none.
 
 ---
 ## 3. Structured output: constrained decoding
 
-An application often needs output in a format: JSON, a choice from a list, a date. A model with a good prompt gets the format right most of the time. A **constrained decoder** gets it right each time: at each step, it sets the logit of each token that breaks the format to $-\infty$.
+An application often needs output in a format: JSON, a choice from a list, a date. A model with a good prompt gets the format right most of the time, but "most of the time" means a parser crash every few hundred requests. A **constrained decoder** gets it right every time, with the same trick as the filters of Section 1: at each step, it sets the logit of each token that would break the format to $-\infty$. The only new question is how to know, quickly, which tokens break it.
 
-For a **regular expression**, the format is a finite automaton (a DFA). The decoder keeps the DFA state of the text so far. A token is allowed if its characters move the DFA from the current state to a state that can still reach an accepting state. Willard and Louf (2023, §3) precompute this mask for each state, as an index $\sigma: Q \to \mathcal{P}(V)$ from DFA states to sets of tokens. During generation, each step is then a dictionary lookup.
+For a **regular expression**, the answer is a finite automaton (a DFA): a small graph of states, with one arrow for each character that is allowed next. The decoder keeps the DFA state of the text so far. A token is allowed if its characters, read one by one, follow arrows from the current state to a state that can still reach an accepting state. Here is a tiny example:
 
-`Q.compile_regex` compiles a small regex dialect (literals, classes, `|`, `?`, `*`, `+`, `{m,n}`) into a DFA with the Thompson construction and the subset construction. It removes the dead states. The pattern for the cell is a JSON object with two fields.
+![The DFA of a small Yes/No pattern, and which tokens the mask of one state allows](figures/17/dfa_mask.png)
+
+After the text `' '`, the decoder is in state q1. The token `'Yes'` follows Y, e, s to q4, so it's allowed; `'No.'` even reaches the accepting state. `'Yeah'` fails at its third character, and `' Yes'` fails at its first, because the space was already written. A token is all or nothing: the decoder writes its whole text at once. EOS is allowed only in an accepting state.
+
+The mask depends only on the state, not on the history. So Willard and Louf (2023, §3) precompute it for each state, as an index $\sigma: Q \to \mathcal{P}(V)$ from DFA states to sets of tokens. During generation, each step is then a dictionary lookup.
+
+`Q.compile_regex` compiles a small regex dialect (literals, classes, `|`, `?`, `*`, `+`, `{m,n}`) into a DFA with the Thompson construction and the subset construction. It removes the dead states, the ones from which no accepting state can be reached. The pattern for the cell is a JSON object with two fields.
 
 ### 📐 Notation
 
@@ -454,7 +501,7 @@ for text in [
 %% md
 ### ✍️ Exercise 3 ⭐⭐ — the token mask of one DFA state
 
-Return a boolean mask of shape `(V,)`. Token $v$ is allowed if `token_strs[v]` is not empty and `dfa.walk(state, token_strs[v])` is not `None`. The end-of-text token is allowed only when the state is accepting.
+Return a boolean mask of shape `(V,)`, exactly the ✓/✗ column of the figure above for every token of the vocabulary. Token $v$ is allowed if `token_strs[v]` is not empty and `dfa.walk(state, token_strs[v])` is not `None`. The end-of-text token is allowed only when the state is accepting.
 
 %% code
 def allowed_tokens(dfa, state, token_strs, eos_id=None):
@@ -518,7 +565,7 @@ passed(3)
 %% md
 ### 🔬 Test the claim: the mask makes the format exact
 
-The cell samples 8 completions at $\tau = 1$, with and without the constraint. `Q.RegexConstraint` caches one mask for each DFA state, as in the index of Willard and Louf.
+The cell samples 8 completions at $\tau = 1$, with and without the constraint, from the same seeds. `Q.RegexConstraint` caches one mask for each DFA state, as in the index of Willard and Louf, so each mask is computed at most once.
 
 %% code
 constraint = Q.RegexConstraint(PATTERN, tok, token_strs)
@@ -546,11 +593,13 @@ print(
 )
 
 %% md
-**Result.** A base model of 135M parameters does not follow the instruction: no free sample matches the pattern. With the mask, each sample matches, and the names and ages still come from the model.
+**Result.** A base model of 135M parameters doesn't follow the instruction: no free sample matches the pattern (0/8). With the mask, every sample matches (8/8), and the names and ages still come from the model. Only 19 of the 33 state masks were ever needed.
 
 ### 🔬 Test the claim: the mask changes the probabilities of the valid outputs
 
-A mask removes the invalid tokens and renormalizes at **each step**. The ideal is different: sample from the model distribution, conditioned on the full output being valid, $p(s) / \sum_{s' \in \mathcal{L}} p(s')$. Park et al. (2024, "Grammar-Aligned Decoding") show that the two are not the same.
+So the format is guaranteed. Are the *contents* still what the model would have chosen? Not necessarily. A mask removes the invalid tokens and renormalizes at **each step**, looking only at the current token. The ideal is different: sample from the model distribution, conditioned on the full output being valid, $p(s) / \sum_{s' \in \mathcal{L}} p(s')$. Park et al. (2024, "Grammar-Aligned Decoding") show that the two are not the same.
+
+An analogy: a mask is a guide who, at each fork, only stops you from walking off a cliff right there. It doesn't warn you that the left path leads to a dead end two forks later. You go left as often as you would have, and then you're stuck with whatever is left down there.
 
 For a small, finite language, both distributions can be computed exactly. `Q.constrained_distributions` expands every path of tokens through the DFA and sums over all tokenizations of each string.
 
@@ -577,12 +626,15 @@ for prompt_text, pattern in [
         )
 
 %% md
-**Result.**
-* When the choice comes at the first token ("Paris", "Yes"), the two distributions agree closely.
-* `" (Yes|No), it is\."`: the masked decoder picks "Yes" or "No" before it sees the forced suffix ", it is.". The model finds "No, it is." very unlikely, but the masked decoder cannot know this at the first step. Thus it gives "No, it is." about 40 %, where the conditioned distribution gives it almost nothing.
-* `" (7|seven|42)\."`: " seven" is one token. " 7" and " 42" both start with the token for a bare space, which is also the start of all other numbers. At the first step, the mask keeps this token with the mass of all numbers. Then it allows only the digits 7 and 4, so the mass of 40 to 49, 400, and more goes to "42".
+**Result.** Green is the ideal, red is what the mask actually samples (numbers from the cell above):
 
-Thus constrained decoding guarantees the format, not the probabilities. Practical rules follow from this: put the important decision late in the format, after the context that it depends on, and keep the format close to the text that the model writes naturally.
+![Conditioned against masked-decoding probabilities for the four patterns](figures/17/mask_bias.png)
+
+* When the choice comes at the first token ("Paris", "Yes"), the two distributions agree closely. There's no later fork to be surprised by.
+* `" (Yes|No), it is\."`: the masked decoder picks "Yes" or "No" before it sees the forced suffix ", it is.". The model finds "No, it is." very unlikely, but the masked decoder can't know this at the first step. So it gives "No, it is." about 40 %, where the conditioned distribution gives it almost nothing (0.003).
+* `" (7|seven|42)\."`: " seven" is one token. " 7" and " 42" both start with the token for a bare space, which is also the start of all other numbers. At the first step, the mask keeps this token with the mass of *all* numbers. Then it allows only the digits 7 and 4, so the mass of 40 to 49, 400, and more pours into "42" (0.609 against 0.128).
+
+So constrained decoding guarantees the format, not the probabilities. Two practical rules follow: put the important decision late in the format, after the context that it depends on, and keep the format close to the text that the model writes naturally, so the mask rarely has to remove much mass.
 
 <details><summary>🧮 Deep dive: why the per-step mask is biased, and the cost of the mask</summary>
 
@@ -603,7 +655,9 @@ The mask replaces the probability that a valid completion follows, $P(\text{vali
 
 ## 4. Integers: absmax, zero-point, and groups
 
-A weight matrix $W$ of a linear layer has shape `(d_out, d_in)`. Quantization stores it as small integers $q$ and a few float scales. To use it, the kernel dequantizes: $\hat W = (q - z)\cdot \Delta$.
+Why bother? Decoding with a small batch reads every weight from memory once per token, and that reading, not the arithmetic, sets the speed (notebook 11). Store the weights in 4 bits instead of 16 and you read 4 times fewer bytes. The question is how much quality survives.
+
+A weight matrix $W$ of a linear layer has shape `(d_out, d_in)`. Quantization stores it as small integers $q$ and a few float scales. To use it, the kernel dequantizes: $\hat W = (q - z)\cdot \Delta$. Picture a ruler with $2^b$ evenly spaced marks: $\Delta$ is the spacing between marks, $z$ says which mark stands for 0, and each weight snaps to its nearest mark. With 4 bits you get only 16 marks, so *where* you put the ruler matters a lot.
 
 ### 📐 Notation
 
@@ -620,11 +674,23 @@ A weight matrix $W$ of a linear layer has shape `(d_out, d_in)`. Quantization st
 
 **Asymmetric (zero-point):** $\Delta = (\max w - \min w)/(2^b - 1)$, $z = \operatorname{round}(-\min w / \Delta)$, $q = \operatorname{clamp}(\operatorname{round}(w/\Delta) + z, 0, 2^b - 1)$. Here $\min w$ is at most 0 and $\max w$ is at least 0, so that the value 0 is exact.
 
+The two formulas place the ruler differently. Absmax centers it on 0 and stretches it to the largest $|w|$; zero-point stretches it from the smallest to the largest $w$. Here is one row of 8 weights at 3 bits, a row that leans positive, as real rows often do:
+
+![One row of 8 weights on the 3-bit absmax grid and on the 3-bit zero-point grid](figures/17/quant_grids.png)
+
+Absmax has to cover −0.95 to 0.95 even though no weight is below −0.31, so two of its 7 marks are never used and the step is 0.317. Zero-point covers −0.31 to 0.95 with 8 marks and a step of 0.180, and the mean error falls from 0.080 to 0.045. That's the price of one extra stored integer, $z$, per group.
+
 **Storage:** $b$ bits per weight, plus one 16-bit scale (and one $b$-bit zero-point) for each group of $g$ weights. INT4 with $g = 128$ and a zero-point costs $4 + 20/128 = 4.16$ bits per weight.
+
+**Who shares a scale?** This is the other knob, and in practice the bigger one. A single large weight stretches the ruler for every weight that shares its scale:
+
+![Per-tensor, per-channel, and per-group scales on a 4x8 matrix with one large weight](figures/17/scale_granularity.png)
+
+With one scale for the whole tensor, the 1.20 weight forces a step of 0.171 on all 32 weights, and most of them (which are below 0.1) round to 0. Per channel, only its own row suffers. With groups of 4 inputs, only its 4 neighbours do. Smaller groups mean more scales to store, which is what the $20/g$ term in the storage cost counts.
 
 ### ✍️ Exercise 4 ⭐ — quantize along the last dimension
 
-Return `(q, scale, zero)` with shapes `w.shape`, `(n_groups, 1)`, `(n_groups, 1)`. The groups are the rows of the reshaped tensor `groups`.
+Return `(q, scale, zero)` with shapes `w.shape`, `(n_groups, 1)`, `(n_groups, 1)`. The groups are the rows of the reshaped tensor `groups`. The reshape is what makes "per channel" and "per group" the same code: a row of `(d_out, d_in)` reshaped to `(-1, g)` becomes `d_in / g` rows, one for each group, and the right panel of the figure above is just that reshape with $g = 4$.
 
 %% code
 def quantize(w, bits=8, group_size=None, symmetric=True):
@@ -707,7 +773,7 @@ passed(4)
 %% md
 ### 🔬 Test the claim: the scale granularity decides the quality
 
-The cell quantizes each linear weight of SmolLM2 (all 210 linears of the 30 blocks, not the embedding, which the output head shares) and measures the perplexity. "per tensor" uses one scale for the whole matrix. "per channel" uses one scale for each output row.
+The figure above predicts that sharing a scale with fewer weights helps. The cell checks that on the real model: it quantizes each linear weight of SmolLM2 (all 210 linears of the 30 blocks, not the embedding, which the output head shares) and measures the perplexity. "per tensor" uses one scale for the whole matrix. "per channel" uses one scale for each output row.
 
 %% code
 d_model = 576  # in_features of most linears, for the cost of a per-channel scale
@@ -753,17 +819,29 @@ print(
 
 %% md
 **Result.**
-* **INT8 per channel** costs less than 1 % of perplexity. INT8 with one scale for the whole tensor is worse: the largest row sets the step for all rows.
-* **INT4 per channel** is not usable. A zero-point helps, because the weights of a row are not symmetric around 0.
+* **INT8 per channel** costs less than 1 % of perplexity (ratio 1.006). INT8 with one scale for the whole tensor is worse (1.041): the largest row sets the step for all rows, exactly the left panel of the figure.
+* **INT4 per channel** is not usable (2.315 with absmax). A zero-point helps (1.745), because the weights of a row are not symmetric around 0.
 * **Groups** fix a large part of the damage at a small cost in bits. With $g = 32$, the loss of INT4 falls to about 21 %. The scales cost 0.62 bit per weight at $g = 32$ and 0.16 bit at $g = 128$.
-* **INT3** with round-to-nearest (RTN) breaks the model. The next two sections fix much of this without more bits.
+* **INT3** with round-to-nearest (RTN) breaks the model (ratio 7.884). The next two sections fix much of this without spending more bits.
 
-The confidence interval is a paired bootstrap over the 16 windows of 512 tokens.
+The confidence interval is a paired bootstrap over the 16 windows of 512 tokens. All the weight formats of this notebook end up on one chart; it's worth coming back to as you read Sections 5 to 7 (numbers from the 🔬 cells of Sections 4 to 7):
+
+![Perplexity of every weight format in this notebook, with its bits per weight](figures/17/weight_results.png)
+
+Read it in rows of equal storage. At 4.16 bits, RTN gives 33.94, GPTQ 31.99, and AWQ 31.69: same bits, different rounding. At 3.15 bits the gap is far larger. The rest of Part 2 explains where those differences come from.
 
 ---
 ## 5. GPTQ: correct the rounding error with the remaining weights
 
-Round-to-nearest treats each weight alone. But the layer output $W\mathbf{x}$ mixes the weights of a row. GPTQ quantizes the columns of $W$ one after the other. After each column, it changes the columns that are not quantized yet, so that the **output** error stays small.
+Round-to-nearest treats each weight alone: it makes each weight as close as possible to its original. But nobody reads the weights; we read the layer output $W\mathbf{x}$, where each output is a sum over the weights of a row. If two inputs tend to move together, an error in one weight can be cancelled by an opposite error in the other, and RTN never exploits that.
+
+Here is the smallest example. One row with two weights, $\mathbf{w} = (0.45, 1.40)$, two inputs that are strongly correlated, and a grid of integers. The output error of a change $\boldsymbol\delta$ is $\boldsymbol\delta^{\top} H \boldsymbol\delta$, whose equal-error curves are tilted ellipses:
+
+![Two weights with correlated inputs: RTN, the GPTQ round-then-compensate path, and the best grid point](figures/17/gptq_two_weights.png)
+
+RTN goes to the nearest grid point, (0, 1), and pays an error of 0.686, because both weights moved *down*, and with correlated inputs the two errors add up. GPTQ's idea: round $w_1$ first (to 0), then move $w_2$ to the best value given that error (to 1.805, up, to compensate), and only then round $w_2$ (to 2). The error falls to 0.077, close to the best grid point (error 0.067). Note that the GPTQ answer rounds $w_2$ *away* from its nearest integer: that's the whole point.
+
+GPTQ applies this to a full matrix. It quantizes the columns of $W$ one after the other. After each column, it changes the columns that are not quantized yet, so that the **output** error stays small.
 
 ### 📐 Notation
 
@@ -778,8 +856,16 @@ Round-to-nearest treats each weight alone. But the layer output $W\mathbf{x}$ mi
 
 Frantar et al. (2023, §3, Eq. 2) take the update from Optimal Brain Quantization (OBQ). When weight $q$ is rounded, the best change of the other free weights is
 $$\delta_F = -\frac{w_q - \operatorname{quant}(w_q)}{[H_F^{-1}]_{qq}} \cdot (H_F^{-1})_{:,q}.$$
-GPTQ quantizes all rows in the same column order (§4, Step 1). The row $q$ of $H_F^{-1}$, from the diagonal on, is then a row of the Cholesky factor $U$ (§4, Step 3). Algorithm 1 of the paper becomes, for column $j$:
+Read it as "the rounding error, pushed along the direction that $H^{-1}$ says is cheapest". In the two-weight example, this is the step from 1.40 to 1.805.
+
+Why is $H$ the same for every row? $H = 2XX^{\top}$ is built from the inputs only, and every row of $W$ reads the same inputs. So if GPTQ quantizes all rows in the same column order (§4, Step 1), every row needs the same rows of $H_F^{-1}$. Those rows, from the diagonal on, are the rows of the Cholesky factor $U$ (§4, Step 3; the deep dive below shows why). Algorithm 1 of the paper becomes, for column $j$:
 $$e = \frac{W_{:,j} - Q_{:,j}}{U_{jj}}, \qquad W_{:,j:} \leftarrow W_{:,j:} - e\, U_{j,j:}.$$
+
+Here is one such step with real numbers: a 3x4 weight, a factor $U$ from correlated random inputs, and an integer grid to keep the arithmetic readable:
+
+![One GPTQ step: round column 0, then subtract the outer product of the error with row 0 of U](figures/17/gptq_column_step.png)
+
+The error vector $e$ has one entry per row (the middle row was already an integer, so its entry is 0 and its row doesn't change). The outer product $e \otimes U_{0,0:}$ has the shape of the whole matrix, and subtracting it does two things at once: column 0 becomes exactly $q$, and columns 1 to 3 shift to make up for the rounding. Then the loop moves on to column 1, which is now a *different* column from the one you started with.
 
 ### ✍️ Exercise 5 ⭐⭐⭐ — the GPTQ column loop
 
@@ -891,6 +977,8 @@ passed(5)
 %% md
 ### 🔬 Test the claim: GPTQ improves the whole model
 
+The check cell showed that GPTQ cuts the output error of one layer by about 4x (RTN 0.00967, GPTQ 0.00256 on `layers.3.mlp.down_proj`), and on the tiny layer it even found the exact optimum. Does that carry over to the whole model?
+
 `Q.gptq_model_` quantizes the model one decoder layer at a time. The inputs of layer $\ell$ come from the **quantized** layers $0 \dots \ell-1$, as in the GPTQ code, so that each layer also corrects the errors of the layers before it. The calibration set is 8 sequences of 256 tokens. The paper uses 128 segments of 2048 tokens from C4 (§5), so this run is small.
 
 %% code
@@ -908,18 +996,20 @@ for bits in [4, 3]:
     )
 
 %% md
-**Result.** At the same storage, GPTQ removes about a quarter of the excess perplexity of RTN at 4 bits, and more than half at 3 bits. The calibration set here is very small, which limits the gain. The layer objective is a proxy: it ignores how the errors grow through the later layers and the softmax. This is why the gain in perplexity is smaller than the gain in output error of the check cell.
+**Result.** At the same storage, GPTQ removes about a quarter of the excess perplexity of RTN at 4 bits (33.94 to 31.99, against 24.49 for FP32), and more than half at 3 bits (193.06 to 89.90). The calibration set here is very small, which limits the gain.
+
+Why is the gain in perplexity so much smaller than the 4x gain in layer output error? Because the layer objective is a proxy. It measures each layer's output error on the calibration inputs, and it ignores how those errors grow through the later layers and the softmax. GPTQ optimizes the proxy very well; the proxy only partly predicts the model.
 
 ### 🧭 Why this design? From OBQ to GPTQ
 
-**The problem.** OBQ (Frantar et al., 2022) picks the weight with the smallest error next, for each row separately. It must update a different $H_F^{-1}$ for each row, which costs $O(d_{row} \cdot d_{col}^3)$. GPTQ (§3) gives the example that OBQ needs about 1 hour for ResNet-50 (25M parameters) on one GPU.
+**The problem.** OBQ (Frantar et al., 2022) already had the update rule. But it picks the weight with the smallest error next, for each row separately, so each row visits the columns in its own order and needs its own $H_F^{-1}$. That costs $O(d_{row} \cdot d_{col}^3)$. GPTQ (§3) gives the example that OBQ needs about 1 hour for ResNet-50 (25M parameters) on one GPU, which rules out a model with billions of parameters.
 
-**The three changes of GPTQ (§4):**
+**The three changes of GPTQ (§4)** are all about cost, not about a better objective:
 1. **Arbitrary order.** Quantize the columns in a fixed order, the same for all rows. The authors found that the greedy order helps little on large layers. Now $H_F^{-1}$ is the same for all rows, and the cost falls to $O(\max\{d_{row} d_{col}^2, d_{col}^3\})$.
 2. **Lazy batch updates.** Update only a block of $B = 128$ columns at each step, and apply the update to the rest of the matrix once per block. This turns many memory-bound vector updates into matrix multiplications.
 3. **Cholesky form.** Repeated updates of $H^{-1}$ lose precision on large models. All the rows that the algorithm needs are rows of the Cholesky factor of $H^{-1}$, which a stable kernel computes once. A dampening of 1 % of the mean diagonal keeps $H$ positive definite.
 
-**What it does not do.** GPTQ minimizes the error of each layer, not of the model. It needs calibration data and the inverse Hessian of each layer.
+**What it does not do.** GPTQ minimizes the error of each layer, not of the model. It needs calibration data and the inverse Hessian of each layer, a `(d_in, d_in)` matrix, and it can overfit to the calibration text. The bet behind change 1 is that the order of the columns matters little on large layers; Bonus challenge 2 lets you test one alternative order.
 
 <details><summary>🧮 Deep dive: where the OBQ update comes from</summary>
 
@@ -934,7 +1024,9 @@ Thus $\boldsymbol\delta = -\dfrac{w_q - \operatorname{quant}(w_q)}{[H^{-1}]_{qq}
 ---
 ## 6. AWQ: protect the weights that see large activations
 
-Lin et al. (2024, §3.1, Table 1) observe that a small set of weights matters much more than the others. The important weights are not the large ones. They are the input channels with large **activations**. The 🔬 cell tests this first: it keeps 1 % of the input channels of each linear in FP32 and quantizes the rest to INT3 g128. It selects the channels by the mean activation $\overline{|x|}$, by the mean weight $\overline{|w|}$, or at random.
+GPTQ uses the whole Hessian. AWQ starts from a simpler observation about it. The output error that a weight error causes is that error times its input: $(\hat w_j - w_j)\, x_j$. So an error in a weight whose input channel is usually large costs much more than the same error elsewhere. Lin et al. (2024, §3.1, Table 1) turn this into a claim: a small set of weights matters much more than the others, and the important weights are not the large ones but those in the input channels with large **activations**.
+
+The 🔬 cell tests this first: it keeps 1 % of the input channels of each linear in FP32 and quantizes the rest to INT3 g128. It selects the channels by the mean activation $\overline{|x|}$, by the mean weight $\overline{|w|}$, or at random.
 
 %% code
 # mean |x| for each input channel of each linear: {name: (d_in,)}
@@ -975,9 +1067,17 @@ print(
 )
 
 %% md
-**Result.** The observation of the paper holds on SmolLM2. Channels selected by the activation recover most of the loss. Channels selected by the weight size or at random help very little. But a mixed format with 1 % of the columns in FP32 is slow on hardware (§3.1).
+**Result.** The observation of the paper holds on SmolLM2 (numbers from the cell above):
 
-AWQ gets a similar effect without a mixed format. Multiply input channel $j$ of $W$ by $s_j > 1$ and divide the input $x_j$ by $s_j$: the product does not change, but the rounding error of the scaled weights becomes smaller relative to them (§3.2, Eq. 2 and 3). The division by $s$ goes into the operation before the layer (the RMSNorm weight, or the previous linear).
+![Perplexity with 1 % of the channels in FP32, selected by activation, by weight, or at random](figures/17/awq_salient.png)
+
+Keeping the 1 % of channels with the largest activations brings INT3 from 193.06 down to 55.75. Choosing by weight size (179.79) or at random (182.00) barely helps. So the question "which weights matter?" has a clear answer, and it comes from the data, not from the weights.
+
+But a mixed format with 1 % of the columns in FP32 is slow on hardware (§3.1): the kernel has to split every matmul. AWQ gets a similar effect without a mixed format, with a trick that changes nothing mathematically. Multiply input channel $j$ of $W$ by $s_j > 1$ and divide the input $x_j$ by $s_j$: the product $W\mathbf{x}$ doesn't change, but the scaled weights are bigger relative to the grid, so their rounding error becomes smaller relative to them (§3.2, Eq. 2 and 3):
+
+![The grid that a salient weight sees with s = 1 and with s = 2](figures/17/awq_scaling.png)
+
+With $s = 1$, a weight of 0.13 in a group whose largest weight is 1 sits between the marks 0 and 0.333 and rounds to 0: an error of 0.13, the full weight. With $s = 2$, it becomes 0.26 before rounding, rounds to the mark 0.333, and becomes 0.167 after the division: an error of 0.037. As long as the group maximum doesn't change, the salient weight effectively sees a grid twice as fine. The division by $s$ costs nothing at run time either: it goes into the operation before the layer (the RMSNorm weight, or the previous linear).
 
 ### 📐 Notation
 
@@ -988,11 +1088,11 @@ AWQ gets a similar effect without a mixed format. Multiply input channel $j$ of 
 | $\alpha$ | the strength of the scaling, $\mathbf{s} = \bar{\mathbf{x}}^{\alpha}$ | $0, \tfrac1{20}, \dots, \tfrac{19}{20}$ |
 | $L(\mathbf{s})$ | $\lVert Q(W \operatorname{diag}(\mathbf{s}))\operatorname{diag}(\mathbf{s})^{-1}X - WX \rVert$ (Eq. 4) | scalar |
 
-The search space is $\mathbf{s} = \bar{\mathbf{x}}^{\alpha}$ with a grid search for $\alpha$ in $[0, 1]$ (Eq. 5). The reference code (`llm-awq`, `auto_scale.py`) uses 20 grid points and normalizes $\mathbf{s}$ by $\sqrt{\max \mathbf{s} \cdot \min \mathbf{s}}$.
+Which $\mathbf{s}$? Scaling every channel by a lot doesn't work: if the scaled weight becomes the largest of its group, the step $\Delta$ grows for all its neighbours, and they pay for it. So AWQ searches a one-number family: $\mathbf{s} = \bar{\mathbf{x}}^{\alpha}$, with a grid search for $\alpha$ in $[0, 1]$ (Eq. 5). $\alpha = 0$ is plain RTN; $\alpha = 1$ scales each channel by its full mean activation. The reference code (`llm-awq`, `auto_scale.py`) uses 20 grid points and normalizes $\mathbf{s}$ by $\sqrt{\max \mathbf{s} \cdot \min \mathbf{s}}$.
 
 ### ✍️ Exercise 6 ⭐⭐ — the AWQ grid search
 
-`Ws` is a list of weights that read the same input `X` (for example `q_proj`, `k_proj`, `v_proj`). They share one scale. Measure the loss as the mean squared error of all their outputs together.
+`Ws` is a list of weights that read the same input `X` (for example `q_proj`, `k_proj`, `v_proj`). They must share one scale, because the division by $\mathbf{s}$ goes into the one RMSNorm that feeds all three. Measure the loss as the mean squared error of all their outputs together.
 
 %% code
 def awq_search(Ws, X, quant_fn, n_grid=20):
@@ -1067,7 +1167,9 @@ passed(6)
 %% md
 ### 🔬 Test the claim: AWQ improves the whole model
 
-`Q.awq_model_` runs the search for the four groups of each block, as `llm-awq` does for Llama: q/k/v (after `input_layernorm`), gate/up (after `post_attention_layernorm`), `down_proj` (after `up_proj`), and `o_proj` (after `v_proj`). `llm-awq` scales `o_proj` only if `v_proj` and `o_proj` have the same shape. With grouped-query attention (3 key/value heads, 9 query heads) they do not, so `o_proj` gets plain RTN here. This implementation also leaves out the weight clipping of AWQ (§3.2).
+On one layer, the check cell found $\alpha = 0.30$ and an output error at 61 % of RTN. Now the whole model.
+
+`Q.awq_model_` runs the search for the four groups of each block, as `llm-awq` does for Llama. Each group is a set of linears together with the operation in front of them that can absorb the $1/\mathbf{s}$: q/k/v (after `input_layernorm`), gate/up (after `post_attention_layernorm`), `down_proj` (after `up_proj`), and `o_proj` (after `v_proj`). `llm-awq` scales `o_proj` only if `v_proj` and `o_proj` have the same shape. With grouped-query attention (3 key/value heads, 9 query heads) they don't, so `o_proj` gets plain RTN here. This implementation also leaves out the weight clipping of AWQ (§3.2).
 
 %% code
 for bits in [4, 3]:
@@ -1089,25 +1191,31 @@ ratio, ci_low, ci_high = ratio_ci(results["AWQ INT4 g128"], results["GPTQ INT4 g
 print(f"\nINT4 g128, AWQ / GPTQ perplexity: {ratio:.3f} [{ci_low:.3f}, {ci_high:.3f}]")
 
 %% md
-**Result.** Both methods improve on RTN at the same storage. AWQ needs no inverse Hessian and no weight updates: one mean per channel and a grid search. At 4 bits, the two are equal within the paired interval. At 3 bits, AWQ is better in this small test. Real toolkits combine the ideas: for example, AWQ scales followed by GPTQ rounding.
+**Result.** Both methods improve on RTN at the same storage: at 4 bits, 33.94 becomes 31.99 (GPTQ) or 31.69 (AWQ); at 3 bits, 193.06 becomes 89.90 or 71.76. At 4 bits, the two are equal within the paired interval (AWQ / GPTQ = 0.990, interval [0.971, 1.014]). At 3 bits, AWQ is better in this small test.
+
+That's remarkable given how much less AWQ does: no inverse Hessian and no weight updates, just one mean per channel and a grid search over one number. Real toolkits combine the ideas: for example, AWQ scales followed by GPTQ rounding.
 
 ### 🧭 Why this design? Scale, do not mix formats
 
 **The problem.** Lin et al. (§3.1) find that FP16 for 1 % of the salient channels fixes INT3 almost completely (Table 1). A mixed-precision kernel is slow.
 
-**The idea (§3.2).** If $s > 1$ multiplies one weight and the group maximum does not change, the step $\Delta$ stays the same, and the relative error of that weight falls by $1/s$ (Eq. 3). A large $s$ raises the maximum of the group and hurts the other weights. Table 2 of the paper shows the best perplexity at $s = 2$ for a fixed scale on OPT-6.7B. The search over $\alpha$ finds this balance for each layer.
+**The idea (§3.2).** If $s > 1$ multiplies one weight and the group maximum doesn't change, the step $\Delta$ stays the same, and the relative error of that weight falls by $1/s$ (Eq. 3). That's the figure above. A large $s$ raises the maximum of the group and hurts the other weights. Table 2 of the paper shows the best perplexity at $s = 2$ for a fixed scale on OPT-6.7B. The search over $\alpha$ finds this balance for each layer.
 
-**Why the activations.** The output error of input channel $j$ is the weight error times $x_j$. Channels with large $|x_j|$ multiply their weight error the most. This is the same idea as the Hessian of GPTQ, whose diagonal is $2\sum_t x_{j,t}^2$, in a much simpler form.
+**Why the activations.** The output error of input channel $j$ is the weight error times $x_j$. Channels with large $|x_j|$ multiply their weight error the most. This is the same idea as the Hessian of GPTQ, whose diagonal is $2\sum_t x_{j,t}^2$, in a much simpler form: AWQ keeps only (a cousin of) the diagonal and throws away the correlations between channels that GPTQ exploits.
 
-**Less overfitting.** AWQ uses only the mean $|x|$ of each channel, not a regression. The authors claim that this makes it depend less on the calibration set (§3.2, "Advantages").
+**Less overfitting.** AWQ uses only the mean $|x|$ of each channel, not a regression. The authors claim that this makes it depend less on the calibration set (§3.2, "Advantages"). This notebook doesn't test that claim.
 
 ---
 ## 7. FP8 and NVFP4
 
-Floating-point formats give each value its own exponent. Their steps grow with the size of the value, which suits weights with a bell-shaped distribution. Notebook 11 built the formats. Here they act on the whole model:
+An integer grid has equal steps everywhere. A floating-point format gives each value its own exponent, so its steps grow with the size of the value: fine near 0, coarse at the edges. That suits weights with a bell-shaped distribution, where most values are small and only a few are large. Here are the two 4-bit grids side by side, both scaled to the same maximum of 6:
+
+![The E2M1 grid of FP4 against the uniform INT4 grid](figures/17/fp4_grid.png)
+
+Both have 15 distinct values. FP4 puts 7 of them within ±1.5 and only steps of 2 between 4 and 6; INT4 spaces them 0.857 apart all the way. Which grid wins depends on how many weights land near the edges, which is an empirical question. Notebook 11 built the formats. Here they act on the whole model:
 * **FP8 E4M3** with one float scale for each output row: the L40S has FP8 Tensor Cores for this format.
 * **NVFP4**: E2M1 values (±0, 0.5, 1, 1.5, 2, 3, 4, 6), one E4M3 scale for each block of 16 values, and one FP32 scale for the tensor (NVIDIA, 2025, Appendix B). This is 4.5 bits per value. Blackwell GPUs compute in it. Here it is emulated.
-* **INT4 with the same storage**: a uniform grid $-7 \dots 7$, with E4M3 block scales of 16 and one FP32 tensor scale. This control shows the effect of the grid alone.
+* **INT4 with the same storage**: a uniform grid $-7 \dots 7$, with E4M3 block scales of 16 and one FP32 tensor scale. This is the control: it has the same bits and the same scales as NVFP4, so any difference between the two comes from the shape of the grid alone.
 
 %% code
 fp_configs = [
@@ -1142,14 +1250,20 @@ del all_weights
 
 %% md
 **Result.**
-* **FP8 E4M3** costs about 2 % of perplexity, more than INT8 per channel (Section 4). E4M3 has 3 mantissa bits: its relative step is $2^{-3}$, and INT8 has a step of $1/127$ of the row maximum. FP8 is popular because the Ada and Hopper Tensor Cores compute in it directly, also for the activations.
-* **NVFP4** is much better than INT4 per channel and in the range of INT4 g32 from Section 4, with fewer bits.
-* The FP4 grid and the INT4 grid with the same block scales give a similar perplexity. The INT4 grid has the smaller weight error on this model. The paired interval of the ratio contains 1, so this test shows no clear difference. The advantage of FP4 is mainly in hardware: Blackwell Tensor Cores compute NVFP4 directly.
+* **FP8 E4M3** costs about 2 % of perplexity, more than INT8 per channel (Section 4). E4M3 has 3 mantissa bits: its relative step is $2^{-3}$, and INT8 has a step of $1/127$ of the row maximum. So for the large weights of a row, FP8 is far coarser. FP8 is popular anyway because the Ada and Hopper Tensor Cores compute in it directly, also for the activations.
+* **NVFP4** (30.13) is much better than INT4 per channel and in the range of INT4 g32 from Section 4 (29.64), with fewer bits. Most of that comes from the small blocks of 16, as the next point shows.
+* The FP4 grid and the INT4 grid with the same block scales give a similar perplexity (30.13 against 30.44). The INT4 grid even has the smaller weight error on this model (0.0887 against 0.0947). The paired interval of the ratio contains 1, so this test shows no clear difference. The advantage of FP4 is mainly in hardware: Blackwell Tensor Cores compute NVFP4 directly.
 
 ---
 ## 8. Activations and outlier features
 
-Weight-only quantization saves memory and bandwidth, which is the main cost of decoding with a small batch (notebook 11). To use INT8 or FP8 **Tensor Cores**, the activations must be quantized too ("W8A8"). Activations are harder. Dettmers et al. (2022) found **outlier features**: a few hidden dimensions with very large values in most tokens.
+Weight-only quantization saves memory and bandwidth, which is the main cost of decoding with a small batch (notebook 11). But the arithmetic still happens in 16-bit floats, after dequantization. To use the INT8 or FP8 **Tensor Cores**, which are faster, both inputs of the matmul must be low-precision: the activations must be quantized too ("W8A8").
+
+Activations are harder than weights, for two reasons. You can't quantize them ahead of time, because they depend on the input. And they have **outlier features**, found by Dettmers et al. (2022): a few hidden dimensions with very large values in most tokens. Here is why one outlier is so damaging (an illustration with made-up numbers):
+
+![One outlier dimension sets the INT8 step of its token, so the normal values get only a few levels](figures/17/outlier_scale.png)
+
+With one scale per token, the step is the token's largest value divided by 127. If one dimension holds 20.0 and the rest are around ±0.1, the step is 0.157, bigger than most of the normal values. They round to −1, 0, or +1 steps: 3 levels where INT8 promised 255. The outlier itself is stored perfectly; everything else is destroyed.
 
 The cell applies the criteria of LLM.int8() (§4.1) to the inputs of the attention projections of SmolLM2: a dimension with a magnitude of at least 6, in at least 25 % of the layers, and in at least 6 % of the tokens.
 
@@ -1186,9 +1300,9 @@ plt.tight_layout()
 plt.show()
 
 %% md
-SmolLM2-135M has one systematic outlier dimension in the attention inputs. Dettmers et al. report a phase shift at about 6.7B parameters, after which the outliers occur in all layers (§1, §4.1, Figure 3). Thus a small model shows the effect only in part.
+SmolLM2-135M has one systematic outlier dimension in the attention inputs: dimension 247, large in 47 % of the layers and 97 % of the tokens. The bar chart shows it as the lone spike, while the median $|x|$ over all dimensions is 0.097. Dettmers et al. report a phase shift at about 6.7B parameters, after which the outliers occur in all layers (§1, §4.1, Figure 3). So a small model shows the effect only in part.
 
-Is the dimension important? §4.2 of the paper sets the outlier features to zero at the input of the attention projections and compares with random dimensions. The cell does the same for the q, k, and v inputs of all layers.
+A tempting idea is to just clip the outlier. Is the dimension important, or is it noise? §4.2 of the paper sets the outlier features to zero at the input of the attention projections and compares with random dimensions. The cell does the same for the q, k, and v inputs of all layers.
 
 %% code
 def zero_dims_ppl(dims):
@@ -1221,11 +1335,11 @@ for dim in random.Random(0).sample(normal_dims, 3):
 del qkv_in, large
 
 %% md
-**Result.** One dimension out of 576 carries information that the model cannot lose. A random dimension costs almost nothing. This dimension is also the one that makes the activations hard to quantize with one scale per token: its value sets the scale, and the other 575 values of the token get few levels.
+**Result.** One dimension out of 576 carries information that the model can't lose: zeroing it takes the perplexity from 21.32 to 471.96. A random dimension costs almost nothing (21.31 to 21.38). So clipping is out. And this same dimension is the one that makes the activations hard to quantize with one scale per token: its value sets the scale, and the other 575 values of the token get few levels, as in the illustration above.
 
 ### 🔬 Test the claim: per-token scales and fewer bits
 
-W8 is INT8 per channel for the weights. The activations get INT8 with one scale per tensor, one scale per token, INT4 per token, or FP8 E4M3 per token.
+How bad is it in practice, and which scale granularity copes? W8 is INT8 per channel for the weights (almost free, from Section 4), so any loss here comes from the activations. They get INT8 with one scale per tensor, one scale per token, INT4 per token, or FP8 E4M3 per token.
 
 %% code
 small = eval_ids[:4096]
@@ -1246,9 +1360,15 @@ for name, act_quantizer in [
             print(f"{name:30s} {ppl_of(nll(ids=small)):10.2f}")
 
 %% md
-**Result.** INT8 with one scale for all activations doubles the perplexity. One scale per token is much better. INT4 activations destroy the model. FP8 per token is better than INT8 per token here, because the large values of a token get a large step and the small values keep a small step.
+**Result.** INT8 with one scale for all activations almost doubles the perplexity (20.84 to 39.07): the largest outlier in the whole batch sets the step for everyone. One scale per token is much better (22.09). INT4 activations destroy the model (15077.79). FP8 per token is better than INT8 per token here (21.18): its steps grow with the value, so the outlier of a token gets a large step and the small values keep a small step, which is exactly the problem of the illustration solved by the shape of the grid.
 
 ### ✍️ Exercise 6b ⭐⭐ — LLM.int8(): mixed-precision decomposition
+
+FP8 is one answer. LLM.int8() is another: if a few dimensions ruin INT8, take them out of the INT8 product and do them in float. That sounds as if it should break the matmul, but it doesn't, because a matrix product is a sum over the input dimension, and you can split a sum anywhere:
+
+![LLM.int8(): the outlier input column of X and the same column of W in float, the rest in INT8, and the two results added](figures/17/llm_int8_split.png)
+
+The important detail is in the colors: input dimension $j$ is a *column* of $X$ and also a *column* of $W$ (both have $d_{in}$ columns), so the red column is taken from both. The two partial products have the same shape `(n, d_out)` and simply add up.
 
 `Q.int8_matmul(X, W)` computes $XW^{\top}$ with vector-wise INT8: one scale for each row of $X$ (token) and one for each row of $W$ (output channel), and an exact integer sum (Dettmers et al., 2022, §3.1, Eq. 7). LLM.int8() (§3.2, Eq. 8) takes the input dimensions with an outlier (a value with magnitude $\ge \alpha = 6$ in any token) out of the INT8 product and multiplies them in float.
 
@@ -1308,7 +1428,7 @@ passed("6b")
 %% md
 ### 🔬 Test the claim: the decomposition recovers the INT8 loss
 
-The cell computes each linear of SmolLM2 (not the output head) as a vector-wise INT8 product, then as LLM.int8(). It also counts the share of input dimensions that stay in float.
+The check cell showed an about 11x smaller error on a synthetic matrix (0.0338 to 0.0030). The cell below computes each linear of SmolLM2 (not the output head) as a vector-wise INT8 product, then as LLM.int8(). It also counts the share of input dimensions that stay in float, because that share decides whether the trick is still fast.
 
 %% code
 float_share = []  # for each call of a linear: the share of input dims in float
@@ -1338,12 +1458,18 @@ print(
 )
 
 %% md
-**Result.** LLM.int8() recovers most of the loss of plain INT8. In most linears, no input dimension stays in float. But in one linear, about 70 % of the dimensions stay in float: the `down_proj` of the last layer has very large activations in SmolLM2. A real kernel then does much of the work in float, and the speed-up is lost. This is one reason why later methods move the difficulty instead of splitting it: SmoothQuant (Xiao et al., 2023, §4, Eq. 4) divides the activations of each channel by $s_j = \max|X_j|^{\alpha}/\max|W_j|^{1-\alpha}$ and multiplies the weights by it, with $\alpha = 0.5$ for most models. Rotation methods (notebook 26) spread an outlier over all dimensions.
+**Result.** LLM.int8() recovers most of the loss of plain INT8 (22.15 to 21.16, against 20.84 for FP32). In most linears, no input dimension stays in float (median 0 %). But in one linear, about 70 % of the dimensions stay in float: the `down_proj` of the last layer has very large activations in SmolLM2. A real kernel then does much of the work in float, and the speed-up is lost.
+
+This is one reason why later methods *move* the difficulty instead of splitting it out. SmoothQuant (Xiao et al., 2023, §4, Eq. 4) uses the same invariance as AWQ, but in the opposite direction: it divides the activations of each channel by $s_j = \max|X_j|^{\alpha}/\max|W_j|^{1-\alpha}$ and multiplies the weights by it, with $\alpha = 0.5$ for most models. Weights are easy to quantize and activations are hard, so it hands some of the activations' range to the weights. A toy example with 4 channels:
+
+![SmoothQuant with alpha = 0.5 on 4 channels: the activation outlier shrinks and the weights grow to meet it](figures/17/smoothquant.png)
+
+Before, channel 2's activations reach 30, while the others stay near 1: the activation range spans a factor of 37.5. After, with $\alpha = 0.5$, each channel's activation and weight maxima become equal (both $\sqrt{\max|X_j| \cdot \max|W_j|}$), and the activation range shrinks to a factor of 6.7. The weights got harder, but weights tolerate it better. Rotation methods (notebook 26) go one step further and spread an outlier over all dimensions.
 
 ---
 ## 9. KV cache quantization
 
-During decoding, each token stores its keys and values in all layers. For long contexts, this KV cache becomes larger than the weights (notebook 18). The bytes for each token are:
+During decoding, each token stores its keys and values in all layers, and every later step reads all of them back. For long contexts and large batches, this KV cache becomes larger than the weights (notebook 18), so it's the next thing to shrink. The bytes for each token are:
 $$2 \cdot L \cdot h_{kv} \cdot d_k \cdot \frac{b}{8} \;+\; \text{scales}.$$
 
 %% code
@@ -1365,7 +1491,15 @@ for name, bits, group_size in [
     )
 
 %% md
-Keys and values have different statistics. Liu et al. (2024, KIVI, §3.2) find that keys have fixed channels with large magnitudes, and values have no such pattern. Thus KIVI quantizes **keys per channel** (one scale for each channel, over a group of tokens) and **values per token** (one scale for each token, over its channels).
+For SmolLM2, INT4 with groups of 32 takes 32k tokens of cache from 720 MiB to 225 MiB, 3.2x smaller (the scales are why it isn't 4x).
+
+The new question is the one from Section 4: who shares a scale? A cache tensor of one head is a `(T, d_k)` grid, tokens by channels, so there are two natural choices: one scale per row (token) or one per column (channel). Keys and values turn out to want different answers. Liu et al. (2024, KIVI, §3.2) find that keys have fixed channels with large magnitudes, and values have no such pattern. Here is what an outlier channel does to each choice (an illustration with made-up keys):
+
+![Keys with one large channel, quantized per token (rows share a scale) and per channel (columns share a scale over 4 tokens)](figures/17/kv_axes.png)
+
+On the left, each row has its own scale, but every row contains the large channel 4, so every row gets a coarse step (0.58 to 1.09 at 4 bits), and the small channels lose their detail. That's the outlier problem of Section 8 again, inside the cache. On the right, each column gets its own scale over a group of 4 tokens, so channel 4 has a coarse step and the others keep a fine one.
+
+So KIVI quantizes **keys per channel** (one scale for each channel, over a group of tokens) and **values per token** (one scale for each token, over its channels).
 
 ### 📐 Notation
 
@@ -1378,7 +1512,7 @@ Keys and values have different statistics. Liu et al. (2024, KIVI, §3.2) find t
 
 ### ✍️ Exercise 7 ⭐⭐ — quantize the keys per channel
 
-For each group of `group_size` tokens, quantize each channel with its own asymmetric scale. Use your `fake_quant` of Exercise 4 with `group_size=None` and `symmetric=False`. It uses one scale for each row of the **last** dimension.
+For each group of `group_size` tokens, quantize each channel with its own asymmetric scale: the right panel of the figure. Use your `fake_quant` of Exercise 4 with `group_size=None` and `symmetric=False`. It uses one scale for each row of the **last** dimension, and in `x` of shape `(B, H, T, D)` the last dimension is the channels. So called directly, it gives the *left* panel. You need to make the tokens the last dimension first.
 
 %% code
 def kv_quant_per_channel(x, bits, group_size=32):
@@ -1439,7 +1573,9 @@ passed(7)
 %% md
 ### 🔬 Test the claim: keys per channel, values per token
 
-The cell quantizes only the keys or only the values of all layers of SmolLM2 (the keys after RoPE, as the cache stores them) and measures the perplexity. `Q.kv_quantized` registers an attention function in `transformers` that fake-quantizes $K$ and $V$ before the attention. It quantizes all tokens of the window in the same way. KIVI keeps the newest tokens (the "residual" part, §3.3) in full precision, which this test does not do. The last row quantizes both: keys per channel and values per token.
+The check cell confirmed the illustration on synthetic keys: with one large channel, the error of the normal channels is about 9x smaller per channel than per token (0.0666 against 0.6201). Does real SmolLM2 cache data behave the same way?
+
+The cell quantizes only the keys or only the values of all layers of SmolLM2 (the keys after RoPE, as the cache stores them) and measures the perplexity. Quantizing one tensor at a time tells us which tensor is sensitive to which axis. `Q.kv_quantized` registers an attention function in `transformers` that fake-quantizes $K$ and $V$ before the attention. It quantizes all tokens of the window in the same way. KIVI keeps the newest tokens (the "residual" part, §3.3) in full precision, which this test does not do. The last rows quantize both: keys per channel and values per token.
 
 %% code
 def kv_quantizer(bits, axis):
@@ -1470,20 +1606,24 @@ for bits in [4, 2]:
     print(f"INT{bits}: K per channel and V per token together: perplexity {ppl:.2f}")
 
 %% md
-**Result.** At 8 bits, all choices are free. At 4 and 2 bits, the keys need per-channel scales: per token, 2-bit keys destroy the model. The values prefer per-token scales at 2 bits. This is the design of KIVI. With INT4 keys per channel and INT4 values per token together, the KV cache is about 3 times smaller (the table before the exercise) for a small loss of perplexity. INT2 for both costs much more without the full-precision residual of KIVI. Notebook 18 uses `Q.kv_bytes_per_token` for its memory budget.
+**Result.** At 8 bits, all choices are free (20.84 to 20.85). At 4 and 2 bits, the picture matches KIVI (numbers from the cell above):
+
+![Perplexity with only K or only V quantized, per token and per channel, at INT4 and INT2](figures/17/kv_results.png)
+
+The keys need per-channel scales: per token, 2-bit keys destroy the model (632.28, against 35.29 per channel). The values go the other way and prefer per-token scales at 2 bits (25.25 against 30.01). This is the design of KIVI. With INT4 keys per channel and INT4 values per token together, the perplexity goes from 20.84 to 21.30 and the KV cache is about 3 times smaller (the table before the exercise). INT2 for both (53.75) costs much more without the full-precision residual of KIVI. Notebook 18 uses `Q.kv_bytes_per_token` for its memory budget.
 
 ### 🧭 Why this design? Different axes for keys and values
 
-**The problem.** A KV cache grows by one token at each step. A per-token scale is easy: each new token gets its own scale. A per-channel scale needs a group of tokens before it can be computed.
+**The problem.** A KV cache grows by one token at each step. A per-token scale is easy: each new token gets its own scale the moment it arrives. A per-channel scale needs a group of tokens before it can be computed, so the newest tokens can't be quantized yet.
 
-**The KIVI answer (§3.2 and §3.3).** The keys are multiplied by the queries over the channel dimension. An outlier channel in the keys acts like the outlier features of Section 8, so per-token scales fail. The values are mixed over the token dimension by the attention weights, and the error of each token is spread over the output. Thus per-token scales for values confine the error to each token. KIVI keeps the newest, incomplete group of keys in full precision, and quantizes a group when it has $G$ tokens.
+**The KIVI answer (§3.2 and §3.3).** The keys are multiplied by the queries over the channel dimension. An outlier channel in the keys acts like the outlier features of Section 8, so per-token scales fail. The values are mixed over the token dimension by the attention weights, and the error of each token is spread over the output. So per-token scales for values confine the error to each token, instead of letting one outlier channel spoil every token. KIVI keeps the newest, incomplete group of keys in full precision, and quantizes a group when it has $G$ tokens.
 
 **In vLLM.** The flag `--kv-cache-dtype fp8` stores the KV cache in FP8 with per-tensor scales. The 🖥️ cell uses it.
 
 ---
 ## 10. 🖥️ On a GPU
 
-The first cell measures the speed of the integer and FP8 Tensor Cores of the L40S for a decode-sized and a prefill-sized product. The second cell runs the sampler, structured output, and FP8 quantization in vLLM.
+Everything above measured quality, because fake quantization can't measure speed. These two cells close that gap on real hardware. The first measures the speed of the integer and FP8 Tensor Cores of the L40S for a decode-sized product (32 tokens) and a prefill-sized one (4096 tokens); expect the low-precision gain to show mostly at prefill size, where the arithmetic, not the memory, is the limit. The second cell runs the sampler, structured output, and FP8 quantization in vLLM, with the same pattern as Section 3.
 
 %% code gpu
 # Needs: 1 NVIDIA GPU with INT8 and FP8 Tensor Cores (L40S, sm_89). Only torch with CUDA.

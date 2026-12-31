@@ -1,9 +1,11 @@
 %% md
 # 20 — Multi-GPU and multi-node serving with `vllm serve`
 
-One GPU has a limit on memory and on speed. A 32B model in BF16 has 65.5 GB of weights, and an L40S has 48 GB. To serve such a model, or to serve more users, you use several GPUs. The GPUs must then exchange data. The cost of this exchange decides which layout wins.
+Sooner or later one GPU isn't enough. Qwen2.5-32B in BF16 has 65.5 GB of weights, and an L40S has 48 GB of memory, so the model simply doesn't fit. Even when a model fits, one GPU may not serve enough users, or answer fast enough. So you spread the work over several GPUs.
 
-In this notebook you build the communication patterns of distributed inference on CPU processes, measure their cost, and predict which layout wins on a given network. The 🖥️ lab then runs the same layouts with `vllm serve` on two GPU nodes and measures them.
+The catch is that the GPUs now have to talk to each other, and talking is slow compared with computing. Every way of splitting the work sends a different amount of data, at different moments, over a link that may be a fast NVLink inside one server or a 5 Gbps network cable between two. That cost, more than anything else, decides which layout wins. This notebook is about learning to predict it.
+
+You'll build the communication patterns of distributed inference yourself, on CPU processes, measure what they cost, and use a simple cost model to predict which layout wins on a given network. The 🖥️ lab at the end then runs the same layouts with `vllm serve` on two GPU nodes, so you can check the predictions against reality.
 
 | # | Exercise | Difficulty | Used again in |
 |---|---|---|---|
@@ -23,7 +25,7 @@ In this notebook you build the communication patterns of distributed inference o
 * 💡 The **Hint** dropdowns help when you are stuck. The **Solution** dropdown is the last resort.
 * Each major idea has four parts: 📐 **Notation**, 🧭 **Why this design?**, 🧮 **Deep dive** (collapsed), and 🔬 **Test the claim**.
 
-**How the processes run.** `llmlab.collectives.run_procs(fn, p, payload)` copies the source of `fn` (and of the functions that you list in `deps`) into a script file in `data/20_scratch/`. Then it starts `p` Python processes on that script. The processes connect with `torch.distributed` and the `gloo` backend, which runs on CPU. They find each other through a file (a `FileStore`), and gloo uses only the loopback interface. A GPU cluster runs the same code with the `nccl` backend.
+**How the processes run.** You don't need GPUs to learn how GPUs talk. `llmlab.collectives.run_procs(fn, p, payload)` copies the source of `fn` (and of the functions that you list in `deps`) into a script file in `data/20_scratch/`, then starts `p` Python processes on that script. The processes connect with `torch.distributed` and the `gloo` backend, which runs on CPU. They find each other through a file (a `FileStore`), and gloo uses only the loopback interface. On a GPU cluster, exactly the same code runs with the `nccl` backend; only the speed changes.
 
 **Main sources.** Thakur, Rabenseifner, and Gropp, 2005 (collectives and the α-β model). Shoeybi et al., 2019 (Megatron-LM). Huang et al., 2019 (GPipe). Narayanan et al., 2021 (Megatron-LM at scale). Liu, Zaharia, and Abbeel, 2023 (Ring Attention). Zhong et al., 2024 (DistServe). Patel et al., 2024 (Splitwise). The vLLM documentation for the flags. The full list is at the end. The CPU part of the notebook runs in about one minute.
 
@@ -48,12 +50,16 @@ device = setup(seed=0)
 ---
 ## 1. The big picture: why more than one GPU, and what it costs
 
-There are two reasons to use more than one GPU:
+There are two reasons to reach for a second GPU, and they lead to different designs:
 
-1. **The model does not fit.** Qwen2.5-32B-Instruct has 32.76 billion parameters (65.5 GB in BF16). One L40S has 48 GB. The model must be split.
-2. **One GPU is not fast enough.** More users, longer prompts, or a lower latency target need more compute and more memory bandwidth.
+1. **The model doesn't fit.** Qwen2.5-32B-Instruct has 32.76 billion parameters, 65.5 GB in BF16. One L40S has 48 GB. Some part of the model has to live somewhere else.
+2. **One GPU isn't fast enough.** More users, longer prompts, or a tighter latency target need more compute and more memory bandwidth than one card has.
 
-Each way to split the work moves different data between the GPUs:
+There are several ways to split the work, and the important difference between them is *what has to cross the link, and how often*. Here are the six layouts of this notebook on two GPUs:
+
+![Six layouts on 2 GPUs: what each GPU holds and what crosses the link between them](figures/20/layouts_overview.png)
+
+Read each panel as "what's in each box" and "what travels along the arrow". Replicas send nothing, because each GPU has the whole model. Tensor parallelism is at the other extreme: each GPU has half of *every* weight, so the two halves must be combined inside every layer. The other layouts sit in between. The same information as a table, with the section that builds each layout:
 
 | Layout | What each GPU holds | What moves between GPUs, for each forward pass | Section |
 |---|---|---|---|
@@ -64,13 +70,17 @@ Each way to split the work moves different data between the GPUs:
 | **Context parallelism** (CP) | a part of the sequence | the key and value blocks, around a ring | 6 |
 | **Disaggregation** (P/D) | a prefill worker or a decode worker | the KV cache of each request, once | 8 |
 
-The GPUs of this series are L40S cards with one GPU on each node. Thus all of this traffic goes over the network between two nodes. The rest of the notebook measures what that costs.
+The GPUs of this series are L40S cards with one GPU on each node. So all of this traffic goes over the network between two machines, which is the slowest link you'll meet. The rest of the notebook measures what that costs, starting with the cost of a single message.
 
 %% md
 ---
 ## 2. Collectives and the α-β cost model
 
-A **collective** is a communication step in which all ranks of a group take part. A **rank** is one process, usually one GPU.
+When many GPUs cooperate, they rarely send one-off messages. They run a few standard group operations, called **collectives**, in which every **rank** of a group takes part (a rank is one process, usually one GPU). You only need four of them, plus plain send and receive:
+
+![All-reduce, reduce-scatter, all-gather, and all-to-all on 3 ranks: inputs and outputs](figures/20/collectives.png)
+
+The colors show where each piece of data came from. An **all-reduce** leaves the full sum on every rank. A **reduce-scatter** does the same addition but leaves each rank with only one part of the sum. An **all-gather** is the opposite of a scatter: each rank contributes one part, and everyone ends up with all parts. An **all-to-all** is a transpose: rank $r$ has a separate block for each rank $q$, and every block goes to its destination. Notice that a reduce-scatter followed by an all-gather gives exactly an all-reduce. The ring algorithm below uses this.
 
 | Collective | Input on rank $r$ | Output on rank $r$ | Used by |
 |---|---|---|---|
@@ -91,9 +101,13 @@ A **collective** is a communication step in which all ranks of a group take part
 | $\gamma$ | the time to add one byte of data on one rank | s/byte |
 | $T(n) = \alpha + n\beta$ | the time of one message of $n$ bytes | seconds |
 
-Thakur, Rabenseifner, and Gropp (2005, §3) write: "the time taken to send a message between any two nodes can be modeled as α + nβ, where α is the latency (or startup time) per message, independent of message size, β is the transfer time per byte". The model also assumes that a rank can send one message and receive one message at the same time.
+To compare layouts, we need a price for a message. The classic model is about as simple as it can be. Thakur, Rabenseifner, and Gropp (2005, §3) write: "the time taken to send a message between any two nodes can be modeled as α + nβ, where α is the latency (or startup time) per message, independent of message size, β is the transfer time per byte". The model also assumes that a rank can send one message and receive one message at the same time.
+
+Think of it like shipping a parcel: there's a fixed fee per parcel ($\alpha$), however small, plus a price per kilogram ($n\beta$). Small messages are all fee; large messages are all weight. That one observation explains most of this notebook. It's a model, not a law: it ignores congestion, the time to copy data into place, and the fact that a busy machine is slower. The 🔬 cells below check how far it gets you.
 
 ### The links of this series
+
+What changes from one machine to another is the values of $\alpha$ and $\beta$. Here are the bandwidths of the links that this series uses:
 
 | Link | Bandwidth in one direction | Source |
 |---|---|---|
@@ -102,22 +116,22 @@ Thakur, Rabenseifner, and Gropp (2005, §3) write: "the time taken to send a mes
 | EFA, 100 Gbps (`g6e.12xlarge`) | 12.5 GB/s | `aws ec2 describe-instance-types` |
 | Ethernet, 5 Gbps baseline (`g6e.2xlarge`) | 0.625 GB/s (2.5 GB/s in a burst of 20 Gbps) | `aws ec2 describe-instance-types` |
 
-The L40S has no NVLink. On a `g6e.2xlarge` node, the only GPU talks to the GPU of another node through the CPU, the PCIe bus, and a TCP connection. EFA (Elastic Fabric Adapter) is the AWS network interface for HPC and ML. It uses the Scalable Reliable Datagram (SRD) protocol, and NCCL uses it through libfabric and the `aws-ofi-nccl` plugin. A `g6e.2xlarge` has no EFA.
+The spread is huge: NVLink is 720 times faster than the 5 Gbps Ethernet of a `g6e.2xlarge`. The L40S has no NVLink, so on a `g6e.2xlarge` node the only GPU talks to the GPU of another node through the CPU, the PCIe bus, and a TCP connection. EFA (Elastic Fabric Adapter) is the AWS network interface for HPC and ML. It uses the Scalable Reliable Datagram (SRD) protocol, and NCCL uses it through libfabric and the `aws-ofi-nccl` plugin. A `g6e.2xlarge` has no EFA.
 
 ### The ring all-reduce
 
-A ring all-reduce has two phases on $p$ ranks in a ring. Each rank splits its vector into $p$ chunks:
+Tensor parallelism needs an all-reduce in every layer, so it's worth doing well. The obvious way is to send every vector to one rank, add them up there, and send the sum back. But then that one rank receives $(p-1)n$ bytes while every other link sits idle.
 
-1. **Reduce-scatter**, $p-1$ steps. In each step, each rank sends one chunk to its right neighbor and adds the chunk from its left neighbor. After $p-1$ steps, rank $r$ holds the full sum of chunk $(r+1) \bmod p$.
-2. **All-gather**, $p-1$ steps. Each rank sends a finished chunk to the right and copies the finished chunk from the left.
+The **ring all-reduce** keeps every link busy all the time. Put the $p$ ranks in a circle, and let each rank split its vector into $p$ chunks. In every step, each rank sends one chunk to its right neighbor and receives one chunk from its left neighbor, all at the same time. There are two phases:
 
-```
-p = 3, chunks a, b, c.  Reduce-scatter, step 1: rank r sends chunk r, receives chunk r-1
-rank 0: [a0      b0      c0+c2 ]   (received c2 from rank 2)
-rank 1: [a1+a0   b1      c1    ]   (received a0 from rank 0)
-rank 2: [a2      b2+b1   c2    ]   (received b1 from rank 1)
-step 2: rank r sends chunk r-1, receives chunk r-2. Rank 0 gets b0+b1+b2, rank 1 gets c, rank 2 gets a.
-```
+1. **Reduce-scatter**, $p-1$ steps. Each rank adds the chunk that it receives to its own copy of that chunk. A chunk travels around the ring and collects one more term at each stop. After $p-1$ steps, rank $r$ holds the full sum of chunk $(r+1) \bmod p$.
+2. **All-gather**, $p-1$ steps. Now each finished chunk travels around the ring once more, and each rank copies it as it passes.
+
+Here is the whole run on three ranks, with chunks $a$, $b$, $c$. It follows the index rule of Exercise 1 exactly:
+
+![The ring all-reduce on 3 ranks, step by step: reduce-scatter fills one complete sum per rank, then all-gather copies them](figures/20/ring_allreduce_steps.png)
+
+Follow chunk $a$. In reduce-scatter step 0, rank 0 sends $a_0$ to rank 1, which now has $a_0 + a_1$. In step 1, rank 1 sends that partial sum to rank 2, which adds $a_2$ and holds the finished $\Sigma a$ (purple). At the same time, chunks $b$ and $c$ do the same thing, one position over. That's why rank 0 ends the first phase with $\Sigma b$, which is chunk $(0 + 1) \bmod 3$. The all-gather phase then passes the three finished sums around. The red borders mark what changed in each step: every rank changes exactly one chunk per step, so no link is ever idle.
 
 <details><summary>🧮 Deep dive: the cost of the ring, and why its bandwidth term is the best possible</summary>
 
@@ -133,6 +147,8 @@ The last term counts the additions of the reduce-scatter phase.
 
 </details>
 
+So the ring buys the minimum possible bytes, and pays for it with $2(p-1)$ separate messages, each with its own $\alpha$. Keep that trade in mind; we'll see it decide a race below.
+
 ### ✍️ Exercise 1 ⭐⭐⭐ — ring all-reduce from point-to-point messages
 
 Write `ring_all_reduce(x)`. It runs on each rank and returns the sum of `x` over all ranks, with the shape of `x`.
@@ -140,7 +156,7 @@ Write `ring_all_reduce(x)`. It runs on each rank and returns the sum of `x` over
 * Use only the point-to-point calls `dist.isend`, `dist.send`, and `dist.recv`. Do not call `dist.all_reduce`.
 * Do not change `x`. The given code makes a flat copy, `flat`, and splits it into `p` chunks with `tensor_split`. The chunks are views into `flat`.
 * Each rank sends exactly $2(p-1)$ messages, also when `p` does not divide the size of `x`.
-* The ring of the diagram above: in step `s` of the reduce-scatter, rank `r` sends chunk `(r - s) % p` to the right and receives chunk `(r - s - 1) % p` from the left.
+* The ring of the figure above: in step `s` of the reduce-scatter, rank `r` sends chunk `(r - s) % p` to the right and receives chunk `(r - s - 1) % p` from the left.
 * The code must not deadlock when all ranks run it at the same time.
 
 %% code
@@ -177,7 +193,7 @@ def ring_all_reduce(x):
     return flat.view_as(x)
 
 %% hint
-Draw the ring for `p = 3` on paper, because the indices are easier to see than to compute. In each reduce-scatter step, a chunk collects one more term of its sum. After `p - 1` steps, rank `r` holds the full sum of chunk `(r + 1) % p`. Thus the all-gather must start with that chunk, and in each step it forwards the chunk that it received in the step before.
+Draw the ring for `p = 3` on paper (or follow the figure above), because the indices are easier to see than to compute. In each reduce-scatter step, a chunk collects one more term of its sum. After `p - 1` steps, rank `r` holds the full sum of chunk `(r + 1) % p`. Thus the all-gather must start with that chunk, and in each step it forwards the chunk that it received in the step before, because that is the only finished chunk that the right neighbor doesn't have yet.
 
 %% hint
 In each step, each rank sends one chunk and receives one chunk. If each rank calls a blocking `dist.send` first, then each rank waits for a receive that no rank has started, and all ranks wait forever. `dist.isend` starts the send and returns at once, so the rank can call `dist.recv` next. Wait for the send request before the next step, so that the chunk is not changed while it is on the wire.
@@ -211,13 +227,15 @@ for rank_rows in results:
 passed(1)
 
 %% md
-The check counts the sends: $2(p-1) = 6$ messages for each rank, whatever the size. Shape `(1,)` is smaller than $p$: three chunks are empty, and the ring still gives the correct sum.
+The check counts the sends: $2(p-1) = 6$ messages for each rank, whatever the size. Shape `(1,)` is smaller than $p$, so three of the four chunks are empty, and the ring still gives the correct sum. An empty message still costs one $\alpha$, which is a small hint of why tiny all-reduces are expensive.
 
 ### ✍️ Exercise 2 ⭐ — fit α and β to measured times
 
+The α-β model is only useful once you know $\alpha$ and $\beta$ for your link, and those come from measurements. So we need a way to turn a list of measured times into the two numbers.
+
 `fit_alpha_beta(sizes, times)` fits $t = \alpha + n\beta$ to the measured times $t_i$ of messages of $n_i$ bytes. It returns `(alpha, beta)` as Python floats, in seconds and in seconds per byte.
 
-An ordinary least-squares fit lets the large messages decide everything, because their times are thousands of times larger. Fit the **relative** error instead: divide each equation $\alpha + n_i\beta = t_i$ by $t_i$, and solve the linear system $\alpha/t_i + \beta\,n_i/t_i \approx 1$ in the least-squares sense with `torch.linalg.lstsq`.
+There's a trap here. An ordinary least-squares fit minimises the absolute errors, and the time of a 16 MiB message is thousands of times larger than the time of a 16-byte one. So the big messages decide everything, and $\alpha$ (which only shows in the small messages) comes out as noise. The fix is to fit the **relative** error instead: divide each equation $\alpha + n_i\beta = t_i$ by $t_i$, so that every equation has the right side 1 and the same weight. Then solve the linear system $\alpha/t_i + \beta\,n_i/t_i \approx 1$ in the least-squares sense with `torch.linalg.lstsq`.
 
 %% code
 def fit_alpha_beta(sizes, times):
@@ -262,13 +280,13 @@ passed(2)
 %% md
 ### 🔬 Test the claim: the α-β model describes gloo on this machine
 
-The cell measures three things with 4 processes and 11 message sizes from 16 bytes to 16 MiB:
+Now let's measure a real "link" and see whether the model holds. The cell measures three things with 4 processes and 11 message sizes from 16 bytes to 16 MiB:
 
-* **ping-pong:** rank 0 and rank 1 send one message back and forth. The other ranks wait. Half of the round trip is $T(n)$ for one message on an idle "link".
+* **ping-pong:** rank 0 and rank 1 send one message back and forth while the other ranks wait. Half of the round trip is $T(n)$ for one message on an idle "link".
 * **ring step:** all 4 ranks send to the right and receive from the left at the same time. A ring all-reduce repeats this step $2(p-1)$ times.
 * **all-reduce:** your ring, and `dist.all_reduce` of gloo.
 
-Here the "link" is the loopback interface and the memory of one laptop. The cell also measures $\gamma$ with a local addition. The model then predicts the time of the ring all-reduce from $\alpha$, $\beta$, and $\gamma$.
+Here the "link" is the loopback interface and the memory of one laptop, so don't read the absolute numbers as a network speed. The cell also measures $\gamma$ with a local addition. The model then predicts the time of the ring all-reduce from $\alpha$, $\beta$, and $\gamma$, and we compare.
 
 %% code
 sizes = [2**k for k in range(4, 25, 2)]
@@ -353,19 +371,22 @@ plt.tight_layout()
 plt.show()
 
 %% md
-**Result.** The α-β model fits the ping-pong well:
+**Result.** The plot shows the two regimes of the parcel analogy. Here is the ping-pong of this run again, with the two terms of the fitted model drawn separately:
 
-* **Small messages cost α.** From 16 bytes to 1 KiB, the time almost does not change. Gloo on loopback has an α of about 0.2 ms, which is very large. NCCL on NVLink has an α of some microseconds.
-* **Large messages cost $n\beta$.** From 4 MiB to 16 MiB, the time grows by a factor of about 4.
-* **The ring step is slower than the ping-pong.** When 4 processes send at the same time, they share the CPU cores and the memory of the laptop. A real network has a separate link for each GPU, so this effect is smaller there.
-* **Your ring is about as fast as gloo** for large messages.
-* **The model of the ring** is close to the measurement (see the last line of the output). On this shared laptop the range changed between runs: in one run a 16 KiB message took 2.7 times the model. The model does not count the copies of the chunks, the scheduling of 4 processes, and the time that a rank waits for the slowest rank.
+![Measured ping-pong times with the fitted α + nβ line, the flat α part and the rising nβ part](figures/20/alpha_beta_fit.png)
 
-On the GPU lab (Section 10) you measure the same α and β for NCCL between two nodes. These two numbers then predict the cost of each layout.
+* **Small messages cost α.** From 16 bytes to 1 KiB the time barely changes: in this run a 16-byte message took 0.93 times as long as a 1 KiB one, which is just noise around $\alpha$. Gloo on loopback has a large $\alpha$: 88 µs for the ping-pong, and about 0.2 ms (185 µs) when all four ranks send at once. NCCL on NVLink has an α of a few microseconds.
+* **Large messages cost $n\beta$.** From 4 MiB to 16 MiB, the bytes grow 4 times and the time grows 3.15 times in this run, close to the 4 that the model predicts.
+* **The crossover** is where the two dotted lines meet, at $n^* = \alpha/\beta$, about 383 KiB here. Below it, sending fewer messages matters; above it, sending fewer bytes matters.
+* **The ring step is slower than the ping-pong** (185 µs and 1.87 GB/s, against 88 µs and 4.46 GB/s). When 4 processes send at the same time, they share the CPU cores and the memory of the laptop. A real network has a separate link for each GPU, so this effect is smaller there.
+* **Your ring and gloo.** From 64 bytes to 64 KiB they are within about 15% of each other. For the largest messages gloo pulls ahead: at 16 MiB your ring took 2.17 times as long as gloo's `all_reduce` in this run.
+* **The model of the ring** is close to the measurement for small and medium sizes: measured / model ranges from 0.98 to 2.33, and the large ratios are at the largest messages. On this shared laptop the range changed between runs: in one run a 16 KiB message took 2.7 times the model. The model does not count the copies of the chunks, the scheduling of 4 processes, and the time that a rank waits for the slowest rank.
+
+So the model gets the *shape* right and the order of magnitude, which is what we need to compare layouts. On the GPU lab (Section 10) you measure the same α and β for NCCL between two nodes, and those two numbers then predict the cost of each layout.
 
 ### 🔬 Test the claim: the ring wins for large messages, the tree wins for small ones
 
-The cell uses the model only. It compares the ring and the tree for 8 ranks on two links: NVLink ($\alpha$ = 5 µs, an assumption) and Ethernet at 5 Gbps ($\alpha$ = 50 µs, an assumption).
+The deep dive above claimed that the ring has the best bandwidth term but a latency term that grows with $p$. A tree has the opposite trade. The cell uses the model only, to see where the two cross. It compares them for 8 ranks on two links: NVLink ($\alpha$ = 5 µs, an assumption) and Ethernet at 5 Gbps ($\alpha$ = 50 µs, an assumption).
 
 %% code
 for name, alpha, bandwidth in [
@@ -388,12 +409,16 @@ for name, alpha, bandwidth in [
     )
 
 %% md
-**Result.** For a large message the ring is about $2\log_2 8 / (2 \cdot 7/8) \approx 3.4$ times faster than the tree, because each rank sends only $2\frac{p-1}{p}n$ bytes. For small messages the tree wins, because it has fewer steps. The crossover grows with $\alpha/\beta$, the bytes that the link moves in one latency. NVLink has a smaller $\alpha$, but its bandwidth is 720 times larger, so its crossover is at a much larger message.
+**Result.** The two formulas for $p = 8$ are ring $= 14\alpha + 1.75\,n\beta$ and tree $= 6\alpha + 6\,n\beta$. The tree pays fewer fixed fees, the ring moves fewer bytes, and the plot shows who wins where:
+
+![Ring and tree all-reduce times on 8 ranks, NVLink and 5 Gbps Ethernet, with the crossover size](figures/20/ring_vs_tree.png)
+
+For a large message the ring is about $2\log_2 8 / (2 \cdot 7/8) \approx 3.4$ times faster than the tree (4.2 ms against 14.3 ms at 1 GiB on NVLink), because each rank sends only $2\frac{p-1}{p}n$ bytes. For small messages the tree wins, because it has fewer steps. The crossover grows with $\alpha/\beta$, the bytes that the link moves in one latency. NVLink has a smaller $\alpha$, but its bandwidth is 720 times larger, so its crossover is at a much larger message: 8192 KiB, against 64 KiB on Ethernet. A good library doesn't pick one algorithm; it picks by message size.
 
 ---
 ## 3. Tensor parallelism in the Megatron style
 
-**Tensor parallelism** splits each weight matrix over $p$ GPUs. Each GPU stores $1/p$ of the weights and does $1/p$ of the FLOPs of each layer. The GPUs must combine their partial results in each layer.
+**Tensor parallelism** splits each weight matrix over $p$ GPUs. Each GPU stores $1/p$ of the weights and does $1/p$ of the FLOPs of each layer. That sounds ideal, but there's a price: every GPU then holds only part of each layer's result, and the parts must be combined before the next layer can start. The art is to split the matrices so that this combining happens as rarely as possible.
 
 ### 📐 Notation
 
@@ -407,26 +432,44 @@ for name, alpha, bandwidth in [
 
 The MLP is $Y = \operatorname{GELU}(XA)\,B_W$. Megatron splits $A$ by columns and $B_W$ by rows:
 $$Y = \sum_{r=0}^{p-1} \operatorname{GELU}(XA_r)\,B_{W,r}.$$
-Each rank computes one term of the sum without communication. One all-reduce adds the terms.
+Each rank computes one term of the sum without communication. One all-reduce adds the terms. Here it is with small shapes ($T = 3$, $d = 4$, $d_{ff} = 8$, $p = 2$):
+
+![Megatron MLP on 2 ranks: X times a column block of A, GELU, times a row block of B_W, then one all-reduce](figures/20/megatron_mlp.png)
+
+Look at the shapes along each row. Every rank has the full input $X$ `(T, d)`, and its own 4 of the 8 columns of $A$. So it computes 4 complete hidden units, `(T, d_ff/p)`, and can apply the GELU to them without asking anyone. Those 4 hidden units then meet exactly the 4 rows of $B_W$ that read them, and the result `(T, d)` already has the final shape, but it's only rank $r$'s *share* of the output. One all-reduce adds the two shares.
+
+Why is that sum the right answer? A matrix product $HB_W$ is a sum over the inner dimension: each hidden unit $k$ contributes $H_{:,k}\,B_{W,k,:}$. Splitting the hidden units between ranks just splits that sum into two partial sums.
 
 ### 🧭 Why this design? Columns first, rows second
 
-**The problem.** Shoeybi et al. (2019, §3) needed a split of the MLP with few synchronization points.
+**The problem.** Shoeybi et al. (2019, §3) needed a split of the MLP with few synchronization points, because each synchronization is an all-reduce on the critical path.
 
 **The alternative that they rejected.** Split $A$ by rows and $X$ by columns. Then $XA = X_1A_1 + X_2A_2$, and "since GeLU is a nonlinear function, GeLU(X1A1+X2A2) ≠ GeLU(X1A1)+GeLU(X2A2) and this approach will require a synchronization point before the GeLU function."
 
-**The choice.** A column split of $A$ lets each rank apply the GELU to its own part. The output of each rank is directly the input of a row split of $B_W$. The paper: "This approach splits both GEMMs in the MLP block across GPUs and requires only a single all-reduce operation in the forward pass". Attention works in the same way: each rank takes some heads, so the $Q$, $K$, and $V$ weights split by columns, and the output projection splits by rows. One transformer layer needs "only two all-reduces in the forward path".
+![Row split needs an all-reduce before the GELU; column split keeps each hidden unit whole](figures/20/why_columns.png)
+
+The small numbers at the bottom left make the point concrete: if one hidden unit's pre-activation is split into the parts $-1$ and $2$, then $\operatorname{GELU}(-1 + 2) = 0.841$, but $\operatorname{GELU}(-1) + \operatorname{GELU}(2) = 1.796$. You can't apply a nonlinearity to the pieces of a sum.
+
+**The choice.** A column split of $A$ lets each rank apply the GELU to its own part, because each rank owns whole hidden units. The output of each rank is directly the input of a row split of $B_W$. The paper: "This approach splits both GEMMs in the MLP block across GPUs and requires only a single all-reduce operation in the forward pass". Attention works in the same way: each rank takes some heads, so the $Q$, $K$, and $V$ weights split by columns, and the output projection splits by rows. One transformer layer needs "only two all-reduces in the forward path".
+
+**What it costs.** Two all-reduces per layer, of the whole activation `(B, T, d)`, and nothing can overlap them, because the next layer needs the sum. On a fast link that's cheap. On a slow one, the 🔬 test below shows it dominating.
 
 ### ✍️ Exercise 3a ⭐⭐ — the tensor-parallel MLP
 
-The MLP of `llmlab.gpt` has `fc` (weight shape `(d_ff, d)`) and `proj` (weight shape `(d, d_ff)`), with no bias. `nn.Linear` computes `x @ W.T`.
+The MLP of `llmlab.gpt` has `fc` (weight shape `(d_ff, d)`) and `proj` (weight shape `(d, d_ff)`), with no bias. `nn.Linear` computes `x @ W.T`, so the stored weights are the transposes of $A$ and $B_W$ in the figure. Keep that in mind when you decide which dimension to split.
 
 * `shard_mlp(fc_w, proj_w, rank, world)` returns `(fc_part, proj_part)`: the parts of the two weights that rank `rank` of `world` keeps, for the split of the formula above.
 * `tp_mlp(x, fc_w, proj_w)` gets the parts of one rank and returns the full output $Y$ of shape `(B, T, d)` on each rank, with exactly one call to `dist.all_reduce`.
 
 ### ✍️ Exercise 3b ⭐⭐ — the tensor-parallel attention
 
-`CausalSelfAttention` of `llmlab.gpt` has `qkv` (weight shape `(3C, C)`, the rows of $Q$, then $K$, then $V$) and `proj` (weight shape `(C, C)`). Head $j$ of $Q$ is the rows $j\,d_k \dots (j+1)\,d_k - 1$ of the $Q$ part, and the same for $K$ and $V$.
+Attention splits the same way, with heads playing the role of hidden units: each head is computed independently until the output projection mixes them. So rank $r$ takes some heads, computes their attention completely, and multiplies by the columns of the output projection that read those heads.
+
+`CausalSelfAttention` of `llmlab.gpt` has `qkv` (weight shape `(3C, C)`, the rows of $Q$, then $K$, then $V$) and `proj` (weight shape `(C, C)`). Head $j$ of $Q$ is the rows $j\,d_k \dots (j+1)\,d_k - 1$ of the $Q$ part, and the same for $K$ and $V$. The layout of those rows is where it's easy to go wrong:
+
+![Splitting the rows of qkv.weight by heads for rank 0, and the wrong split that chunks the whole matrix at once](figures/20/tp_attention_split.png)
+
+The middle strip is what rank 0 needs: heads 0 and 1 of $Q$, *and* of $K$, *and* of $V$. The bottom strip is what you get if you chunk the whole `(3C, C)` weight in two: all of $Q$ and half of $K$, which is nonsense. On the right, the output projection splits by columns, so that rank 0 keeps the columns that read its own heads.
 
 * `shard_attention(qkv_w, proj_w, n_head, rank, world)` returns `(qkv_part, proj_part)`. Rank `rank` keeps the heads `rank * h/p` to `(rank + 1) * h/p - 1`. `qkv_part` has the shape `(3C/p, C)`, in the same $Q$, $K$, $V$ order as `qkv_w`.
 * `tp_attention(x, qkv_w, proj_w, n_head_local)` gets the parts of one rank and returns the full attention output of shape `(B, T, C)` on each rank, with exactly one call to `dist.all_reduce`.
@@ -555,9 +598,9 @@ passed("3a and 3b")
 %% md
 ### 🔬 Test the claim: over a slow link, tensor parallelism loses throughput
 
-Each TP layer does 2 all-reduces of $B \cdot T \cdot d$ values. These all-reduces are on the critical path: the next layer cannot start before they finish. Pipeline parallelism sends the same amount of data only once at each stage boundary, and replicas send nothing.
+The check above confirms that the split is *correct*. Now the question is whether it's *worth it*. Each TP layer does 2 all-reduces of $B \cdot T \cdot d$ values. These all-reduces are on the critical path: the next layer can't start before they finish. Pipeline parallelism sends the same amount of data only once at each stage boundary, and replicas send nothing. So TP should lose whenever the link is slow, and the question is by how much.
 
-`cl.parallel_forward_time` is a roofline model of one forward pass of Qwen2.5-7B-Instruct on 2 L40S GPUs. It uses the dense BF16 peak and the memory bandwidth of the data sheet, with an assumed 50% of the peak FLOP/s, 80% of the peak bandwidth, and $\alpha$ = 50 µs. It does not overlap compute and communication.
+`cl.parallel_forward_time` is a roofline model of one forward pass of Qwen2.5-7B-Instruct on 2 L40S GPUs. It uses the dense BF16 peak and the memory bandwidth of the data sheet, with an assumed 50% of the peak FLOP/s, 80% of the peak bandwidth, and $\alpha$ = 50 µs. It doesn't overlap compute and communication. These are assumptions, so read the output as a prediction, not a measurement.
 
 %% code
 llm, gpu = cl.QWEN25_7B, cl.L40S
@@ -596,17 +639,21 @@ for link_name in [
         print_layouts(label, n_tokens, kv_tokens, 50e-6, cl.LINKS[link_name].bw)
 
 %% md
-**Result.** The model shows two effects:
+**Result.** The table is easier to read as two comparisons:
 
-* **Throughput.** On 5 Gbps Ethernet, TP=2 gives much fewer tokens per second than 2 replicas or PP=2, for a large decode batch and for prefill. The all-reduces take longer than the compute. On PCIe the loss is much smaller.
-* **Latency at batch 1.** TP=2 has a **lower** latency than one GPU for a single decode request, also on Ethernet. The messages are small (7 KiB), so they cost about $\alpha$. Each GPU reads only half of the weights.
+![TP=2 throughput relative to 2 replicas, and the batch-1 decode latency of TP=2 against one GPU, for three links](figures/20/tp_link_cost.png)
 
-Thus TP over a slow network is a choice for latency at small batches. Replicas and PP are the choice for throughput. Narayanan et al. (2021, §3.2) give the rule for training clusters: "tensor model parallelism should generally be used up to degree 𝑔 when using 𝑔-GPU servers, and then pipeline model parallelism can be used to scale up to larger models across servers." The vLLM documentation gives the same layout for serving: TP inside a node, PP across nodes. The lab in Section 10 measures this on the real link, with the real $\alpha$.
+* **Throughput (left).** On 5 Gbps Ethernet, TP=2 delivers only 23% of the tokens per second of 2 replicas for a decode batch of 64, and 6% for a 2048-token prefill. The all-reduces take far longer than the compute. On PCIe the loss is much smaller (68% and 73%). The replicas and PP=2 are the same height on every link, because they hardly use it.
+* **Latency at batch 1 (right).** Here TP=2 *wins*, even on Ethernet: 17.3 ms per decode step, against 22.1 ms on one GPU. At batch 1 a decode step is bound by reading the weights, and each GPU reads only half of them. The all-reduce messages are tiny (one token of $d$ BF16 values, 7 KiB), so they cost about $\alpha$, not $n\beta$.
+
+So TP over a slow network is a choice for latency at small batches. Replicas and PP are the choice for throughput. Narayanan et al. (2021, §3.2) give the rule for training clusters: "tensor model parallelism should generally be used up to degree 𝑔 when using 𝑔-GPU servers, and then pipeline model parallelism can be used to scale up to larger models across servers." The vLLM documentation gives the same layout for serving: TP inside a node, PP across nodes. The lab in Section 10 measures this on the real link, with the real $\alpha$.
 
 ---
 ## 4. Pipeline parallelism and the bubble
 
-**Pipeline parallelism** gives each GPU a contiguous group of layers, a **stage**. A batch is split into $m$ **microbatches**. While stage 1 works on microbatch $j$, stage 0 can work on microbatch $j+1$.
+**Pipeline parallelism** cuts the model the other way: instead of slicing every layer, it gives each GPU a contiguous group of whole layers, a **stage**. Data only crosses the link at the boundary between stages, once per forward pass. That's far less traffic than TP.
+
+The problem is that the stages run one after another. If you send a whole batch through, stage 1 waits while stage 0 works, and then stage 0 sits idle while stage 1 works. The fix is the assembly line: split the batch into $m$ **microbatches**. While stage 1 works on microbatch $j$, stage 0 can already start on microbatch $j+1$.
 
 ### 📐 Notation
 
@@ -617,7 +664,11 @@ Thus TP over a slow network is a choice for latency at small batches. Replicas a
 | $t_s$ | the time of one microbatch on stage $s$ |
 | start$[j][s]$ | the time when microbatch $j$ starts on stage $s$ |
 
-Microbatch $j$ can start on stage $s$ when two things are done: microbatch $j$ on stage $s-1$ (its input), and microbatch $j-1$ on stage $s$ (the stage is free).
+The whole schedule follows from one rule. Microbatch $j$ can start on stage $s$ when two things are done: microbatch $j$ on stage $s-1$ (its input is ready), and microbatch $j-1$ on stage $s$ (the stage is free). Here are 5 microbatches on three stages of unequal speed, $t = (1, 3, 2)$:
+
+![Gantt chart of 5 microbatches on 3 unequal stages, with the two dependencies of one cell](figures/20/pipeline_dependencies.png)
+
+Look at microbatch 2 on stage 2. Its input arrives at time 10 (red arrow, the end of mb 2 on stage 1), and the stage is free from time 9 (green arrow, the end of mb 1 on stage 2). It starts at the later of the two, 10. Notice also how the slow stage 1 sets the pace: once the pipeline is full, a microbatch leaves every 3 time units, and stage 2 waits in the gaps. The makespan is $\sum t_s + (m-1)\max t_s = 6 + 4 \cdot 3 = 18$, which the check cell below tests.
 
 ### ✍️ Exercise 4 ⭐⭐ — a forward pipeline schedule
 
@@ -642,7 +693,7 @@ def pipeline_forward(stage_times, n_micro, comm=0.0):
     return end[-1][-1], start
 
 %% hint
-Each start time depends only on two end times: the same microbatch on the stage before, and the microbatch before on the same stage. A start time is the later of the two, because both conditions must be true. Stage 0 has no input to wait for, and microbatch 0 finds each stage free.
+Each start time depends only on two end times: the same microbatch on the stage before, and the microbatch before on the same stage. A start time is the later of the two, because both conditions must be true: an earlier start would either use an input that doesn't exist yet, or run two microbatches on one stage at once. Stage 0 has no input to wait for, and microbatch 0 finds each stage free.
 
 %% hint
 Compute the cells in an order where these two end times are already known. If the microbatches are the outer loop and the stages are the inner loop, then `end[j][s - 1]` and `end[j - 1][s]` are both done when you compute `start[j][s]`. The send time `comm` delays only the input from the stage before, not the stage itself.
@@ -675,10 +726,12 @@ passed(4)
 %% md
 ### 🧭 Why this design? The bubble, and microbatches
 
-With $p$ equal stages, a stage is idle for $p-1$ stage times at the start and at the end. This idle time is the **bubble**. The makespan is $(m+p-1)t$, and the useful work is $mt$ on each stage:
+Even with microbatches, a pipeline wastes time at the two ends: at the start, the later stages wait for the first microbatch to reach them, and at the end, the early stages have nothing left to do. With $p$ equal stages, each stage is idle for $p-1$ stage times in total. This idle time is the **bubble**. The makespan is $(m+p-1)t$, and the useful work is $mt$ on each stage:
 $$\text{bubble fraction} = 1 - \frac{m}{m+p-1} = \frac{p-1}{m+p-1}.$$
 
-Narayanan et al. (2021, §2.2.1) give the same bubble relative to the ideal time, $(p-1)/m$, and conclude: "For the bubble time fraction to be small, we thus need 𝑚 ≫𝑝." GPipe (Huang et al., 2019, §2.3) reports: "we found the bubble overhead to be negligible when M ≥ 4 × K" ($K$ is the number of stages there). For training, more microbatches cost activation memory. For inference there is no backward pass, so this cost is smaller.
+The bubble is a fixed cost of $p-1$ stage times, so the way to make it small is to spread it over many microbatches. Narayanan et al. (2021, §2.2.1) give the same bubble relative to the ideal time, $(p-1)/m$, and conclude: "For the bubble time fraction to be small, we thus need 𝑚 ≫𝑝." GPipe (Huang et al., 2019, §2.3) reports: "we found the bubble overhead to be negligible when M ≥ 4 × K" ($K$ is the number of stages there). That's a measurement from training, not a theorem.
+
+**What it costs.** For training, more microbatches cost activation memory, because each one keeps its activations until its backward pass. For inference there is no backward pass, so this cost is smaller, but each microbatch is also smaller, which uses the GPU less efficiently.
 
 ### 🔬 Test the claim: the bubble shrinks as $(p-1)/(m+p-1)$
 
@@ -707,11 +760,11 @@ for n_micro in [1, 2, 4, 8, 16, 32]:
     )
 
 %% md
-**Result.** The simulation agrees with the formula. With $m = 16 = 4p$, the bubble is 16% of the time of each stage.
+**Result.** The simulation agrees with the formula at every $m$. In the left chart ($m = 1$) you can see the bubble directly: each stage works for one time unit out of four, so 75% of the time is wasted. In the right chart ($m = 8$) the white triangles at the two ends are the whole bubble, 27%. With $m = 16 = 4p$, GPipe's rule of thumb, the bubble is 16% of the time of each stage. That's not negligible, but it falls slowly from there: you need $m = 32$ to get it under 9%.
 
 ### 🔬 Test the claim: a real pipeline over gloo gives the same logits
 
-The cell splits a 4-layer GPT of `llmlab.gpt` over 2 processes. Rank 0 runs the embeddings and blocks 0 and 1. Rank 1 runs blocks 2 and 3 and the head. The activations of each of the 4 microbatches go from rank 0 to rank 1 with `dist.isend`, so rank 0 can start the next microbatch at once.
+The simulation is about timing. Let's also check that a real pipeline computes the right thing, and count the bytes that cross the boundary. The cell splits a 4-layer GPT of `llmlab.gpt` over 2 processes. Rank 0 runs the embeddings and blocks 0 and 1. Rank 1 runs blocks 2 and 3 and the head. The activations of each of the 4 microbatches go from rank 0 to rank 1 with `dist.isend`, so rank 0 can start the next microbatch at once.
 
 %% code
 _model = GPT(GPTConfig(**_cfg)).eval()
@@ -730,11 +783,17 @@ print(
 )
 
 %% md
-**Result.** The pipeline gives the same logits as the full model. Only $B \cdot T \cdot d$ values cross the boundary, once. A TP layer all-reduces the same amount twice in **each** layer.
+**Result.** The pipeline gives exactly the same logits as the full model (a difference of 0). Only $B \cdot T \cdot d$ values cross the boundary, once: 65536 bytes here. A TP layer all-reduces the same amount twice in **each** layer. That's the whole reason PP survives a slow link and TP doesn't.
 
 ### 🔬 Test the claim: pipeline decoding needs $p$ batches in flight
 
-Decoding is a loop: step $k+1$ of a request needs the token of step $k$. A request leaves the last stage before it can enter the first stage again. Thus a single batch leaves $p-1$ of the $p$ stages idle. vLLM keeps $p$ batches in flight. The property `max_concurrent_batches` sets this number. With pipeline parallelism it returns the pipeline size, with the comment "PP requires PP-size concurrent batches to fill the pipeline." (In v0.17 to v0.20 the property is in `vllm/v1/executor/multiproc_executor.py`. Newer releases moved it to `vllm/config/vllm.py`, where async scheduling adds one more batch.)
+Decoding adds a twist that microbatches can't fix. Decoding is a loop: step $k+1$ of a request needs the token of step $k$. So a request has to leave the last stage, be sampled, and come back before it can enter the first stage again. With a single batch, only one stage is ever busy:
+
+![Pipeline decoding on 4 stages with 1 batch in flight and with 4 batches in flight](figures/20/pp_decode_gantt.png)
+
+On the left, batch 0 walks down the four stages, and each stage then waits for it to come round again: three of the four stages are idle at any moment. On the right, four independent batches take turns, so while batch 0 waits for its token, batches 1, 2, and 3 fill the other stages.
+
+That's what vLLM does: it keeps $p$ batches in flight. The property `max_concurrent_batches` sets this number. With pipeline parallelism it returns the pipeline size, with the comment "PP requires PP-size concurrent batches to fill the pipeline." (In v0.17 to v0.20 the property is in `vllm/v1/executor/multiproc_executor.py`. Newer releases moved it to `vllm/config/vllm.py`, where async scheduling adds one more batch.) The cell below measures the utilization over 50 decode steps.
 
 %% code
 for n_stages in [2, 4]:
@@ -749,12 +808,12 @@ for n_stages in [2, 4]:
         )
 
 %% md
-**Result.** With one batch, each stage works for only $1/p$ of the time. With $p$ batches in flight, the utilization is close to 100%. The send time between the stages (here 5% of a stage time) is the only loss. Thus PP increases the throughput of decoding only when there are enough requests to make $p$ batches.
+**Result.** With one batch, each stage works for only about $1/p$ of the time (48.8% for PP = 2, 24.1% for PP = 4). With $p$ batches in flight, the utilization is close to 100% (96.6% and 95.0%). The send time between the stages, here 5% of a stage time, is the only loss. So PP increases the throughput of decoding only when there are enough concurrent requests to make $p$ batches. With a single user, PP gives you more memory, but no more speed.
 
 ---
 ## 5. Expert parallelism and the all-to-all
 
-Notebook 07 built expert parallelism (EP): rank $r$ owns some experts of each MoE layer. Each token goes to the ranks that own its $k$ experts (the **dispatch** all-to-all), and the outputs come back (the **combine** all-to-all). `cl.ep_worker` runs the layer of `llmlab.moe` in this way, started by `run_procs`.
+Notebook 07 built expert parallelism (EP). In an MoE layer each token uses only $k$ of the experts, so it's natural to put different experts on different ranks: rank $r$ owns some experts of each MoE layer. The tokens then have to travel to their experts. Each token row goes to the ranks that own its $k$ experts (the **dispatch** all-to-all), the experts run, and the outputs come back (the **combine** all-to-all). `cl.ep_worker` runs the layer of `llmlab.moe` in this way, started by `run_procs`.
 
 %% code
 from llmlab import moe
@@ -797,20 +856,30 @@ print(
 )
 
 %% md
-**Result.** The 4 processes give the same output as the plain layer. Most token rows leave their rank. For each MoE layer, each token sends about $k \cdot \frac{p-1}{p}$ rows of $d$ values in each direction.
+**Result.** The 4 processes give exactly the same output as the plain layer. The printed traffic matrix is the interesting part:
+
+![The measured traffic matrix of the dispatch all-to-all on 4 ranks, and the five steps of an EP MoE layer](figures/20/ep_alltoall.png)
+
+Row $i$ says how many token rows rank $i$ sent to each rank. Only the diagonal (green) stays home, and the rest crosses the link: 75% of the rows, just as uniform routing over 4 ranks predicts. The router doesn't know or care where an expert lives, so a token's experts are almost always somewhere else. For each MoE layer, each token sends about $k \cdot \frac{p-1}{p}$ rows of $d$ values in each direction ($2 \cdot 3/4 = 1.5$ rows here).
 
 ### 🧭 Why this design? DeepEP and the two kinds of all-to-all
 
-**The problem.** An all-to-all has $p-1$ messages for each rank. In the α-β model it costs about $(p-1)\alpha + \frac{p-1}{p}n\beta$. For prefill, $n$ is large and the bandwidth term decides. For decode, each rank sends few tokens, and $\alpha$ decides.
+**The problem.** An all-to-all has $p-1$ messages for each rank. In the α-β model it costs about $(p-1)\alpha + \frac{p-1}{p}n\beta$. Which term matters depends on the phase. For prefill, $n$ is large (thousands of tokens), and the bandwidth term decides. For decode, each rank sends only a few token rows per step, and $\alpha$ decides. One kernel can't be optimal for both.
 
-**DeepEP** (DeepSeek, open source) provides "high-throughput and low-latency expert-parallel (EP) all-to-all GPU kernels for MoE dispatch and combine, including FP8 dispatch". It uses NVLink inside a node and RDMA between nodes. Its README requires "NVIDIA Hopper or newer GPUs", so it does not run on the L40S (Ada).
+**DeepEP** (DeepSeek, open source) provides "high-throughput and low-latency expert-parallel (EP) all-to-all GPU kernels for MoE dispatch and combine, including FP8 dispatch". The two families in that description are the two regimes above. It uses NVLink inside a node and RDMA between nodes. Its README requires "NVIDIA Hopper or newer GPUs", so it does not run on the L40S (Ada).
 
 **In vLLM.** `--enable-expert-parallel` turns EP on, with EP size = TP size × DP size. `--all2all-backend` selects the kernels. The values in the vLLM docs include `allgather_reducescatter`, `deepep_high_throughput`, `deepep_low_latency`, `mooncake_ep`, and `mori`. The lab in Section 10 uses `allgather_reducescatter`, because the DeepEP backends need Hopper.
 
 ---
 ## 6. Context parallelism: ring attention
 
-For a very long prompt, the attention of one sequence does not fit on one GPU, or it is too slow. **Context parallelism** splits the sequence into $p$ blocks of $c = T/p$ tokens. Rank $i$ keeps the queries of block $i$. The key and value blocks move around a ring. At step $s$, rank $i$ holds the K and V of block $(i-s) \bmod p$.
+So far every rank had all the tokens. For a very long prompt, the attention of one sequence may not fit on one GPU, or be too slow. **Context parallelism** splits the sequence itself into $p$ blocks of $c = T/p$ tokens. Rank $i$ keeps the queries of block $i$.
+
+But a query needs *every* earlier key, and those live on other ranks. Ring attention's answer: keep the queries at home and pass the key and value blocks around a ring, like the chunks of the ring all-reduce. At step $s$, rank $i$ holds the K and V of block $(i-s) \bmod p$:
+
+![Which K/V block each rank holds at each ring step, and whether the causal mask skips it, masks it, or uses it fully](figures/20/ring_attention_steps.png)
+
+After $p$ steps, every rank has seen every K/V block exactly once, each in a different order. With a causal mask, a block from the future ($j > i$, gray) adds nothing, the rank's own block ($j = i$, orange) needs the mask inside the block, and a block from the past ($j < i$, green) is used in full. Notice the triangle of gray cells in the top right. We'll come back to it, because it means the ranks don't do equal work.
 
 ### 📐 Notation
 
@@ -822,19 +891,13 @@ For a very long prompt, the attention of one sequence does not fit on one GPU, o
 | $\ell_i$ | the running sum of $e^{S - m_i}$ | `(..., c)` |
 | $O_i$ | the running output, not yet divided by $\ell_i$ | `(..., c, d_k)` |
 
-Each new block updates the three running values (the online softmax of FlashAttention, notebook 12):
+The difficulty is the softmax: it divides by a sum over *all* keys, but a rank sees the keys one block at a time. The online softmax of FlashAttention (notebook 12) solves this. It keeps a running maximum $m$, a running sum $\ell$, and a running weighted sum $O$, and updates them as each block arrives:
 $$m' = \max(m, \operatorname{rowmax} S), \quad \ell' = \ell\,e^{m-m'} + \operatorname{rowsum} e^{S-m'}, \quad O' = O\,e^{m-m'} + e^{S-m'}V_j.$$
-At the end, the output is $O/\ell$. The order of the blocks does not change the result.
+At the end, the output is $O/\ell$. Here's a worked example with one query, two blocks of two keys, and scalar values:
 
-### ✍️ Exercise 5 ⭐⭐⭐ — ring attention, simulated
+![The running m, ℓ, and O of one query after each of two key blocks, ending at the exact softmax result](figures/20/online_softmax_merge.png)
 
-`ring_attention_sim(qs, ks, vs, causal)` takes the $p$ blocks of each tensor and returns the list of the $p$ output blocks, each of shape `(..., c, d_k)`. The given code runs the ring: for each rank $i$ and each step, it gives you the index $j$ of the key and value block. You write one step of the online softmax: merge block $j$ into the running values $m$, $\ell$, and $O$ of rank $i$ (`running_max`, `running_sum`, and `running_out`).
-
-For a causal mask:
-
-* Block $j > i$ is in the future of block $i$: it adds nothing.
-* Block $j = i$ needs the causal mask inside the block.
-* Block $j < i$ needs no mask.
+After block 0 the maximum is 2, so the weights are $e^{1-2} = 0.368$ and $e^{0} = 1$, giving $\ell = 1.368$ and $O = 3.68 + 20 = 23.68$. Block 1 brings a score of 3, so the maximum rises to 3. Everything computed so far was relative to the old maximum 2, so it's now too large by $e^{1}$: the correction $e^{m - m'} = e^{-1} = 0.368$ rescales the old $\ell$ and $O$ before the new terms are added. The final $O/\ell = 26.21$ is exactly what a full softmax over all four keys gives. Because every term is always kept relative to the current maximum, the order of the blocks doesn't change the result. That's what lets each rank see the blocks in its own order.
 
 %% code
 def ring_attention_sim(qs, ks, vs, causal=True):
@@ -906,7 +969,7 @@ passed(5)
 %% md
 ### 🔬 Test the claim: the real ring over gloo gives the same output
 
-`cl.ring_attention_worker` runs the same algorithm in 4 processes. At each step, a rank starts to send its current K and V blocks to the right and to receive the next blocks from the left. Then it computes with the current blocks while the transfer runs.
+Exercise 5 simulated the ring in one process. `cl.ring_attention_worker` runs the same algorithm in 4 real processes. At each step, a rank starts to send its current K and V blocks to the right and to receive the next blocks from the left. Then it computes with the current blocks while the transfer runs. That overlap is the point of the design: if the compute takes longer than the transfer, the communication is free.
 
 %% code
 _ring = cl.run_procs(cl.ring_attention_worker, 4, dict(q=_q, k=_k, v=_v, causal=True))
@@ -920,9 +983,11 @@ print(
 )
 
 %% md
+**Result.** The output matches `scaled_dot_product_attention` (a difference of 3.0e-07, float rounding), and each rank receives $(p-1)$ K blocks and $(p-1)$ V blocks, 27648 bytes.
+
 ### 🧭 Why this design? Overlap, and the minimum block size
 
-Liu, Zaharia, and Abbeel (2023, §3) show when the transfer of the next block hides behind the compute of the current block. One block of attention costs $4dc^2$ FLOPs. The K and V blocks are $4cd$ bytes. The overlap is complete if $4dc^2/F \ge 4cd/B$, where $F$ is the FLOP/s of a host and $B$ is the bandwidth. The paper: "This implies that the block size, denoted as c, should be greater than or equal to F/B." Their Table 2 gives a minimum block of 24.5k tokens for an A100 on InfiniBand (312 TFLOP/s, 12.5 GB/s).
+The overlap only works if there's enough compute to hide behind. Liu, Zaharia, and Abbeel (2023, §3) work out when the transfer of the next block hides behind the compute of the current block. One block of attention costs $4dc^2$ FLOPs: it grows with the *square* of the block size. The K and V blocks are $4cd$ bytes: they grow only *linearly*. So a big enough block always wins. The overlap is complete if $4dc^2/F \ge 4cd/B$, where $F$ is the FLOP/s of a host and $B$ is the bandwidth. The paper: "This implies that the block size, denoted as c, should be greater than or equal to F/B." Their Table 2 gives a minimum block of 24.5k tokens for an A100 on InfiniBand (312 TFLOP/s, 12.5 GB/s). Notice that $d$ cancels: the minimum depends only on the hardware, not on the model.
 
 %% code
 for link_name, link in cl.LINKS.items():
@@ -933,11 +998,15 @@ for link_name, link in cl.LINKS.items():
 print(f"A100 on InfiniBand (paper, Table 2): {312e12 / 12.5e9 / 1e3:.1f}k tokens")
 
 %% md
-**Result.** The A100 row agrees with Table 2 of the paper (24.5k). On the 5 Gbps link of a `g6e.2xlarge`, each rank needs more than half a million tokens before the ring hides its communication. Thus ring attention across these nodes is useful only for extreme lengths. Inside a node (PCIe) or on EFA, the minimum is about 11k to 29k tokens.
+**Result.** The A100 row (25.0k) agrees with Table 2 of the paper (24.5k) to within 2%. The L40S rows show how much the link matters. On the 5 Gbps link of a `g6e.2xlarge`, each rank needs more than half a million tokens (579.2k) before the ring hides its communication, so ring attention across these nodes is useful only for extreme lengths. Inside a node (PCIe) or on EFA, the minimum is about 11k to 29k tokens, which is a realistic long prompt.
 
 ### 🔬 Test the claim: a causal mask makes the ring unbalanced, and striping fixes it
 
-With a causal mask and contiguous blocks, rank $p-1$ does work at every step, but rank 0 does work only at step 0. Each step waits for the slowest rank. Striped Attention (Brandon et al., 2023) gives rank $i$ the tokens $i, i+p, i+2p, \dots$ instead. Then each rank does almost the same work at each step.
+Now back to the gray triangle in the ring figure. With a causal mask and contiguous blocks, rank $p-1$ does work at every step, but rank 0 does work only at step 0. Since each step waits for the slowest rank, the idle ranks are wasted. Striped Attention (Brandon et al., 2023) gives rank $i$ the tokens $i, i+p, i+2p, \dots$ instead, so that every rank has a mix of early and late tokens. Then each rank does almost the same work at each step. Here's the work table for a tiny sequence of $T = 16$ tokens on 4 ranks:
+
+![Causal (query, key) pairs per rank and step for contiguous and striped layouts, T = 16, p = 4](figures/20/causal_balance.png)
+
+Each cell counts the allowed (query, key) pairs of one rank in one step, and the red number in each row is the slowest rank, which sets the time of that step. With contiguous blocks, step 1 to step 3 each cost 16 while some ranks do 0. With stripes, every rank does 6 or 10 in every step. At this tiny size the striped layout is 1.18 times the ideal, not 1.00, because the diagonal blocks are relatively large; the cell below uses $T = 4096$.
 
 %% code
 seq_len, n_ranks = 4096, 4
@@ -953,27 +1022,21 @@ for name, layout in [("contiguous", contiguous), ("striped", striped)]:
     )
 
 %% md
-**Result.** The contiguous layout takes about 1.75 times the ideal time, because at each step the rank with the most past tokens sets the pace. The striped layout is within 1% of the ideal.
+**Result.** The contiguous layout takes about 1.75 times the ideal time, because at each step the rank with the most past tokens sets the pace. The striped layout is within 1% of the ideal. It costs nothing extra: it's only a different assignment of tokens to ranks.
 
 **In vLLM.** The docs describe `--prefill-context-parallel-size` ("Number of GPUs that split long prompts during prefill") and `--decode-context-parallel-size` ("Number of existing GPUs that shard each request's KV cache during decode"). The docs list support mainly for MLA models and limits for GQA models. Check the current page before you use them.
 
 ---
 ## 7. Data-parallel replicas and routing that knows the prefix cache
 
-The simplest layout runs $p$ full copies of the model, the **replicas**. Nothing moves between the GPUs. A **router** sends each request to one replica. Each replica has its own prefix cache (notebook 16): if a new prompt starts with blocks that the replica has in its cache, the replica does not compute them again.
+The simplest layout runs $p$ full copies of the model, the **replicas**. Nothing moves between the GPUs, so the link speed doesn't matter at all. All the interesting decisions move into the **router**, which sends each request to one replica.
 
-Thus the router has two goals:
+That sounds trivial, until you remember the prefix cache (notebook 16). Each replica has its own cache: if a new prompt starts with blocks that the replica already has, it doesn't compute them again. Many requests share a prefix, such as a system prompt. So the router has two goals that pull against each other:
 
 1. **Cache hits:** send a request to a replica that has its prefix.
-2. **Balance:** do not send all requests to one replica.
+2. **Balance:** don't send all requests to one replica.
 
-A round-robin router balances the load, but it spreads each prefix over all replicas. A router that only follows the cache sends all requests with a hot prefix to one replica.
-
-### ✍️ Exercise 6 ⭐ — a router that knows the prefix cache
-
-`prefix_aware_router(hashes, caches, loads, lam)` returns the index of the replica with the highest score
-$$\text{score}_r = \text{matched blocks}_r - \lambda \cdot \text{load}_r.$$
-`caches[r].match(hashes)` returns the number of leading blocks of the request in the cache of replica `r`. `loads[r]` is the number of requests in flight on replica `r`. If two scores are equal, select the lower index.
+A round-robin router balances the load perfectly, but it spreads each prefix over all replicas, so every replica has to compute and cache every prefix. A router that only follows the cache does the opposite: it sends all requests with a hot prefix to one replica, which then does all the work. We want something in between.
 
 %% code
 def prefix_aware_router(hashes, caches, loads, lam=1.0):
@@ -990,7 +1053,7 @@ def prefix_aware_router(hashes, caches, loads, lam=1.0):
     # <<<
 
 %% hint
-The two terms pull in opposite directions, so that one router can trade cache hits for balance. A matched block is prefill work that the replica does not do again. A request in flight is work that the new request must wait behind. $\lambda$ converts one request of load into a number of blocks, so with $\lambda = 0$ only the cache counts.
+The two terms pull in opposite directions, so that one router can trade cache hits for balance. A matched block is prefill work that the replica does not do again. A request in flight is work that the new request must wait behind. $\lambda$ converts one request of load into a number of blocks, so with $\lambda = 0$ only the cache counts, and the first replica that caches a prefix wins every later request with that prefix.
 
 %% hint
 Compute the list of all scores first, then select. `list.index(value)` returns the first position of the value, so it gives the lower index on a tie without extra code. `max(range(n), key=...)` also returns the first maximum, but it is easy to break the tie rule if you change the key.
@@ -1021,7 +1084,7 @@ passed(6)
 %% md
 ### 🔬 Test the claim: routing by prefix doubles the cache hits, and the load term keeps the balance
 
-The trace has 4000 requests in 40 groups. The requests of a group share a prefix of 32 blocks (512 tokens), for example a system prompt. The group sizes follow a Zipf law, so some prefixes are hot. Each of the 4 replicas can cache 300 blocks.
+The trace has 4000 requests in 40 groups. The requests of a group share a prefix of 32 blocks (512 tokens), for example a system prompt. The group sizes follow a Zipf law, so a few prefixes are hot and most are rare. Each of the 4 replicas can cache 300 blocks, which is not enough to hold all 40 prefixes (1280 blocks), so where a prefix goes matters.
 
 %% code
 trace = cl.make_prefix_trace(4000, 40, 32, (1, 8), zipf=1.0)
@@ -1041,7 +1104,11 @@ for name, router in routers.items():
     )
 
 %% md
-**Result.** Round robin and least-loaded routing find about 40% of the prompt blocks in a cache. The prefix-aware router with a load term finds about 70%, with a moderate imbalance. Without the load term ($\lambda = 0$), the router sends every request to the first replica: the cache hits do not increase, and one replica does all the work. A larger $\lambda$ improves the balance and costs few hits.
+**Result.** Both columns of the table at once:
+
+![Cache hit rate and load imbalance of five routers on 4000 requests and 4 replicas](figures/20/prefix_routing.png)
+
+Round robin and least-loaded routing find about 40% of the prompt blocks in a cache, with a perfect balance. The prefix-aware router with a load term finds about 70% (71.9% for $\lambda = 1$), with a moderate imbalance (the busiest replica gets 1.41 times the mean load). The surprise is the red bar. Without the load term ($\lambda = 0$), the router sends every request to the first replica: once replica 0 has any match, it always wins. The cache hits don't increase at all, because a single cache of 300 blocks holds fewer than 10 of the 40 prefixes (32 blocks each), and one replica does all the work. So the load term isn't only for balance: it's what spreads the prefixes so that the caches can work. A larger $\lambda$ improves the balance (1.24 for $\lambda = 4$) and costs few hits.
 
 **In production.** The llm-d router (Endpoint Picker, EPP) "scores and selects model server pods based on real-time metrics, KV-cache affinity" with a "Filter-Score-Pick pipeline". NVIDIA Dynamo has a KV-aware router. vLLM itself can run data-parallel replicas behind one API server with `--data-parallel-size`. Its internal load balancer uses the running and waiting queues of each engine.
 
@@ -1050,14 +1117,20 @@ for name, router in routers.items():
 
 ### 🧭 Why split them
 
-A request has two phases:
+A request goes through two phases that want different things from the hardware:
 
 * **Prefill** runs the whole prompt in one pass. It does many FLOPs for each weight that it reads: it is compute-bound.
 * **Decode** makes one token for each request in each step. It reads all the weights for few FLOPs: it is bandwidth-bound.
 
-On one GPU, the two phases slow each other. DistServe (Zhong et al., 2024, §2.3) measures this "prefill-decoding interference": "adding a single prefill job to a batch of decoding requests significantly slows down both processes, leading to a marked increase in TTFT and TPOT." Splitwise (Patel et al., 2024) describes "a compute-intensive prompt computation phase and a memory-intensive token generation phase" and runs the two phases on separate machines.
+On one GPU with continuous batching, the two phases share each step, and they slow each other. A decode step of a big batch might take 30 ms, but if a 1024-token prefill is added to the same step, the whole step takes as long as the prefill. Every decode request in that step waits:
 
-**Disaggregation** runs prefill on some GPUs and decode on other GPUs. The prefill worker sends the KV cache of each request to a decode worker. Then a long prefill cannot delay the tokens of other requests. The vLLM docs state the trade-off clearly: disaggregation lets you tune "time-to-first-token (TTFT) and inter-token-latency (ITL) separately", but "Disaggregated prefill DOES NOT improve throughput."
+![Timeline: a colocated step with a prefill takes 94 ms, while a separate decode GPU keeps 30 ms steps](figures/20/disagg_timeline.png)
+
+The numbers come from the step-time model `cl.Engine` that the simulations below use (Qwen2.5-7B on an L40S, a decode batch of 64). On the colocated GPU (top), one step that holds a prefill chunk takes 94 ms instead of 30, so every decode token in that step misses a 30 ms TPOT target. With the phases on separate GPUs (bottom), the decode GPU never sees a prefill, and its steps stay at 30 ms. The price is the brown bar: the KV cache of the prompt must cross the link, which takes 95 ms on 5 Gbps and under 6 ms on 100 Gbps.
+
+DistServe (Zhong et al., 2024, §2.3) measures this "prefill-decoding interference": "adding a single prefill job to a batch of decoding requests significantly slows down both processes, leading to a marked increase in TTFT and TPOT." Splitwise (Patel et al., 2024) describes "a compute-intensive prompt computation phase and a memory-intensive token generation phase" and runs the two phases on separate machines.
+
+**Disaggregation** runs prefill on some GPUs and decode on other GPUs. The prefill worker sends the KV cache of each request to a decode worker. Then a long prefill can't delay the tokens of other requests. The vLLM docs state the trade-off clearly: disaggregation lets you tune "time-to-first-token (TTFT) and inter-token-latency (ITL) separately", but "Disaggregated prefill DOES NOT improve throughput." It's a latency tool, not a throughput tool.
 
 ### 📐 Notation
 
@@ -1111,9 +1184,11 @@ print(
 print(f"prefill workers for each decode worker: {decode_rate * t_prefill:.2f}")
 
 %% md
-**Result.** For Qwen2.5-7B on an L40S, the KV cache of one token is 56 KiB. On the 5 Gbps link, the transfer takes about as long as the prefill. On EFA at 100 Gbps it takes about 5% of the prefill time. For this workload and a TPOT target of 30 ms, the model asks for about 1.5 prefill GPUs for each decode GPU. Thus a 1P1D setup on two nodes is limited by its prefill worker.
+**Result.** For Qwen2.5-7B on an L40S, the KV cache of one token is 56 KiB. On the 5 Gbps link, the transfer takes about as long as the prefill (the ratio is 1.090), and the link alone limits the system to 10.6 requests per second of 1024-token prompts. On EFA at 100 Gbps it takes about 5% of the prefill time (0.055). For this workload and a TPOT target of 30 ms, the model asks for about 1.5 prefill GPUs for each decode GPU (1.52): a prefill GPU finishes 11.3 requests per second, and a decode GPU finishes 17.2. So a 1P1D setup on two nodes is limited by its prefill worker, and its decode worker is partly idle.
 
 ### ✍️ Exercise 7 ⭐⭐ — continue the generation from a received KV cache
+
+The claim behind disaggregation is that the KV cache is *all* the state a request needs: a decode worker that receives it can continue as if it had run the prompt itself. Let's check that with two real processes.
 
 `cl.pd_worker` runs two processes. Rank 0 is the prefill worker: it runs the prompt through SmolLM2-135M, takes the first token (greedy), and sends the first token and all K and V tensors to rank 1 with `dist.send`. Rank 1 is the decode worker: it receives the tensors and calls your `decode_from_kv`.
 
@@ -1178,6 +1253,8 @@ passed(7)
 %% md
 ### 🔬 Test the claim: the bytes on the wire are $2 L h_{kv} d_k \cdot P \cdot$ bytes
 
+The decode worker produced the same tokens. Now let's check the size of what crossed the wire against the formula of the 📐 Notation table.
+
 %% code
 n_layer = prefill_result["n_layer"]
 _, n_kv_head, _, head_dim = prefill_result["kv_shape"]  # (B, h_kv, P, d_k)
@@ -1196,17 +1273,17 @@ print(
 )
 
 %% md
-**Result.** The bytes match the formula exactly. The output is the same as normal generation, so the KV cache is all the state that the decode worker needs. Here the transfer is fast, because the prompt is short and the processes share one machine. The cost model of the 🧮 deep dive tells you when the link becomes the limit.
+**Result.** The bytes match the formula exactly: $2 \cdot 30 \cdot 3 \cdot 64 \cdot 8 \cdot 4 = 368640$ bytes for an 8-token prompt in float32. The output is the same as normal generation, so the KV cache really is all the state that the decode worker needs. Here the transfer is fast (7 ms), because the prompt is short and the processes share one machine. For a 1024-token prompt of Qwen2.5-7B in BF16 it would be about 59 MB, and the cost model of the 🧮 deep dive tells you when the link becomes the limit.
 
 ### 🔬 Test the claim: disaggregation wins goodput when the TPOT target is tight
 
-DistServe defines **goodput** as "the maximum request rate that can be served adhering to the SLO attainment goal (say, 90%) for each GPU provisioned". `cl.serve` is a discrete-event simulation of a Poisson trace (1024-token prompts, 128 output tokens) with the roofline step time of `cl.Engine` (Qwen2.5-7B on an L40S, chunked prefill with 2048 tokens per step). It compares:
+Throughput isn't the right score for a latency tool. DistServe defines **goodput** as "the maximum request rate that can be served adhering to the SLO attainment goal (say, 90%) for each GPU provisioned". In other words: how many requests per second per GPU can you serve while still keeping 90% of them within the latency targets? `cl.serve` is a discrete-event simulation of a Poisson trace (1024-token prompts, 128 output tokens) with the roofline step time of `cl.Engine` (Qwen2.5-7B on an L40S, chunked prefill with 2048 tokens per step). It compares:
 
 * **colocated:** one GPU, prefill chunks and decode tokens share each step.
 * **2 replicas:** two colocated GPUs, with random routing.
 * **disaggregated 1P1D:** one prefill GPU and one decode GPU. The KV cache of each request crosses a link of 5 Gbps or of 100 Gbps.
 
-The SLO is TTFT ≤ 1 s, with two TPOT targets: 30 ms (tight) and 60 ms (loose).
+The SLO is TTFT ≤ 1 s, with two TPOT targets: 30 ms (tight) and 60 ms (loose). The timeline figure above predicts the result for the tight target.
 
 %% code
 rates = [x / 2 for x in range(1, 33)]
@@ -1241,12 +1318,12 @@ plt.show()
 print(f"simulation: {time.time() - start_time:.1f} s")
 
 %% md
-**Result.** The winner depends on the SLO, as DistServe argues:
+**Result.** The winner depends on the SLO, as DistServe argues. In the plots, each curve falls as the rate grows, and goodput is where it crosses the dotted 90% line:
 
-* **Tight TPOT (30 ms).** A colocated step that holds the prefill of one 1024-token prompt takes at least 90 ms, so the decode requests in that step miss the target. Disaggregation keeps the decode steps short. It gives about three times the goodput per GPU of the colocated layouts, also over the 5 Gbps link.
-* **Loose TPOT (60 ms).** The interference no longer breaks the SLO. Two replicas then have the highest goodput per GPU, because their two GPUs both do prefill and decode. Even one colocated GPU beats 1P1D per GPU. On 5 Gbps, the extra TTFT of the transfer also costs some goodput.
+* **Tight TPOT (30 ms).** A colocated step that holds the prefill of one 1024-token prompt takes at least 90 ms, so the decode requests in that step miss the target, exactly as in the timeline figure. The colocated layouts reach only 1.5 requests/s per GPU. Disaggregation keeps the decode steps short and gives about three times the goodput per GPU: 4.2 over the 5 Gbps link, 5.0 over 100 Gbps.
+* **Loose TPOT (60 ms).** Now a 94 ms step once in a while no longer breaks the average, so the interference stops mattering. Two replicas then have the highest goodput per GPU (6.8), because their two GPUs both do prefill and decode. Even one colocated GPU (6.0) beats 1P1D per GPU, whose decode GPU is partly idle. On 5 Gbps, the extra TTFT of the transfer also costs some goodput (4.2 against 5.0).
 
-The numbers come from a model with assumed efficiencies, so they show the trend, not the real values. The lab measures the real values.
+So disaggregation is a bet on the SLO: it gives up raw capacity to protect the decode latency, and the bet pays only when the latency target is tight. The numbers come from a model with assumed efficiencies, so they show the trend, not the real values. The lab measures the real values.
 
 ### Real systems
 
@@ -1262,7 +1339,7 @@ The numbers come from a model with assumed efficiencies, so they show the trend,
 ---
 ## 9. Speed benchmarks: TTFT, ITL, TPOT, and goodput
 
-`vllm bench serve` sends requests to a running server and measures the time of each token on the client. Its metrics:
+Every claim so far came from a model. To check them on a real server you need a benchmark, and you need to know exactly what its numbers mean, because "latency" means several different things. `vllm bench serve` sends requests to a running server and measures the arrival time of each token on the client. Its metrics:
 
 | Metric | Definition (from `vllm/benchmarks/serve.py`) |
 |---|---|
@@ -1271,6 +1348,12 @@ The numbers come from a model with assumed efficiencies, so they show the trend,
 | ITL | the gaps between consecutive tokens, pooled over all requests |
 | E2EL | the end-to-end latency of a request |
 | request goodput | the number of requests that meet each SLO, divided by the duration of the benchmark |
+
+Here are all of them on the two-request example that the check of Exercise 8 uses:
+
+![Timeline of two requests with their TTFT, token gaps, TPOT, the benchmark duration, and the goodput](figures/20/metrics_timeline.png)
+
+TTFT is the waiting before the first token (the prefill and the queue). TPOT is one number per request: the decode time divided by the number of gaps. ITL keeps every gap separately, so its p99 shows the rare slow step (like the 94 ms step of Section 8) that a mean hides. The duration runs from the first send to the last token of all requests, because the requests overlap. And goodput only counts requests that meet *both* targets: here request 0 is too slow to start and request 1 too slow to continue, so the goodput is 0 even though both requests finished.
 
 The flags are `--request-rate` (Poisson arrivals, or `inf` for all requests at time 0), `--goodput ttft:1000 tpot:30` (milliseconds, with the keys `ttft`, `tpot`, and `e2el`), `--percentile-metrics`, `--metric-percentiles`, `--save-result`, and `--result-filename`. The result JSON has keys such as `request_throughput`, `request_goodput`, `median_ttft_ms`, and `p99_itl_ms`.
 
@@ -1365,7 +1448,7 @@ passed(8)
 %% md
 ### 🔬 Test the claim: a request-rate sweep shows the knee of the latency
 
-A rate sweep runs the benchmark at increasing rates. The latency stays almost flat while the server keeps up. Past the capacity, the queue grows and the TTFT grows without limit. The cell runs the sweep on the simulated colocated engine.
+A single benchmark run tells you little, because latency depends on load. A rate sweep runs the benchmark at increasing rates. The latency should stay almost flat while the server keeps up. Past the capacity, requests arrive faster than they leave, the queue grows, and the TTFT grows without limit. The cell runs the sweep on the simulated colocated engine.
 
 %% code
 print(
@@ -1387,26 +1470,11 @@ for rate in [1, 2, 4, 6, 8, 10, 12, 14]:
     )
 
 %% md
-**Result.** At low rates, the served rate follows the offered rate, and the TTFT stays small. The TPOT grows slowly, because the decode batch grows. Past the capacity of the GPU, the TTFT grows fast and the served rate stops growing. A real sweep with `vllm bench serve` has the same shape. The lab in the next section runs it.
+**Result.** The three columns of the table tell the story together:
 
----
-## 10. 🖥️ Lab: two nodes with one L40S each
+![Served rate, TTFT, and TPOT against the offered rate for the simulated colocated engine](figures/20/rate_sweep_knee.png)
 
-The lab needs two `g6e.2xlarge` nodes (or pods) in the same private network, with one L40S each. Both nodes need the same Python environment with `pip install vllm`, and `pip install nixl` for the disaggregated part. Run the notebook on node 0. The notebook prints the commands for node 1. Copy them into a shell on node 1.
-
-**Set these environment variables on both nodes** before you start Jupyter and the node-1 shell:
-
-| Variable | Value |
-|---|---|
-| `LLMLAB_HEAD_IP` | the private IP of node 0 |
-| `LLMLAB_NODE_IP` | the private IP of this node |
-| `LLMLAB_NODE1_IP` | the private IP of node 1 (node 0 sends requests to it) |
-| `LLMLAB_IFNAME` | the network interface of the private IP (for example `eth0`) |
-| `LLMLAB_API_KEY` | a random key, the same on both nodes. The servers that node 0 calls on node 1 require it. |
-
-**Security.** The vLLM API servers on node 0 listen on `127.0.0.1` only. A server on node 1 must accept calls from node 0, so it listens on the private IP of node 1 (never `0.0.0.0`), and it requires the API key (`--api-key`). The `--api-key` help text says that the key protects only the `/v1`, `/v2`, `/inference`, and `/cohere` paths. NCCL, the `torchrun` and vLLM rendezvous ports (29500, 29501, 13345), and the NIXL side channel (5600) have no authentication. The vLLM docs warn that this traffic "is unencrypted". Thus run the lab only inside a private network (a VPC or a cluster network), and allow these ports only between the two nodes. Do not open them to the internet. The repository must be at the same path on both nodes.
-
-The network type between the nodes is not known in advance. The first cells of the lab measure it.
+At low rates, the served rate follows the offered rate, and the median TTFT stays near 0.1 s. The TPOT grows slowly from the start, because a bigger decode batch makes each step longer, and it passes 30 ms already at 4 requests/s. Past about 8 requests per second, the GPU runs out of capacity: the served rate flattens near 9 requests/s, and the median TTFT jumps from 0.25 s (at 8) to 1.56 s (at 12), because the extra requests wait in the queue. That bend is the "knee". A real sweep with `vllm bench serve` has the same shape, and the lab in the next section runs it.
 
 %% code
 import json
@@ -1536,7 +1604,7 @@ def show(rows):
 %% md
 ### Step 1: what network does this node have?
 
-`cl.describe_network()` reads the Linux interfaces, their speeds, the RDMA devices (an EFA device is an RDMA device with the `efa` driver), and the output of `fi_info -p efa`. A VM often reports the speed `-1`, so the next step measures the bandwidth.
+Every prediction of this notebook depends on $\alpha$ and $\beta$, and you don't know them yet for your nodes. So the lab starts by finding out what the network is. `cl.describe_network()` reads the Linux interfaces, their speeds, the RDMA devices (an EFA device is an RDMA device with the `efa` driver), and the output of `fi_info -p efa`. A VM often reports the speed `-1`, so the next step measures the bandwidth instead of trusting the label.
 
 %% code gpu
 # Needs: a Linux GPU node. Run it on both nodes and compare. Sends nothing on the network.
@@ -1548,7 +1616,7 @@ print(
 %% md
 ### Step 2: measure α and β of the link with NCCL
 
-`python -m llmlab.collectives` is the same benchmark as Section 2, with NCCL on the GPUs. It measures the ping-pong and the all-reduce from 16 bytes to 1 GiB. Then it runs all-reduces of 256 MiB for 60 seconds, because a `g6e.2xlarge` can burst to 20 Gbps before it drops to its 5 Gbps baseline. With `NCCL_DEBUG=INFO`, the log of NCCL names the transport. A line with `NET/Socket` means TCP sockets.
+`python -m llmlab.collectives` is the same benchmark as Section 2, with NCCL on the GPUs instead of gloo on a laptop. It measures the ping-pong and the all-reduce from 16 bytes to 1 GiB. Then it runs all-reduces of 256 MiB for 60 seconds, because a `g6e.2xlarge` can burst to 20 Gbps before it drops to its 5 Gbps baseline, and a short test would only see the burst. With `NCCL_DEBUG=INFO`, the log of NCCL names the transport. A line with `NET/Socket` means TCP sockets.
 
 %% code gpu
 # Needs: 2 nodes with 1 GPU each, torch with CUDA, the LLMLAB_* variables. About 3 minutes.
@@ -1618,7 +1686,7 @@ if two_nodes_ready():
 * About 2.5 GB/s (20 Gbit/s): the burst limit.
 * Much more than 2.5 GB/s, and an EFA device in Step 1: an EFA network.
 
-$\alpha$ and $\beta$ from this cell replace the assumptions of Sections 3 and 8. The next cell uses them.
+$\alpha$ and $\beta$ from this cell replace the assumptions of Sections 3 and 8. The next cell feeds them into the same cost model, so you get a prediction for *your* link before you spend 45 minutes measuring it.
 
 %% code gpu
 # Needs: the result of the previous cell (LINK). Only the cost model, no GPU work.
@@ -1635,7 +1703,7 @@ if "LINK" in globals():
 %% md
 ### Step 3: one node, the baseline
 
-Qwen2.5-7B-Instruct on one L40S, with a rate sweep. This cell needs only one node. Compare the knee of the TTFT with the simulated sweep of Section 9.
+Every layout needs something to beat. This is Qwen2.5-7B-Instruct on one L40S, with a rate sweep. The cell needs only one node. Compare the knee of the TTFT with the simulated sweep of Section 9.
 
 %% code gpu
 # Needs: 1 NVIDIA L40S, pip install vllm. About 15 minutes (download 15 GB, then the sweep).
@@ -1664,7 +1732,7 @@ else:
 %% md
 ### Step 4: 2 × TP=1 replicas, TP=2, and PP=2 across the nodes
 
-The same model and sweep on three layouts of 2 GPUs:
+Now the main experiment: the same model and sweep on three layouts of 2 GPUs.
 
 1. **2 replicas.** One server on each node. Two benchmark clients run at the same time, each with half of the rate.
 2. **TP=2 across the nodes.** One server. vLLM starts the second worker on node 1 with `--nnodes 2 --node-rank 1 --headless`.
@@ -1748,11 +1816,11 @@ if two_nodes_ready():
     show(rows_1 + rows_2 if "rows_1" in globals() else rows_2)
 
 %% md
-**What to compare.** At a low rate, look at the TPOT: TP=2 can be faster than one GPU, because each GPU reads half of the weights (Section 3). At a high rate, look at the requests per second and the goodput: the cost model predicts that 2 replicas and PP=2 serve about twice the rate of one GPU, and TP=2 much less on a 5 Gbps link. If the measured link is EFA, TP=2 loses less. Write down where the measurement and the model disagree, and why.
+**What to compare.** At a low rate, look at the TPOT: TP=2 can be faster than one GPU, because each GPU reads half of the weights (Section 3). At a high rate, look at the requests per second and the goodput: the cost model predicts that 2 replicas and PP=2 serve about twice the rate of one GPU, and TP=2 much less on a 5 Gbps link. If the measured link is EFA, TP=2 loses less. Write down where the measurement and the model disagree, and why. The model ignores overlap of compute and communication, the CPU overhead of each step, and the scheduler, so some disagreement is expected; the question is whether the *ranking* of the layouts survives.
 
 ### Step 5: a model that does not fit on one L40S, with PP=2
 
-Qwen2.5-32B-Instruct has 65.5 GB of weights in BF16. The memory plan:
+So far we split a model that fits, to get more speed. Now the other reason from Section 1: a model that doesn't fit at all. Qwen2.5-32B-Instruct has 65.5 GB of weights in BF16. Before starting anything, work out the memory plan:
 
 %% code
 big = cl.QWEN25_32B
@@ -1777,7 +1845,7 @@ print(
 )
 
 %% md
-**Result.** The model does not fit on one GPU. With PP=2, each GPU holds 32 layers (32.8 GB), and about 10 GB stay free for the KV cache (with 90% of the memory). With PP each GPU holds the KV cache of its own layers only, so each token costs half of the 256 KiB of the full model on each GPU. A 2048-token prefill step sends 21 MB between the stages, which is small compared with its compute time.
+**Result.** The model doesn't fit on one GPU. With PP=2, each GPU holds 32 layers (32.8 GB), and about 10 GB (10.4) stay free for the KV cache at 90% of the memory. With PP, each GPU holds the KV cache of its own layers only, so each token costs half of the 256 KiB of the full model on each GPU, and the 10 GB hold about 80k tokens. A 2048-token prefill step sends 21 MB between the stages, which is 34 ms on 5 Gbps, small compared with the compute time of that step. This is the case where PP is not a choice but the only option, and the slow link barely matters.
 
 %% code gpu
 # Needs: 2 nodes with 1 L40S each, vllm, about 66 GB of disk on each node. About 40 minutes.
@@ -1813,7 +1881,7 @@ if two_nodes_ready():
 %% md
 ### Step 6: disaggregated prefill on node 0, decode on node 1
 
-The vLLM `NixlConnector` moves the KV cache from the prefill server to the decode server. A small proxy from the vLLM repository (`toy_proxy_server.py`) sends each request first to the prefill server with `max_tokens = 1`, then to the decode server with the transfer parameters of the prefill answer. The proxy listens on `127.0.0.1:8192` of node 0 and sends the API key (`OPENAI_API_KEY`) to both servers.
+The last experiment tests Section 8 for real. The vLLM `NixlConnector` moves the KV cache from the prefill server to the decode server. A small proxy from the vLLM repository (`toy_proxy_server.py`) sends each request first to the prefill server with `max_tokens = 1`, then to the decode server with the transfer parameters of the prefill answer. In effect, the proxy plays the role of the router: one request, two servers, one KV transfer in between. The proxy listens on `127.0.0.1:8192` of node 0 and sends the API key (`OPENAI_API_KEY`) to both servers.
 
 `VLLM_NIXL_SIDE_CHANNEL_HOST` is the address where each server tells the other side about its KV blocks. NIXL uses UCX by default. `UCX_NET_DEVICES=all` lets UCX select the interface.
 
@@ -1881,13 +1949,13 @@ if two_nodes_ready():
     print("Stop the decode server on node 1 (Ctrl+C).")
 
 %% md
-**What to compare.** Compare the TPOT and the goodput of 1P1D with 2 replicas, at the tight SLO (`tpot:30`). Section 8 predicts a better TPOT for 1P1D, and a higher TTFT on a slow link, because each 1024-token prompt sends 59 MB of KV cache. Then repeat the sweep with `--goodput ttft:1000 tpot:60`: the replicas then win.
+**What to compare.** Compare the TPOT and the goodput of 1P1D with 2 replicas, at the tight SLO (`tpot:30`). Section 8 predicts a better TPOT for 1P1D, and a higher TTFT on a slow link, because each 1024-token prompt sends 59 MB of KV cache. Then repeat the sweep with `--goodput ttft:1000 tpot:60`: the model predicts that the replicas then win.
 
 ### Optional: an MoE model with expert parallelism, and TP=4 on one `g6e.12xlarge`
 
-**Expert parallelism across the nodes.** Qwen3-30B-A3B (61 GB in BF16, 128 experts, 8 active) does not fit on one L40S. With DP=2 and EP, each node holds half of the experts. The flags come from the vLLM data-parallel and expert-parallel docs. DeepEP needs Hopper, so the cell uses `--all2all-backend allgather_reducescatter`.
+**Expert parallelism across the nodes.** Qwen3-30B-A3B (61 GB in BF16, 128 experts, 8 active) doesn't fit on one L40S. With DP=2 and EP, each node holds half of the experts, and the all-to-alls of Section 5 cross the network. The flags come from the vLLM data-parallel and expert-parallel docs. DeepEP needs Hopper, so the cell uses `--all2all-backend allgather_reducescatter`.
 
-**TP=4 inside one node.** A `g6e.12xlarge` has 4 L40S on PCIe. Run the NCCL benchmark with `torchrun --nproc-per-node 4` on that node, and compare TP=4 with 4 replicas.
+**TP=4 inside one node.** A `g6e.12xlarge` has 4 L40S on PCIe, which is a much faster link than the network. Run the NCCL benchmark with `torchrun --nproc-per-node 4` on that node, and compare TP=4 with 4 replicas. Section 3 predicts that TP loses much less here than across two `g6e.2xlarge` nodes.
 
 %% code gpu
 # Needs: 2 nodes with 1 L40S each (EP), or one g6e.12xlarge (TP=4). vllm. About 40 minutes each.

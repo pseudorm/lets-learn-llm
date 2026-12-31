@@ -1,9 +1,11 @@
 %% md
 # 18 — Memory footprint: offloading and KV cache tiering
 
-GPU memory is small and fast. CPU memory and NVMe disks are large and slow. This notebook asks one question again and again: **when is it worth it to keep data in the slow tier and copy it in when you need it?**
+A GPU has a small amount of very fast memory. The CPU next to it has a lot of slower memory, and the disk has even more, slower still. Serving an LLM is mostly a fight for that small fast memory, so this notebook asks one question again and again: **when is it worth keeping data in the slow tier and copying it in only when you need it?**
 
-The answer is always a comparison of two times. Offloading is worth it when the copy takes less time than the work that it saves. It is also worth it when the alternative is to not run at all: a model that does not fit cannot serve a single token.
+The answer is always a comparison of two times. Offloading pays when the copy takes less time than the work it saves you. It also pays when the alternative is not running at all: a model that doesn't fit can't serve a single token, however slow the copy is.
+
+We look at this from three sides. Section 1 works out where the 48 GB of an L40S actually go. Section 2 moves the *weights* off the GPU and asks how fast you can still run. Sections 3 to 5 move the *KV cache* off the GPU and ask when a copy back beats computing it again.
 
 | # | Exercise | Difficulty | Used again in |
 |---|---|---|---|
@@ -21,7 +23,7 @@ The answer is always a comparison of two times. Offloading is worth it when the 
 * 💡 The **Hint** dropdowns help when you are stuck. The **Solution** dropdown is the last resort.
 * Each major idea has four parts: 📐 **Notation**, 🧭 **Why this design?**, 🧮 **Deep dive** (collapsed), and 🔬 **Test the claim**.
 
-The module `llmlab/offload.py` contains the reference version of each part. Its KV block manager copies the design of notebook 16 (16-token blocks, chained hashes, an LRU free queue), so this notebook runs without notebook 16. The full notebook runs on a CPU in about two minutes. The 🖥️ cells need one NVIDIA L40S and vLLM.
+The module `llmlab/offload.py` has the reference version of each part. Its KV block manager copies the design of notebook 16 (16-token blocks, chained hashes, an LRU free queue), so you can run this notebook without notebook 16. The whole notebook runs on a CPU in about two minutes. The 🖥️ cells need one NVIDIA L40S and vLLM.
 
 %% md
 ## 0. Setup
@@ -43,7 +45,7 @@ device = setup(seed=0)
 ---
 ## 1. Where the memory goes
 
-A GPU that serves an LLM holds four kinds of data:
+Before you can decide what to move off the GPU, you need to know what is on it. A GPU that serves an LLM holds four kinds of data:
 
 ```
 ┌─────────────────────────── 48 GB on an L40S ───────────────────────────┐
@@ -53,7 +55,9 @@ A GPU that serves an LLM holds four kinds of data:
 └────────────────────────────────────────────────────────────────────────┘
 ```
 
-vLLM fills the GPU in this order. It loads the weights. It runs one profiling step with the largest batch (`max_num_batched_tokens` tokens) and measures the peak activation memory. It captures the CUDA graphs. All the memory that is left, up to the fraction `gpu_memory_utilization`, becomes the **KV cache pool**. The number of requests that can run at the same time follows from the size of this pool.
+The important thing is the *order* in which vLLM fills this space, because the last item gets whatever is left. First it loads the weights. Then it runs one profiling step with the largest batch it will ever schedule (`max_num_batched_tokens` tokens) and measures the peak activation memory. Then it captures the CUDA graphs. Everything that is left, up to the fraction `gpu_memory_utilization`, becomes the **KV cache pool**.
+
+So the KV pool is a remainder, not a setting. And the pool is what limits how many requests run at the same time, because each request needs its own keys and values for every token of its context. A bigger model, or a bigger activation peak, takes memory straight out of your concurrency.
 
 ### 📐 Notation
 
@@ -73,18 +77,24 @@ The parts of the budget:
 $$M_W = N b_w, \qquad \beta_{kv} = 2 L h_{kv} d_h b_{kv}\ \text{(MHA and GQA)}, \qquad M_A \approx n_{\max}\,(3 d_{ff} + 4d)\, b_a,$$
 $$M_{KV} = u\,M_{\text{gpu}} - M_W - M_A - M_{\text{graph}}, \qquad \text{requests} = \left\lfloor \frac{M_{KV}}{\lceil T/16 \rceil \cdot 16 \cdot \beta_{kv}} \right\rfloor .$$
 
-The factor 2 in $\beta_{kv}$ is one key and one value. For MHA, $h_{kv} = h$. For MLA (notebook 08), each layer caches one latent of $d_c + d_h^R$ elements instead. The activation term counts the largest moment of a SwiGLU block: the gate, the up projection, and their product ($3 d_{ff}$ values per token), and about 4 vectors of width $d$.
+The one number to get a feel for is $\beta_{kv}$, the cache of one token. In every layer, the token stores a key and a value (the factor 2) for each KV head, and each of those is $d_h$ numbers. The picture shows it for one layer of two models of about the same size:
+
+![The KV cache of one token in one layer for MHA (32 heads) and GQA (8 heads)](figures/18/kv_per_token.png)
+
+Llama-2-7B uses MHA, so it caches all 32 heads. Qwen3-8B uses GQA and caches only its 8 shared KV heads. That's why the smaller model has the bigger cache: about half a megabyte per token, against 147 KB. For MHA, $h_{kv} = h$. For MLA (notebook 08), each layer caches one latent of $d_c + d_h^R$ elements instead, with no factor 2.
+
+The activation term is a model of the worst moment of one step. Inside a SwiGLU block, the gate, the up projection, and their product are all alive at once ($3 d_{ff}$ values per token), plus about 4 vectors of width $d$. The 🔬 cell below checks this model against a real forward pass.
 
 ### ✍️ Exercise 1 ⭐⭐ — the memory budget
 
-Write `param_count`, `kv_bytes_per_token`, and `memory_budget`. The shape `ModelShape` gives `n_layers`, `d_model`, `n_heads`, `n_kv_heads`, `head_dim`, `d_ff`, `vocab`, `tie_embeddings`, `qkv_bias`, `qk_norm`, `kv_kind`, `kv_rank`, and `rope_dim`.
+You'll write the calculator that the rest of the notebook uses: `param_count`, `kv_bytes_per_token`, and `memory_budget`. The shape `ModelShape` gives `n_layers`, `d_model`, `n_heads`, `n_kv_heads`, `head_dim`, `d_ff`, `vocab`, `tie_embeddings`, `qkv_bias`, `qk_norm`, `kv_kind`, `kv_rank`, and `rope_dim`.
 
-One layer of a Llama/Qwen block has:
+The check compares your weight count with three real Hugging Face models, so it has to be exact, down to the last norm vector. One layer of a Llama/Qwen block has:
 * The attention: $W_Q$ ($d \times h d_h$), $W_K$ and $W_V$ ($d \times h_{kv} d_h$ each), $W_O$ ($h d_h \times d$). With `qkv_bias`, add $(h + 2h_{kv}) d_h$ biases.
 * The MLP: gate, up, and down, $3\, d\, d_{ff}$ weights.
 * The norms: 2 vectors of size $d$. With `qk_norm` (Qwen3), add 2 vectors of size $d_h$.
 
-The model adds the embedding ($V d$, twice if the embeddings are not tied) and one final norm ($d$).
+Outside the layers, the model adds the embedding ($V d$, twice if the embeddings are not tied, because then the LM head is a second matrix) and one final norm ($d$).
 
 %% code
 def param_count(m: of.ModelShape) -> int:
@@ -235,7 +245,7 @@ passed(1)
 %% md
 ### Concurrent 32k-token requests on one L40S
 
-The cell uses your calculator for three models and four formats. A 32k-token request is 32 768 tokens of context: the prompt and the output together.
+Now use your calculator for three models and four number formats. A 32k-token request is 32 768 tokens of context, the prompt and the output together. That's a realistic size for a request with a long document or a long chat history.
 
 %% code
 def show_budget(m, weight_bytes=2, kv_bytes=2, context_len=32768):
@@ -265,13 +275,23 @@ for context_len in [2048, 8192, 32768]:
 print("\nThe same pool for shorter requests (Qwen3-8B, BF16):", requests_by_length)
 
 %% md
-**Result.** One L40S holds only **5** concurrent 32k requests of Qwen3-8B in BF16. Llama-2-7B is smaller, but it holds only **1**, because its MHA cache is 4 times larger per token than the GQA cache of Qwen3-8B. FP8 KV doubles the count of Qwen3-8B. Qwen3-32B in BF16 does not fit at all: its weights (65.5 GB) are larger than the GPU. With 8-bit weights and FP8 KV it fits, but there is room for only 2 requests.
+**Result.** The numbers are sobering. One L40S holds only **5** concurrent 32k requests of Qwen3-8B in BF16. Llama-2-7B is the smaller model, but it holds only **1**, because its MHA cache is 4 times larger per layer than the GQA cache of Qwen3-8B. Qwen3-32B in BF16 doesn't fit at all: its weights alone (65.5 GB) are larger than the GPU. With 8-bit weights and FP8 KV it fits, but leaves room for only 2 requests.
 
-Two levers change these numbers. Section 2 moves the **weights** off the GPU, which makes the 32B model run. Section 3 moves the **KV cache** off the GPU, which keeps more context than the pool can hold.
+The figure draws each budget as a bar and cuts the KV pool into 32k-request pieces:
+
+![The memory budget of an L40S for five setups, with the KV pool cut into 32k requests](figures/18/memory_budget.png)
+
+Look at how small the activations and the CUDA graphs are next to the weights: the fight is between the weights and the KV pool. And look at the two Qwen3-8B rows. Their pools have the same size, but FP8 KV makes each piece half as wide, so twice as many fit. The next plot shows this for all twelve rows of the output:
+
+![Concurrent 32k requests for each model and format](figures/18/requests_by_format.png)
+
+Halving the KV bytes doubles the count, because the count is pool ÷ (bytes per request). Halving the weight bytes helps less, because it only makes the pool somewhat bigger: for Qwen3-8B, the step from 8-bit to 4-bit weights adds 4.1 GB to the pool and only 2 requests. (The same BF16 pool holds 87 requests of 2k tokens and 21 of 8k: concurrency falls in proportion to the context length.)
+
+So there are two levers. Section 2 moves the **weights** off the GPU, which makes the 32B model run at all. Section 3 moves the **KV cache** off the GPU, which keeps more context than the pool can hold.
 
 ### 🔬 Test the claim: the activation model is correct
 
-The formula $M_A = n\,(3d_{ff} + 4d)\,b_a$ is a model. The cell measures the real peak of the new tensors during one forward pass of SmolLM2-135M on CPU, with a tracker that adds the size of each new tensor and subtracts it when the tensor is freed (`of.PeakMemory`). The weights are not counted.
+The formula $M_A = n\,(3d_{ff} + 4d)\,b_a$ is a model, a guess about which tensors are alive at the worst moment. If it is wrong, vLLM's budget is wrong too. So the cell measures the real peak during one forward pass of SmolLM2-135M on CPU. A tracker (`of.PeakMemory`) adds the size of each new tensor when it is made and subtracts it when the tensor is freed. The weights are not counted, because they are not activations.
 
 %% code
 from llmlab.hf import load_small_lm
@@ -290,13 +310,15 @@ for T in [256, 1024, 2048]:
     )
 
 %% md
-**Result.** The measured peak is within 2% of the model at each length, and it grows linearly with $T$. The peak is in the MLP, as the model assumes. With `use_cache=False`, the keys and values of a layer are freed after the layer, so they are not in the peak. (In vLLM, they are written into the KV pool, which the budget counts separately.) Attention with a fused kernel (SDPA here, FlashAttention on a GPU) never stores the $T \times T$ scores, so no $T^2$ term appears.
+**Result.** The measured peak is within 2% of the model at each length (ratio 1.019), and it grows linearly with $T$: 4 times the tokens give 4 times the peak. So the peak really is in the MLP, as the model assumes.
+
+Two things you might expect are missing, and both have good reasons. With `use_cache=False`, the keys and values of a layer are freed after the layer, so they are not in the peak. (In vLLM, they go into the KV pool, which the budget counts separately.) And there's no $T^2$ term, because attention with a fused kernel (SDPA here, FlashAttention on a GPU) never stores the $T \times T$ score matrix.
 
 <details><summary>🧮 Deep dive: CUDA graphs and fragmentation</summary>
 
-**CUDA graphs.** A decode step of a small batch launches hundreds of small kernels. The CPU time to launch them can be longer than the GPU time to run them. vLLM records the kernels of a decode step once for each batch size in `cudagraph_capture_sizes` and replays the recording. Each recording keeps its own buffers for the inputs, the outputs, and the intermediate tensors. vLLM shares one memory pool between the recordings, so the cost is close to the cost of the largest batch size, not the sum. The worker estimates this memory before it sizes the KV pool (`profile_cudagraph_memory` in `vllm/v1/worker/gpu_worker.py`) and logs "CUDA graph pool memory". It is usually a fraction of 1 GiB. This notebook uses 0.5 GiB. The 🖥️ lab at the end reads the real value from the log.
+**CUDA graphs.** A decode step of a small batch launches hundreds of small kernels, and the CPU can take longer to launch them than the GPU takes to run them. So vLLM records the kernels of a decode step once for each batch size in `cudagraph_capture_sizes`, and then replays the recording. The catch is memory: each recording keeps its own buffers for the inputs, the outputs, and the intermediate tensors. vLLM shares one memory pool between the recordings, so the cost is close to that of the largest batch size, not the sum. The worker estimates this memory before it sizes the KV pool (`profile_cudagraph_memory` in `vllm/v1/worker/gpu_worker.py`) and logs "CUDA graph pool memory". It's usually a fraction of 1 GiB. This notebook assumes 0.5 GiB, and the 🖥️ lab at the end reads the real value from the log.
 
-**Fragmentation.** Before PagedAttention, each request got one contiguous chunk of the maximum length. Kwon et al. (2023, §3, Fig. 2) measured that "only 20.4% – 38.2% of the KV cache memory is used to store the actual token states in the existing systems". Paged blocks remove the external fragmentation: any free block can hold any 16 tokens. The internal fragmentation is less than one block per request (the last block is partly empty). That is at most $15 \beta_{kv}$ bytes, or 0.05% of a 32k request. `max_concurrent_requests` rounds each request up to full blocks for this reason. The PyTorch caching allocator also keeps freed memory for reuse, so `nvidia-smi` shows more memory than the live tensors use. vLLM measures its budget with `torch.cuda.mem_get_info` and the allocator statistics for this reason.
+**Fragmentation.** Before PagedAttention, each request got one contiguous chunk of the maximum length, and most of it sat empty. Kwon et al. (2023, §3, Fig. 2) measured that "only 20.4% – 38.2% of the KV cache memory is used to store the actual token states in the existing systems". Paged blocks remove the external fragmentation, because any free block can hold any 16 tokens. What's left is internal fragmentation: the last block of a request is partly empty. That's at most $15 \beta_{kv}$ bytes, or 0.05% of a 32k request, and it's why `max_concurrent_requests` rounds each request up to full blocks. One more trap: the PyTorch caching allocator keeps freed memory for reuse, so `nvidia-smi` shows more memory than the live tensors use. That's why vLLM measures its budget with `torch.cuda.mem_get_info` and the allocator statistics.
 
 **The spare part.** $1 - u$ of the GPU stays free for the CUDA context, NCCL buffers, and other processes. Current vLLM also has an "extensible" KV cache that reserves virtual addresses first and commits physical pages after the CUDA graphs are captured. It then sizes the pool from the memory that is really free (the docstring of `gpu_memory_utilization` in `vllm/config/cache.py`).
 
@@ -305,7 +327,7 @@ for T in [256, 1024, 2048]:
 ---
 ## 2. Weight offloading
 
-If the weights do not fit, some of them must live in CPU memory or on disk. Each forward pass then copies them to the GPU over the link. The link is much slower than the GPU memory:
+If the weights don't fit, some of them have to live in CPU memory or on disk. That sounds harmless until you remember that decoding reads *every* weight once per token. So each forward pass has to copy the offloaded weights to the GPU over the link, and the link is much slower than the GPU's own memory:
 
 | Link | Bandwidth in one direction |
 |---|---|
@@ -314,11 +336,15 @@ If the weights do not fit, some of them must live in CPU memory or on disk. Each
 | PCIe Gen4 x16 (L40S to CPU, 64 GB/s in both directions) | 32 GB/s |
 | Network, g6e.2xlarge, burst (20 Gbps) | 2.5 GB/s |
 
+PCIe is 27 times slower than the GPU memory. If the GPU has to wait for every byte, it runs 27 times slower too. The rest of this section is about two ways out: hide the copy behind compute, and make each copied byte serve more tokens.
+
 ### Hugging Face Accelerate: `device_map`
 
-The easiest way to offload weights is `device_map` in `from_pretrained`. Accelerate puts each module on a device: a GPU index, `"cpu"`, or `"disk"`. `infer_auto_device_map` fills the GPUs first, then the CPU, then the disk, with the limits that you give in `max_memory`. A hook on each offloaded module copies its weights to the GPU just before the module runs, and frees them after. Disk weights are read from the safetensors files, or from `offload_folder`. The copy is synchronous: the GPU waits for each layer.
+The easiest way to offload weights is `device_map` in `from_pretrained`. Accelerate puts each module on a device: a GPU index, `"cpu"`, or `"disk"`. `infer_auto_device_map` fills the GPUs first, then the CPU, then the disk, within the limits that you give in `max_memory`. A hook on each offloaded module copies its weights to the GPU just before the module runs, and frees them after. Disk weights are read from the safetensors files, or from `offload_folder`.
 
-The next cell runs this on CPU. The "fast tier" is the CPU memory, and the slow tier is the disk. The CPU has room for only a part of SmolLM2-135M (300 MB of its 538 MB in FP32).
+It's simple and exact, but the copy is synchronous: the GPU sits idle while each layer arrives.
+
+The next cell runs this on CPU, with the roles shifted down one tier. The "fast tier" is the CPU memory and the slow tier is the disk. The CPU gets room for only part of SmolLM2-135M (300 MB of its 538 MB in FP32), so the rest comes from disk on every token.
 
 %% code
 from collections import Counter
@@ -372,11 +398,13 @@ print(repr(tok.decode(offloaded_tokens[0])))
 del offloaded, empty_model
 
 %% md
-The output is the same, and only the speed changes: the offloaded model is several times slower (the ratio depends on the disk and the page cache of the machine). Each new token reads the disk layers again. This is the "row-by-row" schedule of FlexGen: each token does all layers before the next token starts, so each weight crosses the slow link once per token.
+The output is the same token for token, and only the speed changes: the offloaded model is about 3 times slower here (2.28 s against 0.82 s; the ratio depends on the disk and the page cache of the machine). Offloading is exact, because the same weights do the same math; they just arrive later.
+
+The slowdown has a simple cause. Each new token reads the 20 disk-resident modules again. This is what FlexGen calls the "row-by-row" schedule: each token runs through all layers before the next token starts, so each weight crosses the slow link once per token. We come back to this below.
 
 ### Layer streaming: copy the next layer while this layer computes
 
-The hook of Accelerate waits for each copy. A better runtime copies layer $\ell + 1$ **while** layer $\ell$ computes. It needs two GPU buffers (double buffering) and a second CUDA stream for the copies:
+The Accelerate hook waits for each copy, and while it waits, the compute units do nothing. But nothing forces that wait. Layer $\ell + 1$'s weights don't depend on layer $\ell$'s output, so you can copy them **while** layer $\ell$ computes. You need two GPU buffers (one being read, one being filled: double buffering) and a second CUDA stream for the copies:
 
 ```
 copy stream:    [load 0][load 1]        [load 2]        [load 3] ...
@@ -384,7 +412,7 @@ compute stream:         [layer 0]       [layer 1]       [layer 2] ...
                                  ▲ wait for "load 1 done" event
 ```
 
-On a GPU, the copy runs from **pinned** (page-locked) CPU memory with `non_blocking=True`. The GPU DMA engine reads pinned memory directly. From pageable memory, the driver first copies into a pinned staging buffer, and the copy cannot overlap with compute. The 🖥️ cell after the exercise shows the real CUDA version.
+On a GPU, the copy runs from **pinned** (page-locked) CPU memory with `non_blocking=True`. Pinning matters because the GPU's DMA engine can only read memory that the operating system promises not to move. From ordinary pageable memory, the driver first copies into a pinned staging buffer itself, and that copy can't overlap with compute. The 🖥️ cell after the exercise shows the real CUDA version.
 
 ### 📐 Notation
 
@@ -396,11 +424,17 @@ On a GPU, the copy runs from **pinned** (page-locked) CPU memory with `non_block
 
 $$t_{\text{serial}} = L\,(t_{\text{load}} + t_{\text{comp}}), \qquad t_{\text{stream}} = t_{\text{load}} + (L-1)\max(t_{\text{load}}, t_{\text{comp}}) + t_{\text{comp}}.$$
 
-Streaming hides the smaller of the two times. When $t_{\text{load}} > t_{\text{comp}}$, the link is the bottleneck, and the speed-up is at most $1 + t_{\text{comp}}/t_{\text{load}}$.
+The streamed formula reads like a pipeline. The first load can't hide behind anything, and the last compute has nothing after it. In between, each of the $L-1$ steps takes as long as the *slower* of the two lanes, because the faster lane finishes and waits for the other. The figure draws both loops for 8 layers, with the times that the 🔬 cell below measures:
+
+![Gantt charts of the serial and the streamed loop at two batch sizes](figures/18/streaming_timeline.png)
+
+In the top chart, the copy lane is busy all the time and the compute lane has gaps: the link is the bottleneck. In the bottom chart (a bigger batch, so a longer compute), it's the other way round. Either way, the streamed loop's length is set by the busy lane, and the smaller time is hidden. The b0/b1 labels show why two buffers are enough: load $i+1$ writes into the buffer that layer $i-1$ has already finished with.
+
+Worked example with the top chart's numbers: $t_{\text{load}} = 4.1$ ms, $t_{\text{comp}} = 2.9$ ms, $L = 8$. Serial: $8 \times 7.0 = 56$ ms. Streamed: $4.1 + 7 \times 4.1 + 2.9 = 35.7$ ms. When $t_{\text{load}} > t_{\text{comp}}$, the link is the bottleneck, and the speed-up for many layers is at most $1 + t_{\text{comp}}/t_{\text{load}}$, here $1.71$. The best you can ever get is 2x, when the two times are equal.
 
 ### ✍️ Exercise 2 ⭐⭐ — double buffering with a thread
 
-On CPU, a thread plays the role of the copy stream. `executor.submit(load, i)` starts a load in the background and returns a `Future`. `future.result()` waits for the load and returns the weights. Write `run_layers`: it gives the same output as the serial loop `x = compute(i, load(i), x)`, but the load of layer $i + 1$ runs while layer $i$ computes.
+On a CPU there is no copy engine, so a background thread plays the role of the copy stream. `executor.submit(load, i)` starts a load in the background and returns a `Future` at once. `future.result()` waits for that load and returns the weights. Write `run_layers`: it must give the same output as the serial loop `x = compute(i, load(i), x)`, but the load of layer $i + 1$ must run while layer $i$ computes, as in the streamed lanes of the figure above.
 
 %% code
 from concurrent.futures import ThreadPoolExecutor
@@ -506,7 +540,7 @@ passed(2)
 %% md
 ### 🔬 Test the claim: the timing model predicts the measured times
 
-The cell measures $t_{\text{load}}$ and $t_{\text{comp}}$ for one layer, predicts both loops with `of.streaming_time`, and measures them. A larger batch makes $t_{\text{comp}}$ longer, but $t_{\text{load}}$ stays the same.
+The formula says the speed-up depends only on the ratio $t_{\text{comp}} / t_{\text{load}}$. We can move that ratio with the batch size: a larger batch makes $t_{\text{comp}}$ longer, but $t_{\text{load}}$ stays the same, because the weights are the same size whatever the batch. The cell measures $t_{\text{load}}$ and $t_{\text{comp}}$ for one layer, predicts both loops with `of.streaming_time`, and then measures the loops.
 
 %% code
 def fastest_seconds(fn, repeats=5):
@@ -544,9 +578,15 @@ for B in [64, 256, 1024]:
 event_log.clear()
 
 %% md
-**Result.** When the compute is short (batch 64), streaming saves little: the link sets the time. When $t_{\text{comp}}$ grows toward $t_{\text{load}}$ (batch 256), streaming hides more of the load, and the speed-up grows. The model gives its largest speed-up, close to 2x, at $t_{\text{comp}} = t_{\text{load}}$. When $t_{\text{comp}} > t_{\text{load}}$ (batch 1024), the compute sets the time, and the model gives a smaller speed-up again ($1 + t_{\text{load}}/t_{\text{comp}}$). The measured times differ from the model by some milliseconds, and more on a busy machine: two CPU threads compete for the cores, and `time.sleep` wakes late. On a GPU, the copy engine and the compute units are separate hardware, so the overlap is cleaner (the 🖥️ cell that follows).
+**Result.** The plot puts the three measured speed-ups on the model's curve:
 
-**The lesson for offloading.** A larger batch reuses each streamed layer for more tokens. With streaming, a large batch is almost free until $t_{\text{comp}} = t_{\text{load}}$. FlexGen is built on this idea.
+![The streaming speed-up against t_comp / t_load, model and measurements](figures/18/streaming_speedup.png)
+
+The curve is a tent with its peak at $t_{\text{comp}} = t_{\text{load}}$, where neither lane ever waits. At batch 64, $t_{\text{comp}}$ (2.9 ms) is a bit smaller than $t_{\text{load}}$ (4.1 ms), so we're just left of the peak and streaming gives 1.55x. At batch 256 and 1024, the compute dominates, the hidden copy is a smaller and smaller part of the total, and the speed-up falls back toward 1 ($1 + t_{\text{load}}/t_{\text{comp}}$).
+
+The measured points sit near the curve, but not on it: they differ from the model by a few milliseconds, and more on a busy machine (at batch 1024, both loops ran about 30% faster than the model, which suggests that the one measurement of $t_{\text{comp}}$ came out too high). Two CPU threads compete for the cores, and `time.sleep` wakes late. On a GPU, the copy engine and the compute units are separate hardware, so the overlap is cleaner (the 🖥️ cell that follows).
+
+**The lesson for offloading.** Read the plot from left to right as "make the batch bigger". On the left, the link is busy and the compute has gaps, so extra sequences in the batch fill those gaps for free: the step takes no longer, but makes more tokens. A larger batch reuses each streamed layer for more tokens, and it's almost free until $t_{\text{comp}} = t_{\text{load}}$. FlexGen is built on this idea.
 
 %% code gpu
 # Needs: 1 NVIDIA GPU (written for an L40S, 48 GB). About 30 s. Not tested on CPU.
@@ -637,28 +677,36 @@ gpu_buffers.clear()
 del pageable_layer
 
 %% md
-**Measured on a g6e.2xlarge (one L40S, December 2026).** The copy from host memory reached 13.5 GB/s, not the 32 GB/s of PCIe Gen4 x16. Pinned and pageable memory gave almost the same bandwidth for this large copy. A copy from pageable memory is still synchronous for the host, and it cannot overlap with compute. The layer copy took 17.4 ms. At batch 8192, the layer computed for 8.9 ms: the serial loop took 209 ms, and the streamed loop took 141 ms. The model predicted 211 ms and 149 ms. Below batch 2048, the compute is less than 2 ms, and the link sets the time of both loops.
+**Measured on a g6e.2xlarge (one L40S, December 2026).** The first surprise is the link: the copy from host memory reached 13.5 GB/s, well short of the 32 GB/s on the PCIe Gen4 x16 data sheet. Remember this number, because the rest of the notebook uses it for "real" predictions. Pinned and pageable memory gave almost the same bandwidth for this large copy, but that doesn't make pageable memory as good: a copy from pageable memory is still synchronous for the host, so it can't overlap with compute.
+
+The layer copy took 17.4 ms. At batch 8192, the layer computed for 8.9 ms, so we're on the link-bound side of the tent. The serial loop took 209 ms and the streamed loop 141 ms, against a model prediction of 211 ms and 149 ms. Below batch 2048, the compute takes less than 2 ms, and the link sets the time of both loops.
 
 %% md
 ### 🧭 Why this design? FlexGen's schedule and placement
 
-Sheng et al. (2023, "FlexGen", §4.1) treat offloaded inference as a walk over a grid of (token, layer) squares. **Row by row**, the order of Accelerate and the HF `generate` loop, finishes one batch fast, but "because every two contiguous squares do not share weights, this schedule has to repeatedly load the weights and incurs huge I/O costs" (§4.2). **Column by column**, many batches share each loaded layer. The KV cache and the activations of all those batches must stay somewhere, so FlexGen stops a column when they fill the CPU and the disk: the **zig-zag block schedule**. The paper proves that this schedule is "within 2× of the optimal solution" (Theorem 4.1).
+Streaming hides the copy, but it doesn't make the copy smaller. FlexGen's insight is about *how many tokens each copy serves*. Sheng et al. (2023, "FlexGen", §4.1) treat offloaded inference as a walk over a grid of squares, one square per (batch, layer) pair. Every time the walk moves to a new layer, that layer's weights have to cross the link. So the question becomes: in what order do you visit the squares?
 
-The placement is a **policy** of percentages: $w_g, w_c, w_d$ of the weights on the GPU, the CPU, and the disk, and the same for the activations ($h$) and the KV cache ($c$). With perfect overlap, the time of one layer is the maximum of the reads, the writes, and the compute (§4.3):
+![Three orders over a grid of 4 batches and 4 layers, with the number of layer loads](figures/18/flexgen_schedule.png)
+
+**Row by row** (left) is the order of Accelerate and the HF `generate` loop. It finishes one batch fast, but every square uses a different layer from the one before it, so it loads 16 layers. In FlexGen's words, "because every two contiguous squares do not share weights, this schedule has to repeatedly load the weights and incurs huge I/O costs" (§4.2). **Column by column** (middle) runs all batches through a layer before moving on, so each layer is loaded once: 4 loads. The catch is in the gray text: while you work down a column, the KV cache and the activations of *all* the batches have to stay somewhere. With a real batch count, they don't fit.
+
+So FlexGen compromises. It goes down a column only as far as the KV cache and activations fit in the CPU and the disk, then starts the next block: the **zig-zag block schedule** (right), here with blocks of 2 batches and 8 loads. The paper proves that this schedule is "within 2× of the optimal solution" (Theorem 4.1).
+
+The other half of FlexGen is *where* things live. The placement is a **policy** of percentages: $w_g, w_c, w_d$ of the weights on the GPU, the CPU, and the disk, and the same for the activations ($h$) and the KV cache ($c$). With perfect overlap, the time of one layer is the maximum of the reads, the writes, and the compute, exactly the "slower lane wins" rule of our streaming model, with more lanes (§4.3):
 
 $$T_{\text{gen}} = \max(\text{ctog}_g,\ \text{gtoc}_g,\ \text{dtoc}_g,\ \text{ctod}_g,\ \text{comp}_g).$$
 
-FlexGen enumerates the batch sizes and solves a linear program over the 9 placement variables for each one. It also moves the attention of decode to the CPU when the KV cache is on the CPU: "computing attention score on CPU reduces I/O by s×" (§4.2), because only the activations cross the link.
+FlexGen enumerates the batch sizes and solves a linear program over the 9 placement variables for each one. It also has a trick for the KV cache: when the cache is on the CPU, it runs the attention of decode on the CPU too. "Computing attention score on CPU reduces I/O by s×" (§4.2), because then only the small activations cross the link, not the whole cache.
 
-**What happened later.** FlexGen targets throughput (offline batch jobs) with one GPU. Online serving needs low latency, so vLLM and SGLang keep all weights on the GPU and offload only the KV cache (Section 3). For weights that do not fit, they split the model across GPUs (notebook 20) or quantize it (notebook 17). vLLM also has a CPU weight offload option (`OffloadConfig` in `vllm/config/offload.py`), for the case where nothing else works.
+**What happened later.** FlexGen targets throughput (offline batch jobs) on one GPU, where nobody minds waiting. Online serving needs low latency, so vLLM and SGLang keep all weights on the GPU and offload only the KV cache (Section 3). For weights that don't fit, they split the model across GPUs (notebook 20) or quantize it (notebook 17). vLLM also has a CPU weight offload option (`OffloadConfig` in `vllm/config/offload.py`), for when nothing else works.
 
 ### ✍️ Exercise 3 ⭐ — a bound on tokens/s from the link
 
-When a fraction $1 - w_g$ of the weights is not on the GPU, each decode step must copy those bytes over the link. No overlap can make a step shorter than this copy. Thus
+Here's a quick way to tell whether offloading can possibly be fast enough, without any cost model. When a fraction $1 - w_g$ of the weights is not on the GPU, each decode step must copy those bytes over the link. Overlap can hide the compute behind the copy, but nothing can make the step shorter than the copy itself. And one step makes one token for each of the $B$ sequences. Thus
 
 $$\text{tokens/s} \le \frac{B \cdot \text{BW}_{\text{link}}}{(1 - w_g)\, N_{\text{layers}}\, b_w},$$
 
-where $B$ is the batch and $N_{\text{layers}}$ is the number of weights in the layers (the embeddings stay on the GPU). Write the bound.
+where $N_{\text{layers}}$ is the number of weights in the layers (the embeddings stay on the GPU). Notice the $B$ in the numerator: this is the formula form of the FlexGen argument. Write the bound.
 
 %% code
 def tokens_per_s_bound(
@@ -721,11 +769,17 @@ for name, link_bw in of.LINKS.items():
     print(f"  {name:42s} {bound:8.2f} tokens/s at batch 1")
 
 %% md
-At batch 1, a 32B model that streams all its weights over PCIe Gen4 gets at most **0.5 tokens/s**. With the GPU memory of an L40S, it gets at most 13 tokens/s, so the link is 27 times slower than the GPU memory. NVLink-C2C (GH200) is 14 times faster than PCIe Gen4. The network of a g6e.2xlarge is not a usable path for weights.
+At batch 1, a 32B model that streams all its weights over PCIe Gen4 gets at most **0.5 tokens/s**: one word every two seconds. Even if the weights were in the GPU's own memory, it would get at most 13 tokens/s, so the link costs a factor of 27. The figure adds the link that Section 2 actually measured:
+
+![Link bandwidths and the batch-1 bound of Qwen3-32B on each](figures/18/link_bandwidth.png)
+
+At the measured 13.5 GB/s, the bound falls to 0.22 tokens/s. NVLink-C2C (GH200) is 14 times faster than PCIe Gen4, which is why that hardware is interesting for offloading. The network of a g6e.2xlarge is not a usable path for weights at all.
 
 ### 🔬 Test the claim: a larger batch makes offloading worth it
 
-FlexGen's main argument is that the throughput grows with the batch, because the streamed weights are shared by more sequences. The cell runs `of.search_policy`: for each context length, it searches over the batch and $w_g$ for the highest throughput of Qwen3-32B in BF16 on one L40S (90% of 48 GB usable, PCIe at 80% of its peak, matmuls at 50% of the peak FLOP/s). The KV cache stays on the GPU. More weights on the GPU leave less room for the KV cache, and thus for the batch.
+FlexGen's main argument is that the throughput grows with the batch, because more sequences share each streamed layer. But there's a tension. The batch needs KV cache, the KV cache needs GPU memory, and every GB that goes to the cache is a GB of weights that has to be streamed instead. Should you keep more weights on the GPU (less to copy) or a bigger batch (more tokens per copy)?
+
+The cell lets an optimizer decide. `of.search_policy` searches over the batch and $w_g$ for the highest throughput of Qwen3-32B in BF16 on one L40S, for each context length (90% of 48 GB usable, PCIe at 80% of its peak, matmuls at 50% of the peak FLOP/s). The KV cache stays on the GPU.
 
 %% code
 USABLE_GPU_BYTES = 0.9 * 48e9
@@ -765,37 +819,56 @@ plt.tight_layout()
 plt.show()
 
 %% md
-**Result.** At batch 1, the best policy gives about 1 token/s. At a context of 512, the best batch of 256 gives about 117 tokens/s, more than 100 times more. The optimizer keeps only 10% of the weights on the GPU and uses the rest of the memory for the KV cache of a large batch. A longer context needs more KV cache per sequence, so the batch and the throughput fall in proportion. The curves end where the policy no longer fits on the GPU. This is a cost model with assumed efficiencies, not a measurement: it shows the shape of the trade-off, not exact speeds. The 🖥️ cell of Section 2 measured 13.5 GB/s from host memory on a g6e.2xlarge, about half of the 25.6 GB/s that the model assumes, so the real offloaded speeds are about half as large.
+**Result.** The optimizer's answer is clear: the batch wins. At batch 1, the best policy gives about 1 token/s. At a context of 512, the best batch of 256 gives about 117 tokens/s, more than 100 times more. The figure shows where the GPU memory goes in each of these policies:
+
+![GPU memory of the best policies: resident weights, streaming buffers, and the KV cache](figures/18/flexgen_memory.png)
+
+At batch 1, the GPU is full of weights (60% of them). In every winning policy, the optimizer keeps only 10% of the weights on the GPU and gives most of the memory to the KV cache of a large batch. Streaming 90% of the weights is slower per step, but each step now makes 64 or 256 tokens instead of 1.
+
+In the plot of the cell, the curves end where the policy no longer fits on the GPU, and a bigger batch ends sooner because its KV cache leaves less room for resident weights. A longer context needs more KV cache per sequence, so the batch and the throughput fall in proportion: 256, 64, 16 sequences for 512, 2048, 8192 tokens.
+
+This is a cost model with assumed efficiencies, not a measurement: it shows the shape of the trade-off, not exact speeds. The 🖥️ cell of Section 2 measured 13.5 GB/s from host memory on a g6e.2xlarge, about half of the 25.6 GB/s that the model assumes, so the real offloaded speeds should be about half as large.
 
 ---
 ## 3. KV cache tiering
 
-The weights are fixed. The KV cache grows with each token and each request. When the GPU pool is full, the KV manager of notebook 16 **evicts** cached blocks: it gives their memory to new tokens. A later request with the same prefix must then compute the prefix again (a full prefill).
+The weights have a fixed size. The KV cache doesn't: it grows with each token and each request, and with prefix caching (notebook 16) it also holds the prefixes of *finished* requests, in the hope that a later request starts with the same text. When the GPU pool is full, the KV manager **evicts** cached blocks and gives their memory to new tokens. If a later request has that prefix after all, it has to compute it again with a full prefill. The work was done once, thrown away, and done again.
 
-KV tiering keeps the evicted blocks in a larger, slower tier:
+KV tiering says: don't throw it away, put it somewhere bigger. The evicted blocks go to a larger, slower tier:
 
 ```
-        fast, small                                         slow, large
-GPU HBM/GDDR (48 GB) ──PCIe 32 GB/s──► CPU DRAM (64 GiB+) ──► local NVMe ──► remote or shared storage
-  the KV pool of vLLM                    pinned memory           files          LMCache server, Mooncake store,
-                                                                                S3, a filesystem shared by pods
+fast, small                                                               slow, large
+GPU HBM/GDDR (48 GB) ─PCIe 32 GB/s─► CPU DRAM (64 GiB+) ──► local NVMe ──► remote/shared
+the KV pool of vLLM                  pinned memory           files          storage (below)
 ```
 
-A prefix hit in a slower tier is a copy back, not a prefill. The copy takes time, so a hit in the CPU tier is slower than a GPU hit. It is much faster than a recompute only when the link is fast enough. Section 4 derives the break-even point.
+The remote or shared tier can be an LMCache server, a Mooncake store, S3, or a filesystem shared by pods.
+
+The figure puts sizes on the first tiers, in tokens of Qwen3-8B:
+
+![The KV tiers from GPU to remote storage, with sizes and link speeds](figures/18/kv_tiers.png)
+
+The GPU pool of Section 1 holds 179k tokens, about five 32k requests. A 64 GiB CPU tier holds 466k tokens, more than twice as many, and CPU memory is cheap. A prefix hit in a slower tier is a copy back, not a prefill. The copy takes time, so a CPU hit is slower than a GPU hit. It beats a recompute only if the link is fast enough, and Section 4 derives exactly how fast.
 
 ### The design of the CPU tier
 
-The module has a GPU-only `KVCacheManager` with the design of notebook 16. It has two hooks:
+The module has a GPU-only `KVCacheManager` with the design of notebook 16. It has two hooks where a tier can plug in:
 
 * `on_gpu_evict(block)`: the `BlockPool` calls it just before a cached block gets new content (lazy eviction).
 * `wait_for_transfers(req)` and `wait_for_stores()`: the engine calls them before the forward pass and before it writes new keys and values.
 
-`TieredKVCacheManager` adds:
+`TieredKVCacheManager` adds two operations, and the whole design is about *when each one is allowed to finish*:
 
-1. **Store on eviction.** The evicted block is copied to a free CPU slot, asynchronously. The engine must wait for this copy before it writes new data into the GPU block. It waits in `wait_for_stores()`, which it calls after the forward pass and before the KV write, so the copy overlaps with the forward pass.
-2. **Load on a prefix hit.** The lookup continues in the CPU tier after the GPU hit ends. Each CPU hit gets a new GPU block and an asynchronous copy back. The engine waits in `wait_for_transfers(req)` just before the forward pass.
+1. **Store on eviction.** The evicted block is copied to a free CPU slot, asynchronously. The engine must wait for this copy before it writes new data into the GPU block, or it would copy out the new content instead of the old. It waits in `wait_for_stores()`, which it calls after the forward pass and before the KV write, so the copy overlaps with the forward pass.
+2. **Load on a prefix hit.** The lookup continues in the CPU tier after the GPU hit ends. Each CPU hit gets a new GPU block and an asynchronous copy back. The engine waits in `wait_for_transfers(req)` just before the forward pass, because the forward pass reads those keys and values.
 
-vLLM's native `OffloadingConnector` stores each block when it is complete, not when it is evicted ("offloading completed KV blocks ... as they are produced"). The CPU tier is then a copy of the GPU pool and more. The docs say that a CPU tier smaller than the GPU pool "just mirrors what the GPU already holds and adds no hit rate". This notebook stores on eviction: a block is in one tier at a time, so the two tiers add up.
+The figure puts one step on a timeline:
+
+![One engine step: lookup, allocate, load, store, forward pass, KV write, and the two waits](figures/18/tier_step_timeline.png)
+
+The two red lines are the only places where the engine blocks. The load has to be done before the forward pass, so it gets little to hide behind in this request. The store has the whole forward pass to finish in, because only the KV write at the end touches the block it reads.
+
+One design choice is different from vLLM. vLLM's native `OffloadingConnector` stores each block when it is complete, not when it is evicted ("offloading completed KV blocks ... as they are produced"). The CPU tier is then a copy of the GPU pool plus more. The docs warn that a CPU tier smaller than the GPU pool "just mirrors what the GPU already holds and adds no hit rate". This notebook stores on eviction instead: a block is in one tier at a time, so the two tiers' capacities add up. The price is that the store happens at the last moment, which is why the wait matters.
 
 ### 📐 Notation
 
@@ -805,11 +878,15 @@ vLLM's native `OffloadingConnector` stores each block when it is complete, not w
 | $h_j$ | the chained hash of block $j$ of a request: $h_j = \text{sha256}(h_{j-1}, \text{tokens of block } j)$ |
 | gpu hit, cpu hit | the fraction of prompt tokens found in the GPU pool, and after it in the CPU tier |
 
-A lookup walks $h_0, h_1, \dots$ and stops at the first miss. Because $h_j$ depends on all earlier tokens, a block can only be used if all blocks before it are cached too, in one of the tiers.
+A lookup walks $h_0, h_1, \dots$ and stops at the first miss. It stops, rather than skipping ahead, because $h_j$ depends on all earlier tokens. A block's keys and values were computed with attention over every token before it, so they're only valid after exactly that prefix, and the chained hash names exactly that. So a block can only be used if all blocks before it are cached too, in one of the tiers:
+
+![A lookup over 8 blocks: GPU hits, CPU hits, the first miss, and an unreachable block](figures/18/tiered_lookup.png)
+
+The walk finds $h_0 \dots h_2$ on the GPU and keeps going in the CPU tier for $h_3 \dots h_5$. Those three need new GPU blocks, and one copy moves all of them. At $h_6$ it stops. Notice $h_7$: it *is* in the CPU tier, but the request still computes it, because without $h_6$ there's no way to reach it. Keep this picture in mind for the eviction policies below.
 
 ### ✍️ Exercise 4 ⭐⭐⭐ — store on eviction
 
-Write `on_gpu_evict`. The API that you can use:
+Write `on_gpu_evict`, operation 1 of the design. The pool calls it at the moment a cached block is about to get new content, so this is your last chance to save the old content. The API that you can use:
 
 * The CPU tier `self.cpu`: `h in self.cpu` tells if hash `h` is stored. `self.cpu.touch(h)` marks `h` as recently used. `self.cpu.allocate(h, parent_hash)` gives `h` a slot index (it evicts a CPU block if the tier is full), or `None` if every CPU block is pinned.
 * The KV tensors: `self.kv` (GPU) and `self.cpu.kv` (CPU), both with the shape `(num_blocks, n_layers, 2, n_kv_heads, block_size, head_dim)`.
@@ -853,12 +930,14 @@ Do not wait for the copy in this hook. The pool calls it inside `get_new_blocks`
 %% md
 ### ✍️ Exercise 5 ⭐⭐⭐ — load a prefix hit back
 
-Write `get_computed_blocks`. The GPU lookup of the parent class gives the GPU hit. Your method continues the lookup in the CPU tier and loads the CPU hits back:
+Write `get_computed_blocks`, operation 2: the walk of the lookup figure above. The GPU lookup of the parent class gives the blue part, the GPU hit. Your method continues into the orange part, the CPU tier, and loads those hits back:
 
 1. The CPU hits are the hashes of `req.block_hashes` that come after the GPU hit and are in `self.cpu`. The walk stops at the first miss and after `self.max_hit_blocks(req)` blocks in total.
 2. Each CPU hit gets a new GPU block, which is registered in the prefix cache with its hash and its parent hash.
 3. One asynchronous copy moves all hits from their CPU slots to the new GPU blocks. The engine waits for it in `wait_for_transfers(req)`, which reads `self.pending_loads[req.request_id]` as a pair `(future, hits)` and unpins the hits.
 4. The method returns all hit blocks (the GPU hits, then the new blocks) and the number of hit tokens, as the parent class does. All returned blocks are free (reference count 0), so they look like GPU cache hits to `allocate_slots`.
+
+The hard part isn't the walk, it's that the method can pull the rug out from under itself. Getting new GPU blocks for the CPU hits can evict other GPU blocks, and each of those evictions runs your Exercise 4 hook, which can evict CPU blocks. If any of those victims is one of this request's own hits, the request ends up reading data that is gone. The first hint says how to stop this.
 
 The API that you can use, in addition to the API of Exercise 4:
 
@@ -956,13 +1035,15 @@ assert (
 passed("4 and 5")
 
 %% md
-The GPU pool has 24 blocks, and one document has 10 blocks. Thus at most 2 documents fit on the GPU, and the third round of the five documents gets all its hits from the CPU tier. The logits after a load from the CPU equal those of a full forward pass.
+The second half of the check is the one that matters most. The GPU pool has 24 blocks, and one document has 10 blocks, so at most 2 documents fit on the GPU. With five documents in rotation, every hit after the first round has to come from the CPU tier (the stats show 0 GPU hit tokens and 1600 CPU hit tokens). And the logits after a load from the CPU equal those of a full forward pass exactly (max difference 0.00e+00): the keys and values made the round trip through CPU memory without a single bit changing.
 
 ### 🔬 Test the claim: a CPU tier cuts the time to the first token, if the link is fast enough
 
-Time to first token (TTFT) is mostly the prefill. The cell serves 4 documents of 512 tokens, each with a new 16-token question, three times. The GPU pool holds 40 blocks (640 tokens), so only one document fits. The CPU tier has 200 blocks. The cell reports the mean TTFT of rounds 2 and 3.
+Time to first token (TTFT) is mostly the prefill, so a CPU hit should cut it. But a hit costs a copy, and the claim is only that it helps *if the link is fast enough*. To test that, we need to control the link speed.
 
-The copier simulates the link. (On this CPU, a copy is a memcpy. The real L40S link is PCIe.) The speed of a CPU prefill depends on the machine, so the cell first measures the prefill time of one document on this machine. From it, the cell computes the break-even bandwidth of Section 4: the link speed at which the copy of 512 FP32 tokens takes as long as their prefill. Then it runs one link at 1/3 of this bandwidth and one at 4 times it.
+The cell serves 4 documents of 512 tokens, each with a new 16-token question, three times. The GPU pool holds 40 blocks (640 tokens), so only one document fits. The CPU tier has 200 blocks, enough for all four. The cell reports the mean TTFT of rounds 2 and 3.
+
+The copier simulates the link. (On this CPU, a copy is a memcpy. The real L40S link is PCIe.) The speed of a CPU prefill depends on the machine, so the cell first measures the prefill time of one document here. From it, the cell computes the break-even bandwidth of Section 4: the link speed at which the copy of 512 FP32 tokens takes exactly as long as their prefill. Then it runs one link at 1/3 of this bandwidth and one at 4 times it. If the theory is right, the first should lose and the second should win.
 
 %% code
 rng = random.Random(1)
@@ -1022,36 +1103,44 @@ for label, link_bw in [
         )
 
 %% md
-**Result.** Without a CPU tier, each request is a full prefill: the GPU pool holds only one document, and an LRU pool always evicts the document that comes back next. With the CPU tier, each request in rounds 2 and 3 loads its 512-token prefix and computes only the question. The TTFT is then the copy time plus a short prefill.
+**Result.** Without a CPU tier, each request is a full prefill (1046 ms). That's the worst case of LRU: the pool holds only one document, and it always evicts the document that comes back next. With the CPU tier, each request in rounds 2 and 3 loads its 512-token prefix and computes only the question, so its TTFT is the copy time plus a short prefill. The left plot splits each TTFT into these two parts:
 
-* On the slow link, the copy of the FP32 prefix takes 3 times as long as a prefill: the tier makes the TTFT **longer**. The BF16 tier moves half the bytes, so it loses less.
-* On the fast link, the copy takes a quarter of a prefill, and the tier makes the TTFT shorter. The BF16 tier gains more. The TTFT does not fall to a quarter, because each request also computes its question and copies its blocks into the HF cache.
+![Measured TTFT with and without a CPU tier, and the resume time of Section 5](figures/18/ttft_measured.png)
 
-A hit in a slow tier is not always a gain. The gain depends on the ratio of the copy time to the prefill time. Section 4 computes this ratio for real models and links.
+* On the slow link, the copy of the FP32 prefix (3139 ms) takes 3 times as long as a prefill, and the tier makes the TTFT **longer**: 3.65 times the no-tier time. The BF16 tier moves half the bytes, so it loses less (1.90x).
+* On the fast link, the copy takes a quarter of a prefill, and the tier makes the TTFT shorter (0.43x). The BF16 tier gains more (0.28x). The TTFT doesn't fall all the way to a quarter, because each request also computes its question and copies its blocks into the HF cache: that's the blue part of the bottom bars.
+
+So a hit in a slow tier is not always a gain. The ratio of the copy time to the prefill time decides it, and Section 4 computes this ratio for real models and links. (The right plot belongs to Section 5.)
 
 <details><summary>🧮 Deep dive: what "asynchronous" buys, and when the stores must finish</summary>
 
-A copy and a computation can overlap only if neither one needs the result of the other. The tier has two kinds of copies:
+A copy and a computation can overlap only if neither one needs the result of the other. The two kinds of copies of the tier differ exactly in this (look at the step timeline above):
 
-* **Load (CPU to GPU).** The forward pass of the request needs the data, so the engine must wait before the forward pass. In vLLM, `get_num_new_matched_tokens` can return `load_kv_async=True`. The scheduler then keeps the request in the state `WAITING_FOR_REMOTE_KVS` and runs the other requests in the meantime. The wait hides behind the work of other requests, not behind the work of the same request. A connector can also load one layer at a time (`start_load_kv`, then `wait_for_layer_load(layer)` before each attention layer). Layer 1 then loads while layer 0 computes, as in Section 2.
+* **Load (CPU to GPU).** The forward pass of the request needs the data, so the engine must wait before the forward pass, and the same request has nothing to hide the copy behind. Other requests can, though. In vLLM, `get_num_new_matched_tokens` can return `load_kv_async=True`. The scheduler then keeps the request in the state `WAITING_FOR_REMOTE_KVS` and runs the other requests in the meantime. The wait hides behind the work of other requests, not behind the work of the same request. A connector can also load one layer at a time (`start_load_kv`, then `wait_for_layer_load(layer)` before each attention layer). Layer 1 then loads while layer 0 computes, as in Section 2.
 * **Store (GPU to CPU).** The block that is copied out gets new content in this step. Only the KV write must wait, not the whole forward pass. `PrefixCacheLM` calls `wait_for_stores()` after the forward pass. In vLLM, the worker side of a connector gets `handle_preemptions` for "request evicted blocks before they are overwritten", and the native connector stores completed blocks early, so the copy usually ends long before the block is reused.
 
-On CUDA, `AsyncCopier` records an event on the compute stream, makes the copy stream wait for it, and copies with `non_blocking=True` from or to pinned memory. Without the event, a store can read a block before the model has written it.
+On CUDA, `AsyncCopier` records an event on the compute stream, makes the copy stream wait for it, and copies with `non_blocking=True` from or to pinned memory. The event is easy to forget and essential: the two streams run independently, so without it a store can read a block before the model has finished writing it.
 
 </details>
 
 ### Eviction: LRU, or an eviction that knows the prefix tree?
 
-When the CPU tier is full, it must evict a block. Which one?
+When the CPU tier is full, it has to evict a block to make room. Which one?
 
-* **LRU** evicts the block that was used least recently.
+* **LRU** evicts the block that was used least recently. It's the default answer for any cache.
 * A **tree-aware** policy evicts the least recently used **leaf**: a block whose children are not cached. RadixAttention (Zheng et al., 2024, §3): "we introduce a simple LRU eviction policy that evicts the least recently used leaf first. By evicting leaves first, we enable the re-use of their common ancestors until those ancestors become leaves and are also evicted."
 
-The reason: the hashes are chained. If LRU evicts block $j$ but keeps block $j+1$, then block $j+1$ can never be found again. A lookup stops at $j$. The kept block takes space and gives no hits.
+Why would leaves matter? Remember $h_7$ in the lookup figure. The cached blocks form a tree: each block's parent is the block before it in its prompt, and two prompts that share a start share the branch. If LRU evicts a block but keeps its children, the children become like $h_7$, unreachable forever. The figure shows the tree of the Exercise 6 check, where `a` is the oldest block:
+
+![LRU evicts the root and strands three blocks; tree-aware LRU evicts the oldest leaf](figures/18/eviction_tree.png)
+
+Plain LRU evicts `a`, because it's the oldest. But every lookup starts at `a`, so `b`, `c`, and `d` are now dead weight: they take three slots and can never give a hit. Tree-aware LRU skips `a` and `b` (they have children) and evicts `c`, the oldest leaf. Nothing becomes unreachable, and the shared prefix `a → b` keeps working.
+
+That's the argument for the tree. Whether it matters in practice depends on how often LRU's oldest block is an inner block, and the 🔬 cell below finds a surprising answer.
 
 ### ✍️ Exercise 6 ⭐⭐ — the least recently used leaf
 
-The policy keeps `self.order` (an `OrderedDict` of hashes, front = least recently used), `self.parent[h]`, and `self.n_children[h]`: the number of cached children of `h`. `victim(protected)` returns the hash to evict. It must not return a hash in `protected` (the pinned blocks).
+The policy keeps `self.order` (an `OrderedDict` of hashes, front = least recently used), `self.parent[h]`, and `self.n_children[h]`: the number of cached children of `h`. A hash is a leaf when this count is 0. `victim(protected)` returns the hash to evict. It must not return a hash in `protected` (the pinned blocks), because a pending load is about to read them. The check cell starts with the four-node tree of the figure.
 
 %% code
 class MyTreeLRU(of.TreeLRUPolicy):
@@ -1110,9 +1199,9 @@ passed(6)
 %% md
 ### 🔬 Test the claim: LRU wastes CPU blocks on unreachable suffixes
 
-The trace models a chat service: a system prompt, one of 40 documents (popular documents come more often), and a question. Half the requests continue one of the last 30 conversations. The cell runs the two CPU policies with a GPU pool of 64 blocks. It measures the hit rate and the fraction of CPU blocks that a lookup can reach (all their parents are cached in one of the tiers).
+The trace models a chat service: a system prompt, one of 40 documents (popular documents come more often), and a question. Half the requests continue one of the last 30 conversations. The cell runs the two CPU policies with a GPU pool of 64 blocks. It measures the hit rate and the fraction of CPU blocks that a lookup can reach (all their parents are cached in one of the tiers). An unreachable block is the waste the tree policy is meant to prevent.
 
-It runs two free orders of the GPU pool. vLLM frees the blocks of a finished request **tail first**, so the GPU evicts the end of a prompt before its start (`tail_first=True`, the default). The other order frees the blocks head first.
+There's one more variable, and it turns out to be the important one: the order in which the GPU pool frees blocks. The CPU tier only sees blocks that the GPU evicts, so the GPU's order decides the order in which blocks arrive in the tier. vLLM frees the blocks of a finished request **tail first**, so the GPU evicts the end of a prompt before its start (`tail_first=True`, the default). The other order frees the blocks head first.
 
 %% code
 print(" GPU frees  | CPU blocks | policy | CPU hit  total hit | reachable CPU blocks")
@@ -1131,20 +1220,28 @@ for tail_first in [True, False]:
             )
 
 %% md
-**Result.** With the vLLM free order (tail first), the two policies give the **same** hits, and all CPU blocks stay reachable. The GPU already evicts suffixes before prefixes, so the blocks arrive in the CPU tier in an order where LRU evicts leaves anyway. With the other free order, LRU keeps up to about 6% of its blocks unreachable, and the tree policy gets 0.6 to 1.7 points more hits.
+**Result.** The plot shows the twelve rows of the table:
+
+![Total hit rate and reachable CPU blocks for LRU and tree-LRU, with two free orders](figures/18/eviction_results.png)
+
+With the vLLM free order (tail first), the two policies give **exactly the same** hits, and all CPU blocks stay reachable: the blue and purple lines lie on top of each other. The reason is the arrival order. The GPU evicts suffixes before prefixes, so a prompt's last block reaches the CPU tier first and becomes the oldest. When LRU later evicts "the oldest block", that block is a leaf anyway, so LRU does what the tree policy would do.
+
+With the other free order, the prefixes arrive first and are the oldest, so LRU evicts roots, as in the tree figure. It leaves up to about 6% of its blocks unreachable (93.8% reachable at 256 blocks), and the tree policy gets 0.6 to 1.7 points more hits.
 
 **The honest part.** The tree-aware policy matters less than its reputation when the tiers already free in tail-first order. It matters more for a cache that sees the blocks in other orders: a shared remote store with many writers, or a tier that stores blocks when they are complete (as vLLM does). vLLM's native connector offers `lru` and `arc` as `eviction_policy`, and a custom `CachePolicy` class.
 
 ---
 ## 4. Load or compute again?
 
-A CPU hit saves a prefill of the prefix, but it costs a copy. For one token of the prefix:
+Section 3 measured that a CPU hit can win or lose. Now we turn that into a rule you can apply to any model and any link before you build anything. A CPU hit saves the prefill of the prefix, but it costs a copy. Both costs scale with the number of tokens in the prefix, so it's enough to compare them for one token:
 
 $$t_{\text{load}} = \frac{\beta_{kv}}{\text{BW}_{\text{link}}}, \qquad t_{\text{compute}} = \frac{F_{\text{tok}}}{\text{MFU} \cdot P},$$
 
-where $P$ is the peak FLOP/s of the GPU, MFU is the fraction of the peak that a prefill reaches, and $F_{\text{tok}}$ is the FLOPs to recompute one token. Loading wins when $t_{\text{load}} < t_{\text{compute}}$, that is, when
+where $P$ is the peak FLOP/s of the GPU, MFU is the fraction of the peak that a prefill reaches, and $F_{\text{tok}}$ is the FLOPs to recompute one token. The load moves bytes, the recompute does math. Loading wins when $t_{\text{load}} < t_{\text{compute}}$, that is, when
 
 $$\text{BW}_{\text{link}} > \text{BW}^{*} = \frac{\beta_{kv}\,\cdot\,\text{MFU}\cdot P}{F_{\text{tok}}}.$$
+
+Read $\text{BW}^{*}$ as "the slowest link that is still worth using". It grows with $\beta_{kv}$ (more bytes to move) and with the GPU's speed (a fast GPU recomputes cheaply), and it falls with $F_{\text{tok}}$ (a costly recompute is worth avoiding).
 
 <details><summary>🧮 Deep dive: the FLOPs to recompute one token of a prefix</summary>
 
@@ -1155,15 +1252,15 @@ A prefill of $T$ tokens does two kinds of work:
 
 $$F_{\text{tok}}(T) = 2N_{\text{layers}} + 2 L h d_h T.$$
 
-For Qwen3-8B at $T = 8192$: $2 \cdot 6.95 \cdot 10^9 + 2 \cdot 36 \cdot 32 \cdot 128 \cdot 8192 = 1.39 \cdot 10^{10} + 2.42 \cdot 10^{9} \approx 1.6 \cdot 10^{10}$ FLOPs. A longer prefix makes the recompute more expensive per token, but the load cost per token stays the same. Thus loading becomes more attractive for long prefixes.
+For Qwen3-8B at $T = 8192$: $2 \cdot 6.95 \cdot 10^9 + 2 \cdot 36 \cdot 32 \cdot 128 \cdot 8192 = 1.39 \cdot 10^{10} + 2.42 \cdot 10^{9} \approx 1.6 \cdot 10^{10}$ FLOPs. Notice the asymmetry: a longer prefix makes the recompute more expensive per token (the attention term grows with $T$), but the load per token stays $\beta_{kv}$. Thus loading becomes more attractive the longer the prefix is.
 
-**What the formula leaves out.** A prefill reaches a high MFU only for many tokens: a short prefill is memory-bound (notebook 11). The link also has a fixed cost per copy: small copies get less than the peak bandwidth (Kwon et al., 2023, §7.3: "swapping incurs excessive overhead with small block sizes"). vLLM's `block_size` and `blocks_per_chunk` for the offload tier exist for this reason.
+**What the formula leaves out.** A prefill reaches a high MFU only for many tokens: a short prefill is memory-bound (notebook 11). The link also has a fixed cost per copy, so small copies get less than the peak bandwidth (Kwon et al., 2023, §7.3: "swapping incurs excessive overhead with small block sizes"). vLLM's `block_size` and `blocks_per_chunk` for the offload tier exist for this reason.
 
 </details>
 
 ### ✍️ Exercise 7 ⭐⭐ — the break-even bandwidth
 
-Write `prefill_flops_per_token`, which gives $F_{\text{tok}}(T)$ of the deep dive, and `break_even_bandwidth`, which gives $\text{BW}^{*}$.
+Write `prefill_flops_per_token`, which gives $F_{\text{tok}}(T)$ of the deep dive, and `break_even_bandwidth`, which gives $\text{BW}^{*}$. The check doesn't only compare with the module: it also counts the FLOPs that PyTorch really does in a prefill of SmolLM2, so your formula is tested against the machine.
 
 %% code
 def prefill_flops_per_token(m: of.ModelShape, context_len: int) -> float:
@@ -1254,7 +1351,9 @@ passed(7)
 %% md
 ### 🔬 Test the claim: compressed KV makes offloading much cheaper
 
-The cell computes the break-even bandwidth for one attention shape with four KV formats, on an L40S at 50% MFU, for a context of 8192 tokens. The model is Qwen3-8B (36 layers, 32 query heads of 128). Only the cache changes: MHA keeps all 32 heads, GQA keeps 8, quantized GQA keeps 8 heads in FP8, and MLA keeps one latent of 512 + 64 per layer (the shape of DeepSeek-V3). The bytes per token of MLA come from `llmlab.attention_variants.kv_bytes_per_token`, which notebook 08 builds. The FLOPs per token are the same for all four, so the comparison isolates the KV bytes.
+The formula has $\beta_{kv}$ in the numerator, so any trick that shrinks the cache should lower the break-even bandwidth and let slower tiers win. The cell tests this for one attention shape with several KV formats, on an L40S at 50% MFU, for a context of 8192 tokens.
+
+The model is Qwen3-8B (36 layers, 32 query heads of 128). Only the cache changes: MHA keeps all 32 heads, GQA keeps 8, quantized GQA keeps 8 heads in FP8, and MLA keeps one latent of 512 + 64 per layer (the shape of DeepSeek-V3). The bytes per token of MLA come from `llmlab.attention_variants.kv_bytes_per_token`, which notebook 08 builds. The FLOPs per token are the same for all formats, so the comparison isolates the KV bytes.
 
 %% code
 from dataclasses import replace
@@ -1305,27 +1404,33 @@ for name, kv_bytes in formats:
     )
 
 %% md
-**Result.** A ratio below 1 means that a load wins. At a context of 8192, a recompute costs 16.3 GFLOP per token, so even BF16 MHA loads 5 times faster over PCIe than the L40S recomputes it. The slower tiers show the difference between the formats. Over NVMe at 7 GB/s, MHA is at the break-even point (0.94), and GQA-8 wins (0.23). Over a 2.5 GB/s network, MHA loses (2.62), BF16 GQA-8 barely wins (0.65), and FP8 MLA wins by a factor of 11 (0.09).
+**Result.** The plot shows the ratio $t_{\text{load}} / t_{\text{compute}}$ of the table for each format and tier. Below the red line, a load wins:
+
+![Load time over recompute time for five KV formats and three tiers, log scale](figures/18/break_even.png)
+
+At a context of 8192, a recompute costs 16.3 GFLOP per token, which is a lot of work to avoid. So over PCIe (blue), every format wins, and even BF16 MHA loads 5 times faster than the L40S recomputes it (0.20).
+
+The slower tiers are where the formats separate. Over NVMe at 7 GB/s (orange), MHA sits right at the break-even point (0.94), while GQA-8 wins clearly (0.23). Over a 2.5 GB/s network (purple), MHA loses (2.62), BF16 GQA-8 barely wins (0.65), and FP8 MLA wins by a factor of 11 (0.09). Each step to the right shrinks all three bars by the same factor, because the ratio is proportional to the bytes per token.
 
 Thus each factor of compression lets a slower tier win: compressed KV moves the line from "CPU memory only" to NVMe and remote storage. This is one reason that Kimi (Mooncake) built its serving system around a large KV cache in slow tiers.
 
-**The limits of the model.** $t_{\text{compute}}$ assumes 50% MFU, which a long prefill can reach on an L40S, but a short one cannot. An NVMe read also has a latency per request that the bandwidth does not show. The 🖥️ lab at the end measures the real TTFT.
+**The limits of the model.** $t_{\text{compute}}$ assumes 50% MFU, which a long prefill can reach on an L40S, but a short one can't, so for short prefixes the recompute is slower than the model says and loading looks even better. An NVMe read also has a latency per request that the bandwidth doesn't show, which works the other way. The 🖥️ lab at the end measures the real TTFT.
 
 ---
 ## 5. Preemption: swap or recompute?
 
-Offloading also helps when the pool is full of **running** requests, not only of cached prefixes. A long decode can grow until no free block exists. The scheduler must then **preempt** a request: free its blocks and run it again later. Kwon et al. (2023, §4.5) describe two ways to bring it back:
+So far the tier saved the prefixes of *finished* requests. It can also help when the pool is full of **running** requests. A long decode grows by one token per step, and eventually no free block is left for the next token. The scheduler must then **preempt** a request: free its blocks and run it again later. The question is how to get its state back. Kwon et al. (2023, §4.5) describe two ways:
 
 * **Swap.** Copy the blocks of the request to CPU memory. Copy them back when it resumes. The cost is two copies of all its tokens.
 * **Recompute.** Drop the blocks. When the request resumes, run its prompt and its generated tokens as one new prefill. "Recomputation latency can be significantly lower than the original latency, as the tokens generated at decoding can be concatenated with the original user prompt as a new prompt" (§4.5).
 
-The break-even of Section 4 applies, with a factor 2 for swap (out and back). The paper measured that "recomputation overhead is never higher than 20% of swapping's latency" for their block sizes (§7.3). vLLM V1 uses only recompute: "In vLLM V1, the default preemption mode is `RECOMPUTE` rather than `SWAP`, as recomputation has lower overhead in the V1 architecture" (vLLM docs, "Optimization and Tuning").
+This is the same load-or-compute choice as Section 4, with one difference: swap pays the link twice (out and back), so its break-even bandwidth is twice as high. The paper measured that "recomputation overhead is never higher than 20% of swapping's latency" for their block sizes (§7.3). vLLM V1 dropped swap entirely: "In vLLM V1, the default preemption mode is `RECOMPUTE` rather than `SWAP`, as recomputation has lower overhead in the V1 architecture" (vLLM docs, "Optimization and Tuning").
 
-The CPU tier gives recompute a third option. A preempted request frees its blocks, and its full blocks stay in the prefix cache. If they are evicted, the CPU tier keeps them. When the request comes back, the prefix lookup finds them in the GPU pool or in the CPU tier: the "recompute" becomes a load where it pays. vLLM's scheduler calls `_free_request_blocks` in `_preempt_request` and sets `num_computed_tokens = 0`. The prefix cache and the connector then decide what is loaded and what is computed.
+But with a CPU tier, the two options merge into a third. A preempted request frees its blocks, and its full blocks stay in the prefix cache like any other. If they get evicted, the CPU tier keeps them. When the request comes back, it's just a new request with a long prompt, and the prefix lookup finds its blocks in the GPU pool or in the CPU tier. The "recompute" becomes a load wherever a load pays, with no special swap code. vLLM's scheduler does exactly this: it calls `_free_request_blocks` in `_preempt_request` and sets `num_computed_tokens = 0`, and the prefix cache and the connector decide what is loaded and what is computed.
 
 ### 🔬 Test the claim: a preempted request comes back from the CPU tier
 
-The cell runs a long request, preempts it (frees its blocks), and fills the GPU pool with other prompts. Then the request comes back. Without a tier, it is a full prefill. With the tier, its blocks come back from CPU memory.
+The cell runs a long request (30 blocks), preempts it (frees its blocks), and fills the 40-block GPU pool with two other prompts of 21 blocks each, which pushes the long request out. Then the request comes back with one more generated token. Without a tier, it should be a full prefill. With the tier, its blocks should come back from CPU memory.
 
 %% code
 long_request = [random.Random(5).randrange(100, 49000) for _ in range(480)]  # 30 blocks
@@ -1358,14 +1463,14 @@ for name, make_manager in [
     )
 
 %% md
-**Result.** Without the tier, the fillers evict the blocks of the long request, and the resume computes all 481 tokens again. With the tier, the resume loads 480 tokens and computes only 1, and it is faster. On a GPU with a PCIe link, the break-even of Section 4 decides if this load is faster than the recompute.
+**Result.** Without the tier, the fillers evict the blocks of the long request, and the resume computes all 481 tokens again (778 ms). With the tier, the resume loads 480 tokens and computes only 1, and takes 71 ms, about 11 times less (the right plot of the TTFT figure in Section 3). Here the copy is a memcpy with no simulated link. On a GPU with a PCIe link, the break-even of Section 4 decides whether this load beats the recompute, and for a long context it usually does.
 
 ---
 ## 6. In vLLM and in production
 
 ### The KV connector API
 
-vLLM V1 has one interface for every system that moves KV blocks out of the GPU pool or into it: `KVConnectorBase_V1` in `vllm/distributed/kv_transfer/kv_connector/v1/base.py`. A connector has two halves:
+Everything you built in Exercises 4 and 5 has a counterpart in vLLM. vLLM V1 has one interface for every system that moves KV blocks out of the GPU pool or into it: `KVConnectorBase_V1` in `vllm/distributed/kv_transfer/kv_connector/v1/base.py`. A CPU tier, a disk cache, and a transfer to another machine all plug in here. A connector has two halves, because vLLM's scheduler and its GPU workers are separate processes. The scheduler decides *what* moves, and the workers do the copies:
 
 | Side | Method | When it runs | Its job in a CPU tier |
 |---|---|---|---|
@@ -1377,7 +1482,7 @@ vLLM V1 has one interface for every system that moves KV blocks out of the GPU p
 | Worker | `save_kv_layer(...)`, `wait_for_save()` | inside and after the forward pass | copy blocks out |
 | Worker | `handle_preemptions(...)` | before blocks are overwritten | the store on eviction of Exercise 4 |
 
-The scheduler-side methods mirror `get_computed_blocks` and `allocate_slots` of the `KVCacheManager`. The worker-side methods mirror `wait_for_transfers` and `wait_for_stores`.
+If you read the table next to the step timeline of Section 3, the mapping is direct. The scheduler-side methods mirror `get_computed_blocks` and `allocate_slots` of the `KVCacheManager`. The worker-side methods mirror `wait_for_transfers` and `wait_for_stores`, with one refinement: `wait_for_layer_load` lets the wait happen one layer at a time, which is the layer streaming of Section 2 applied to the KV cache.
 
 ### The connectors
 
@@ -1394,7 +1499,7 @@ The registry in `vllm/distributed/kv_transfer/kv_connector/factory.py` lists, am
 
 ### Flags (checked in the vLLM source, `vllm/config/cache.py` and `vllm/config/vllm.py`, December 2026)
 
-The short form: `--kv-offloading-size` is "Size of the KV cache offloading buffer in GiB". `--kv-offloading-backend` is `native` (the default) or `lmcache`. With `native`, vLLM builds a `kv_transfer_config` with `kv_connector="OffloadingConnector"`, `kv_role="kv_both"`, and `cpu_bytes_to_use = size * 2**30`. With `lmcache`, it selects `LMCacheMPConnector`, and the LMCache server owns the capacity.
+You can turn the tier on in two ways. The short form: `--kv-offloading-size` is "Size of the KV cache offloading buffer in GiB". `--kv-offloading-backend` is `native` (the default) or `lmcache`. With `native`, vLLM builds a `kv_transfer_config` with `kv_connector="OffloadingConnector"`, `kv_role="kv_both"`, and `cpu_bytes_to_use = size * 2**30`. With `lmcache`, it selects `LMCacheMPConnector`, and the LMCache server owns the capacity.
 
 ```bash
 vllm serve Qwen/Qwen3-8B --kv-offloading-size 32 --kv-offloading-backend native
@@ -1414,7 +1519,7 @@ vllm serve <model> \
   }'
 ```
 
-Keys of `kv_connector_extra_config` in that guide include `spec_name`, `cpu_bytes_to_use` (the total over all workers), `block_size` (a multiple of the GPU block size), `eviction_policy` (`lru` or `arc`), and `secondary_tiers`. The guide also says: "For single-tier (CPU-only) setups, set `cpu_bytes_to_use` larger than the aggregate GPU KV cache."
+Keys of `kv_connector_extra_config` in that guide include `spec_name`, `cpu_bytes_to_use` (the total over all workers), `block_size` (a multiple of the GPU block size), `eviction_policy` (`lru` or `arc`), and `secondary_tiers`. The guide also says: "For single-tier (CPU-only) setups, set `cpu_bytes_to_use` larger than the aggregate GPU KV cache." That follows from the store-when-complete design discussed in Section 3: since the CPU tier mirrors the GPU pool, only the part beyond the pool's size adds hits.
 
 ### Systems around vLLM
 
@@ -1426,9 +1531,9 @@ Keys of `kv_connector_extra_config` in that guide include `spec_name`, `cpu_byte
 %% md
 ### 🖥️ Lab: TTFT with the CPU tier on and off
 
-The lab serves Qwen3-8B on one L40S with a small GPU KV pool, so that 8 documents of 8000 tokens do not fit. It sends each document twice. In round 2, a document is a GPU hit only if it was not evicted, so without a tier most of round 2 is full prefills. With `kv_offloading_size=12` (the `LLM` form of `--kv-offloading-size 12`), the prefixes come back from CPU memory. The cell prints the mean TTFT of each round. It runs with the offline `LLM` class: the TTFT of one request is the time of a `generate` call with `max_tokens=1`.
+The lab repeats the TTFT experiment of Section 3 on real hardware, with vLLM's own tier. It serves Qwen3-8B on one L40S with a deliberately small GPU KV pool, so that 8 documents of 8000 tokens don't fit. It sends each document twice. In round 2, a document is a GPU hit only if it wasn't evicted, so without a tier most of round 2 is full prefills. With `kv_offloading_size=12` (the `LLM` form of `--kv-offloading-size 12`), the prefixes come back from CPU memory. The cell prints the mean TTFT of each round. It runs with the offline `LLM` class: the TTFT of one request is the time of a `generate` call with `max_tokens=1`.
 
-The Section 4 model predicts the result. Qwen3-8B with BF16 GQA-8 KV has $\beta_{kv}$ = 147 456 B/token. An 8000-token prefix is thus 1.18 GB, a copy of about 87 ms at the 13.5 GB/s that Section 2 measured on a g6e.2xlarge. Its recompute at 50% MFU takes about 0.7 s. The cell prints this prediction next to the measurement.
+Before you run it, the Section 4 model makes a prediction. Qwen3-8B with BF16 GQA-8 KV has $\beta_{kv}$ = 147 456 B/token. An 8000-token prefix is thus 1.18 GB, a copy of about 87 ms at the 13.5 GB/s that Section 2 measured on a g6e.2xlarge. Its recompute at 50% MFU takes about 0.7 s. So the tier should make round 2 several times faster; the ratio of the two times, about 8x, is the upper limit, since each request still computes its question and pays fixed overheads. The cell prints this prediction next to the measurement.
 
 %% code gpu
 # Needs: 1 NVIDIA GPU with 48 GB (an L40S), vllm (pip install vllm), about 30 GiB of free CPU memory, and
@@ -1509,7 +1614,7 @@ else:
     )
 
 %% md
-**What to look for.** Round 1 is a full prefill in both runs, so the two TTFTs must be close. The store to the CPU tier is asynchronous. In round 2 without a tier, the GPU pool holds only the last 3 documents of round 1, and LRU evicts each document before it comes back. Thus round 2 is about as slow as round 1. With the tier, each round-2 request loads 8000 tokens over PCIe (1.18 GB, about 87 ms at 13.5 GB/s) and computes 32 tokens. The vLLM log also prints "CUDA graph pool memory", the number that Section 1 assumed.
+**What to look for.** Round 1 is a full prefill in both runs, so the two TTFTs should be close. If the run with the tier is much slower in round 1, the stores are not overlapping, because the store to the CPU tier is meant to be asynchronous. In round 2 without a tier, the GPU pool holds only the last 3 documents of round 1, and LRU evicts each document before it comes back (the worst case of Section 3 again). Thus round 2 is about as slow as round 1. With the tier, each round-2 request loads 8000 tokens over PCIe (1.18 GB, about 87 ms at 13.5 GB/s) and computes 32 tokens. The vLLM log also prints "CUDA graph pool memory", the number that Section 1 assumed.
 
 ---
 ## 🎓 Summary
@@ -1522,7 +1627,7 @@ else:
 | Layer streaming | A copy stream and two buffers hide the smaller of $t_{\text{load}}$ and $t_{\text{comp}}$. |
 | FlexGen | A large batch shares each streamed layer. The link bound is $B\cdot\text{BW}/((1-w_g) N b_w)$. |
 | KV CPU tier | Store on eviction, load on a prefix hit, both asynchronous. TTFT falls when a load is faster than a prefill. |
-| Eviction | Tree-aware eviction keeps every block reachable. With the tail-first free order of vLLM, LRU does as well. |
+| Eviction | Tree-aware eviction keeps every block reachable. With the tail-first free order of vLLM, LRU does just as well. |
 | Load or compute | Load wins when $\text{BW} > \beta_{kv}\,\text{MFU}\,P / F_{\text{tok}}$. MLA and FP8 KV move the line to slow tiers. |
 | Preemption | vLLM V1 recomputes. With a tier, the "recompute" finds its blocks in CPU memory. |
 

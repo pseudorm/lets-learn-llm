@@ -1,7 +1,7 @@
 %% md
 # 01 — Transformer from scratch
 
-In this notebook you build a Transformer one part at a time. Then you train it on two small tasks: reverse a sequence of digits, and write text one character at a time. Each part comes with the reason for its design and a small experiment that tests the reason.
+In this notebook you build a Transformer one part at a time, and then you train it on two small tasks: reverse a sequence of digits, and write Shakespeare-like text one character at a time. We don't ask you to take the design on trust. Each part comes with the reason it was designed that way, and with a small experiment that tests the reason.
 
 | # | Exercise | Difficulty | Used again in |
 |---|---|---|---|
@@ -21,7 +21,7 @@ In this notebook you build a Transformer one part at a time. Then you train it o
 * Each major idea has four parts: 📐 **Notation**, 🧭 **Why this design?**, 🧮 **Deep dive** (collapsed), and 🔬 **Test the claim**.
 * The exercises build on each other. Do them in order, and run the cells from top to bottom.
 
-The main source is Vaswani et al., 2017, "Attention Is All You Need". In this notebook, "§3.2.1" means Section 3.2.1 of that paper. The symbols are the same as in notebook 00 and in `NOTATION.md`. The full notebook runs on a CPU in about two minutes.
+The main source is Vaswani et al., 2017, "Attention Is All You Need". When we write "§3.2.1", we mean Section 3.2.1 of that paper. The symbols are the same as in notebook 00 and in `NOTATION.md`. The full notebook runs on a CPU in about two minutes.
 
 %% md
 ## 0. Setup
@@ -44,19 +44,34 @@ device = setup(seed=0)
 ---
 ## 1. The big picture
 
-A Transformer reads a sequence of **tokens** (words, characters, digits) and gives a new vector for each token. Each new vector contains information from the other tokens.
+A Transformer reads a sequence of **tokens** (words, characters, digits) and turns each one into a new vector. The point of the exercise is that the new vector of a token carries information from the *other* tokens: after the model has run, the vector for "it" in "the cat sat because it was tired" should know something about "cat".
 
-```
-tokens ─► embedding ─► + positional encoding ─► [Transformer block] × L ─► LayerNorm ─► linear ─► logits
-                                                  ├─ multi-head self-attention   (mixes information between positions)
-                                                  └─ feed-forward network        (processes each position alone)
-```
+Here is the whole model, with the shape of the data after each step:
 
-The main part is **self-attention**. Each token compares itself with all other tokens and decides how much information to take from each one.
+![The whole model: idx (B, T) → embedding → positional encoding → L blocks → LayerNorm and linear → logits (B, T, V)](figures/01/model_overview.png)
+
+$B$ is the batch size, $T$ is the number of tokens in each sequence, $d$ is the width of the model, and $V$ is the size of the vocabulary. Look at the middle of the figure: every block takes a `(B, T, d)` tensor and gives back a `(B, T, d)` tensor. That's why you can stack as many blocks as you like; the shape never gets in the way.
+
+Inside each block there are two sublayers with very different jobs. **Self-attention** is the only place where positions talk to each other: each token compares itself with the other tokens and decides how much to take from each one. The **feed-forward network** then works on each position alone. Most of this notebook is about attention, because that's the new idea.
 
 ### Tokens and embeddings
 
-A model needs numbers. Each token gets an integer ID. An **embedding table** (`nn.Embedding`) stores one learned vector of size $d$ for each ID. Notebook 02 shows how real tokenizers split text into tokens.
+A model needs numbers, so each token gets an integer ID. An **embedding table** (`nn.Embedding`) stores one learned vector of size $d$ for each ID. Notebook 02 shows how real tokenizers split text into tokens.
+
+The embedding is a lookup, not a computation. The ID picks one row of the table, and the output is a copy of that row:
+
+```
+embedding table E: 10 rows (one for each ID), 8 columns (d = 8)
+
+position   token ID   output row = a copy of
+   0          3        E[3]
+   1          1        E[1]   ◄─┐
+   2          4        E[4]     ├── the same row: the output can't tell the two positions apart
+   3          1        E[1]   ◄─┘
+   4          5        E[5]
+```
+
+The next cell does this lookup for the tokens `[3, 1, 4, 1, 5]`.
 
 %% code
 vocab_size, d_model = 10, 8  # for example, the digits 0-9
@@ -72,12 +87,12 @@ print(
 )
 
 %% md
-Token `1` gets the **same** vector at both positions. Thus the embedding does not contain the position of a token. Attention also does not see the order (Section 3 shows this). But "dog bites man" and "man bites dog" are different sentences. The model must get the order from somewhere else.
+Token `1` gets exactly the **same** vector at positions 1 and 3. So the embedding knows *what* a token is, but not *where* it is. That would be fine if attention could see the order by itself, but it can't (Section 3 proves this). And order matters: "dog bites man" and "man bites dog" contain the same three tokens and mean different things. The model has to get the order from somewhere else.
 
 ---
 ## 2. Positional encoding
 
-Vaswani et al. (§3.5) add a fixed vector to each embedding. The vector depends only on the position.
+Vaswani et al. (§3.5) solve this in the simplest way they can: they add a fixed vector to each embedding, and that vector depends only on the position. The question is what vector to add. It has to be different for every position, it shouldn't need training, and, as you'll see, it's very useful if "one step to the right" looks the same everywhere in the sequence.
 
 ### 📐 Notation
 
@@ -92,15 +107,27 @@ Vaswani et al. (§3.5) add a fixed vector to each embedding. The vector depends 
 
 $$PE_{(pos,\,2i)} = \sin(pos\cdot\omega_i), \qquad PE_{(pos,\,2i+1)} = \cos(pos\cdot\omega_i).$$
 
-Each pair $i$ is a point on a unit circle. The point turns by the angle $\omega_i$ for each step in position. Think of the hands of a clock:
-* Pair 0 turns by 1 radian for each position. It is the fast hand, and it gives fine position.
-* The last pair turns very slowly. It is the slow hand, and it gives coarse position.
+The easiest way to read this formula is as a set of clock hands. Each pair $i$ is a point on a unit circle, and every step in position turns the point by the angle $\omega_i$:
+* Pair 0 turns by 1 radian per position. It's the second hand: it changes a lot between neighbours, so it gives fine position, but it comes back around every $2\pi \approx 6.3$ positions.
+* The last pair turns very slowly. It's the hour hand: neighbours look almost the same, but it can tell apart positions that are thousands of steps apart.
 
-The wavelengths make a **geometric series**. Each wavelength is $10000^{2/d}$ times the one before it. It starts at $\lambda_0 = 2\pi$ and ends at $\lambda_{d/2-1} = 2\pi\cdot 10000^{(d-2)/d}$, which is a little less than $10000\cdot 2\pi$. The paper (§3.5) gives the range as "from 2π to 10000 · 2π".
+Together the hands give every position its own combination. The wavelengths form a **geometric series**: each is $10000^{2/d}$ times the one before. They start at $\lambda_0 = 2\pi$ and end at $\lambda_{d/2-1} = 2\pi\cdot 10000^{(d-2)/d}$, a little less than $10000\cdot 2\pi$. (The paper, §3.5, rounds this to "from 2π to 10000 · 2π".)
+
+### A worked example: the table for $d = 4$
+
+With $d = 4$ there are only two pairs, with $\omega_0 = 10000^{0} = 1$ and $\omega_1 = 10000^{-2/4} = 0.01$. The figure builds the first four rows of the table in two steps: first one angle per pair, then the sin and cos of that angle.
+
+![The angle table (max_len, d/2) and how its sin and cos fill the even and odd columns of pe (max_len, d)](figures/01/pe_table_d4.png)
+
+Compare the two blue columns with the two orange ones. Pair 0 jumps around from row to row (0.841, 0.909, 0.141 in the sin column), so it separates neighbours. Pair 1 has barely moved after 4 positions (0.010, 0.020, 0.030), so it's useless for neighbours but will separate positions hundreds of steps apart. No two rows are the same, which is all the model strictly needs.
+
+The figure also shows the one fiddly part of the code. The angle table has one column per **pair**, but `pe` has one column per **dimension**, twice as many. Pair $i$'s sin goes into column $2i$ and its cos into column $2i+1$: the even and the odd columns.
+
+**What the encoding doesn't do.** It has no parameters, so training never changes it. It doesn't depend on the token: position 5 gets the same vector in every sequence. And it encodes positions, not distances; the model has to work out "how far apart are these two tokens?" from two encodings. The rotation property below shows why that's easy.
 
 ### ✍️ Exercise 1 ⭐ — fill in the positional-encoding table
 
-The code gives you `position` with shape `(max_len, 1)` and `div_term` with shape `(d/2,)`, with `div_term[i]` $= \omega_i$. Fill the table `pe` of shape `(max_len, d)` with the formula above: row $pos$ is $PE(pos)$. Use no Python loop.
+The code gives you `position` with shape `(max_len, 1)` and `div_term` with shape `(d/2,)`, with `div_term[i]` $= \omega_i$. Fill the table `pe` of shape `(max_len, d)` with the formula above, so that row $pos$ is $PE(pos)$. Use no Python loop.
 
 %% code
 class PositionalEncoding(nn.Module):
@@ -129,10 +156,10 @@ class PositionalEncoding(nn.Module):
         return x + self.pe[:, : x.size(1)]
 
 %% hint
-All entries in one table use the same angle $pos\cdot\omega_i$: the sin column and the cos column of pair $i$ differ only in the function. Thus compute the table of angles once, with one row for each position and one column for each pair. Broadcasting does this, because `(max_len, 1)` times `(d/2,)` gives `(max_len, d/2)`.
+Within one pair, the sin column and the cos column use the *same* angle $pos\cdot\omega_i$; they differ only in the function. So compute the table of angles once, with one row per position and one column per pair. Broadcasting does it in one multiplication, because `(max_len, 1)` times `(d/2,)` gives `(max_len, d/2)`.
 
 %% hint
-The angle table has $d/2$ columns, but `pe` has $d$ columns. A strided slice selects the even columns or the odd columns of `pe`, so that you can assign the sin values and the cos values in one step each. The slice `pe[:, 1::2]` starts at column 1 and takes each second column.
+The angle table has $d/2$ columns, but `pe` has $d$, so you can't assign it in one piece. A strided slice picks out the even columns or the odd columns of `pe`, so that the sin values and the cos values each go in with one assignment. For example, `pe[:, 1::2]` starts at column 1 and takes every second column.
 
 %% code
 # ✅ Check Exercise 1
@@ -172,12 +199,22 @@ plt.show()
 %% md
 ### A shift in position is a rotation
 
-Let $\mathbf{p}_i(pos) = \big(PE_{(pos,2i)},\ PE_{(pos,2i+1)}\big) = \big(\sin(pos\,\omega_i),\ \cos(pos\,\omega_i)\big)$ be pair $i$ as a row vector. The addition formulas of sine and cosine give
+Why go to the trouble of sines and cosines? Here's the problem they solve. For grammar, the *distance* between two tokens often matters more than where they are. "The word just before me" is the same relation at position 5 and at position 500. If "move one step" were a different operation at every position, the model would have to learn it again for each position.
+
+With points on circles, a shift is the same everywhere. Moving $k$ positions forward turns pair $i$ by the angle $k\,\omega_i$, and turning by a fixed angle is one fixed matrix, whatever the starting point:
+
+![Pair 0 as a point on a circle: a shift by k = 2 is the same turn from every start, and the matrix R that does it](figures/01/pe_rotation.png)
+
+On the left, the three arcs are three different starting positions (0, 1, and 3), all shifted by $k = 2$. Each arc is the same 2-radian turn. On the right is the same thing as arithmetic, using the values of the $d = 4$ table. Take pair 0 at $pos = 1$, which is $(0.841,\ 0.540)$. A shift by $k = 2$ uses $\cos 2 = -0.416$ and $\sin 2 = 0.909$:
+$$\mathbf{p}_0(1)\,R_{2,0} = (0.841,\ 0.540)\begin{pmatrix} -0.416 & -0.909 \\ 0.909 & -0.416 \end{pmatrix} = (-0.350 + 0.491,\ -0.765 - 0.225) = (0.141,\ -0.990),$$
+which is row 3 of the table, $\mathbf{p}_0(3)$. The very same matrix also moves position 0 to 2, and position 2 to 4.
+
+In general, let $\mathbf{p}_i(pos) = \big(PE_{(pos,2i)},\ PE_{(pos,2i+1)}\big) = \big(\sin(pos\,\omega_i),\ \cos(pos\,\omega_i)\big)$ be pair $i$ as a row vector. The addition formulas of sine and cosine give
 $$\mathbf{p}_i(pos + k) = \mathbf{p}_i(pos)\, R_{k,i}, \qquad R_{k,i} = \begin{pmatrix} \cos(k\omega_i) & -\sin(k\omega_i) \\ \sin(k\omega_i) & \cos(k\omega_i) \end{pmatrix}.$$
 
-The matrix $R_{k,i}$ depends on the offset $k$ and on the pair $i$. It **does not depend on $pos$**. Thus "move $k$ positions forward" is the same linear map at each position. Put the $d/2$ blocks $R_{k,i}$ on the diagonal of a $d\times d$ matrix $R_k$. Then $PE(pos+k) = PE(pos)\,R_k$ for the full vector.
+The thing to notice is what $R_{k,i}$ depends on: the offset $k$ and the pair $i$, and **not $pos$**. So "move $k$ positions forward" is one linear map that works at every position. Put the $d/2$ blocks $R_{k,i}$ on the diagonal of a $d\times d$ matrix $R_k$, and you get $PE(pos+k) = PE(pos)\,R_k$ for the whole vector.
 
-§3.5 gives this as the reason for the design. The authors "hypothesized it would allow the model to easily learn to attend by relative positions, since for any fixed offset $k$, $PE_{pos+k}$ can be represented as a linear function of $PE_{pos}$."
+This is the reason the paper gives for the design, and note that it's stated as a hypothesis, not a result. The authors "hypothesized it would allow the model to easily learn to attend by relative positions, since for any fixed offset $k$, $PE_{pos+k}$ can be represented as a linear function of $PE_{pos}$" (§3.5).
 
 <details><summary>🧮 Deep dive: the derivation, and two consequences</summary>
 
@@ -186,19 +223,19 @@ $$\sin(a+b) = \sin a\cos b + \cos a \sin b, \qquad \cos(a+b) = \cos a\cos b - \s
 In matrix form, with the row vector $(\sin a, \cos a)$:
 $$(\sin a,\ \cos a)\begin{pmatrix}\cos b & -\sin b\\ \sin b & \cos b\end{pmatrix} = (\sin a\cos b + \cos a\sin b,\ -\sin a\sin b + \cos a\cos b) = (\sin(a+b),\ \cos(a+b)).$$
 
-**Consequence 1: a group of rotations.** $R_{0,i} = I$, and $R_{k_1,i}R_{k_2,i} = R_{k_1+k_2,i}$. Each $R_{k,i}$ is orthogonal with determinant 1, so it keeps lengths. Each $\lVert\mathbf{p}_i\rVert = 1$, thus $\lVert PE(pos)\rVert = \sqrt{d/2}$ for each position.
+**Consequence 1: a group of rotations.** $R_{0,i} = I$, and $R_{k_1,i}R_{k_2,i} = R_{k_1+k_2,i}$: two shifts in a row are one bigger shift. Each $R_{k,i}$ is orthogonal with determinant 1, so it keeps lengths. Since each $\lVert\mathbf{p}_i\rVert = 1$, every position has the same length, $\lVert PE(pos)\rVert = \sqrt{d/2}$.
 
 **Consequence 2: dot products depend only on the distance.** Because $R_k$ is orthogonal,
 $$PE(pos)\cdot PE(pos+k) = \sum_{i}\cos(k\,\omega_i).$$
-The value is the same for each $pos$. The 🔬 cell after Exercise 1b measures this.
+There's no $pos$ on the right-hand side, so the value is the same at every position. The 🔬 cell after Exercise 1b measures this.
 
-**The link to RoPE (notebook 06).** Here the position vector is **added** to the token vector, and then $W_Q$ and $W_K$ act on the sum. Thus the score $\mathbf{q}\cdot\mathbf{k}$ contains a mix of token-token, token-position, and position-position terms. RoPE (Su et al., 2021) applies the rotation $R_{pos}$ **directly to the query and the key** of each head. Because $R_s^{\top} = R_{-s}$, the score becomes $(\mathbf{q}R_t)\cdot(\mathbf{k}R_s) = \mathbf{q}\,R_t R_s^{\top}\,\mathbf{k}^{\top} = \mathbf{q}\,R_{t-s}\,\mathbf{k}^{\top}$. It depends on the positions only through the distance $t - s$. Notebook 06 derives RoPE from the property that you prove here.
+**The link to RoPE (notebook 06).** Here the position vector is **added** to the token vector, and then $W_Q$ and $W_K$ act on the sum. So the score $\mathbf{q}\cdot\mathbf{k}$ is a mix of token-token, token-position, and position-position terms. RoPE (Su et al., 2021) instead applies the rotation $R_{pos}$ **directly to the query and the key** of each head. Because $R_s^{\top} = R_{-s}$, the score becomes $(\mathbf{q}R_t)\cdot(\mathbf{k}R_s) = \mathbf{q}\,R_t R_s^{\top}\,\mathbf{k}^{\top} = \mathbf{q}\,R_{t-s}\,\mathbf{k}^{\top}$, which depends on the positions only through the distance $t - s$. Notebook 06 derives RoPE from the property that you prove here.
 
 </details>
 
 ### ✍️ Exercise 1b ⭐⭐ — prove the rotation property with code
 
-Write `rotation_matrix(k, i, d)`. It returns the 2×2 matrix $R_{k,i}$ as a float tensor. The function has no `pos` argument. If the check passes for all positions, you have shown that the map does not depend on $pos$.
+Write `rotation_matrix(k, i, d)`. It returns the 2×2 matrix $R_{k,i}$ as a float tensor. Notice that the function has no `pos` argument. If the check passes for every position, you've shown that the map doesn't depend on $pos$.
 
 %% code
 def rotation_matrix(k, i, d):
@@ -215,13 +252,13 @@ def rotation_matrix(k, i, d):
     # <<<
 
 %% hint
-A shift of $k$ positions adds the same angle $b = k\,\omega_i$ to pair $i$ at each position, because the angle of pair $i$ is $pos\cdot\omega_i$. Thus the matrix depends only on $b$, and you compute $b$ from `k`, `i`, and `d`.
+The angle of pair $i$ is $pos\cdot\omega_i$, so a shift of $k$ positions adds the same angle $b = k\,\omega_i$ at every position. That means the matrix depends only on $b$, and you can compute $b$ from `k`, `i`, and `d`.
 
 %% hint
-The pair is a **row** vector $(\sin a, \cos a)$, and it multiplies the matrix from the left. Thus column 0 of $R$ makes the new sin entry, and column 1 makes the new cos entry. Write out $(\sin a, \cos a)\,R$ with the addition formulas in the 🧮 deep dive, and compare each entry.
+The pair is a **row** vector $(\sin a, \cos a)$, and it multiplies the matrix from the left. So column 0 of $R$ makes the new sin entry, and column 1 makes the new cos entry. Write out $(\sin a, \cos a)\,R$ with the addition formulas of the 🧮 deep dive, and match each entry.
 
 %% hint
-If you put $-\sin b$ in the lower-left entry instead of the upper-right entry, then you get the rotation for a shift of $-k$. The check finds this, because `PE(pos) @ R` then moves backward.
+If you put $-\sin b$ in the lower-left entry instead of the upper-right one, you get the rotation for a shift of $-k$: the clock hand turns the wrong way. The check catches this, because `PE(pos) @ R` then moves backward.
 
 %% code
 # ✅ Check Exercise 1b: one matrix per (k, i) moves EVERY position forward by k
@@ -257,7 +294,7 @@ passed("1b")
 %% md
 ### 🔬 Test the claim: the similarity of two positions depends only on their distance
 
-The deep dive predicts $PE(pos)\cdot PE(pos+k) = \sum_i \cos(k\,\omega_i)$ for each $pos$. The cell measures the dot product for many start positions and shows its spread. A spread at the level of float32 rounding (about $10^{-5}$ here) means that the value does not depend on $pos$.
+The deep dive predicts $PE(pos)\cdot PE(pos+k) = \sum_i \cos(k\,\omega_i)$ for every $pos$. The cell measures the dot product for many starting positions and prints its spread. If the spread is at the level of float32 rounding (about $10^{-5}$ here), then the value really doesn't depend on $pos$.
 
 %% code
 _d = 64
@@ -290,32 +327,36 @@ plt.tight_layout()
 plt.show()
 
 %% md
-The two curves are on top of each other. The dot product is largest at $k = 0$ and becomes smaller as the distance grows. Thus near positions look similar, and far positions look different.
+The spread is below $10^{-4}$ for every $k$, and the two curves lie on top of each other, so the start position really doesn't matter. Here are the measured means on top of the formula:
+
+![PE(pos)·PE(pos+k) against the distance k for d = 64: the formula and the four measured means](figures/01/pe_similarity.png)
+
+The curve starts at $d/2 = 32$ (a vector with itself) and falls, with wiggles, as the distance grows. So nearby positions look similar and distant ones look different, and that's a property any attention head can read with a dot product.
 
 ### 🧭 Why this design? Sinusoidal, learned, or something else
 
-**The problem.** Attention treats its input as a set (Section 3 shows this). The model needs the order of the tokens from another source.
+**The problem.** Attention treats its input as a set (Section 3 shows this), so the order of the tokens has to come from somewhere else.
 
 **The alternatives in the paper.**
-* **Learned position embeddings** (Gehring et al., 2017): a second `nn.Embedding(max_len, d)`, trained with the model. Vaswani et al. tried this and "found that the two versions produced nearly identical results" (§3.5, Table 3 row (E)). In Table 3, the development BLEU is 25.7 for learned and 25.8 for sinusoidal.
-* **Sinusoidal:** the authors picked this version. They gave two reasons (§3.5). First, the rotation property that you proved. Second, it "may allow the model to extrapolate to sequence lengths longer than the ones encountered during training." A learned table has no row for a position that it never saw.
+* **Learned position embeddings** (Gehring et al., 2017): a second `nn.Embedding(max_len, d)`, trained with the model. Vaswani et al. tried this and "found that the two versions produced nearly identical results" (§3.5, Table 3 row (E)): a development BLEU of 25.7 for learned against 25.8 for sinusoidal.
+* **Sinusoidal:** the version the authors picked. They gave two reasons (§3.5). The first is the rotation property that you just proved. The second is that it "may allow the model to extrapolate to sequence lengths longer than the ones encountered during training": a learned table simply has no row for a position it never saw.
 
-**What happened later.** GPT-2 and BERT use learned position embeddings. Most open models since 2023 (Llama, Qwen, DeepSeek) use RoPE (notebook 06). RoPE keeps the rotation idea, but applies it to queries and keys instead of adding it to the input. In practice, sinusoidal encodings extrapolate badly: the perplexity increases quickly after the training length (Press et al., 2022, ALiBi, §2 and Figure 1). Notebook 08 shows the methods (PI, NTK, YaRN) that extend the context of RoPE models.
+**What happened later.** The second reason didn't hold up. In practice, sinusoidal encodings extrapolate badly: the perplexity climbs quickly once you go past the training length (Press et al., 2022, ALiBi, §2 and Figure 1). GPT-2 and BERT used learned position embeddings instead. Most open models since 2023 (Llama, Qwen, DeepSeek) use RoPE (notebook 06), which keeps the rotation idea but applies it to queries and keys instead of adding it to the input. Notebook 08 shows the methods (PI, NTK, YaRN) that stretch the context of RoPE models.
 
-The 🔬 cell after Experiment 1 trains the same model with sinusoidal positions, with learned positions, and with no positions.
+The 🔬 cell after Experiment 1 trains the same model with sinusoidal positions, with learned positions, and with no positions at all.
 
 ### 🧭 Why add the position, and not concatenate it?
 
-Concatenation `[token vector, position vector]` keeps the two parts separate. But it costs width: each layer must be wider, or the token part must be smaller. The paper does not explain the choice. Two arguments support addition:
+Concatenation, `[token vector, position vector]`, would keep the two parts cleanly apart. But it costs width: either every layer gets wider, or the token part gets smaller. The paper doesn't explain the choice, so here are the two usual arguments for adding:
 
-1. **High dimensions have space.** Notebook 00 showed that random vectors in $d$ dimensions are almost orthogonal. Thus the token embeddings and the position vectors can use almost separate directions. A linear map ($W_Q$, $W_K$, $W_V$) can then read each part.
-2. **The model can learn the split.** The embedding is trained. If the model needs a clean split, it can learn token vectors that avoid the position directions.
+1. **High dimensions have room.** Notebook 00 showed that random vectors in $d$ dimensions are almost orthogonal. So the token embeddings and the position vectors can live in almost separate directions, and a linear map ($W_Q$, $W_K$, $W_V$) can read either part.
+2. **The model can learn the split.** The embedding is trained. If the model needs a clean split, it can learn token vectors that stay out of the position directions.
 
-**The honest part.** Addition is not free. In a small $d$, the sum mixes the two parts, and some information is lost. The next experiment measures this loss.
+**The honest part.** Addition isn't free. In a small $d$ the two parts have to share too few directions, and the sum loses some information. The next experiment measures how much.
 
 ### 🔬 Test the claim: can a linear map read both the token and the position from the sum?
 
-The cell makes inputs $\mathbf{x} = E[\text{token}] + PE[pos]$ with random embeddings $E$ (65 tokens) and 64 positions. Then it trains two linear classifiers ("probes") on $\mathbf{x}$: one predicts the token, the other predicts the position. The accuracy on new inputs shows how much each part survives the addition.
+The cell builds inputs $\mathbf{x} = E[\text{token}] + PE[pos]$ from random embeddings $E$ (65 tokens) and 64 positions. Then it trains two linear classifiers ("probes") on $\mathbf{x}$: one predicts the token, the other the position. Their accuracy on new inputs tells us how much of each part survives the addition.
 
 %% code
 def probe_accuracy(inputs, labels, num_classes, steps=300):
@@ -354,18 +395,28 @@ for d in [16, 64, 256]:
     )
 
 %% md
-**Result.** A linear map reads the token from the sum at each width. The position is harder to read in a narrow model, and almost exact at $d = 256$. Thus addition costs little when $d$ is large, and real models have $d \ge 768$. A linear probe is also a weak reader. Attention uses dot products of two linear maps, and the next layers add more nonlinear steps. RoPE (notebook 06) removes the mix: it never adds the position to the residual stream.
+**Result.**
+
+![Test accuracy of the token probe and the position probe at d = 16, 64, and 256](figures/01/probe_accuracy.png)
+
+The token survives the addition at every width: the probe reads it perfectly. The position is the part that suffers. At $d = 16$ the probe gets only 32.6% of positions right (still far above the 1.6% of chance), at $d = 64$ it gets 84.0%, and at $d = 256$ it's almost exact at 98.5%. So the "room in high dimensions" argument holds, but only once $d$ is large, and real models have $d \ge 768$.
+
+Keep in mind that a linear probe is a weak reader. Attention compares two linear maps with a dot product, and later layers add nonlinear steps, so the model can likely do better than the probe. RoPE (notebook 06) avoids the question altogether: it never adds the position to the residual stream.
 
 ---
 ## 3. Scaled dot-product attention
 
-Each token makes three vectors:
+**The problem.** After the embedding, each vector knows only its own token. In "the cat sat because it was tired", the vector for "it" needs information from "cat". But which position holds that information depends on the sentence; there's no fixed offset to read from. So the model needs a way to look things up by **content**, not by position.
 
-| Vector | Question that it answers |
+Attention does that with three vectors per token. A helpful picture is a library search: each token asks a question, every token holds up a label, and the tokens whose labels match the question hand over their content.
+
+| Vector | Role in the lookup |
 |---|---|
-| **Query** $\mathbf{q}$ | "What information do I look for?" |
-| **Key** $\mathbf{k}$ | "What information do I contain?" |
-| **Value** $\mathbf{v}$ | "What information do I give if a query selects me?" |
+| **Query** $\mathbf{q}$ | the question: "what information am I looking for?" |
+| **Key** $\mathbf{k}$ | the label: "what information do I contain?" |
+| **Value** $\mathbf{v}$ | the content: "what do I hand over if a query picks me?" |
+
+The analogy stops in one place: a real search picks one book, but attention takes a weighted *blend* of all values. That's why we call it a soft lookup.
 
 ### 📐 Notation
 
@@ -380,9 +431,36 @@ Each token makes three vectors:
 
 $$\operatorname{Attention}(Q, K, V) = \operatorname{softmax}\!\left(\frac{QK^{\top}}{\sqrt{d_k}}\right)V.$$
 
-Output row $t$ is a weighted mean of the value rows. The weights come from the match of query $t$ with each key. This is a soft dictionary lookup: the query selects the keys that match, and the output is a mix of their values.
+The formula is three matrix steps, and it's much easier to follow as pictures. We'll use a tiny example with 3 tokens and $d_k = 2$, where the queries and the keys are the same vectors: $(1, 0)$, $(0, 1)$, and $(1, 1)$.
 
-**The mask.** To block a connection (for example, a look at a future token), set its score to $-\infty$ **before** the softmax. Then $e^{-\infty} = 0$, and the blocked key gets the weight 0 (notebook 00, Exercise 3).
+**Step 1: compare every query with every key.** $QK^{\top}$ puts the dot product of query $t$ and key $s$ in row $t$, column $s$. So the score matrix has one entry for every (query, key) pair, and its shape is $T \times S$.
+
+![Q @ Kᵀ / √2 for the 3-token example, then a softmax along each row](figures/01/qk_scores.png)
+
+Follow the red row and the red column: query 0 is $(1, 0)$ and key 2 is $(1, 1)$, so their dot product is 1, and dividing by $\sqrt{2}$ gives the 0.71 in the corner. (The next section explains the $\sqrt{d_k}$.)
+
+**Step 2: turn each row into weights.** The softmax runs along each **row**, never down a column. Each query has one unit of attention to spend, and it divides it among the keys. In row 0, keys 0 and 2 match equally well (0.71 each), and key 1 doesn't match at all (0), so the weights come out as 0.40, 0.20, 0.40.
+
+**Step 3: mix the values.**
+
+![W @ V: each output row is the weighted mix of the value rows](figures/01/weights_at_v.png)
+
+Output row $t$ is row $t$ of the weights times $V$, which is a weighted mean of the value rows. Query 0 put most of its weight on keys 0 and 2, so its output $(6.02, 3.98)$ is mostly $\mathbf{v}_0 = (10, 0)$ and $\mathbf{v}_2 = (5, 5)$.
+
+### The mask
+
+Sometimes a query must not look at certain keys. The important case is a language model, which must not see the future when it predicts the next token. A **causal** mask lets query $t$ see only keys $s \le t$: the token itself and the ones before it.
+
+The trick is to block a connection by setting its score to $-\infty$ **before** the softmax. Then $e^{-\infty} = 0$, so the blocked key gets a weight of exactly 0, and the softmax hands its share to the allowed keys (notebook 00, Exercise 3).
+
+![A 4×4 example: the scores, the causal mask, the scores after masked_fill, and the weights](figures/01/causal_mask.png)
+
+Look at row 2 in the figure. Its scores are $(1, 0, 2, 3)$, and key 3 is in the future. After the mask, the softmax only sees $(1, 0, 2)$: $e^1, e^0, e^2 = 2.72, 1, 7.39$, which sum to 11.11, so the weights are 0.24, 0.09, 0.67, and 0. The red line at the bottom shows why the order matters. If you mask *after* the softmax, you throw away the 0.644 that key 3 received, and the row sums to only 0.356.
+
+**What attention doesn't do.**
+* It has no parameters of its own; it only compares vectors. The learned part is in the projections $W_Q$, $W_K$, $W_V$ (Section 4).
+* It doesn't see the order of the keys (the cell after the example proves this).
+* It can't invent new values. The weights are non-negative and sum to 1, so each entry of an output row lies between the smallest and the largest entry of that column of $V$.
 
 ### ✍️ Exercise 2 ⭐⭐ — write attention
 
@@ -408,13 +486,13 @@ def scaled_dot_product_attention(Q, K, V, mask=None):
     # <<<
 
 %% hint
-Use only operations on the **last two** dimensions, so that the leading dimensions `...` act as a batch. `@` on tensors with more than 2 dimensions does a separate matrix multiplication for each batch item. For $QK^{\top}$, swap only the last two dimensions of `K` with `K.transpose(-2, -1)`. The attribute `K.T` reverses all dimensions, and it fails when `K` has batch or head dimensions.
+Use only operations on the **last two** dimensions, so that the leading dimensions `...` act as a batch. That works because `@` on tensors with more than 2 dimensions does a separate matrix multiplication for each batch item. For $QK^{\top}$, swap only the last two dimensions of `K` with `K.transpose(-2, -1)`. The attribute `K.T` reverses *all* the dimensions, so it fails as soon as `K` has batch or head dimensions.
 
 %% hint
-The mask must act **before** the softmax, because the softmax divides by the sum of all entries in the row. If you set the blocked weights to 0 after the softmax, then the row no longer sums to 1. A score of $-\infty$ gives $e^{-\infty} = 0$, so the softmax ignores it. `masked_fill` replaces the entries where a boolean tensor is `True`.
+The mask has to act **before** the softmax, because the softmax divides by the sum of the whole row. If you zero the blocked weights afterwards, the remaining weights no longer sum to 1 (the causal-mask figure shows a row that sums to 0.356). A score of $-\infty$ gives $e^{-\infty} = 0$, so the softmax ignores it. `masked_fill` replaces the entries where a boolean tensor is `True`.
 
 %% hint
-Row $t$ of the weights is a distribution over the keys $s$, so the softmax runs over the key dimension: the last one. If you use `dim=-2`, then the shapes are correct, but each column sums to 1, and the check against `F.scaled_dot_product_attention` fails.
+Row $t$ of the weights is a distribution over the keys $s$, so the softmax runs over the key dimension, which is the last one. If you use `dim=-2`, the shapes still look right, but each *column* sums to 1 instead of each row, and the check against `F.scaled_dot_product_attention` fails.
 
 %% code
 # ✅ Check Exercise 2: compare with PyTorch's built-in attention
@@ -448,6 +526,20 @@ passed(2)
 %% md
 ### A small example that you can do by hand
 
+The next cell runs the 3-token example from the figures above, so you can compare the printed numbers with the grids. The full trace for query 0:
+
+```
+step                               key 0         key 1         key 2
+q_0 · k_s                            1             0             1
+/ √2  (√d_k = 1.414)               0.707         0             0.707
+exp                                2.028         1.000         2.028      sum = 5.056
+weight = exp / sum                 0.401         0.198         0.401      the row sums to 1
+
+output = 0.401·(10, 0) + 0.198·(0, 10) + 0.401·(5, 5) = (6.02, 3.98)
+```
+
+The cell prints these weights rounded to two decimals. The second part of the cell uses a random $x$ with a causal mask: compare its weights with the mask grid, and check that every row has zeros to the right of the diagonal.
+
 %% code
 Q = torch.tensor([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]])
 K = torch.tensor([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]])
@@ -466,11 +558,23 @@ print(
 )
 
 %% md
-🤔 **Think about it.** Query 0 is `[1, 0]`. Its dot product is 1 with key 0, 0 with key 1, and 1 with key 2. Thus its output mixes values 0 and 2 more than value 1.
+🤔 **Think about it.** Query 2 is $(1, 1)$, so it matches key 2 best ($\mathbf{q}_2\cdot\mathbf{k}_2 = 2$), and its largest weight (0.50) goes to key 2. In the causal part, row 0 has only one key it's allowed to see, so its weight on key 0 is exactly 1.
 
-### Attention does not see the order
+### Attention doesn't see the order
 
-If you reorder the keys and the values together, the output does not change. If you reorder the queries, the output rows move in the same way. This property is **permutation equivariance**. It is the reason that Section 2 adds positions.
+Here's a fact that surprises many people. If you reorder the keys and the values together, the output doesn't change at all. If you reorder the queries, the output rows move in the same way and nothing else changes. This property is called **permutation equivariance**, and it's the reason Section 2 had to add positions.
+
+The reason is in the formula. The output of query $t$ is a **sum** over the keys, $\sum_s W_{ts}\,\mathbf{v}_s$, and each weight $W_{ts}$ is computed only from the vectors $\mathbf{q}_t$ and $\mathbf{k}_s$. A sum doesn't care in which order you add its terms, and nothing in the formula uses the index $s$ itself:
+
+```
+w(a, b) = the weight of query a on key b, computed only from the vectors of a and b
+
+"dog bites man"   output of "dog" = w(dog,dog)·v_dog + w(dog,bites)·v_bites + w(dog,man)·v_man
+"man bites dog"   output of "dog" = w(dog,man)·v_man + w(dog,bites)·v_bites + w(dog,dog)·v_dog
+                                    the same three terms in a different order: the same sum
+```
+
+Without positions, "dog" gets exactly the same vector in both sentences, so the model can't know who bites whom. The next cell checks this on random vectors.
 
 %% code
 torch.manual_seed(0)
@@ -487,25 +591,42 @@ print(
 %% md
 ### Why divide by $\sqrt{d_k}$?
 
-Vaswani et al. (§3.2.1) give the reason: for large $d_k$, "the dot products grow large in magnitude, pushing the softmax function into regions where it has extremely small gradients."
+Vaswani et al. (§3.2.1) give the reason in one sentence: for large $d_k$, "the dot products grow large in magnitude, pushing the softmax function into regions where it has extremely small gradients." That sentence hides a chain of three steps, so let's take it apart:
+
+```
+d_k grows ─► std(q·k) = √d_k grows ─► one score far above the rest ─► softmax ≈ one-hot ─► grad ≈ 0
+            (a sum of d_k terms)                                      (one weight ≈ 1)
+```
+
+The first step is plain statistics. A dot product is a sum of $d_k$ products, and a sum of $d_k$ random terms has a standard deviation that grows like $\sqrt{d_k}$. So at $d_k = 64$, the raw scores are about 8 times as spread out as at $d_k = 1$.
+
+The second and third steps are easiest to see with numbers. Take three scores $(1, 0, -1)$, and the same scores multiplied by 8:
+
+![softmax(1, 0, −1) against softmax(8, 0, −8), with the gradient size p(1 − p) for each key](figures/01/scale_saturation.png)
+
+The red bars, $p(1-p)$, are the diagonal of the softmax Jacobian (the deep dive derives it). They tell you how much a small change in a score changes its own weight, which is what the gradient needs to adjust $W_Q$ and $W_K$. On the left they're healthy (0.22, 0.18, 0.08). On the right, with the scores eight times larger, the first weight is 0.9997 and every red bar is at most 0.0003. The softmax has made up its mind, and the gradient can no longer tell it how to change.
+
+Dividing by $\sqrt{d_k}$ undoes step one: it brings the scores back to a standard deviation of about 1, whatever $d_k$ is.
+
+**What the scale doesn't do.** It doesn't change which key has the largest score, because dividing by a positive number keeps the order. And it doesn't stop the softmax from becoming sharp later in training: the model can still learn large scores if it needs them. The scale only gives training a good starting point.
 
 <details><summary>🧮 Deep dive: the variance of a dot product, and the gradient of softmax</summary>
 
-**The variance.** Let the entries $q_j$ and $k_j$ be independent with mean 0 and variance 1 (the assumption of the footnote in §3.2.1). Then each product $q_j k_j$ has mean 0 and variance $\mathbb{E}[q_j^2]\,\mathbb{E}[k_j^2] = 1$. The dot product $\mathbf{q}\cdot\mathbf{k} = \sum_{j=1}^{d_k} q_j k_j$ is a sum of $d_k$ independent terms. Thus
+**The variance.** Let the entries $q_j$ and $k_j$ be independent with mean 0 and variance 1 (the assumption of the footnote in §3.2.1). Then each product $q_j k_j$ has mean 0 and variance $\mathbb{E}[q_j^2]\,\mathbb{E}[k_j^2] = 1$. The dot product $\mathbf{q}\cdot\mathbf{k} = \sum_{j=1}^{d_k} q_j k_j$ is a sum of $d_k$ independent terms, so
 $$\operatorname{Var}(\mathbf{q}\cdot\mathbf{k}) = d_k, \qquad \operatorname{std}(\mathbf{q}\cdot\mathbf{k}) = \sqrt{d_k}.$$
-Division by $\sqrt{d_k}$ gives the scores a variance of 1 for each $d_k$. This is the same $\sqrt d$ result as the cosine experiment in notebook 00.
+Dividing by $\sqrt{d_k}$ gives the scores a variance of 1 for every $d_k$. This is the same $\sqrt d$ result as the cosine experiment in notebook 00.
 
 **The gradient of softmax.** Let $\mathbf{p} = \operatorname{softmax}(\mathbf{a})$. The Jacobian is
 $$\frac{\partial p_s}{\partial a_r} = p_s(\delta_{sr} - p_r), \qquad J = \operatorname{diag}(\mathbf{p}) - \mathbf{p}^{\top}\mathbf{p}.$$
-If one weight is close to 1 and the others are close to 0, then each entry $p_s(\delta_{sr} - p_r)$ is close to 0. Thus a saturated softmax passes almost no gradient back to the scores, and so back to $W_Q$ and $W_K$.
+If one weight is close to 1 and the others are close to 0, then every entry $p_s(\delta_{sr} - p_r)$ is close to 0. So a saturated softmax passes almost no gradient back to the scores, and so back to $W_Q$ and $W_K$.
 
-**Large scores saturate the softmax.** With a standard deviation of $\sqrt{d_k}$, the largest of $S$ scores is often several units more than the second largest. For $d_k = 1024$ the standard deviation is 32, and $e^{32}$ is about $10^{14}$. The softmax becomes almost one-hot.
+**Large scores saturate the softmax.** With a standard deviation of $\sqrt{d_k}$, the largest of $S$ scores is often several units above the second largest. For $d_k = 1024$ the standard deviation is 32, and $e^{32}$ is about $10^{14}$. The softmax becomes almost one-hot.
 
 </details>
 
 ### 🔬 Test the claim: without the scale, the softmax saturates and the gradient becomes small
 
-The cell makes random $Q$ and $K$ with entries of variance 1 and $S = 32$ keys. For each $d_k$, it measures:
+The cell makes random $Q$ and $K$ with entries of variance 1 and $S = 32$ keys. For each $d_k$, with and without the scale, it measures:
 * The standard deviation of the scores.
 * The mean of the largest weight in each row. A uniform row has $1/32 \approx 0.031$, and a one-hot row has 1.
 * The size of the gradient that gets back to the scores. The cell sends a random gradient from the weights backward through the softmax.
@@ -562,16 +683,18 @@ plt.tight_layout()
 plt.show()
 
 %% md
-**Result.** Without the scale, the standard deviation of the scores grows as $\sqrt{d_k}$. At $d_k = 1024$, the mean largest weight is about 0.95: the softmax is almost one-hot. The gradient on the scores is then about 5 times smaller than with the scale. With the scale, all three values stay the same for each $d_k$.
+**Result.** Without the scale, the standard deviation of the scores grows exactly as $\sqrt{d_k}$: 2, 4, 8, 16, 32. The largest weight follows it up, from 0.346 at $d_k = 4$ to 0.955 at $d_k = 1024$, so the softmax is almost one-hot. And the gradient that reaches the scores falls from 0.2656 to 0.0489, about 5 times less than with the scale (0.2295). With the scale, all three numbers stay put for every $d_k$. This is the chain of the previous section, measured.
 
 ### 🧭 Why this design? Dot-product attention compared with additive attention
 
-**The alternative.** Bahdanau et al. (2015) introduced attention for translation. Their score is a small neural network, called **additive attention**:
+**The alternative.** Attention for translation was introduced by Bahdanau et al. (2015), and their score was a small neural network, called **additive attention**:
 $$a_{ts} = \mathbf{v}^{\top}\tanh(\mathbf{q}_t W_1 + \mathbf{k}_s W_2).$$
 
-**The choice in the paper (§3.2.1).** Vaswani et al. write that the two have a similar theoretical cost. But "dot-product attention is much faster and more space-efficient in practice, since it can be implemented using highly optimized matrix multiplication code." They also report that additive attention is better than dot-product attention **without** the scale for large $d_k$. The scale $1/\sqrt{d_k}$ removes that difference.
+**The choice in the paper (§3.2.1).** Vaswani et al. write that the two have a similar theoretical cost, but "dot-product attention is much faster and more space-efficient in practice, since it can be implemented using highly optimized matrix multiplication code." They also report that additive attention does better than dot-product attention **without** the scale for large $d_k$, and that the scale $1/\sqrt{d_k}$ closes that gap. So the scale is what makes the fast version as good as the slow one.
 
-**The reason.** Dot-product scores for all pairs are one matrix multiplication, $QK^{\top}$. Additive scores need the $\tanh$ of a sum for each pair $(t, s)$. That is a tensor of shape `(T, S, d)` in memory, and element-wise work that a matrix unit cannot do.
+**Why one is so much faster.** The dot-product scores for all pairs are a single matrix multiplication, $QK^{\top}$, which is the one operation accelerators are built for. Additive scores need the $\tanh$ of a sum for every pair $(t, s)$ separately. That means a tensor of shape `(T, S, d)` in memory, filled with element-wise work that a matrix unit can't help with:
+
+![The tensors of the two score functions, and the measured times for T = 64, 128, 256](figures/01/additive_cost.png)
 
 ### 🔬 Test the claim: the speed and the memory of the two scores
 
@@ -614,12 +737,18 @@ for T in [64, 128, 256]:
     )
 
 %% md
-The ratio depends on your CPU, but additive attention is always much slower. Its intermediate tensor also grows as $T \cdot S \cdot d$. Notebook 11 explains why a matrix multiplication is the fastest operation on an accelerator. Notebook 12 (FlashAttention) goes further: it computes attention without the `(T, S)` score matrix in memory.
+The ratio depends on your CPU, and the run plotted above found additive attention 70 to 250 times slower. The intermediate tensor is the other cost: it grows as $T \cdot S \cdot d$, and it's already 128 MiB at $T = 256$. Notebook 11 explains why a matrix multiplication is the fastest operation on an accelerator. Notebook 12 (FlashAttention) goes one step further: it computes attention without ever holding the `(T, S)` score matrix in memory.
 
 ---
 ## 4. Multi-head attention
 
-One attention head gives one set of weights for each query. Thus it takes **one** weighted mean of the values. **Multi-head attention** runs $h$ heads in parallel. Each head has its own projections. The outputs of the heads are concatenated, and a last linear layer $W_O$ mixes them.
+**The problem with one head.** One attention head gives each query one row of weights, so it takes **one** weighted mean of the values. That's a problem whenever a token needs two different things from two different places. Take the task of the 🔬 cell later in this section, where the target at position $t$ depends on the token at $t-1$ **and** the token at $t+1$:
+
+![One head has to blend its two neighbours into one vector; two heads each take one neighbour](figures/01/heads_average.png)
+
+With one head, the best it can do is put 0.5 on each neighbour, and its output is $0.5\,\mathbf{v}_{t-1} + 0.5\,\mathbf{v}_{t+1}$: the two values are added into one vector, and the next layer has to pull them apart again. With two heads, each one can put a weight of 1 on one neighbour, and the two values end up side by side in separate columns. The right panel is the measurement from the 🔬 cell; we'll come back to it.
+
+**Multi-head attention** runs $h$ heads in parallel, each with its own projections. The outputs of the heads are concatenated, and a final linear layer $W_O$ mixes them.
 
 ### 📐 Notation
 
@@ -633,13 +762,43 @@ One attention head gives one set of weights for each query. Thus it takes **one*
 
 $$\operatorname{MHA}(X) = \operatorname{Concat}(\text{head}_0, \dots, \text{head}_{h-1})\,W_O, \qquad \text{head}_j = \operatorname{Attention}(Q_j, K_j, V_j).$$
 
-**The usual implementation.** One linear layer of size `d → d` makes the queries of all heads at once. A **reshape** then splits the last dimension into heads:
+### How it's implemented: project once, then split
 
-```
-(B, T, d) --view--> (B, T, h, d_k) --transpose(1, 2)--> (B, h, T, d_k)
-```
+You could build $h$ small linear layers, one per head, and loop over them. Nobody does, because one big `d → d` layer computes the queries of all heads at once: head $j$ is just columns $j\,d_k \dots (j+1)\,d_k - 1$ of its output. So the implementation projects first and splits afterwards:
 
-Your attention function treats `(B, h)` as batch dimensions, so it does all heads in one call. After attention, the inverse reshape merges the heads again. With $d_k = d/h$, the cost is almost the same as one head of width $d$ (§3.2.2).
+![The forward pass of MultiHeadAttention, with the shape after each step](figures/01/mha_flow.png)
+
+The middle step is where your attention function from Exercise 2 pays off. It treats every dimension before the last two as a batch dimension, so if the heads sit in a dimension *before* `T`, one call does all the heads at once.
+
+### The layout of `split_heads`, with small numbers
+
+This is the step that trips up most people, so let's do it with names instead of numbers. Take $B = 1$, $T = 3$ tokens (a, b, c), $d = 4$, and $h = 2$ heads, so $d_k = 2$. Call each entry of $W_Q(x)$ by its token and its column: `a0` is column 0 of token a.
+
+![split_heads: (B, T, d) → view → (B, T, h, d_k) → transpose → (B, h, T, d_k), and the wrong single view](figures/01/split_heads_layout.png)
+
+Read the top row of the figure from left to right.
+1. **`view(B, T, h, d_k)`** cuts each row into $h$ pieces of width $d_k$. No data moves: the memory strip at the top is exactly the same. It's only a new way of reading it.
+2. **`transpose(1, 2)`** swaps the token dimension and the head dimension. Now `Q[0, j]` is a `(T, d_k)` matrix for head $j$: all three tokens, and only that head's columns. That's exactly the shape attention wants.
+
+The bottom row shows the common mistake: one `view` straight to `(B, h, T, d_k)`. The shape is correct, but `view` only cuts the memory strip in order. So its "head 0" gets two rows of token a and one row of b, and no row of c at all. Attention then compares pieces of tokens with each other, and nothing raises an error. Only a check of the values catches it.
+
+**Merging the heads after attention** has the same trap in reverse:
+
+![Merging: transpose back, then reshape; a reshape first mixes tokens](figures/01/merge_heads.png)
+
+To undo `split_heads`, undo its steps in reverse order: `transpose(1, 2)` back to `(B, T, h, d_k)`, then `reshape(B, T, d)`. Row a becomes `[a0 a1 a2 a3]` again. If you reshape first, row 0 becomes `[a0 a1 b0 b1]`, half of one token and half of another.
+
+**What multi-head attention changes, and what it doesn't**, compared with one head of width $d$:
+
+| | one head, width $d$ | $h$ heads, width $d_k = d/h$ |
+|---|---|---|
+| Parameters of $W_Q, W_K, W_V, W_O$ (without biases) | $4d^2$ | $4d^2$, no change |
+| Multiplications in $QK^{\top}$ | $T \cdot S \cdot d$ | $h \cdot T \cdot S \cdot d_k = T \cdot S \cdot d$, no change |
+| Attention patterns for each query | 1 | $h$ |
+| Size of the score matrices | $T \times S$ | $h \times T \times S$, $h$ times more |
+| Width of each dot product | $d$ | $d_k$, each head compares fewer dimensions |
+
+So the extra patterns come almost for free in parameters and FLOPs (§3.2.2 makes the same point). What you pay is memory for $h$ score matrices, and a narrower comparison inside each head.
 
 ### ✍️ Exercise 3 ⭐⭐⭐ — write `split_heads` and `forward`
 
@@ -686,19 +845,19 @@ class MultiHeadAttention(nn.Module):
         # <<<
 
 %% hint
-**3a.** The last dimension of `x` holds the $h$ heads side by side: first the $d_k$ columns of head 0, then the $d_k$ columns of head 1. Thus you can cut the dimension $d$ into two dimensions $(h, d_k)$ with no copy, because the order of the values in memory does not change. `view` does this.
+**3a.** The last dimension of `x` holds the $h$ heads side by side: first the $d_k$ columns of head 0, then the $d_k$ columns of head 1. So you can cut the dimension $d$ into two dimensions $(h, d_k)$ with no copy, because the order of the values in memory stays the same. `view` does this. (In the split figure, this is the first arrow.)
 
 %% hint
-**3a.** After the cut, the shape is `(B, T, h, d_k)`. Your attention function multiplies the last two dimensions, so they must be `(T, d_k)`. Thus the head dimension must move before `T`. `transpose` swaps two dimensions. A `view` cannot do this step, because a view never changes the order of the values.
+**3a.** After the cut, the shape is `(B, T, h, d_k)`. Your attention function multiplies the last two dimensions, so they must be `(T, d_k)`, which means the head dimension has to move in front of `T`. `transpose` swaps two dimensions. A `view` can't do this step, because a view never changes the order of the values; that's exactly the trap in the bottom row of the split figure.
 
 %% hint
-**3b.** One linear layer of size `d → d` makes the queries of all heads at once, because head $j$ is only columns $j\,d_k \dots (j+1)\,d_k - 1$ of its output. Thus project first, then split. Your attention function treats all dimensions before the last two as batch dimensions, so a `(B, h, T, d_k)` input runs all heads in parallel.
+**3b.** One linear layer of size `d → d` makes the queries of all heads at once, because head $j$ is only columns $j\,d_k \dots (j+1)\,d_k - 1$ of its output. So project first, then split. Your attention function treats all dimensions before the last two as batch dimensions, so a `(B, h, T, d_k)` input runs all heads in parallel.
 
 %% hint
-**3b.** "Concat" must undo `split_heads` exactly, in the reverse order: first move the head dimension back next to $d_k$, then merge the two. If you merge before you move, the reshape puts values of different positions in one row. The shape is correct, but the check against `nn.MultiheadAttention` fails.
+**3b.** "Concat" has to undo `split_heads` exactly, in the reverse order: first move the head dimension back next to $d_k$, then merge the two. If you merge before you move, the reshape puts values of different tokens in one row (the merge figure shows `[a0 a1 b0 b1]`). The shape is still correct, so nothing crashes, but the check against `nn.MultiheadAttention` fails.
 
 %% hint
-**3b.** After `transpose`, the memory layout of the tensor is not the same as its shape. `.view` needs a contiguous layout and raises an error. `.reshape` copies the data when it must, so it always works.
+**3b.** After a `transpose`, the memory layout of the tensor no longer matches its shape. `.view` needs a contiguous layout, so it raises an error there. `.reshape` copies the data when it has to, so it always works.
 
 %% code
 # ✅ Check Exercise 3: copy your weights into nn.MultiheadAttention and compare the outputs
@@ -738,15 +897,15 @@ passed(3)
 %% md
 ### 🧭 Why this design? Multiple heads
 
-**The problem (§3.2.2).** "Multi-head attention allows the model to jointly attend to information from different representation subspaces at different positions. With a single attention head, averaging inhibits this." A single head gives one weighted mean. If a token needs information from two places, one head must split its weight between them, and the two values get mixed.
+**The problem (§3.2.2).** "Multi-head attention allows the model to jointly attend to information from different representation subspaces at different positions. With a single attention head, averaging inhibits this." That's the blending problem from the start of this section: one head gives one weighted mean, so a token that needs two things from two places gets them mixed together.
 
-**The evidence (§6.2, Table 3 rows (A)).** The authors kept the compute constant and changed $h$ and $d_k$ together. "Single-head attention is 0.9 BLEU worse than the best setting, quality also drops off with too many heads."
+**The evidence (§6.2, Table 3 rows (A)).** The authors kept the compute fixed and changed $h$ and $d_k$ together. "Single-head attention is 0.9 BLEU worse than the best setting, quality also drops off with too many heads." So more heads aren't always better: each head gets narrower as you add them.
 
-**What happened later.** More heads with the same width make each head narrower. Notebook 06 (GQA) and notebook 08 (MLA) share keys and values between heads to make the KV cache smaller. Notebook 24 finds heads with specific jobs, for example induction heads.
+**What happened later.** Notebook 06 (GQA) and notebook 08 (MLA) make heads share their keys and values, to shrink the KV cache. Notebook 24 finds heads with specific jobs, for example induction heads.
 
-### 🔬 Test the claim: one head must average, two heads do not
+### 🔬 Test the claim: one head must average, two heads don't
 
-The task: the target at position $t$ is $(x_{t-1} + x_{t+1}) \bmod 10$, with wrap-around at the ends. Each output needs two different input positions. The cell trains a model with **one** Transformer block, $d = 32$, and 1 or 2 heads, with 5 random seeds each. The two models have the same number of parameters.
+The task is the one in the figure at the start of this section: the target at position $t$ is $(x_{t-1} + x_{t+1}) \bmod 10$, with wrap-around at the ends, so every output needs two different input positions. The cell trains a model with **one** Transformer block, $d = 32$, and either 1 or 2 heads, with 5 random seeds each. The two models have exactly the same number of parameters, because splitting into heads doesn't change the size of the projections.
 
 %% code
 class OneBlockModel(nn.Module):
@@ -808,18 +967,43 @@ for num_heads in [1, 2]:
 print(f"({time.time() - t0:.0f} s)")
 
 %% md
-**Result.** With 2 heads, all 5 seeds solve the task. With 1 head, four of the five seeds stop near 90%, and only one seed finds a full solution. One head can solve this task in principle, but it is much harder to learn. Two heads can each take one neighbour.
+**Result.** This is the right panel of the heads figure. With 2 heads, all 5 seeds solve the task (99.6% or better). With 1 head, four of the five seeds get stuck near 90%, and only one finds a full solution. So one head *can* solve the task in principle, but it's much harder to learn: it has to encode both neighbours in a single blended vector. Two heads can simply take one neighbour each.
 
 ---
 ## 5. The Transformer block
 
-A block puts attention together with three other parts:
+Attention is the part that moves information between positions. A block wraps it with three more parts, and each one solves a specific problem:
 
-* **Feed-forward network (FFN):** a two-layer MLP that acts on each position alone. Attention moves information between positions. The FFN processes the information at each position.
-* **Residual connection:** `x = x + sublayer(x)`. Each sublayer adds an edit to a running vector, the **residual stream**.
-* **LayerNorm:** normalizes each vector to mean 0 and variance 1, then applies a learned scale and shift.
+* **Feed-forward network (FFN):** a two-layer MLP that acts on each position alone. Attention gathers information; the FFN then processes what each position has gathered.
+* **Residual connection:** `x = x + sublayer(x)`. A sublayer doesn't replace its input, it adds an edit to a running vector, the **residual stream**.
+* **LayerNorm:** normalizes each vector to mean 0 and variance 1, then applies a learned scale and shift, so that every sublayer gets its input at a predictable scale.
 
-We use the **pre-norm** order. It normalizes the input of each sublayer, and it keeps the residual stream unnormalized:
+### The residual stream
+
+The residual stream is the most useful picture for the whole model. Draw the vector of each position as a horizontal line that runs straight through the block. The sublayers hang off this line: each one reads a normalized copy, computes an edit, and adds the edit back.
+
+![The residual stream of three positions: attention reads all of them, each FFN reads one, and both add edits](figures/01/residual_stream.png)
+
+Two things to notice in the figure. First, only the attention box has arrows coming in from *several* positions; it's the only place where positions exchange information. Every FFN reads one position. Second, nothing ever overwrites the line. After $L$ blocks,
+$$\mathbf{x}^{(L)} = \mathbf{x}^{(0)} + \sum_{\ell=1}^{L}\big(\text{attention edit}_\ell + \text{FFN edit}_\ell\big),$$
+so the input embedding is still a term of the sum at the very end. If every sublayer output 0, the model would just pass its embedding through. The check of Exercise 4 tests exactly this case for one block.
+
+### LayerNorm, with small numbers
+
+LayerNorm acts on each position alone, over the $d$ entries of its vector. Take $\mathbf{x} = (1, 2, 3, 6)$, with $d = 4$:
+
+```
+step                                  entry 0   entry 1   entry 2   entry 3
+x                                        1         2         3         6
+mean = 3, subtract it                   -2        -1         0         3
+variance = (4 + 1 + 0 + 9) / 4 = 3.5,
+divide by √3.5 = 1.871                -1.069    -0.535     0.000     1.604
+then: scale γ and shift β (learned, γ = 1 and β = 0 at the start)
+```
+
+The result has mean 0 and variance 1, whatever the size of $\mathbf{x}$ was. So the sublayer always gets an input at the same scale. (`nn.LayerNorm` also adds a small $\epsilon$ to the variance, which doesn't change these digits.)
+
+We use the **pre-norm** order, which normalizes the input of each sublayer and leaves the residual stream itself unnormalized:
 
 ```
 x ──► LayerNorm ──► Multi-Head Attention ──► (+) ──► LayerNorm ──► FeedForward ──► (+) ──► out
@@ -839,7 +1023,7 @@ x ──► LayerNorm ──► Multi-Head Attention ──► (+) ──► Lay
 **Pre-norm block:**
 $$\mathbf{x} \leftarrow \mathbf{x} + \operatorname{MHA}(\operatorname{LN}_1(\mathbf{x})), \qquad \mathbf{x} \leftarrow \mathbf{x} + \operatorname{FFN}(\operatorname{LN}_2(\mathbf{x})), \qquad \operatorname{FFN}(\mathbf{x}) = \operatorname{GELU}(\mathbf{x}W_1 + \mathbf{b}_1)\,W_2 + \mathbf{b}_2.$$
 
-The original paper uses ReLU. GPT-2 uses GELU, and we use GELU too. Notebook 06 replaces the FFN with SwiGLU.
+The original paper uses ReLU; GPT-2 uses GELU, and so do we. Notebook 06 replaces the FFN with SwiGLU.
 
 The FFN is given. You write the block.
 
@@ -860,33 +1044,42 @@ class FeedForward(nn.Module):
 %% md
 ### 🧭 Why this design? The FFN as a key-value memory
 
-Geva et al. (2021), "Transformer Feed-Forward Layers Are Key-Value Memories", read the FFN in a new way. Without the biases:
+An MLP with a hidden layer looks like a generic function approximator, and it is. But Geva et al. (2021), "Transformer Feed-Forward Layers Are Key-Value Memories", noticed that it has the same shape as attention. Leave out the biases and write the matrix product as a sum over the hidden units:
 $$\operatorname{FFN}(\mathbf{x}) = f(\mathbf{x}\,W_1)\,W_2 = \sum_{j=0}^{d_{ff}-1} f(\mathbf{x}\cdot\mathbf{k}_j)\;\mathbf{v}_j.$$
-* Column $j$ of $W_1$ is a **key** $\mathbf{k}_j$. The activation $f(\mathbf{x}\cdot\mathbf{k}_j)$ measures how well the input matches the key.
-* Row $j$ of $W_2$ is a **value** $\mathbf{v}_j$. The FFN adds the values, each one weighted by its match.
 
-This is attention with fixed, learned keys and values instead of keys and values from the context. Geva et al. found that:
+![The FFN as a key-value memory: x is matched against the columns of W₁, and the matches weight the rows of W₂](figures/01/ffn_memory.png)
+
+* Column $j$ of $W_1$ is a **key** $\mathbf{k}_j$. The activation $f(\mathbf{x}\cdot\mathbf{k}_j)$ measures how well the input matches it.
+* Row $j$ of $W_2$ is a **value** $\mathbf{v}_j$. The FFN adds up the values, each weighted by its match.
+
+That's attention, except that the keys and values are learned weights, the same for every sequence, instead of vectors computed from the context. There are two more differences, both visible in the figure: the FFN uses a GELU rather than a softmax, so its match weights don't sum to 1, and it never looks at other positions.
+
+Is this just a rewriting of the formula, or does the model actually use it that way? Geva et al. looked inside trained models and found that:
 * The keys match patterns in the training text that people can read, for example text that ends with a specific word.
-* The values, multiplied by the output embedding, give a distribution over the next token. This distribution often agrees with the token that comes after the pattern of the key. The agreement is higher in the upper layers.
+* The values, multiplied by the output embedding, give a distribution over the next token. This distribution often agrees with the token that comes after the pattern of the key, and the agreement is higher in the upper layers.
 
-The 🔬 cell after Experiment 2 tests this on your character model. Notebook 24 uses this view to edit and read models.
+The 🔬 cell after Experiment 2 tests this on your own character model. Notebook 24 uses this view to edit and read models.
 
 ### 🧭 Why this design? Residual connections
 
-He et al. (2016) introduced residual connections for deep image networks. Vaswani et al. use one around each sublayer (§3.1). A residual connection gives two benefits:
+He et al. (2016) introduced residual connections for deep image networks, and Vaswani et al. put one around each sublayer (§3.1). They bring two benefits:
 
-1. **The gradient has a direct path.** The derivative of $\mathbf{x} + g(\mathbf{x})$ is $I + \partial g/\partial\mathbf{x}$. The identity part takes the gradient from the loss to each layer with no change. Without it, the gradient goes through the product of all Jacobians. That product can become very small or very large with depth.
-2. **Each block makes an edit.** At initialization, a block adds a small change to a vector that it does not replace. Notebook 24 reads the residual stream as a shared memory that each block writes to.
+1. **The gradient gets a direct path.** The derivative of $\mathbf{x} + g(\mathbf{x})$ is $I + \partial g/\partial\mathbf{x}$. The identity part carries the gradient from the loss to every layer unchanged. Without it, the gradient has to pass through the product of all the Jacobians, and a product of many factors easily becomes very small or very large. A toy version with numbers: if each layer multiplied the gradient by $0.5$, then 8 layers would give $0.5^8 \approx 0.004$ and 32 layers $0.5^{32} \approx 2 \times 10^{-10}$. With a residual, each factor is $1 + (\text{small})$, and the product doesn't collapse. Real Jacobians are matrices, not numbers, but the idea carries over, and the 🔬 cell after Exercise 4 measures it.
+2. **Each block makes an edit.** At initialization, a block adds a small change to a vector that it doesn't replace. Notebook 24 reads the residual stream as a shared memory that every block writes to.
 
 ### 🧭 Why this design? Pre-norm compared with post-norm
 
-The original Transformer is **post-norm**: $\mathbf{x} \leftarrow \operatorname{LN}(\mathbf{x} + \operatorname{sublayer}(\mathbf{x}))$ (§3.1). It needs a learning-rate **warmup** (§5.3). GPT-2 and most later models are **pre-norm**: $\mathbf{x} \leftarrow \mathbf{x} + \operatorname{sublayer}(\operatorname{LN}(\mathbf{x}))$.
+The original Transformer is **post-norm**, $\mathbf{x} \leftarrow \operatorname{LN}(\mathbf{x} + \operatorname{sublayer}(\mathbf{x}))$ (§3.1), and it needs a learning-rate **warmup** (§5.3). GPT-2 and most later models are **pre-norm**, $\mathbf{x} \leftarrow \mathbf{x} + \operatorname{sublayer}(\operatorname{LN}(\mathbf{x}))$. The formulas differ only in where the LayerNorm sits, which looks like a detail until you draw the straight path from input to output:
 
-Xiong et al. (2020), "On Layer Normalization in the Transformer Architecture", explain the difference:
-* In post-norm, the LayerNorm is on the residual path itself. At initialization, the expected gradients of the parameters near the output layer are large. A large learning rate at the start of training then makes the training unstable. The warmup keeps the first steps small.
-* In pre-norm, the residual path is a clean identity from the input to the final LayerNorm. The gradients are well-behaved at initialization, and the authors trained pre-norm models without a warmup.
+![Post-norm puts a LayerNorm on the straight path; pre-norm keeps it a clean identity](figures/01/pre_post_norm.png)
 
-Pre-norm is not perfect. The residual stream grows with depth, and the last blocks have a smaller relative effect. Notebook 06 shows hyper-connections, a later residual design for this problem.
+In post-norm (left), the straight path runs *through* a LayerNorm in every sublayer, so the gradient from the loss to the first block passes $2L$ LayerNorms in a row. In pre-norm (right), the LayerNorm is on the side branch, and the straight path is a pure identity up to the final $\operatorname{LN}_f$.
+
+Xiong et al. (2020), "On Layer Normalization in the Transformer Architecture", turn this picture into an analysis:
+* In post-norm, at initialization, the expected gradients of the parameters near the output are large. A large learning rate in the first steps then makes training unstable, and a warmup keeps those first steps small.
+* In pre-norm, the gradients are well-behaved at initialization, and the authors trained pre-norm models without any warmup.
+
+Pre-norm isn't perfect, though. Because nothing normalizes the stream, it grows with depth, and the last blocks end up with a smaller relative effect. Notebook 06 shows hyper-connections, a later residual design aimed at this problem.
 
 ### ✍️ Exercise 4 ⭐⭐ — write the `forward` of the block (2 lines)
 
@@ -917,13 +1110,13 @@ class TransformerBlock(nn.Module):
         # <<<
 
 %% hint
-A residual connection **adds** the output of the sublayer to `x`, and it does not replace `x`. Thus the input has a direct path to the output, and a sublayer that outputs zero leaves `x` unchanged. The check tests this case: it sets the last layer of each sublayer to zero.
+A residual connection **adds** the output of the sublayer to `x`; it doesn't replace `x`. That way the input has a direct path to the output, and a sublayer that outputs zero leaves `x` unchanged. The check tests exactly this case: it sets the last layer of each sublayer to zero.
 
 %% hint
-In pre-norm, the LayerNorm acts only on the **input of the sublayer**, and the residual stream `x` itself stays unnormalized. If you normalize the sum instead, you get the post-norm block of §3.1, and the check against `norm_first=True` fails.
+In pre-norm, the LayerNorm acts only on the **input of the sublayer**, and the residual stream `x` itself stays unnormalized (the right half of the pre-norm figure). If you normalize the sum instead, you've written the post-norm block of §3.1, and the check against `norm_first=True` fails.
 
 %% hint
-The FFN sublayer reads the output of the attention sublayer, because the block is a sequence of two edits. Thus update `x` after the first sublayer, before the second one starts. Pass `mask` to `self.attn`, so that a causal model cannot see the future.
+The FFN sublayer reads the output of the attention sublayer, because the block is a sequence of two edits. So update `x` after the first sublayer, before the second one starts. Pass `mask` to `self.attn`, so that a causal model can't see the future.
 
 %% code
 # ✅ Check Exercise 4: compare with nn.TransformerEncoderLayer(norm_first=True)
@@ -969,7 +1162,7 @@ passed(4)
 %% md
 ### 🔬 Test the claim: the residual path keeps the gradient alive in a deep stack
 
-The cell builds stacks of 8 and 32 of your blocks. One version has the residual connections. The other version removes them: $\mathbf{x} \leftarrow \operatorname{MHA}(\operatorname{LN}_1(\mathbf{x}))$, then $\mathbf{x} \leftarrow \operatorname{FFN}(\operatorname{LN}_2(\mathbf{x}))$. It does one backward pass at initialization. Then it measures the gradient norm of the first block, of the last block, and of the token embedding.
+The cell builds stacks of 8 and 32 of your blocks, once with the residual connections and once without them: $\mathbf{x} \leftarrow \operatorname{MHA}(\operatorname{LN}_1(\mathbf{x}))$, then $\mathbf{x} \leftarrow \operatorname{FFN}(\operatorname{LN}_2(\mathbf{x}))$. It does one backward pass at initialization, and measures the gradient norm of the first block, of the last block, and of the token embedding.
 
 %% code
 class NoResidualBlock(TransformerBlock):
@@ -1015,11 +1208,11 @@ for num_layers in [8, 32]:
         )
 
 %% md
-**Result.** With residual connections, the first and the last blocks get gradients of about the same size, at 8 and at 32 layers. Without them, the gradient becomes smaller on its way back. At 32 layers, the first block gets about 6 times less gradient than the last block. The embedding gets about 7 times less than with residuals.
+**Result.** With residual connections, the first and last blocks get gradients of about the same size, at 8 and at 32 layers (a ratio last/first of 0.9 and 0.7). Without them, the gradient shrinks on its way back: at 32 layers, the first block gets 6.5 times less than the last, and the embedding gets 3.35e-03 instead of 2.41e-02, about 7 times less than with residuals. The left panel of the figure after the warmup experiment plots these numbers.
 
-### 🔬 Test the claim: post-norm grows its gradient toward the output, pre-norm does not
+### 🔬 Test the claim: post-norm grows its gradient toward the output, pre-norm doesn't
 
-Xiong et al. (2020) predict that post-norm has large gradients in the layers near the output at initialization. The cell builds post-norm blocks from your parts. It averages the gradient norm of each block over 5 random initializations, for a stack of 24 blocks.
+Xiong et al. (2020) predict that, at initialization, post-norm has large gradients in the layers near the output. The cell builds post-norm blocks from your parts, and averages the gradient norm of each block over 5 random initializations, for a stack of 24 blocks.
 
 %% code
 class PostNormBlock(TransformerBlock):
@@ -1060,16 +1253,16 @@ plt.tight_layout()
 plt.show()
 
 %% md
-**Result.** In post-norm, the gradient norm grows toward the output blocks. In pre-norm, it does not grow: it becomes slightly smaller toward the output. The difference is moderate at this small size. But it is in the direction that Xiong et al. predict, and the next experiment shows its effect on training.
+**Result.** In post-norm, the gradient norm grows toward the output: 0.265 at block 0, 0.327 at block 12, 0.326 at block 23. In pre-norm it doesn't grow at all; it gets slightly smaller (0.205 to 0.154). The difference is moderate at this small size, but it's in the direction Xiong et al. predict. The real question is whether it matters for training, and the next experiment answers that.
 
-### 🔬 Test the claim: post-norm needs a warmup, pre-norm does not
+### 🔬 Test the claim: post-norm needs a warmup, pre-norm doesn't
 
-The cell trains 6-block character models on Shakespeare (the data of Experiment 2) with Adam at a large learning rate, $\eta = 10^{-2}$, for 200 steps. It trains three versions:
+The cell trains 6-block character models on Shakespeare (the data of Experiment 2) with Adam at a deliberately large learning rate, $\eta = 10^{-2}$, for 200 steps. It trains three versions:
 * Pre-norm with a constant learning rate.
 * Post-norm with a constant learning rate.
 * Post-norm with a linear warmup over the first 100 steps.
 
-The dashed line is the entropy of the character frequencies. A model at this loss only knows how often each character occurs. It does not use the context.
+The dashed line is the entropy of the character frequencies. A model at this loss has learned only how often each character occurs, and doesn't use the context at all.
 
 %% code
 shakespeare = tiny_shakespeare()
@@ -1173,12 +1366,16 @@ plt.show()
 print(f"({time.time() - t0:.0f} s)")
 
 %% md
-**Result.** Without a warmup, the post-norm model stops at the character-frequency entropy. It learns how often each character occurs, and nothing more. With the same learning rate, the pre-norm model learns from the context. A warmup fixes post-norm: it then trains as well as pre-norm. This result agrees with Xiong et al. (2020). Modern pre-norm models still use a short warmup. Notebook 03 explains why.
+**Result.** The three measurements of this section, side by side:
+
+![Gradient norms with and without residuals, per block for pre- and post-norm, and the final loss of the warmup experiment](figures/01/gradient_measurements.png)
+
+Look at the right panel. Without a warmup, the post-norm model ends at 3.314 nats, right on the character-frequency entropy (3.309): it learns how often each character occurs, and nothing more. At the same learning rate, the pre-norm model gets to 2.238, so it learns from the context. A 100-step warmup rescues post-norm (2.179), and it then trains as well as pre-norm. This agrees with Xiong et al. (2020). Modern pre-norm models still use a short warmup anyway, for a different reason that notebook 03 explains.
 
 ---
 ## 6. The full model, the causal mask, and teacher forcing
 
-The full model is: embedding → positional encoding → a stack of blocks → a final LayerNorm → a linear layer. The linear layer gives one score (**logit**) for each token in the vocabulary.
+The full model is the pipeline of the figure in Section 1: embedding → positional encoding → a stack of blocks → a final LayerNorm → a linear layer. The linear layer gives one score (**logit**) for each token of the vocabulary, at each position.
 
 ### 📐 Notation
 
@@ -1188,11 +1385,11 @@ The full model is: embedding → positional encoding → a stack of blocks → a
 | logits $\mathbf{z}_t$ | the scores for the token after position $t$ | `(B, T, V)` |
 | $M_{ts} = [s \le t]$ | the causal mask: query $t$ can see keys $0 \dots t$ | `(T, T)` |
 
-With `causal=True`, the model can look only **backward**. This is the mask of a GPT-style model. The mask is the lower triangle of a matrix of ones: `torch.tril(torch.ones(T, T))`.
+With `causal=True`, the model can only look **backward**; this is the mask of a GPT-style model, and it's the lower triangle of a matrix of ones, `torch.tril(torch.ones(T, T))` (the mask grid in Section 3). The rule holds in **every layer**, not just the first: position $t$ of layer 1 reads only positions $\le t$ of layer 0, and those read only their own past. So there's no path at all from a future token to position $t$.
 
 ### ✍️ Exercise 5 ⭐⭐ — write the `forward` of the model
 
-Put the parts together in the order of the diagram in Section 1: `self.embed`, `self.pos`, each block of `self.blocks`, `self.ln_f`, `self.head`. If `self.causal` is true, each block gets the causal mask $M$. If it is false, the blocks get no mask.
+Put the parts together in the order of the figure in Section 1: `self.embed`, `self.pos`, each block of `self.blocks`, `self.ln_f`, `self.head`. If `self.causal` is true, each block gets the causal mask $M$. If it's false, the blocks get no mask.
 
 %% code
 class TinyTransformer(nn.Module):
@@ -1237,13 +1434,13 @@ class TinyTransformer(nn.Module):
         # <<<
 
 %% hint
-The model is a pipeline: each part takes the output of the part before it. `self.pos` **adds** the encoding to its input and returns the sum, so it takes the embedded tokens and not the token IDs. Each block keeps the shape `(B, T, d)`, so the output of one block is the input of the next one.
+The model is a pipeline: each part takes the output of the part before it. `self.pos` **adds** the encoding to its input and returns the sum, so it takes the embedded tokens, not the token IDs. Each block keeps the shape `(B, T, d)`, so the output of one block is the input of the next.
 
 %% hint
-The causal mask is the same for all blocks, because "query $t$ can see keys $0 \dots t$" does not depend on the layer. Thus make it once, before the loop over the blocks. `torch.tril` keeps the lower triangle of a matrix, and the lower triangle is where $s \le t$.
+The causal mask is the same for every block, because "query $t$ can see keys $0 \dots t$" doesn't depend on the layer. So make it once, before the loop over the blocks. `torch.tril` keeps the lower triangle of a matrix, and the lower triangle is exactly where $s \le t$.
 
 %% hint
-If the mask is on the CPU and the activations are on a GPU, then `masked_fill` raises an error. Make the mask on `idx.device`, so that the model runs on each device.
+If the mask is on the CPU and the activations are on a GPU, `masked_fill` raises an error. Make the mask on `idx.device`, so that the model runs on any device.
 
 %% code
 # ✅ Check Exercise 5
@@ -1275,11 +1472,15 @@ print(f"Parameters in a default TinyTransformer: {count_parameters(_model):,}")
 %% md
 ### Teacher forcing: T training examples in one forward pass
 
-A language model learns $q_\theta(x_{t+1} \mid x_0, \dots, x_t)$ for each $t$ (notebook 00, Section 3). During training, the input is the **true** text, and the target is the same text shifted by one position. The model does not get its own predictions as input. This method is **teacher forcing**.
+A language model learns $q_\theta(x_{t+1} \mid x_0, \dots, x_t)$ for every $t$ (notebook 00, Section 3). During training, we feed it the **true** text as input, and the target is the same text shifted by one position. The model never gets its own predictions as input. This is called **teacher forcing**, and the causal mask is what makes it efficient:
 
-Because of the causal mask, the logits at position $t$ depend only on $x_0 \dots x_t$. Thus one forward pass on $T$ tokens gives $T$ predictions, and each prediction is the same as a separate forward pass on its prefix. Without the mask, this is false: position $t$ can see the answer $x_{t+1}$ (the "cheating model" in the next cell).
+![Teacher forcing on "hello": with the causal mask, each row is a separate example; without it, the answer is in the input](figures/01/teacher_forcing.png)
 
-At generation time, the model gets its own samples as input. The model never saw its own errors during training. Bengio et al. (2015) study this mismatch. It is often called **exposure bias**. Most LLMs still use teacher forcing because it is parallel and simple.
+On the left, each row is a separate training example, "from this prefix, predict the next character", and one forward pass computes all four rows at once. Because of the mask, the logits at position $t$ depend only on $x_0 \dots x_t$, so each row gives exactly what a separate forward pass on its prefix would give. That's $T$ examples for the price of one pass.
+
+On the right, without the mask, row 0 can see "e" at position 1, and "e" is its own target. Every row can copy its answer from the red cell. That's the "cheating model" of the cell after next.
+
+Teacher forcing has a known weakness. At generation time, the model reads its own samples, which may contain errors, but during training it only ever saw correct text. Bengio et al. (2015) study this mismatch, which is often called **exposure bias**. Most LLMs still use teacher forcing anyway, because it's parallel and simple.
 
 ### 🔬 Test the claim: one causal pass equals T prefix passes
 
@@ -1301,9 +1502,11 @@ print("max difference:", (full[0] - prefix).abs().max().item())
 print(f"one pass: {t_full * 1e3:.1f} ms   32 prefix passes: {t_prefix * 1e3:.1f} ms")
 
 %% md
+The difference is at float32 rounding level ($3 \times 10^{-7}$), so the single pass really does compute all 32 prefix predictions, and it's about 20 times faster (1.4 ms against 29.6 ms).
+
 ### 🔬 Test the claim: without the mask, training is easy and generation fails
 
-The cell trains the same character model with `causal=False` for 300 steps. Position $t$ can then see $x_{t+1}$, which is its target.
+The cell trains the same character model with `causal=False` for 300 steps. Position $t$ can then see $x_{t+1}$, which is its own target (the right half of the teacher-forcing figure).
 
 %% code
 t0 = time.time()
@@ -1333,14 +1536,16 @@ with torch.no_grad():
 print("its generation:", repr("".join(chars[i] for i in idx[0].tolist())))
 
 %% md
-The training loss goes close to zero, because the model copies the next character from its input. At generation time, the next character does not exist yet. The last position sees no answer, and the generated text is useless. The causal mask makes training match generation.
+The training loss falls to 0.074 nats, close to zero, because the model simply copies the next character from its input. But at generation time the next character doesn't exist yet: the last position has no answer to copy, and the output is a useless string of newlines. The causal mask is what makes training match generation.
 
 ---
 # 🧪 Experiment 1: teach your Transformer to reverse a sequence
 
 **Task:** the input `[3, 7, 1, 9, 4, 2, 8, 5]` gives the output `[5, 8, 2, 4, 9, 1, 7, 3]`.
 
-To make output position $t$, the model must get the input token at position $T - 1 - t$. Thus it must move information **between positions**, and attention does that. We also know the attention pattern that solves the task: an **anti-diagonal**. The model is not causal here: each output can see the full input.
+To make output position $t$, the model has to fetch the input token at position $T - 1 - t$. So it must move information **between positions**, which is attention's job. The nice thing about this task is that we know in advance which attention pattern solves it, so we can look inside afterwards and check. The model isn't causal here: each output can see the whole input.
+
+The pattern is an **anti-diagonal**: output 0 takes input 7, output 1 takes input 6, and so on (the left half of the figure after the training). To produce it, query $t$ has to match key $7 - t$. It can't match by content, because the digits are random, so the match has to come from the positional encodings: $W_Q$ and $W_K$ must learn a query at position $t$ that matches the key at position $7 - t$. A 🔬 cell after the attention plots trains the same model with no positions, to see what happens then.
 
 %% code
 SEQ_LEN, VOCAB = 8, 10
@@ -1365,7 +1570,16 @@ Almost every PyTorch training loop has the same 5 steps:
 4. **Backward:** compute the new gradients.
 5. **Update** the weights with the optimizer.
 
-API facts: `F.cross_entropy(logits, targets)` expects 2-D logits `(N, classes)` and 1-D targets `(N,)`. The optimizer has the methods `zero_grad()` and `step()`, and a loss tensor has the method `backward()`.
+One API detail needs care. `F.cross_entropy(logits, targets)` expects 2-D logits `(N, classes)` and 1-D targets `(N,)`, but the model gives one dimension more:
+
+```
+logits  (B, T, VOCAB) = (128, 8, 10)     each position is one classification problem
+targets (B, T)        = (128, 8)         one correct digit for each position
+
+cross_entropy needs:  (N, VOCAB) and (N,)  with N = B · T = 1024 problems
+```
+
+So you merge $B$ and $T$ into one dimension, and you must merge them in the same order for the logits and the targets. The optimizer has the methods `zero_grad()` and `step()`, and a loss tensor has the method `backward()`.
 
 The model has 2 layers, and AdamW uses the learning rate $10^{-3}$. Training takes about 10 seconds on a CPU.
 
@@ -1402,10 +1616,10 @@ for step in range(1, 1501):
 print(f"({time.time() - t0:.0f} s)")
 
 %% hint
-`F.cross_entropy` treats its input as $N$ independent classification problems, so it needs one row of logits for each problem. Here each of the $B \cdot T$ output positions is one problem. Thus merge the batch dimension and the position dimension of the logits and of the targets before the call. `reshape(-1, VOCAB)` merges all dimensions except the last one.
+`F.cross_entropy` treats its input as $N$ independent classification problems, so it needs one row of logits per problem. Here each of the $B \cdot T$ output positions is one problem. So merge the batch dimension and the position dimension, for the logits and for the targets, before the call. `reshape(-1, VOCAB)` merges all dimensions except the last one.
 
 %% hint
-The order matters, because PyTorch **adds** each new gradient to the `.grad` that is already there. Clear the gradients before the backward pass, so that the update uses only the gradient of this batch. Update the weights after the backward pass, because the update reads the new gradients.
+The order matters, because PyTorch **adds** each new gradient to the `.grad` that's already there. Clear the gradients before the backward pass, so that the update uses only this batch's gradient. Update the weights after the backward pass, because the update reads the new gradients.
 
 %% code
 # ✅ Check Exercise 6: test on 1000 new sequences
@@ -1443,7 +1657,7 @@ passed(6)
 %% md
 ### 🔍 Look inside: which input positions does each output use?
 
-Each square shows how much an **output position** (row) attends to an **input position** (column). Look for a bright **anti-diagonal** (from the top right to the bottom left). Output 0 attends to input 7, output 1 to input 6, and so on.
+Each square below shows how much an **output position** (row) attends to an **input position** (column). Look for a bright **anti-diagonal**, from the top right to the bottom left: output 0 attending to input 7, output 1 to input 6, and so on. The cell also measures it: the mean weight on the anti-diagonal is 1.0 for a perfect anti-diagonal, and $1/8$ for a head that spreads its attention evenly.
 
 %% code
 with torch.no_grad():
@@ -1477,14 +1691,18 @@ print(
 print(anti.round(decimals=2))
 
 %% md
-🔍 **What to look for.** In this 2-layer model, the clear anti-diagonal appears in **layer 1** (the last layer). The printed table measures it. The last layer does the fetch. The pattern of layer 0 is less clear. It prepares features (for example, "which position am I at?") for the next layer. The exact pattern depends on the random seed.
+🔍 **What to look for.** Here are the measured numbers next to the ideal pattern:
+
+![The ideal anti-diagonal for T = 8, and the measured mean weight on it for each layer and head](figures/01/reverse_attention.png)
+
+In this 2-layer model the anti-diagonal shows up clearly in **layer 1**, the last layer: all four heads put 0.93 to 0.97 of their weight on it. That's the layer that does the fetch. Layer 0 is barely above uniform (0.15 to 0.19). It does something else: most likely it prepares features, such as "which position am I at?", that make layer 1's job easier. The exact pattern of layer 0 depends on the random seed.
 
 ### 🔬 Test the claim: sinusoidal and learned positions give the same result, no positions fail
 
 The cell trains the reverse model again for 600 steps with three position schemes:
 * Sinusoidal (your `PositionalEncoding`).
 * Learned: `nn.Embedding(max_len, d)`, as in GPT-2.
-* None: no position information.
+* None: no position information at all.
 
 %% code
 class LearnedPositions(nn.Module):
@@ -1527,19 +1745,19 @@ for name, make_pos in [
 print(f"({time.time() - t0:.0f} s)")
 
 %% md
-**Result.** Sinusoidal and learned positions both solve the task. This agrees with Table 3 row (E) of the paper, on a much smaller problem. Without positions, the accuracy is much lower. Each output position sees the same set of tokens, so it cannot know which token to fetch. The accuracy is above the chance level of 10%. A likely reason is a shortcut: the model knows which digits are in the input, and a guess from those digits is correct more often than 10%.
+**Result.** Sinusoidal and learned positions both solve the task (100.0% each). That agrees with Table 3 row (E) of the paper, on a much smaller problem. Without positions, the accuracy drops to 31.8%. That's what permutation equivariance predicts: every output position sees the same set of tokens, so it has no way to know which one to fetch. Notice that 31.8% is still well above the 10% of chance. A likely reason is a shortcut: the model knows which digits occur in the input, and a guess among those digits is right more often than a blind one.
 
 ### 🧑‍🔬 Mini-experiments (change a setting in Exercise 6, run it again, and compare)
-1. Set `num_layers=1`. Does the model still learn? Where is the anti-diagonal?
+1. Set `num_layers=1`. Does the model still learn? Where is the anti-diagonal now?
 2. Set `num_heads=1`.
 3. Set `lr=1e-4`, the value of an earlier version of this notebook. How many steps does the model need now?
 
 ---
 # 🧪 Experiment 2: a tiny GPT that writes text
 
-Now use **the same model** with `causal=True` for **next-character prediction**: after `"hello worl"`, predict `"d"`. GPT models learn language with this same objective, at a much larger scale.
+Now take **the same model** with `causal=True`, and train it for **next-character prediction**: after `"hello worl"`, predict `"d"`. GPT models learn language with exactly this objective, at a much larger scale.
 
-The data is Tiny Shakespeare: about 1.1 million characters of Shakespeare plays. The cell before the post-norm experiment loaded it and made a 90% / 10% split for training and validation.
+The data is Tiny Shakespeare: about 1.1 million characters of Shakespeare plays. The cell before the post-norm experiment already loaded it and made a 90% / 10% split for training and validation.
 
 %% code
 def encode(text):
@@ -1567,16 +1785,36 @@ print(
 %% md
 ### ✍️ Exercise 7 ⭐⭐ — generate text one character at a time
 
-`generate` takes token IDs `idx` of shape `(B, T)` and adds `max_new_tokens` new tokens, one token for each step of the loop. In each step:
+`generate` takes token IDs `idx` of shape `(B, T)` and adds `max_new_tokens` new tokens, one per step of the loop. In each step:
 1. The model sees at most the last `block_size` tokens. The model has no positions after `max_len`, so it must not see more.
-2. Only the prediction for the token **after** the last position is necessary.
+2. Only the prediction for the token **after** the last position is needed.
 3. The probabilities are $\operatorname{softmax}(\mathbf{z}/\tau)$, with the temperature $\tau$ = `temperature` (notebook 00, Section 2).
-4. **Sample** one token for each sequence from these probabilities. Do not take the most probable token.
-5. Add the new tokens to the end of `idx`.
+4. **Sample** one token for each sequence from these probabilities. Don't just take the most probable token.
+5. Append the new tokens to the end of `idx`.
+
+Here is one step with the shapes, for $B = 1$, a prompt of $T = 3$ tokens, and $V = 65$ characters:
+
+```
+idx (1, 3) ─[:, -block_size:]─► context (1, 3) ─model─► logits (1, 3, 65)
+                                                               │ [:, -1, :]: the last position
+                                                               ▼
+                                                         z (1, 65)
+                                                               │ softmax(z / τ)
+                                                               ▼
+idx (1, 4) ◄─cat on dim 1─ next_id (1, 1) ◄─multinomial─ probs (1, 65)
+```
+
+The loop repeats this `max_new_tokens` times, and each step feeds the new token back in as input. This is the opposite of teacher forcing: now the model reads its own samples.
+
+**The temperature, with small numbers.** Take the logits $\mathbf{z} = (2, 1, 0)$ for three characters:
+
+![softmax(z / τ) for z = (2, 1, 0) at τ = 0.5, 1, and 2](figures/01/temperature.png)
+
+Dividing by $\tau$ never changes the order of the characters; it only stretches or squeezes the gaps between them. At $\tau = 0.5$ the top character gets 0.867, at $\tau = 2$ only 0.506. As $\tau \to 0$, sampling becomes the argmax, and the check of Exercise 7 uses that fact.
 
 API fact: `torch.multinomial(probs, num_samples=1)` takes `(B, V)` probabilities and returns `(B, 1)` sampled IDs.
 
-The function puts the model in `eval` mode (no dropout) and then gives back the mode that it had before.
+The function puts the model in `eval` mode (no dropout) and then gives back the mode it had before.
 
 %% code
 @torch.no_grad()
@@ -1606,13 +1844,13 @@ def sample_text(model, prompt, max_new_tokens=200, temperature=0.8):
     return decode(generated[0].tolist())
 
 %% hint
-The model gives logits for **each** position, but the logits at position $t$ predict token $t+1$. Only the last position predicts a token that does not exist yet, so keep only its logits. The other positions predict tokens that are already in `idx`.
+The model gives logits for **every** position, but the logits at position $t$ predict token $t+1$. Only the last position predicts a token that doesn't exist yet, so keep only its logits. The other positions predict tokens that are already in `idx`.
 
 %% hint
-Divide the logits by the temperature **before** the softmax, because the temperature changes how peaked the distribution is. A division after the softmax has no effect on the sample, because `torch.multinomial` normalizes each row again. Sample from the distribution, because the `argmax` always picks the same token, and the text often repeats the same few words.
+Divide the logits by the temperature **before** the softmax, because the temperature is meant to change how peaked the distribution is. A division after the softmax has no effect on the sample, because `torch.multinomial` normalizes each row again. And sample instead of taking the `argmax`: the argmax always picks the same token, so the text tends to repeat the same few words.
 
 %% hint
-Cut the context with negative indices, so that a prompt shorter than `block_size` also works: `idx[:, -n:]` gives all of `idx` if it has fewer than `n` columns. Join the new token on the **time** dimension. Both tensors have the shape `(B, something)`.
+Cut the context with negative indices, so that a prompt shorter than `block_size` also works: `idx[:, -n:]` gives all of `idx` if it has fewer than `n` columns. Join the new token on the **time** dimension; both tensors have the shape `(B, something)`.
 
 %% code
 # ✅ Check Exercise 7 (and see the output of an UNtrained model)
@@ -1657,7 +1895,7 @@ print("Before training (random characters):\n" + _text)
 %% md
 ### Train the tiny GPT
 
-This cell is the training loop of Exercise 6 with text batches. Every 300 steps, it also measures the loss on the **validation** text, which the model never trains on. The training takes about 20 to 30 seconds on a CPU.
+This is the training loop of Exercise 6, with text batches instead of digit batches. Every 300 steps it also measures the loss on the **validation** text, which the model never trains on, so we can tell learning apart from memorizing. Training takes about 20 to 30 seconds on a CPU.
 
 %% code
 t0 = time.time()
@@ -1695,7 +1933,7 @@ print("After training:\n")
 print(sample_text(gpt, "ROMEO:", max_new_tokens=300))
 
 %% md
-The model starts near $\log V$ (a uniform model, notebook 00). It ends far below the character-frequency entropy, so it uses the context. The validation loss is close to the training loss, so the model does not memorize. The text has the form of a play: names in capitals, a colon, short lines. Many words are not real words yet. Notebook 03 trains a larger model on tokens, not characters.
+The loss starts near $\log V = 4.174$ (a uniform guess, notebook 00) and ends far below the character-frequency entropy of 3.309, at a validation loss of 1.822. So the model really uses the context. The validation loss stays close to the training loss, so it isn't memorizing the text. The sample has the shape of a play, with names in capitals, a colon, and short lines, but many of the words aren't real words yet. Notebook 03 trains a larger model on tokens instead of characters.
 
 ### Temperature
 
@@ -1706,11 +1944,11 @@ for temp in [0.3, 1.0, 1.5]:
     print(sample_text(gpt, "ROMEO:", max_new_tokens=150, temperature=temp), "\n")
 
 %% md
-A low temperature gives safe, repetitive text. A high temperature gives more variety and more errors. Notebook 17 covers top-k, top-p, and min-p sampling.
+At $\tau = 0.3$ the text is safe and repetitive ("the see and the see"). At $\tau = 1.5$ it has more variety and many more errors. This is the temperature figure above, played out on real text. Notebook 17 covers top-k, top-p, and min-p sampling, which trim the unlikely tail instead of reshaping the whole distribution.
 
 ### The causal attention pattern
 
-All weights above the diagonal must be zero: no query attends to a future key.
+If the mask works, every weight above the diagonal is exactly zero: no query attends to a future key. The cell prints the largest one and plots the pattern of one head.
 
 %% code
 sample = "To be, or not to be"
@@ -1734,13 +1972,13 @@ plt.show()
 %% md
 ### 🔬 Test the claim: the FFN works as a key-value memory
 
-The 🧭 section on the FFN gives the claim of Geva et al. (2021): a hidden unit $j$ (a "memory") has a key that matches a pattern, and a value that predicts the token after the pattern. The cell tests this on your trained GPT, in each layer:
+The 🧭 section on the FFN gave the claim of Geva et al. (2021): a hidden unit $j$ (a "memory") has a key that matches a pattern in the input, and a value that predicts the token that comes after the pattern. The cell tests this on your trained GPT, in each layer:
 
 1. Run 400 validation sequences through the model, and record the FFN activations $f(\mathbf{x}\cdot\mathbf{k}_j)$ (the output of the GELU).
 2. For each unit $j$, find the 50 positions with the largest activation. These are the inputs that match the key best.
-3. Change the value $\mathbf{v}_j$ into a prediction: apply the final LayerNorm and the output layer. Take the top 5 characters.
-4. Measure how often the **true next character** after the 50 positions is in these top 5.
-5. For a baseline, compare each key with the value of a **different, random** unit.
+3. Turn the value $\mathbf{v}_j$ into a prediction: apply the final LayerNorm and the output layer, and take the top 5 characters.
+4. Measure how often the **true next character** after those 50 positions is among these top 5.
+5. As a baseline, pair each key with the value of a **different, random** unit.
 
 %% code
 def ffn_activations(model, block, x):
@@ -1805,14 +2043,18 @@ for unit in strongest_units.tolist():
 gpt.train();
 
 %% md
-**Result.** In each layer, the value of a unit predicts the next character of its best-matching contexts. It does so about twice as often as the value of a random unit. The effect is smaller in layer 0 than in the layers after it. Geva et al. found a similar trend in word-level models.
+**Result.**
 
-The examples show keys that match readable patterns, for example `str` inside a word, or the start of a speaker name in capitals. Some values agree with their pattern (after `str` comes a vowel). Other values do not agree, so the memory view explains only part of each unit.
+![How often the next character is among the top 5 of the unit's own value, against a random unit's value](figures/01/ffn_hit_rate.png)
+
+In every layer, a unit's own value predicts the next character of its best-matching contexts about twice as often as a random unit's value does (31 to 37% against 14 to 15%). So keys and values really are paired the way the memory view says. The effect is smallest in layer 0, and Geva et al. found a similar trend in word-level models.
+
+The printed examples show keys that match readable patterns: `str` inside a word (unit 29), or the start of a speaker name in capitals (units 80 and 127). Some values agree with their pattern: after `str` comes a vowel, and unit 29's top characters are `a, e, y, i, o`. Others don't, so the memory view explains only part of what each unit does.
 
 ### 🧑‍🔬 Bonus challenges
 1. **Your own text:** replace `shakespeare` with a few thousand characters of anything (song lyrics, code, a poem).
-2. **Built-in fast attention:** replace the body of your attention function with `F.scaled_dot_product_attention`. Measure the speed of the training. You lose the stored weights for the plots.
-3. **Longer context:** train with `BLOCK = 128`. What happens to the loss, and to the training time? Notebook 08 explains why attention cost grows as $T^2$.
+2. **Built-in fast attention:** replace the body of your attention function with `F.scaled_dot_product_attention`, and measure the training speed. You lose the stored weights for the plots.
+3. **Longer context:** train with `BLOCK = 128`. What happens to the loss, and to the training time? Notebook 08 explains why the cost of attention grows as $T^2$.
 4. **Deeper post-norm:** in the warmup experiment, use 12 blocks. How long a warmup does post-norm need now?
 
 ---
@@ -1827,6 +2069,7 @@ The examples show keys that match readable patterns, for example `str` inside a 
 | $\sqrt{d_k}$ | A dot product has variance $d_k$. Without the scale, softmax saturates and its gradient becomes small. |
 | Dot product compared with additive | Same quality with the scale. A matrix multiplication is much faster. |
 | Multiple heads | One head takes one weighted mean. More heads can take information from more places. |
+| `split_heads` | `view` to `(B, T, h, d_k)`, then `transpose` to `(B, h, T, d_k)`; merge in the reverse order. |
 | FFN | A key-value memory with learned keys and values. |
 | Residual + pre-norm | A clean identity path for the gradient. Pre-norm trains without warmup, post-norm does not. |
 | Causal mask + teacher forcing | T training examples in one pass, with no look at the future. |

@@ -1,7 +1,9 @@
 %% md
 # 03 — Train a small GPT
 
-In notebook 01 you built a Transformer and trained it with a plain loop. In this notebook you build each part of a real pretraining loop yourself: the data loader, the optimizer, the learning-rate schedule, gradient clipping, gradient accumulation, the initialization, mixed precision, and checkpoints. Then you build **Muon**, a newer optimizer, and compare it with AdamW on the same model.
+In notebook 01 you built a Transformer and trained it with a plain loop: take a batch, compute the loss, call `backward`, step. That loop works on a toy, but a real pretraining run needs more. The data doesn't fit in memory. One learning rate doesn't suit every weight, or every moment of the run. A single bad batch can wreck hours of progress. And the job *will* crash at some point, so it has to be able to pick up exactly where it left off.
+
+In this notebook you build each of those parts yourself: the data loader, the optimizer, the learning-rate schedule, gradient clipping, gradient accumulation, the initialization, mixed precision, and checkpoints. Each one solves a specific problem, and for each one a 🔬 cell shows you what goes wrong without it. Then you build **Muon**, a newer optimizer that treats a weight matrix as a matrix rather than as a bag of numbers, and compare it with AdamW on the same model.
 
 | # | Exercise | Difficulty | Used again in |
 |---|---|---|---|
@@ -20,9 +22,9 @@ In notebook 01 you built a Transformer and trained it with a plain loop. In this
 * 💡 The **Hint** dropdowns help when you are stuck. The **Solution** dropdown is the last resort.
 * Each major idea has four parts: 📐 **Notation**, 🧭 **Why this design?**, 🧮 **Deep dive** (collapsed), and 🔬 **Test the claim**.
 
-The model is `llmlab.gpt.GPT`: pre-norm blocks, learned positions, a GELU MLP, and weight tying. The reference versions of all parts are in `llmlab/train.py`. Later notebooks import them from there.
+The model is `llmlab.gpt.GPT`: pre-norm blocks, learned positions, a GELU MLP, and weight tying. We hold the model fixed and change only the training around it. The reference versions of all the parts are in `llmlab/train.py`, and later notebooks import them from there.
 
-**The scale of this notebook.** Each training run on the CPU uses a model with 0.9M parameters and 150 steps of 1,024 tokens. These runs are much too short to give a good model. They are long enough to show the differences between the methods. The 🖥️ GPU cells at the end run the same code on a GPT-2-sized model. The full notebook runs on a CPU in about three minutes.
+**The scale of this notebook.** Each training run on the CPU uses a model with 0.9M parameters and 150 steps of 1,024 tokens. That's far too short to give a good model, but it's long enough to show the differences between the methods, which is what we're after. Keep in mind that a difference measured at this scale is a hint, not a law; where the papers report results at scale, we say so. The 🖥️ GPU cells at the end run the same code on a GPT-2-sized model. The full notebook runs on a CPU in about three minutes.
 
 %% md
 ## 0. Setup
@@ -51,9 +53,9 @@ device = setup(seed=0)
 ---
 ## 1. Data: tokens on disk, read in order
 
-A pretraining dataset is too large for memory. The usual method is to tokenize the text once, and to save the token ids in **shards**: files of a fixed number of tokens. A token id below 65,536 fits in 2 bytes (`uint16`), so 1 billion tokens take 2 GB. The training loop reads the shards in order.
+A pretraining dataset is far too large to hold in memory, and tokenizing it on the fly at every step would waste time. So the usual approach is to tokenize the text once, ahead of time, and save the token ids to disk in **shards**: files that each hold a fixed number of tokens. A token id below 65,536 fits in 2 bytes (`uint16`), so 1 billion tokens take 2 GB. During training, the loop just reads the shards in order.
 
-This notebook uses Tiny Shakespeare (1.1 MB) with a byte-level BPE tokenizer of 1,024 tokens, trained with `llmlab.tokenizer` from notebook 02. The first 90% of the text is the training split, and the last 10% is the validation split. The 🖥️ cell in Section 10 makes shards from FineWeb-Edu in the same format.
+This notebook uses Tiny Shakespeare (1.1 MB) with a byte-level BPE tokenizer of 1,024 tokens, trained with `llmlab.tokenizer` from notebook 02. The first 90% of the text is the training split, and the last 10% is the validation split. The 🖥️ cell in Section 10 makes shards from FineWeb-Edu in the same format, so everything you build here scales up unchanged.
 
 %% code
 text = tiny_shakespeare()
@@ -91,7 +93,21 @@ print("first tokens:", [tokenizer.decode([token_id]) for token_id in train_ids[:
 | `pos` | the index of the next unread token in the current shard | $0 \dots$ shard length |
 | $x$, $y$ | the inputs and the targets of a batch. $y_{b,t} = x_{b,t+1}$ in the same stream | `(B, T)` |
 
-One batch takes $BT + 1$ consecutive tokens. The input $x$ is the first $BT$ tokens, and the target $y$ is the same tokens moved by one. Then `pos` moves forward by $BT$, **not** $BT + 1$. The last target of one batch is then the first input of the next batch, so no token is lost as a target.
+### From a flat stream to a `(B, T)` batch
+
+A language model predicts each token from the ones before it, so every input token needs the *next* token as its target. The shard is one long flat stream, and the model wants a `(B, T)` grid of inputs plus a matching grid of targets. The loader's whole job is to cut the stream into those grids without losing or repeating tokens at the edges.
+
+Here's the trick, on a tiny shard that holds the tokens 0, 1, ..., 19 (so each token's value is also its position), with $B = 2$ and $T = 4$:
+
+![A shard of 20 tokens cut into two (2, 4) batches: x, y, the overlapping token, and the tail](figures/03/batch_layout.png)
+
+One batch reads $BT + 1 = 9$ consecutive tokens. Drop the last one and you get $x$; drop the first one and you get $y$. Both have $BT = 8$ tokens, so both reshape to `(B, T)`, and $y$ is just $x$ shifted by one. Look at three things in the figure:
+
+* **The red token 8.** It's the last *target* of batch 1 and the first *input* of batch 2. That happens because `pos` moves forward by $BT = 8$, **not** by the 9 tokens we read. If it moved by 9, token 8 would never be an input.
+* **The rows continue each other.** $y_{0,3} = 4 = x_{1,0}$. The rows aren't separate documents, they're consecutive pieces of one stream.
+* **The gray tail.** Batch 3 would need tokens 16 to 24, but the shard ends at 19. Rather than read across two files, the loader moves on to the next shard, and tokens 17 to 19 are never targets. The tail is always shorter than $BT + 1$ tokens, so the loss is small.
+
+**What the loader doesn't do.** It doesn't shuffle, and it doesn't start a row at a document boundary: a row can hold the end of one document and the start of the next. Real pipelines shuffle the documents *before* they write the shards, so reading in order is still a random order of documents.
 
 ### ✍️ Exercise 1 ⭐ — read the next batch from the shards
 
@@ -138,13 +154,13 @@ class ShardLoader:
         # <<<
 
 %% hint
-Do the shard change before you read the tokens. If you read first, then the slice can be shorter than $BT + 1$ at the end of a shard, and the reshape to `(B, T)` fails. If you change the shard first, then the slice always has enough tokens.
+Change the shard *before* you read the tokens. If you read first, the slice near the end of a shard can be shorter than $BT + 1$, and the reshape to `(B, T)` fails. If you check first and move on when there isn't room, the slice you take always has enough tokens. This is also how a batch never mixes tokens from two shards.
 
 %% hint
-Take one flat slice of $BT + 1$ tokens, then cut it two times: without its last token for $x$, and without its first token for $y$. Each of the two has $BT$ tokens, so a reshape to `(B, T)` makes $B$ rows of $T$ tokens. Row $b$ of $y$ is then row $b$ of $x$ moved by one token, because the two come from the same stream.
+Take one flat slice of $BT + 1$ tokens and cut it twice: without its last token for $x$, and without its first token for $y$. Each piece has $BT$ tokens, so it reshapes to $B$ rows of $T$. Because both pieces come from the same stream, row $b$ of $y$ is automatically row $b$ of $x$ moved by one token, as in the figure.
 
 %% hint
-Move `pos` by $BT$, not by the length of the slice. If you move by $BT + 1$, then the token at the end of each batch is never an input, and the check finds a `pos` that differs from the reference.
+Move `pos` by $BT$, not by the length of the slice. If you move by $BT + 1$, the last token of each batch (the red token in the figure) is never an input, and the check finds a `pos` that differs from the reference.
 
 %% code
 # ✅ Check Exercise 1: small shards of 0, 1, 2, ... make each mistake easy to see
@@ -174,7 +190,7 @@ passed(1)
 %% md
 ### 🔬 Test the claim: a sequential loader uses each token once per epoch
 
-Many tutorials take random windows instead (for example `get_batch` in `llmlab.gpt`). The cell counts how many training tokens each method uses as a target in one epoch of the sequential loader. The random method gets the same number of batches.
+Many tutorials skip the loader and grab a random window from the text for each row (for example `get_batch` in `llmlab.gpt`). That looks harmless: on average every token gets picked. But "on average" hides a lot. The cell gives both methods the same number of batches, one epoch of the sequential loader, and counts how many times each training token ends up as a target. The trick is to write shards that hold each token's *position* instead of its id, so $y$ tells us directly which tokens were used.
 
 %% code
 B, T = 16, 64
@@ -218,10 +234,30 @@ print(
 )
 
 %% md
-**Result.** The sequential loader uses about 99% of the tokens as targets in one epoch, each one once. It loses only the short tails of the shards. Random windows use only about 63% of the tokens in the same number of steps, and they repeat others. This is the result for random draws with replacement: the probability that a position is never drawn is $(1 - 1/N)^N \approx 1/e$. At the scale of real pretraining, the data is read about once, so each lost token is lost information. Real loaders also shuffle the order of the documents before they write the shards.
+**Result.** The sequential loader uses 99.4% of the tokens as targets, each exactly once; it loses only the short tails of the shards. Random windows, with the same number of batches, touch only 63.1% of the tokens, and 26.3% of the tokens get used two or more times:
+
+![The share of tokens used never, once, and twice or more, for the two loaders](figures/03/token_coverage.png)
+
+This isn't bad luck, it's what random draws with replacement always do. If you make $N$ draws from $N$ positions, the chance that a given position is never drawn is $(1 - 1/N)^N \approx 1/e = 36.8\%$. (Here the batches give each token on average $372 \cdot 16 \cdot 64 / 383{,}241 = 0.994$ uses, and a Poisson count with that mean predicts 37.0% never, 36.8% once, and 26.2% more than once, as the gray line under the figure says.)
+
+Why care? In real pretraining the data is read about once, so a token that's never a target is information you paid to collect and then threw away, while the repeats are compute spent on things the model has already seen.
 
 ---
 ## 2. AdamW
+
+### The problem: one learning rate for weights of every scale
+
+Plain SGD moves each weight by $\eta g$: the step is proportional to the gradient. In a Transformer, the gradients of different weights can differ by orders of magnitude: an embedding row of a rare token, for example, gets a gradient only in the few batches that contain that token. With SGD, any single learning rate is then too big for some weights and too small for others.
+
+### The idea: divide the gradient by its own typical size
+
+Adam (Kingma and Ba, 2015) keeps two running averages for each weight: $m$, the average of the gradient (its sign and size), and $v$, the average of the *squared* gradient (its typical size, squared). The step is roughly $\eta \cdot m / \sqrt{v}$, the average gradient divided by its typical size. That ratio has no units. Multiply all the gradients of a weight by 100, and $m$ and $\sqrt{v}$ both grow by 100, so the step stays the same.
+
+![Left: SGD step size grows with the gradient, Adam's stays near η. Right: Adam steps for a steady and a noisy gradient](figures/03/adam_vs_sgd.png)
+
+The left panel shows the scale-invariance: weights $a$ and $b$ have gradients 100 times apart, and SGD moves them 100 times apart, but Adam moves both by about $\eta$. The right panel shows the second thing Adam does, which is easy to miss. A gradient that keeps the same sign (green) gives $m \approx \sqrt v$, so the step stays near $\eta$. A gradient that flips sign at random (red) averages out in $m$ but not in $v$, so its steps are much smaller. Adam moves boldly where the gradients agree, and cautiously where they're just noise.
+
+**What Adam doesn't do.** It scales each weight on its own. It knows nothing about how the weights of one matrix relate to each other. Muon, in Section 8, does.
 
 ### 📐 Notation
 
@@ -239,23 +275,42 @@ print(
 $$\theta \leftarrow \theta\,(1 - \eta\lambda), \quad m_t = \beta_1 m_{t-1} + (1-\beta_1)g_t, \quad v_t = \beta_2 v_{t-1} + (1-\beta_2)g_t^2,$$
 $$\hat m_t = \frac{m_t}{1-\beta_1^t}, \quad \hat v_t = \frac{v_t}{1-\beta_2^t}, \quad \theta \leftarrow \theta - \eta\,\frac{\hat m_t}{\sqrt{\hat v_t} + \epsilon}.$$
 
-The first line shrinks the weights. This step does not use the gradient. The second line is Adam (Kingma and Ba, 2015). It divides the mean gradient by its typical size, so each weight moves by about $\eta$ for each step, whatever the scale of its gradient.
+The first line shrinks the weights a little, without looking at the gradient; the 🧭 cell after the exercise explains why it sits there and not inside Adam. The rest is Adam: update the two running averages, correct them (more on that in a moment), and step by their ratio.
+
+### The bias correction: why the hats are there
+
+The running averages start at $m_0 = v_0 = 0$, and at the start they haven't had time to fill up. After one step, $m_1 = 0.1\,g_1$ and $v_1 = 0.001\,g_1^2$: both far too small, and not by the same factor. Dividing by $1 - \beta^t$ fixes exactly that. Here's the first step for the two weights of the figure above, with $\beta_1 = 0.9$, $\beta_2 = 0.999$:
+
+```
+             g_1    m_1 = 0.1·g   v_1 = 0.001·g²   m̂_1 = m_1/0.1   v̂_1 = v_1/0.001   step/η
+weight a     4.00      0.4          0.016            4.00             16.0          1.00
+weight b     0.04      0.004        0.0000016        0.04             0.0016        1.00
+no correction (a)      0.4          0.016            -                -             3.16
+```
+
+With the correction, both weights move by exactly $\eta$, although their gradients differ by 100. Without it, weight $a$ moves by $m_1/\sqrt{v_1} = 0.4/\sqrt{0.016} = 3.16\,\eta$. One step later, with $g_2 = 4$ again, $m_2 = 0.76$ and $v_2 = 0.031984$, and the corrected step is again $1.00\,\eta$.
+
+How long does the error last? The figure feeds a constant gradient $g = 1$ to Adam and plots the step size:
+
+![The step size for a constant gradient, with and without the bias correction](figures/03/bias_correction.png)
+
+The uncorrected curves only come down to 1 after a few thousand steps, because $\beta_2 = 0.999$ forgets slowly: $v$ needs about $1/(1-\beta_2) = 1{,}000$ steps to fill up. The dashed curve is the worst case, a common bug: correcting $m$ but not $v$ makes the first step 31.6 times too large.
 
 <details><summary>🧮 Deep dive: where the bias correction comes from (Kingma and Ba, 2015, §3)</summary>
 
-Start with $v_0 = 0$. Unroll the recursion:
+Start with $v_0 = 0$ and unroll the recursion:
 $$v_t = (1-\beta_2)\sum_{i=1}^{t}\beta_2^{\,t-i} g_i^2.$$
-If the distribution of $g^2$ does not change, take the expectation:
+If the distribution of $g^2$ doesn't change over time, take the expectation:
 $$\mathbb{E}[v_t] = \mathbb{E}[g^2]\,(1-\beta_2)\sum_{i=1}^{t}\beta_2^{\,t-i} = \mathbb{E}[g^2]\,(1 - \beta_2^t).$$
-The last step is the sum of a geometric series. Thus $v_t$ is too small by the factor $1-\beta_2^t$, and the division by this factor removes the bias. The same argument applies to $m_t$.
+The last step is the sum of a geometric series. So $v_t$ is too small by exactly the factor $1-\beta_2^t$, and dividing by that factor removes the bias. The same argument works for $m_t$.
 
-The bias is large at the start. With $\beta_1 = 0.9$ and $\beta_2 = 0.999$, the factors at $t=1$ are $0.1$ and $0.001$. Thus $m_1 = 0.1\,g_1$ and $\sqrt{v_1} = \sqrt{0.001}\,|g_1|$. If you correct $m$ but not $v$, the first step is $1/\sqrt{0.001} \approx 32$ times too large. If you correct neither, it is $0.1/\sqrt{0.001} \approx 3.2$ times too large. Kingma and Ba (§3) state that without the correction the initial steps are "much larger". With both corrections, the first step is exactly $\eta\,\mathrm{sign}(g_1)$ (when $\epsilon$ is negligible).
+The bias is large at the start. With $\beta_1 = 0.9$ and $\beta_2 = 0.999$, the factors at $t=1$ are $0.1$ and $0.001$, so $m_1 = 0.1\,g_1$ and $\sqrt{v_1} = \sqrt{0.001}\,|g_1|$. If you correct $m$ but not $v$, the first step is $1/\sqrt{0.001} \approx 32$ times too large. If you correct neither, it's $0.1/\sqrt{0.001} \approx 3.2$ times too large. Kingma and Ba (§3) state that without the correction the initial steps are "much larger". With both corrections, the first step is exactly $\eta\,\mathrm{sign}(g_1)$ (when $\epsilon$ is negligible), which is the "step 1: 1.00" that the 🔬 cell of Section 8 measures.
 
 </details>
 
 ### ✍️ Exercise 2 ⭐⭐ — one AdamW step
 
-Implement the two equations above for one tensor. `p` is $\theta$, `g` is $g_t$, `wd` is $\lambda$, and `betas` is $(\beta_1, \beta_2)$. Change `p`, `m`, and `v` in place, because the caller keeps them between the steps.
+Implement the two lines of equations above for one tensor. `p` is $\theta$, `g` is $g_t$, `wd` is $\lambda$, and `betas` is $(\beta_1, \beta_2)$. Change `p`, `m`, and `v` in place: the caller holds on to them between steps, so a new tensor would be lost.
 
 %% code
 @torch.no_grad()
@@ -279,13 +334,13 @@ def adamw_step(p, g, m, v, t, lr, betas=(0.9, 0.999), eps=1e-8, wd=0.0):
     # <<<
 
 %% hint
-The caller holds `m` and `v` between the steps. If you write `m = beta1 * m + ...`, then you make a new local tensor, and the caller sees the old moments at the next step. Thus use the in-place methods (the ones with a trailing `_`, such as `mul_` and `add_`) for `p`, `m`, and `v`. The bias-corrected moments $\hat m_t$ and $\hat v_t$ are temporary values, so they can be new tensors.
+The caller holds on to `m` and `v` between steps. If you write `m = beta1 * m + ...`, you make a new local tensor, and the caller still sees the old moments at the next step. So update `p`, `m`, and `v` with the in-place methods (the ones with a trailing `_`, such as `mul_` and `add_`). The bias-corrected $\hat m_t$ and $\hat v_t$ are only needed for this step, so they can be new tensors.
 
 %% hint
-Do the decay first, on the weights of step $t-1$. Its factor is `1 - lr * wd`, not `1 - wd`, because PyTorch multiplies the decay by the full learning rate (the 🧭 cell after the check explains this convention). If you use `1 - wd`, then the check against `torch.optim.AdamW` fails at step 1.
+Do the decay first, on the weights of step $t-1$. Its factor is `1 - lr * wd`, not `1 - wd`, because PyTorch multiplies the decay by the full learning rate (the 🧭 cell after the check explains this convention). If you use `1 - wd`, the check against `torch.optim.AdamW` fails at step 1.
 
 %% hint
-Some methods do two operations in one call, so that no temporary tensor is necessary. `a.addcmul_(b, c, value=k)` adds $k\,b\,c$ to `a`. `a.addcdiv_(b, c, value=k)` adds $k\,b/c$ to `a`. `a.add_(b, alpha=k)` adds $k\,b$.
+Some methods do two operations in one call, so you don't need a temporary tensor. `a.addcmul_(b, c, value=k)` adds $k\,b\,c$ to `a`. `a.addcdiv_(b, c, value=k)` adds $k\,b/c$ to `a`. `a.add_(b, alpha=k)` adds $k\,b$.
 
 %% code
 # ✅ Check Exercise 2: compare 30 steps with torch.optim.AdamW
@@ -315,15 +370,26 @@ passed(2)
 %% md
 ### 🧭 Why this design? Decoupled weight decay
 
-**The problem.** Weight decay keeps the weights small, and so regularizes the model. The usual implementation adds the L2 penalty $\tfrac{\lambda'}{2}\lVert\theta\rVert^2$ to the loss. Its gradient adds $\lambda'\theta$ to $g$. For SGD, this is the same as weight decay (Loshchilov and Hutter, 2019, Proposition 1).
+**The problem.** Weight decay pulls every weight a little toward zero at each step, which keeps the weights small and regularizes the model. The textbook way to get it is to add the L2 penalty $\tfrac{\lambda'}{2}\lVert\theta\rVert^2$ to the loss: its gradient adds $\lambda'\theta$ to $g$, and for plain SGD that's exactly the same as weight decay (Loshchilov and Hutter, 2019, Proposition 1). So for years people did the same thing with Adam.
 
-**The difference for Adam.** Adam divides each gradient by $\sqrt{\hat v}$. With L2, the term $\lambda'\theta$ is divided too. Thus a weight with large gradients gets little decay, and a weight with small gradients gets strong decay. Loshchilov and Hutter (§2, Proposition 2) prove that for an adaptive method no L2 coefficient gives the same steps as weight decay. Their fix, AdamW, applies the decay to the weights directly, outside the adaptive step (Algorithm 2, line 12). Then all weights decay at the same rate.
+**Why it breaks with Adam.** Adam divides everything in the gradient by $\sqrt{\hat v}$, and that includes the $\lambda'\theta$ you just added. A weight with large gradients has a large $\sqrt{\hat v}$, so its decay gets divided down to almost nothing. A weight with small gradients has a small $\sqrt{\hat v}$, so its decay gets *amplified*. The figure shows where the decay enters in each design:
 
-**A detail of the conventions.** In Algorithm 2, the decay is $\eta_t\lambda\theta$, with the schedule multiplier $\eta_t$ but without the base learning rate $\alpha$. PyTorch (and this notebook) uses $\eta\lambda$, with the full learning rate. Thus a PyTorch `weight_decay=0.1` with `lr=1e-3` shrinks the weights by $10^{-4}$ for each step.
+![Left: where the decay enters in Adam + L2 and in AdamW. Right: the measured mean weight of four groups after 500 steps](figures/03/decay_l2_vs_adamw.png)
+
+To put numbers on it, take $\theta = 1$ and $\lambda = 0.1$, and roughly $\sqrt{\hat v} \approx \sqrt{\sigma^2 + (\lambda\theta)^2}$, where $\sigma$ is the typical size of $g$. The decay part of one Adam + L2 step is then $\eta \cdot 0.1/\sqrt{\hat v}$:
+
+| Typical size $\sigma$ of $g$ | $\sqrt{\hat v}$ | decay part of the step, Adam + L2 | decay part, AdamW |
+|---|---|---|---|
+| 10 | 10.0 | $0.01\,\eta$ | $0.1\,\eta$ |
+| 0.01 | 0.1005 | $0.995\,\eta$ | $0.1\,\eta$ |
+
+With L2, the weight with small gradients decays 100 times faster than the one with large gradients. That's backwards from anything you'd want: how strongly a weight is regularized now depends on an accident, the scale of its gradient. Loshchilov and Hutter (§2, Proposition 2) prove that for an adaptive method *no* L2 coefficient gives the same steps as weight decay. Their fix, AdamW, takes the decay out of the gradient and applies it to the weights directly, outside the adaptive step (Algorithm 2, line 12). Then every weight shrinks at the same rate, $\eta\lambda$ per step.
+
+**A detail of the conventions.** In Algorithm 2, the decay is $\eta_t\lambda\theta$, with the schedule multiplier $\eta_t$ but without the base learning rate $\alpha$. PyTorch (and this notebook) uses $\eta\lambda$, with the full learning rate. So a PyTorch `weight_decay=0.1` with `lr=1e-3` shrinks the weights by $10^{-4}$ per step. Keep this in mind when you copy a $\lambda$ from a paper.
 
 ### 🔬 Test the claim: L2 in Adam decays weights unequally, AdamW does not
 
-The cell has four groups of 1,000 weights, all equal to 1. Each step gives each group a random gradient with zero mean, so the loss does not prefer any value. The gradient scales of the groups are 0.01, 0.1, 1, and 10. The cell runs 500 steps of your `adamw_step` with $\eta = 10^{-2}$ in two ways: with decoupled decay ($\lambda = 0.1$), and with the L2 gradient $\lambda\theta$ added to $g$.
+The cell sets up four groups of 1,000 weights, all equal to 1. At each step every group gets a random gradient with zero mean, so the loss itself doesn't push the weights anywhere; only the decay does. The groups differ only in the scale of their gradients: 0.01, 0.1, 1, and 10. The cell runs 500 steps of your `adamw_step` with $\eta = 10^{-2}$ in two ways: with decoupled decay ($\lambda = 0.1$), and with the L2 gradient $\lambda\theta$ added to $g$. If decay were fair, all four groups would end at the same value.
 
 %% code
 grad_scales = torch.tensor([0.01, 0.1, 1.0, 10.0])[:, None]  # one row for each group
@@ -354,10 +420,12 @@ pure_decay = (1 - lr * weight_decay) ** num_steps
 print(f"  pure decay (1 - lr*lambda)^500 = {pure_decay:.3f}")
 
 %% md
-**Result.** With AdamW, all four groups shrink to about 0.61, the value of the pure decay. With L2, the weights with small gradients go to zero, and the weights with the largest gradients keep almost all their value. The regularization then depends on an accident: the scale of the gradient. This is the effect that Proposition 2 describes.
+**Result.** With AdamW, all four groups shrink to about 0.61, right where the pure decay $(1 - \eta\lambda)^{500} = 0.606$ predicts; the gradient scale makes no difference. With L2, the groups split apart: the weights with gradient scale 0.01 decay all the way to zero, and the ones with scale 10 keep 0.934 of their value. That's the bar chart on the right of the figure above, and it's the effect Proposition 2 describes.
 
 ---
 ## 3. Learning-rate schedules
+
+One fixed learning rate is the wrong choice at both ends of a run. At the start, the weights are random and Adam's averages hold only a few gradients, so a big step can throw the model somewhere bad. At the end, a big step keeps the loss bouncing around above the bottom of the valley. So a schedule starts low, holds a high value for most of the run, and ends low. The two schedules below differ in *when* they come down, and the 🧭 cell after the exercise explains why that difference matters.
 
 ### 📐 Notation
 
@@ -373,6 +441,23 @@ print(f"  pure decay (1 - lr*lambda)^500 = {pure_decay:.3f}")
 $$\eta(s) = \begin{cases}\eta_{\max}\,\dfrac{s+1}{W} & s < W \\[4pt] \eta_{\min} + \tfrac12(\eta_{\max}-\eta_{\min})\big(1 + \cos(\pi p)\big), \quad p = \dfrac{s-W}{S-W} & s \ge W\end{cases}$$
 
 **Warmup–Stable–Decay (WSD)** (Hu et al., 2024, MiniCPM, §4.2): the same warmup, then the constant $\eta_{\max}$, then a decay to $\eta_{\min}$ in the last $f_d S$ steps. Let $D = S - \mathrm{round}(f_d S)$ be the first decay step and $p = (s - D)/(S - D)$. The "linear" decay is $\eta = \eta_{\min} + (\eta_{\max}-\eta_{\min})(1-p)$. The "sqrt" decay of Hägele et al. (2024) uses $1 - \sqrt{p}$ instead of $1-p$.
+
+Here are both, with $W = 10$, $S = 100$, $\eta_{\min} = 0.1\,\eta_{\max}$ and $f_d = 0.2$, so $D = 100 - 20 = 80$:
+
+![Warmup + cosine and WSD for W = 10, S = 100, with the values of the worked example marked](figures/03/lr_schedules.png)
+
+The warmup is the same for all three: a straight line that reaches $\eta_{\max}$ at its last step $s = W - 1 = 9$. After that they part ways. The cosine starts to come down at once and is already at 0.205 by step 80, while WSD is still at the peak; it only drops in the shaded last 20 steps. The sqrt decay drops faster than the linear one at the start of the decay and more slowly at the end. The marked points, step by step, if you want to check your code by hand:
+
+| step $s$ | phase | cosine: $p$, then $\eta$ | WSD linear: $p$, then $\eta$ | WSD sqrt: $\eta$ |
+|---|---|---|---|---|
+| 0 | warmup | $\eta = 1/10 = 0.1$ | $0.1$ | $0.1$ |
+| 4 | warmup | $5/10 = 0.5$ | $0.5$ | $0.5$ |
+| 9 | last warmup step | $10/10 = 1.0$ | $1.0$ | $1.0$ |
+| 10 | first step after warmup | $p = 0$, $\eta = 1.0$ | stable, $1.0$ | $1.0$ |
+| 55 | | $p = 0.5$, $\eta = 0.1 + 0.45\,(1 + \cos\tfrac{\pi}{2}) = 0.55$ | stable, $1.0$ | $1.0$ |
+| 80 | $s = D$ | $p = 0.778$, $\eta = 0.205$ | $p = 0$, $\eta = 1.0$ | $1.0$ |
+| 90 | | $p = 0.889$, $\eta = 0.127$ | $p = 0.5$, $\eta = 0.1 + 0.9 \cdot 0.5 = 0.55$ | $0.1 + 0.9\,(1 - \sqrt{0.5}) = 0.364$ |
+| 100 | $s \ge S$ | $\eta_{\min} = 0.1$ | $0.1$ | $0.1$ |
 
 ### ✍️ Exercise 3 ⭐ — write both schedules
 
@@ -416,13 +501,13 @@ def wsd_lr(step, max_lr, warmup, total, decay_frac=0.2, min_lr=0.0, shape="linea
     # <<<
 
 %% hint
-A schedule is a function of $s$ in parts, so write one `if` for each part, in the order of the steps. Each part returns at once. Then the code of a later part does not need to test the conditions of an earlier part again.
+A schedule is a function of $s$ in pieces, so write one `if` per piece, in the order of the steps, and return at once from each. That way a later piece never has to re-test the conditions of an earlier one.
 
 %% hint
-The two parts of each schedule must meet, so that the learning rate does not jump. The warmup gives $\eta_{\max}$ at its last step $s = W-1$, because $(W-1+1)/W = 1$. The cosine starts at $p = 0$, where $\tfrac12(1+\cos 0) = 1$, so it also gives $\eta_{\max}$. If your warmup uses $s/W$, then the warmup ends below $\eta_{\max}$, and the check finds a difference at step $W-1$.
+The pieces of each schedule must meet, so that the learning rate doesn't jump. The warmup gives $\eta_{\max}$ at its last step $s = W-1$, because $(W-1+1)/W = 1$. The cosine starts at $p = 0$, where $\tfrac12(1+\cos 0) = 1$, so it also gives $\eta_{\max}$. If your warmup uses $s/W$, it ends just below $\eta_{\max}$, and the check finds a difference at step $W-1$. The worked-example table above lists the values to expect.
 
 %% hint
-For WSD, compute $D$ before the stable part, because both the stable part and the decay part use it. The step $s = D$ is the first decay step, with $p = 0$, so it still gives $\eta_{\max}$. The check tests this at step 80 of a run of 100 steps.
+For WSD, compute $D$ before the stable piece, because both the stable piece and the decay piece need it. The step $s = D$ is the first decay step, with $p = 0$, so it still gives $\eta_{\max}$. The check tests this at step 80 of a run of 100 steps, the point where the figure shows WSD still at the peak.
 
 %% code
 # ✅ Check Exercise 3: compare cosine with PyTorch's LinearLR + CosineAnnealingLR, and WSD with llmlab
@@ -490,17 +575,17 @@ plt.show()
 %% md
 ### 🧭 Why this design? Warmup, then decay
 
-**Warmup.** At step 1, the weights are random and Adam's moment estimates use one gradient only. A large step at this time can push the model into a bad region. Notebook 01 showed that post-norm Transformers fail without warmup. Pre-norm models are more stable, but almost all published recipes still use a short warmup. GPT-3 used a linear warmup over the first 375 million tokens (Brown et al., 2020, Appendix B). Liu et al. (2020, RAdam) give one explanation: the variance of Adam's adaptive step is large in the first steps.
+**Warmup.** At step 1, the weights are random and Adam's averages are built from a single gradient, so they're a poor estimate of anything. A large step at this moment can push the model into a bad region that it then has to climb out of. Notebook 01 showed that post-norm Transformers fail outright without warmup. Pre-norm models are more forgiving, but almost every published recipe still uses a short warmup; GPT-3 warmed up linearly over its first 375 million tokens (Brown et al., 2020, Appendix B). Liu et al. (2020, RAdam) give one explanation of why it helps: the variance of Adam's adaptive step is large in the first steps, and warmup keeps those noisy steps small.
 
-**Decay.** A high learning rate makes fast progress, but the noise of the mini-batch gradients keeps the loss above the bottom of the valley. A decay at the end lowers the noise, and the loss drops. Cosine decay does this smoothly. GPT-3 decayed to 10% of the peak (Appendix B).
+**Decay.** A high learning rate makes fast progress, but the noise of the mini-batch gradients keeps kicking the weights around, so the loss hovers above the bottom of the valley instead of settling into it. Lowering the learning rate at the end shrinks those kicks, and the loss drops. Cosine decay does this smoothly; GPT-3 decayed to 10% of the peak (Appendix B).
 
-**The problem with cosine.** The cosine shape depends on $S$. To train longer, you must start again, because the learning rate of an existing run is already low. For the same reason, one run cannot give the result for several training lengths. Scaling-law studies (notebook 15) need many lengths.
+**The catch with cosine.** Look back at the schedule figure: the whole shape of the cosine depends on $S$, the length of the run, which you have to choose before you start. If you later want to train longer, you can't just continue, because the learning rate is already low; you have to start over. For the same reason, one cosine run tells you the final loss for one training length only, while scaling-law studies (notebook 15) need the loss at many lengths.
 
-**WSD.** Hu et al. (2024, §4.2) keep the learning rate constant and decay only at the end. You can continue a stable phase from a checkpoint for as long as you want, and start a decay from any checkpoint. Hägele et al. (2024) show that a constant learning rate with a short cooldown matches cosine. Their Takeaway 2: the $(1-\sqrt{\cdot})$ cooldown "consistently performs better than linear decay". Their Takeaway 3: a cooldown of less than 20% of the steps can reach the same final loss as cosine.
+**WSD.** Hu et al. (2024, §4.2) hold the learning rate constant and decay only at the end. The stable phase doesn't depend on $S$, so you can continue it from a checkpoint for as long as you like, and branch off a short decay from any checkpoint to see what the loss *would* be if you stopped there. Hägele et al. (2024) show that a constant learning rate with a short cooldown matches cosine. Their Takeaway 2: the $(1-\sqrt{\cdot})$ cooldown "consistently performs better than linear decay". Their Takeaway 3: a cooldown of less than 20% of the steps can reach the same final loss as cosine.
 
 ### 🔬 Test the claim: a decay at the end lowers the loss
 
-The cell trains the same model three times for 150 steps. Only the schedule changes. The helper `run` uses the trainer `llmlab.train.train`, which contains the same functions as your exercises. Its settings come from the AdamW-versus-Muon sweep in Section 8: AdamW, $\eta_{\max} = 3\cdot10^{-4}$ for the matrices and $10^{-2}$ for the embeddings and the LayerNorm weights.
+The cell trains the same model three times for 150 steps, changing only the schedule. The helper `run` uses the trainer `llmlab.train.train`, which is built from the same functions as your exercises. Its settings come from the AdamW-versus-Muon sweep in Section 8: AdamW, $\eta_{\max} = 3\cdot10^{-4}$ for the matrices and $10^{-2}$ for the embeddings and the LayerNorm weights.
 
 %% code
 CFG = GPTConfig(vocab_size=VOCAB, block_size=64, n_layer=4, n_head=4, n_embd=128)
@@ -538,11 +623,15 @@ for name, history in schedule_histories.items():
 print(f"({time.time() - start_time:.0f} s)")
 
 %% md
-**Result.** The constant learning rate gives the highest validation loss. Both schedules with a decay are better. Cosine is better than WSD in this run. In a run of 150 steps, cosine decays during 130 steps, and WSD decays only during the last 30 steps. The papers compare the schedules at more than 10,000 steps, where a short cooldown is enough. The full run in Section 9 shows the effect of the WSD decay on the loss curve.
+**Result.** The constant learning rate ends highest (5.187), and both schedules with a decay do better:
+
+![The three schedules of the 150-step runs, and their measured final validation losses](figures/03/schedule_runs.png)
+
+Cosine (4.982) beats WSD (5.070) here, which looks like it contradicts the papers, but look at the left panel: in a 150-step run, cosine is decaying for 130 steps while WSD gets only the last 30. The papers compare the schedules at more than 10,000 steps, where a cooldown of a few thousand steps is plenty. What this run does confirm is the main claim: the decay itself is what lowers the loss. The full run in Section 9 shows what a WSD decay does to the loss curve.
 
 ### 🔬 Test the claim: warmup and clipping prevent the early loss spike
 
-At a high learning rate ($\eta = 3\cdot10^{-2}$ for all parameters), the cell trains four versions for 100 steps: with and without a 30-step warmup, and with and without gradient clipping at a norm of 1 (Section 4). A loss above $\ln V = \ln 1024 = 6.93$ means that the model is worse than a uniform guess.
+Now push the learning rate too high on purpose ($\eta = 3\cdot10^{-2}$ for all parameters) and see what the two safety guards do. The cell trains four versions for 100 steps: with and without a 30-step warmup, and with and without gradient clipping at a norm of 1 (Section 4). The yardstick is $\ln V = \ln 1024 = 6.93$, the loss of a model that guesses uniformly: a loss above it means the model has become *worse* than knowing nothing.
 
 %% code
 start_time = time.time()
@@ -562,20 +651,36 @@ for warmup in (0, 30):
 print(f"(ln V = {math.log(VOCAB):.2f}, {time.time() - start_time:.0f} s)")
 
 %% md
-**Result.** Without a warmup and without clipping, the loss jumps far above $\ln V$ in the first steps. Clipping makes the jump much smaller. The warmup alone does not prevent it at this learning rate. Only the version with both guards never goes above its initial loss of 6.94. The final losses are all poor, because $3\cdot10^{-2}$ is too high for this model. At this small scale, the spike does not ruin the run. In large runs, loss spikes can make the training diverge, so the recipes keep both guards.
+**Result.** With neither guard, the loss shoots up to 12.38 in the first steps, far worse than a uniform guess:
+
+![The largest loss in steps 1 to 40 for the four combinations of warmup and clipping](figures/03/loss_spike.png)
+
+Clipping does most of the work (7.59), because it caps the size of every step directly. The warmup alone helps less at this learning rate (10.24): by step 30 it's back at the full, too-high rate. Only the version with both guards never goes above its initial loss of 6.94. The final losses are all poor (about 6.08), because $3\cdot10^{-2}$ is simply too high for this model, and at this small scale the spike doesn't ruin the run. In large runs it can: a loss spike can make the training diverge, and you lose everything since the last checkpoint. That's why the recipes keep both guards, even though most of the time they do nothing.
 
 ---
 ## 4. Gradient clipping
+
+Every so often a batch produces a gradient far larger than usual: an odd stretch of text, or a region of the loss surface with a cliff in it. Without a limit, the step on that one batch throws the weights far away, and the loss spikes; you saw a spike to 12.38 in the last 🔬 cell. Clipping puts a ceiling on the size of the step, so one bad batch can't do much damage.
 
 ### 📐 Notation
 
 $$\lVert g \rVert = \sqrt{\sum_{\text{all parameters } j} \lVert g_j\rVert_2^2}, \qquad g_j \leftarrow g_j \cdot \min\!\left(1, \frac{c}{\lVert g\rVert + 10^{-6}}\right).$$
 
-$\lVert g\rVert$ is the **global** norm: the L2 norm of all gradients joined into one vector. $c$ is the maximum norm, often 1.0 (GPT-3, Appendix B). Clipping changes the length of the update, and keeps its direction.
+$\lVert g\rVert$ is the **global** norm: the L2 norm of all the gradients of the model joined into one long vector. $c$ is the maximum norm, often 1.0 (GPT-3, Appendix B). If $\lVert g \rVert \le c$, nothing happens. Otherwise every gradient is multiplied by the same factor $c/\lVert g \rVert$, which shortens the update without turning it.
+
+### Why "global" matters
+
+That one shared factor is the whole point. Take a model with two tensors, a matrix whose gradient is $(3, 0)$ and a bias whose gradient is $(0, 4)$, and $c = 1$. Joined into one vector, the gradient is $(3, 4)$, with norm $\sqrt{3^2 + 4^2} = 5$:
+
+![The gradient (3, 4) clipped globally to (0.6, 0.8), and per tensor to (1, 1)](figures/03/global_clip.png)
+
+The global clip multiplies everything by $1/5 = 0.2$ and gives $(0.6, 0.8)$: norm 1, and the same 3 : 4 ratio as before. If instead you clip each tensor by its own norm, the matrix is divided by 3 and the bias by 4, and you get $(1, 1)$: a step in a direction the gradient never pointed in. The descent direction is the information; clipping should only change the step length.
+
+**What clipping doesn't do.** It doesn't touch a gradient with a norm below $c$, and in a healthy run that's almost every step: the final run of Section 9 prints norms from 0.34 to 0.68 at its four evaluation steps, all below $c = 1$. Clipping is insurance, not a tuning knob.
 
 ### ✍️ Exercise 4 ⭐ — clip the global gradient norm
 
-Return the norm **before** the clip. Trainers log this value. A sudden increase of the norm often comes before a loss spike.
+Return the norm **before** the clip. Trainers log this value, because a sudden rise in the gradient norm is often the first warning of a loss spike.
 
 %% code
 @torch.no_grad()
@@ -599,13 +704,13 @@ def clip_grad_norm(params, max_norm):
     return total_norm
 
 %% hint
-All tensors must get the **same** factor, because clipping must keep the direction of the full update. If you clip each tensor by its own norm, then a small tensor gets a different factor from a large one, and the direction changes. Thus the global norm must include all the gradients: it is the square root of the sum of all squared entries.
+All tensors must get the **same** factor, because the clip has to keep the direction of the full update (the figure shows what goes wrong otherwise). If you clip each tensor by its own norm, a small tensor and a large one get different factors, and the direction turns. So the global norm must include all the gradients: it's the square root of the sum of all their squared entries.
 
 %% hint
-The factor is $\min(1, c / \lVert g\rVert)$, so that a small gradient does not change. If you use $c / \lVert g\rVert$ without the minimum, then the function also makes small gradients larger, and the check with the scale 0.01 fails. `torch.clamp(x, max=1.0)` gives the minimum with 1 and keeps `x` a tensor.
+The factor is $\min(1, c / \lVert g\rVert)$, so that a gradient that's already small doesn't change. Without the minimum, the function would also *stretch* small gradients up to length $c$, and the check with the scale 0.01 fails. `torch.clamp(x, max=1.0)` takes the minimum with 1 and keeps `x` a tensor.
 
 %% hint
-Keep the norm before you scale the gradients. If you compute the norm again after the scale, then you return $c$ and not the original norm, and the log of the trainer does not show a spike.
+Keep the norm before you scale the gradients. If you compute it again afterwards, you return $c$ instead of the original norm, and the trainer's log would never show a spike, which is the reason it logs the norm in the first place.
 
 %% code
 # ✅ Check Exercise 4: compare with torch.nn.utils.clip_grad_norm_
@@ -631,11 +736,28 @@ passed(4)
 ---
 ## 5. Gradient accumulation
 
-A large batch can be too large for the memory of one device. Gradient accumulation splits the batch into $k$ **micro-batches**. Each one does a forward and a backward pass, and the gradients add up in `.grad`. The optimizer makes one step after the $k$ micro-batches.
+Large models train with large batches, often millions of tokens per step. The activations of a batch that size don't fit in the memory of one device. But the gradient of a big batch can be built up from small pieces, so we don't need the whole batch in memory at once.
 
-The loss is a **mean** over the tokens. The mean over the full batch equals the mean of the $k$ micro-batch means, if all micro-batches have the same number of tokens:
+Gradient accumulation splits the batch into $k$ **micro-batches**. Each one does its own forward and backward pass, and because `backward` *adds* to `.grad` rather than replacing it, the gradients pile up. After the $k$-th micro-batch, the optimizer takes one step:
+
+![A (16, T) batch cut into 4 micro-batches; each backward adds its gradient divided by 4 to .grad](figures/03/grad_accumulation.png)
+
+Only one micro-batch's activations are in memory at a time, so the memory falls to about $1/k$. The price is time: the $k$ passes run one after another instead of all at once.
+
+There's one catch, and it's in the boxes on the right of the figure. The loss is a **mean** over the tokens. If all micro-batches have the same number of tokens, the mean over the full batch is the mean of the $k$ micro-batch means:
 $$\mathcal{L}_{\text{batch}} = \frac{1}{k}\sum_{i=1}^{k}\mathcal{L}_i \quad\Longrightarrow\quad \nabla\mathcal{L}_{\text{batch}} = \sum_{i=1}^{k}\nabla\!\left(\frac{\mathcal{L}_i}{k}\right).$$
-Thus each micro-batch must call `backward` on $\mathcal{L}_i / k$, not on $\mathcal{L}_i$.
+So each micro-batch must call `backward` on $\mathcal{L}_i / k$, not on $\mathcal{L}_i$. A tiny example makes this concrete. Let each token's loss be $\ell = w \cdot a$, so its gradient is $a$. The batch has 4 tokens with $a = 1, 2, 3, 6$, split into $k = 2$ micro-batches:
+
+| | tokens | mean loss $\mathcal{L}_i$ (at $w = 1$) | gradient of $\mathcal{L}_i$ | gradient of $\mathcal{L}_i / 2$ |
+|---|---|---|---|---|
+| micro-batch 1 | $a = 1, 2$ | 1.5 | 1.5 | 0.75 |
+| micro-batch 2 | $a = 3, 6$ | 4.5 | 4.5 | 2.25 |
+| `.grad` after both | | | sum: 6.0 (wrong, 2 times too large) | sum: **3.0** |
+| full batch | $a = 1, 2, 3, 6$ | 3.0 | **3.0** | |
+
+The divided version matches the full batch. Without the division, the gradient is $k$ times too large.
+
+**What accumulation doesn't do.** It doesn't make training faster: it trades time for memory. And it only gives the full-batch gradient when the micro-batches hold the same number of tokens. With padding, say, the mean of the means is no longer the mean, and each micro-batch would need a weight by its token count. Here every micro-batch has $T$ tokens per row, so the plain $1/k$ is exact.
 
 ### ✍️ Exercise 5 ⭐⭐ — accumulate gradients over micro-batches
 
@@ -662,13 +784,13 @@ def accumulate_grads(model, x, y, n_micro):
     # <<<
 
 %% hint
-`backward` adds to `.grad`. It does not replace it. Thus if you call `backward` once for each micro-batch, then the gradients add up without extra code. The function only has to make the sum equal to the gradient of the mean, and the formula above says how.
+`backward` adds to `.grad` instead of replacing it. So if you call `backward` once per micro-batch, the gradients add up with no extra code. All your function has to do is make that sum equal the gradient of the *mean*, and the formula above (and the small table) says how.
 
 %% hint
-`x.chunk(n)` cuts a tensor into `n` equal parts along dimension 0, and gives them as a tuple. Cut `x` and `y` in the same way, so that micro-batch $i$ of `x` goes with micro-batch $i$ of `y`.
+`x.chunk(n)` cuts a tensor into `n` equal parts along dimension 0 and returns them as a tuple. Cut `x` and `y` the same way, so that micro-batch $i$ of `x` goes with micro-batch $i$ of `y`; if they got out of step, every input would be paired with the wrong targets.
 
 %% hint
-The returned loss is for the log, so it must not keep the graph. If you add the loss tensors, then each sum keeps a reference to the graph of its micro-batch. Use `loss.item()` to get a Python float. The check compares the value with the loss of the full batch.
+The returned loss is just for the log, so it must not keep the graph alive. If you add up the loss tensors, each sum holds a reference to its micro-batch's graph, and the memory saving of accumulation is gone. Use `loss.item()` to get a plain Python float. The check compares the value with the loss of the full batch.
 
 %% code
 # ✅ Check Exercise 5: the gradient of 4 micro-batches equals the gradient of the full batch
@@ -693,12 +815,12 @@ passed(5)
 %% md
 ### 🔬 Test the claim: accumulation gives the same training, and a missing division can hide
 
-The cell trains three copies of the same model for 10 steps on the same batches:
-* A: one batch of 16 sequences for each step.
+A bug in accumulation is nasty because nothing crashes. The cell trains three copies of the same model for 10 steps on the same batches:
+* A: one batch of 16 sequences per step, the reference.
 * B: 4 micro-batches of 4 sequences, with your `accumulate_grads`.
-* C: the same as B, but without the division by $k$. Its gradient is 4 times too large.
+* C: the same as B, but without the division by $k$, so the gradient is 4 times too large.
 
-It does this once with plain SGD and once with AdamW (without clipping). Then it gives the largest difference of a weight from version A.
+It does this once with plain SGD and once with AdamW (without clipping), and prints the largest difference of any weight from version A. Before you run it, guess: which optimizer will notice bug C?
 
 %% code
 def ten_steps(optimizer_name, n_micro, divide=True):
@@ -738,7 +860,13 @@ for optimizer_name in ("SGD", "AdamW"):
     )
 
 %% md
-**Result.** The correct accumulation gives the same weights as the full batch, up to float32 rounding. Adam makes the rounding differences a little larger, because it divides by $\sqrt{\hat v}$. With SGD, the missing division multiplies the learning rate by 4, and the run diverges. With AdamW, the same bug changes the weights very little: Adam divides the gradient by its own size, so a constant factor almost cancels. Only $\epsilon$ sees the difference. Thus a loss curve does not show this bug in an AdamW run. The bug comes back when the trainer clips the gradient norm, or logs it, or uses an optimizer that is not scale-invariant.
+**Result.** The correct accumulation (B) gives the same weights as the full batch, up to float32 rounding:
+
+![The largest weight difference from the full-batch run, for the correct and the buggy accumulation](figures/03/accum_bug.png)
+
+The rounding differences are a little larger with Adam ($1.4\cdot10^{-5}$ against $6.0\cdot10^{-8}$), because dividing by a small $\sqrt{\hat v}$ amplifies them. The interesting bars are the red ones. With SGD, the missing division is the same as a learning rate 4 times too high, and the run diverges to `nan`. With AdamW, the same bug barely shows ($7.4\cdot10^{-4}$). That's the scale-invariance from Section 2 at work: Adam divides the gradient by its own size, so a constant factor of 4 almost cancels, and only $\epsilon$ notices it.
+
+That makes this a dangerous bug: in an AdamW run, the loss curve looks fine. It surfaces later, when the trainer clips the gradient norm (the clip threshold now means something different), when you read the logged norm, or when you switch to an optimizer that isn't scale-invariant. The check of Exercise 5 compares gradients directly for exactly this reason.
 
 ---
 ## 6. Initialization and weight tying
@@ -752,11 +880,29 @@ for optimizer_name in ("SGD", "AdamW"):
 | $\sigma_{\text{proj}} = 0.02/\sqrt{2L}$ | the scaled $\sigma$ of the last linear layer of each branch (`attn.proj` and `mlp.proj`) |
 | $W_E$ | the token embedding, `(V, d)`. With weight tying, the output layer is $\mathbf{z} = \mathbf{h}W_E^{\top}$. |
 
-The residual stream is a sum: $\mathbf{x}^{(L)} = \mathbf{x}^{(0)} + \sum_{j=1}^{2L} \mathbf{f}_j$. At initialization, the branch outputs $\mathbf{f}_j$ are almost independent, so their variances add. If each branch has the variance $\sigma_f^2$, the stream has the variance $\mathrm{Var}(\mathbf{x}^{(0)}) + 2L\,\sigma_f^2$, which grows linearly with the depth. If the last layer of each branch has its $\sigma$ divided by $\sqrt{2L}$, each $\sigma_f^2$ is divided by $2L$, and the sum stays the same for each depth.
+### Why a deeper model needs smaller initial weights
+
+The residual stream is a running sum. Each block reads the stream and *adds* two things to it, the output of its attention branch and the output of its MLP branch:
+
+![The residual stream as a sum of 2L branch outputs, and the measured std of x(L) at init for 4, 16, and 64 blocks](figures/03/residual_init.png)
+
+So after $L$ blocks, $\mathbf{x}^{(L)} = \mathbf{x}^{(0)} + \sum_{j=1}^{2L} \mathbf{f}_j$. At initialization, the branch outputs $\mathbf{f}_j$ are close to independent random vectors, and the variances of independent things add. If each branch contributes the variance $\sigma_f^2$, the stream ends with $\mathrm{Var}(\mathbf{x}^{(0)}) + 2L\,\sigma_f^2$: it grows linearly with the depth, and its standard deviation as $\sqrt{L}$.
+
+The fix is to make each branch smaller in proportion. A branch's output scale is set by its last linear layer (`proj`). Divide that layer's $\sigma$ by $\sqrt{2L}$, and its variance drops by $2L$, because the variance goes with the square of the scale. Then all $2L$ branches together add the same total, whatever the depth. With $\mathrm{Var}(\mathbf{x}^{(0)}) = 1$ and a plain branch variance of 1:
+
+| blocks $L$ | branches $2L$ | Var of $\mathbf{x}^{(L)}$, plain | Var of each branch, scaled ($1/2L$) | Var of $\mathbf{x}^{(L)}$, scaled |
+|---|---|---|---|---|
+| 1 | 2 | $1 + 2 = 3$ | $1/2$ | $1 + 1 = 2$ |
+| 4 | 8 | $1 + 8 = 9$ | $1/8$ | $1 + 1 = 2$ |
+| 16 | 32 | $1 + 32 = 33$ | $1/32$ | $1 + 1 = 2$ |
 
 GPT-2 (Radford et al., 2019, §2.3) describes this: "We scale the weights of residual layers at initialization by a factor of $1/\sqrt{N}$ where $N$ is the number of residual layers." `llmlab.gpt.GPT` uses $N = 2L$, as nanoGPT does.
 
+**What it doesn't do.** It only acts at step 0. Training moves the weights wherever the gradients send them, and nothing keeps the $1/\sqrt{2L}$ afterwards. It's a good starting point, not a constraint.
+
 ### 🔬 Test the claim: the scaled initialization keeps the residual stream constant over depth
+
+The cell builds untrained GPTs with 4, 16, and 64 blocks, runs a batch through the blocks, and measures the standard deviation of the stream at the end, once with the scaled `proj` layers and once with all of them reset to the plain $\sigma = 0.02$. The right panel of the figure above plots its output.
 
 %% code
 input_ids = torch.randint(0, VOCAB, (8, 64), generator=torch.Generator().manual_seed(0))
@@ -785,13 +931,23 @@ for L in (4, 16, 64):
     print(f"{L:3d} {input_std:12.4f} {output_stds[0]:25.4f} {output_stds[1]:24.4f}")
 
 %% md
-**Result.** With the scaled initialization, the standard deviation of the output stream is the same at 4, 16, and 64 blocks. With the plain $\sigma = 0.02$, it grows with the depth: from 4 to 64 blocks ($\times16$), it grows by about $\times 4.4$, close to $\sqrt{16} = 4$. In a pre-norm model, each block sees its input through a LayerNorm, so the size of the stream does not break the forward pass. But the contribution of each new block to a larger stream is relatively smaller, so the deep layers of a plain-initialized model start with little effect.
+**Result.** With the scaled initialization, the standard deviation of the output stream stays at about 0.049 for 4, 16, and 64 blocks. With the plain $\sigma = 0.02$ it grows with the depth, from 0.119 to 0.520: going from 4 to 64 blocks ($\times16$) multiplies it by about 4.4, close to the $\sqrt{16} = 4$ that the variance argument predicts.
+
+Does a bigger stream matter? Not for the forward pass itself: in a pre-norm model each block reads the stream through a LayerNorm, so a block never sees the raw size. It matters for what each block can *do*. A block adds its output to a stream that's already large, so its relative contribution is small, and the deep blocks of a plain-initialized model start out with little effect on the result.
 
 ### 🧭 Why this design? Weight tying
 
-The input embedding maps a token id to a vector. The output layer maps a vector to a score for each token id. Press and Wolf (2017) show that the output matrix "constitutes a valid word embedding", and they recommend one shared matrix for both. GPT-2 and `llmlab.gpt.GPT` tie them. In the code, the tie is one line: `self.lm_head.weight = self.wte.weight`. Both modules then hold the same `Parameter`, and its gradient is the sum of the two uses.
+Think about what the two ends of the model do. The input embedding $W_E$ turns a token id into a vector: token $j$ becomes row $j$. The output layer turns the final vector $\mathbf{h}$ into a score for every token. Both are a table with one $d$-dimensional row per token, and it's natural to ask whether they can be the same table:
 
-The saving is large for small models with large vocabularies. Qwen3-0.6B has $V = 151{,}936$ and $d = 1024$ (its `config.json`), so one embedding matrix has 155.6M parameters, about a quarter of the model. Its config has `"tie_word_embeddings": true`, and so do SmolLM2-135M and Qwen2.5-0.5B.
+![One matrix W_E used twice: row 2 is looked up at the input, and h W_Eᵀ scores every token at the output](figures/03/weight_tying.png)
+
+With tying, the score of token $j$ is $z_j = \mathbf{h} \cdot (\text{row } j \text{ of } W_E)$: a token scores high when its own input vector points in the direction of $\mathbf{h}$. In the made-up example of the figure, $\mathbf{h} = (0.4, 0.8, 0)$ lines up best with row 5, so token 5 gets the top logit, 0.52. The bet is that "this vector means token $j$" and "this vector predicts token $j$" are close enough to share one description. Press and Wolf (2017) show that the output matrix "constitutes a valid word embedding", and recommend one shared matrix for both. GPT-2 and `llmlab.gpt.GPT` tie them.
+
+In the code, the tie is one line: `self.lm_head.weight = self.wte.weight`. Both modules then hold the same `Parameter`, and its gradient is the sum of the gradients from the two uses.
+
+The saving is large for small models with large vocabularies. Here $V = 1024$ and $d = 128$, so the shared matrix has $1024 \cdot 128 = 131{,}072$ parameters. Qwen3-0.6B has $V = 151{,}936$ and $d = 1024$ (its `config.json`), so one embedding matrix has 155.6M parameters, about a quarter of the model. Its config has `"tie_word_embeddings": true`, and so do SmolLM2-135M and Qwen2.5-0.5B.
+
+**What tying doesn't do.** It saves parameters, not compute: $\mathbf{h}W_E^{\top}$ still costs $Vd$ multiplications per token. And it ties the two uses together, so the matrix has to compromise between them.
 
 ### 🔬 Test the claim: tying saves parameters. Does it help the loss here?
 
@@ -814,7 +970,7 @@ for name, model_fn in (("tied", None), ("untied", untied_gpt)):
 print(f"({time.time() - start_time:.0f} s)")
 
 %% md
-**Result.** Tying removes 131,072 parameters, 12% of this model. In this short run, the untied model has a lower validation loss, by about 0.2. Thus this cell does not show the gain that Press and Wolf report for word-level language models. The cell has one seed, 150 steps, and a vocabulary of only 1,024 tokens, and it cannot tell which of these conditions causes the difference. The saving of parameters is exact. Its value increases with $V$, and for Qwen3-0.6B it is about a quarter of the model.
+**Result.** Tying removes 131,072 parameters, 12% of this model. But in this short run the *untied* model wins: its validation loss is lower by about 0.2 (4.781 against 4.982). So this cell does not reproduce the gain that Press and Wolf report for word-level language models, and it's worth being honest about that. The cell has one seed, 150 steps, and a vocabulary of only 1,024 tokens, and it can't tell which of these causes the difference; one guess is that the compromise mentioned above costs more early in training. What *is* exact is the saving, and it grows with $V$: for Qwen3-0.6B it's about a quarter of the model, which is why small models with big vocabularies tie.
 
 ---
 ## 7. Mixed precision and `torch.compile`
@@ -827,7 +983,16 @@ print(f"({time.time() - start_time:.0f} s)")
 | float16 | 5 | 10 | 65,504 | $9.8\cdot10^{-4}$ |
 | bfloat16 | 8 | 7 | $3.4\cdot10^{38}$ | $7.8\cdot10^{-3}$ |
 
-bfloat16 keeps the exponent of float32 and cuts the mantissa. Thus it has the range of float32 and a low precision. float16 has more precision but a small range, so small gradients become zero (underflow) and large values become `inf`. Training in float16 needs **loss scaling** (Micikevicius et al., 2018). Training in bfloat16 does not need it. The cell measures these properties.
+Matrix multiplications on a GPU run several times faster in 16-bit formats than in float32, and they take half the memory traffic. The question is what you give up. A float stores a number as $\pm(1.m)\cdot 2^{e}$, and its bits are split between the exponent $e$ and the mantissa $m$:
+
+![The bit layouts of float32, bfloat16, and float16, and the numbers each 16-bit format can store just above 1.0](figures/03/float_formats.png)
+
+The **exponent** bits choose the power of 2, so they set the *range*: how big and how small a number can get. The **mantissa** bits cut each interval $[2^e, 2^{e+1})$ into equal steps, so they set the *precision*: how close two neighbouring numbers are. The two 16-bit formats spend their bits differently:
+
+* **bfloat16** is float32 with the last 16 mantissa bits cut off. It keeps float32's 8 exponent bits, so it has the same range, but with 7 mantissa bits each interval has only $2^7 = 128$ steps. In $[1, 2)$ the step is $1/128 = 0.0078$, so $1 + 0.001$ lands nearer to 1.0 than to the next number, 1.0078, and rounds back to 1.0 (the red mark in the figure). Higher up, in $[65{,}536, 131{,}072)$, the step is $65{,}536/128 = 512$: 70,000 becomes $137 \cdot 512 = 70{,}144$.
+* **float16** spends 3 more bits on the mantissa (step $1/1024$ near 1) and 3 fewer on the exponent, so its largest value is only 65,504: 70,000 becomes `inf`. At the other end, small gradients underflow to zero. Training in float16 therefore needs **loss scaling** (Micikevicius et al., 2018): multiply the loss by a large constant before `backward`, so that the gradients land in the representable range, and divide again before the step. Training in bfloat16 doesn't need it.
+
+The cell measures these properties.
 
 %% code
 for dtype in (torch.float32, torch.float16, torch.bfloat16):
@@ -849,7 +1014,11 @@ print(
 )
 
 %% md
-The last line is the reason that **mixed** precision keeps the weights, the optimizer state, and the update in float32. `torch.autocast` runs only some operations in bfloat16: the matrix multiplications, where most of the time goes. It keeps the operations that need precision in float32: LayerNorm, softmax, and the loss. The cell records the output type of each module in one forward pass under autocast on the CPU.
+The last line is the important one for training. An optimizer step changes a weight by a tiny amount, often less than 0.1% of its value. If the weight itself were stored in bfloat16, the update would round away and the model would stop learning. That's why **mixed** precision keeps the weights, the optimizer state, and the update in float32, and uses bfloat16 only for the computation where the time goes:
+
+![The dtype of each part of one forward pass under bf16 autocast](figures/03/autocast_flow.png)
+
+`torch.autocast` makes a temporary bfloat16 copy of each weight just for its matrix multiplication, and runs the multiplication in bfloat16. Operations that need precision, such as LayerNorm, softmax, and the loss, stay in float32. The float32 master weights are never touched by autocast; the optimizer adds its small updates to them, so the $1 + 0.001$ problem never arises. The cell records the output type of each module in one forward pass under autocast on the CPU.
 
 %% code
 torch.manual_seed(0)
@@ -887,13 +1056,25 @@ print(
 )
 
 %% md
-**Result.** Under autocast, the `Linear` layers give bfloat16, the `LayerNorm` gives float32, and the loss is float32. The weights stay float32. The loss differs from the float32 loss only in the fourth or fifth digit.
+**Result.** It's the picture above: under autocast the `Linear` layers (and the attention and MLP modules built from them) give bfloat16, `Embedding` and `LayerNorm` give float32, and so does each `Block`, because its output is the float32 residual stream plus a bfloat16 branch. The loss is float32, and the weights stay float32. The loss is 6.94467 against 6.94465 in full float32: a difference in the fifth digit, the price of 7 mantissa bits.
 
-On the CPU, bfloat16 is usually not faster. On a GPU with Tensor Cores (the L40), a bfloat16 matrix multiplication is faster than a float32 one. The 🖥️ cell in Section 10 measures the speed.
+On the CPU, bfloat16 is usually not faster. On a GPU with Tensor Cores (the L40), a bfloat16 matrix multiplication is faster than a float32 one; the 🖥️ cell in Section 10 measures by how much.
 
 ### `torch.compile`
 
-In eager mode, PyTorch runs each operation as soon as Python calls it. `torch.compile` first records the operations into a graph (TorchDynamo). Then a backend (by default TorchInductor) fuses the small element-wise operations into fewer kernels. Thus the GPU reads and writes the activations fewer times. A **graph break** happens when Dynamo cannot follow the Python code, for example a branch on the value of a tensor. Then the model runs as several graphs with Python between them. The cell asks Dynamo for its graphs without compiling them. This works on a CPU.
+In eager mode, PyTorch runs each operation the moment Python calls it. That's easy to debug, but each small element-wise operation (an add, a GELU, a multiply) is its own GPU kernel, and each kernel reads its input from memory and writes its output back. For cheap operations, that memory traffic is most of the cost. `torch.compile` first records the operations into a graph (TorchDynamo). Then a backend (by default TorchInductor) fuses runs of small element-wise operations into fewer kernels, so the GPU reads and writes the activations fewer times.
+
+The recording has a limit. Dynamo traces what your code does to tensors without knowing the tensors' *values*. If the Python code branches on a value, for example `if hidden.sum() > 0:`, Dynamo can't know which way to go. It has to stop the graph, run it, hand the actual number to Python, and start a new graph afterwards:
+
+```
+eager:        sin ──► mul ──► sum ──► (Python if) ──► add ──► cos   each op is its own kernel
+
+with_branch:  ┌ graph 1 ──────┐   Python: is hidden.sum() > 0 ?    ┌ graph 2 ──┐
+              │ sin, mul, sum │ ─► needs the VALUE of the tensor ─► │ add, cos  │
+              └───────────────┘   (the graph break)                 └───────────┘
+```
+
+That's a **graph break**: the model runs as several graphs with Python between them, and the compiler can't fuse across the gap. A branch on a *shape*, or on a Python constant, doesn't break the graph, because Dynamo knows those while it records. The cell asks Dynamo for its graphs without compiling them, which works on a CPU.
 
 %% code
 gpt_report = torch._dynamo.explain(model)(x, y)
@@ -920,10 +1101,38 @@ print(
 torch._dynamo.reset()
 
 %% md
-**Result.** The GPT forward pass is one graph with no break, so the compiler can see all of it. The small function with a branch on a tensor value breaks into two graphs. To get a fast compiled model, keep data-dependent Python branches out of the forward pass.
+**Result.** The whole GPT forward pass is one graph of 64 operations with no break, so the compiler sees all of it at once. The small function with a branch on a tensor value splits into two graphs, exactly as in the diagram. The practical rule: to get a fast compiled model, keep Python branches on tensor values out of the forward pass.
 
 ---
 ## 8. Muon
+
+### The problem: a matrix gradient has a few loud directions
+
+Adam treats a weight matrix as a bag of independent numbers. But a matrix is a map, and its gradient has structure that Adam can't see. Any matrix can be written as a sum of rank-1 pieces, $G = \sum_i s_i\,\mathbf{u}_i\mathbf{v}_i^{\top}$, with singular values $s_1 \ge s_2 \ge \dots \ge 0$; each piece is one *direction* in which the step changes the map. A step $-\eta G$ moves the weights by $\eta s_i$ along direction $i$. If $s_1 = 3$ and $s_2 = 0.1$, direction 1 gets 30 times the step of direction 2, and a learning rate that's safe for direction 1 barely moves direction 2.
+
+Here's what that looks like for a 2×2 gradient with $s = (3, 0.1)$. A matrix maps the unit circle to an ellipse whose axes are its singular values:
+
+![The unit circle, its image under G = U diag(3, 0.1) Vᵀ (a thin ellipse), and its image under O = U Vᵀ (a circle again)](figures/03/orthogonalize_picture.png)
+
+$G$ squashes the circle into a thin needle: it pushes hard along $\mathbf{u}_1$ and hardly at all along $\mathbf{u}_2$. Jordan reports that this is the normal case: the updates of SGD-momentum and Adam for Transformer matrices "typically have very high condition number", that is "they are almost low-rank matrices". A few directions take almost the whole step.
+
+### The idea: keep the directions, make all their sizes equal
+
+Muon (Jordan et al., 2024) replaces every singular value with 1 and keeps the directions $U$ and $V$:
+
+```
+G   = U · diag(s_1, s_2, ..., s_r) · Vᵀ       a few large s_i, many small ones
+          │                │            │
+          keep             set all to 1  keep
+          ▼                ▼            ▼
+O   = U · diag( 1,   1,  ...,   1 ) · Vᵀ  =  U Vᵀ
+```
+
+That's the right panel of the figure: $O = UV^{\top}$ maps the circle to a circle. It still points the same way as $G$ (same $\mathbf{u}_i$, same $\mathbf{v}_i$), but now every direction gets the same step, so the "rare directions" that $G$ almost ignored also learn. For the diagonal example $G = \mathrm{diag}(3, 0.1)$, the SVD is just $U = V = I$, so $O = I$ and the step sizes go from 30 : 1 to 1 : 1.
+
+Compare this with Adam. Adam also equalizes step sizes, but for each **entry** on its own. Muon equalizes them for each **direction** of the whole matrix, and a direction is a pattern over many entries. (For a diagonal $G$ the two coincide, and Muon acts like sign descent; for a general $G$ they don't.)
+
+**What it costs, and what it doesn't do.** Muon throws away the information in the *sizes* of the singular values, betting that the directions are what matter. It doesn't change $U$ and $V$, it applies only to 2-D hidden matrices (the 🧮 deep dive explains why), and it can't afford an exact SVD on a GPU at every step, so it approximates $UV^{\top}$ with the iteration below.
 
 ### 📐 Notation
 
@@ -939,29 +1148,53 @@ torch._dynamo.reset()
 Muon (Jordan et al., 2024) updates each hidden matrix with
 $$M_t = \mu M_{t-1} + (1-\mu)G_t, \quad U_t = (1-\mu)G_t + \mu M_t \ (\text{Nesterov}), \quad O_t \approx \mathrm{orth}(U_t), \quad W \leftarrow W(1 - \eta\lambda) - \eta\cdot 0.2\sqrt{\max(A,B)}\; O_t.$$
 
-**Why orthogonalize?** Jordan reports that the updates of SGD-momentum and Adam for Transformer matrices "typically have very high condition number", that is "they are almost low-rank matrices". A few directions take almost all of the step. Orthogonalization gives the same size to all directions, so "rare directions" also learn. The 🔬 cell after Exercise 7 measures this on the GPT of this notebook.
+Read left to right, it's momentum SGD with one extra box:
 
-**Newton–Schulz.** An SVD on a GPU is slow. Muon uses an iteration that needs only matrix multiplications. Start with $X_0 = G/\lVert G\rVert_F$, so all singular values are in $(0, 1]$. Then repeat
-$$X \leftarrow aX + b\,(XX^{\top})X + c\,(XX^{\top})^2X.$$
-With $X = USV^{\top}$, $XX^{\top}X = US^3V^{\top}$. Thus each step maps each singular value through the polynomial $\varphi(s) = as + bs^3 + cs^5$, and does not change $U$ and $V$.
+![The data flow of one Muon step, from the gradient G_t to the weight update](figures/03/muon_flow.png)
+
+Every tensor in the chain has the shape `(A, B)` of the weight. The momentum and the Nesterov look-ahead are the same as in SGD with Nesterov momentum, and the decay is decoupled as in AdamW. The new part is $O_t \approx \mathrm{orth}(U_t)$, and the factor $0.2\sqrt{\max(A,B)}$, which sets the size of the step (see the 🧮 deep dive). The 🔬 cell after Exercise 7 measures how low-rank the real momentum buffers of this GPT are.
+
+### Newton–Schulz: orthogonalizing with only matrix multiplications
+
+An SVD on a GPU is slow, and Muon needs one per matrix per step. The trick is that you don't need $U$ and $V$ explicitly to change the singular values. Look at what $XX^{\top}X$ does to $X = USV^{\top}$. The columns of $U$ and $V$ are orthonormal, so $U^{\top}U = I$ and $V^{\top}V = I$, and
+$$XX^{\top}X = (USV^{\top})(VSU^{\top})(USV^{\top}) = US\,(V^{\top}V)\,S\,(U^{\top}U)\,SV^{\top} = US^3V^{\top}.$$
+The same steps give $(XX^{\top})^2X = US^5V^{\top}$. So any combination
+$$X \leftarrow aX + b\,(XX^{\top})X + c\,(XX^{\top})^2X$$
+equals $U\,\varphi(S)\,V^{\top}$ with the polynomial $\varphi(s) = as + bs^3 + cs^5$ applied to each singular value, while $U$ and $V$ stay untouched. If $\varphi$ pushes every $s$ in $(0, 1]$ toward 1, then repeating the step drives $X$ toward $UV^{\top}$, using only matrix multiplications. To get all singular values into $(0, 1]$ at the start, begin with $X_0 = G/\lVert G\rVert_F$.
+
+![Left: one step of φ for the quintic and the cubic. Right: the two singular values of diag(3, 0.1) over 5 steps](figures/03/ns_polynomial.png)
+
+The left panel shows $\varphi$ for two choices of coefficients. The classic cubic $(\tfrac32, -\tfrac12, 0)$ has 1 as a fixed point, but its slope near 0 is only 1.5, so a small singular value grows slowly. Muon's quintic $(3.4445, -4.7750, 2.0315)$ starts with slope $a = 3.44$, so small values shoot up fast; the price is that it overshoots and doesn't settle at exactly 1, only in a band around it.
+
+The right panel traces the 2×2 example. $G = \mathrm{diag}(3, 0.1)$ has $\lVert G\rVert_F = \sqrt{9.01} = 3.0017$, so $X_0$ has the singular values $(0.999, 0.033)$:
+
+```
+step               0       1       2       3       4       5
+quintic   s_1   0.999   0.701   1.113   0.720   1.091   0.697
+          s_2   0.033   0.115   0.388   1.075   0.687   1.129
+cubic     s_1   0.999   1.000   1.000   1.000   1.000   1.000
+          s_2   0.033   0.050   0.075   0.112   0.167   0.249
+```
+
+The quintic multiplies a small value by about 3.4 per step, so $s_2$ reaches about 1 in 3 steps; $s_1$ never converges, but bounces between about 0.7 and 1.1. The cubic gets $s_1$ exactly right but leaves $s_2$ at 0.249 after 5 steps. In ratio terms: $s_1 : s_2$ starts at 30 : 1, and ends at 0.62 : 1 with the quintic and 4 : 1 with the cubic. For Muon's purpose, equal-ish sizes in 5 steps beat exact sizes in 20.
 
 <details><summary>🧮 Deep dive: the coefficients, the scale 0.2√max(A,B), and the norm view</summary>
 
-**The coefficients.** The cubic $\varphi(s) = \tfrac32 s - \tfrac12 s^3$ has the fixed point 1, and it converges for all $s \in (0, \sqrt3)$. But near 0 its slope is only $\tfrac32$, so a singular value of $10^{-3}$ needs many steps to grow. Jordan picks a quintic with a large slope at 0: $(a, b, c) = (3.4445, -4.7750, 2.0315)$. The post says that the aim is to "make $a$ as large as possible", and it accepts that the result does not converge to exactly 1: the values end in a band around 1 (the post gives the target $[0.7, 1.3]$). The 🔬 cell measures this band. Moonlight (Liu et al., 2025) uses the same coefficients (§2.1) and 5 steps (§2.2).
+**The coefficients.** The cubic $\varphi(s) = \tfrac32 s - \tfrac12 s^3$ has the fixed point 1, and it converges for all $s \in (0, \sqrt3)$. But near 0 its slope is only $\tfrac32$, so a singular value of $10^{-3}$ needs many steps to grow. Jordan picks a quintic with a large slope at 0: $(a, b, c) = (3.4445, -4.7750, 2.0315)$. The post says that the aim is to "make $a$ as large as possible", and it accepts on purpose that the result doesn't converge to exactly 1: the values end up in a band around 1 (the post gives the target $[0.7, 1.3]$). The 🔬 cell after Exercise 6 measures this band. Moonlight (Liu et al., 2025) uses the same coefficients (§2.1) and 5 steps (§2.2).
 
-**Wide matrices.** The cost of $XX^{\top}$ is smaller when $X$ has fewer rows than columns. For a tall matrix, the iteration works on $X^{\top}$ and transposes the result back. The result is the same.
+**Wide matrices.** The Gram matrix $XX^{\top}$ is `(rows, rows)`, so it's cheaper when $X$ has fewer rows than columns. For a tall matrix, the iteration works on $X^{\top}$ and transposes the result back. The answer is the same, because $(UV^{\top})^{\top} = VU^{\top}$ is the orthogonalization of $X^{\top}$.
 
-**The scale.** $O = UV^{\top}$ of shape $(A, B)$ has $r = \min(A,B)$ singular values equal to 1, so $\lVert O\rVert_F^2 = r$ and the root-mean-square of its entries is $\sqrt{r/(AB)} = 1/\sqrt{\max(A,B)}$. The factor $0.2\sqrt{\max(A,B)}$ thus gives an update with an RMS of $0.2$ times $\eta$ for each matrix shape. Liu et al. (2025, §2.2, Equation 4) chose 0.2 because "AdamW's update RMS is usually around 0.2 to 0.4". Then "Muon can directly reuse the learning rate and weight decay tuned for AdamW." The original implementation of Jordan scales by $\sqrt{\max(1, A/B)}$ instead.
+**The scale.** $O = UV^{\top}$ of shape $(A, B)$ has $r = \min(A,B)$ singular values equal to 1, so $\lVert O\rVert_F^2 = r$ and the root-mean-square of its entries is $\sqrt{r/(AB)} = 1/\sqrt{\max(A,B)}$. That depends on the shape, which would make the effective learning rate different for every matrix. The factor $0.2\sqrt{\max(A,B)}$ cancels it and gives an update with an RMS of $0.2\,\eta$ for every shape. Liu et al. (2025, §2.2, Equation 4) chose 0.2 because "AdamW's update RMS is usually around 0.2 to 0.4". Then "Muon can directly reuse the learning rate and weight decay tuned for AdamW." Jordan's original implementation scales by $\sqrt{\max(1, A/B)}$ instead.
 
-**The norm view.** Liu et al. (§2.1) cite Bernstein and Newhouse (2024): an optimizer is steepest descent under a norm. For a matrix $G$, the matrix $O$ with spectral norm at most 1 that maximizes $\langle G, O\rangle$ is $UV^{\top}$, and the maximum is the sum of the singular values. Muon is thus steepest descent under the spectral norm. By the same argument, sign descent (Adam without its moving averages) is steepest descent under the max norm of the entries.
+**The norm view.** Liu et al. (§2.1) cite Bernstein and Newhouse (2024): an optimizer is steepest descent under some norm. For a matrix $G$, the matrix $O$ with spectral norm at most 1 that maximizes $\langle G, O\rangle$ is $UV^{\top}$, and the maximum is the sum of the singular values. So Muon is steepest descent under the spectral norm. By the same argument, sign descent (Adam without its moving averages) is steepest descent under the max norm of the entries. The two optimizers differ in which "size" of a step they hold fixed.
 
-**Which parameters.** Muon is for 2-D hidden matrices only. The post says that "AdamW should be used for the embedding and final classifier head layers", and that the "scalar and vector parameters" need a standard method. `llmlab.train.muon_param_groups` makes this split.
+**Which parameters.** Muon is for 2-D hidden matrices only. An embedding isn't really a map from one space to another, it's a lookup table, and a vector has no directions to equalize. The post says that "AdamW should be used for the embedding and final classifier head layers", and that the "scalar and vector parameters" need a standard method. `llmlab.train.muon_param_groups` makes this split.
 
 </details>
 
 ### ✍️ Exercise 6 ⭐⭐⭐ — Newton–Schulz orthogonalization
 
-Implement the iteration above. Start from $X_0 = G/\lVert G\rVert_F$, and apply the quintic step `steps` times with the coefficients $(a, b, c)$. Work on the wide orientation (rows ≤ columns), as the 🧮 deep dive explains. The result has the shape of $G$.
+Implement the iteration above. Start from $X_0 = G/\lVert G\rVert_F$, and apply the quintic step `steps` times with the coefficients $(a, b, c)$. Work on the wide orientation (rows ≤ columns), as the 🧮 deep dive explains. The result has the shape of $G$. The check compares your result with $U\,\varphi^5(S)\,V^{\top}$ from an exact SVD: the polynomial-of-singular-values view above, computed the slow way.
 
 %% code
 NS_COEFFS = (3.4445, -4.7750, 2.0315)
@@ -994,13 +1227,13 @@ def newton_schulz(G, steps=5, coeffs=NS_COEFFS, eps=1e-7):
     return X.to(G.dtype)
 
 %% hint
-The iteration only works if all singular values of $X_0$ are in $(0, 1]$, because the polynomial $\varphi$ grows fast for $s > \sqrt3$. The Frobenius norm is a safe divisor: $s_1^2 \le \sum_i s_i^2 = \lVert X\rVert_F^2$, so the largest singular value is at most 1 after the division. The limit `eps` (use `clamp_min`) prevents a division by zero for a zero gradient.
+The iteration only works if all singular values of $X_0$ are in $(0, 1]$, because the polynomial $\varphi$ grows fast for $s > \sqrt3$ (look at the right end of the left panel of the figure). The Frobenius norm is a safe divisor: $s_1^2 \le \sum_i s_i^2 = \lVert X\rVert_F^2$, so after the division the largest singular value is at most 1. The lower limit `eps` (use `clamp_min`) prevents a division by zero for an all-zero gradient.
 
 %% hint
-For a tall matrix, $XX^{\top}$ is large: a `(512, 128)` matrix gives a `(512, 512)` product. If you work on the transpose, then the product is only `(128, 128)`, and the result is the same, because $(UV^{\top})^{\top} = VU^{\top}$. Remember the orientation before the iteration, so that you can transpose back at the end.
+For a tall matrix, $XX^{\top}$ is large: a `(512, 128)` matrix gives a `(512, 512)` product. If you work on the transpose instead, the product is only `(128, 128)`, and the result is the same, because $(UV^{\top})^{\top} = VU^{\top}$. Remember the orientation before the loop, so you can transpose back at the end.
 
 %% hint
-Write $A = XX^{\top}$. Then $(XX^{\top})X = AX$ and $(XX^{\top})^2X = (AA)X$. If you first compute the small matrix $bA + cAA$, then each step has only one multiplication by the large $X$. If you compute $AX$ and then $A(AX)$, then the result is the same, but the step costs more.
+Write $A = XX^{\top}$. Then $(XX^{\top})X = AX$ and $(XX^{\top})^2X = (AA)X$. If you first combine the small matrices into $bA + cAA$, each step needs only one multiplication by the large $X$. Computing $AX$ and then $A(AX)$ gives the same result, but costs an extra large multiplication per step.
 
 %% code
 # ✅ Check Exercise 6: the result must be U diag(phi^5(s / ||G||_F)) V^T, computed with an exact SVD
@@ -1037,7 +1270,7 @@ passed(6)
 %% md
 ### 🔬 Test the claim: the quintic brings all singular values near 1 in 5 steps
 
-The cell applies 5 steps of $\varphi$ to singular values from $10^{-3}$ to 1, with the quintic and with the cubic $(\tfrac32, -\tfrac12, 0)$.
+The 2×2 trace above had only two singular values. A real gradient has hundreds, spread over several orders of magnitude. The cell applies 5 steps of $\varphi$ to 1,000 singular values from $10^{-3}$ to 1, with the quintic and with the cubic $(\tfrac32, -\tfrac12, 0)$, and plots where each one ends up.
 
 %% code
 CUBIC_COEFFS = (1.5, -0.5, 0.0)
@@ -1063,11 +1296,11 @@ plt.tight_layout()
 plt.show()
 
 %% md
-**Result.** After 5 steps, the quintic maps each singular value in $[10^{-3}, 1]$ into a band of about $[0.47, 1.20]$. The cubic leaves the small values almost unchanged: $10^{-3}$ becomes $0.008$. The quintic thus trades exactness for speed: it does not give $UV^{\top}$ exactly, but it lifts all directions in 5 steps. Its band is a little wider than the target $[0.7, 1.3]$ of the post at the smallest values. Jordan reports that this imprecision does not hurt the loss.
+**Result.** After 5 steps, the quintic maps every singular value in $[10^{-3}, 1]$ into a band of about $[0.47, 1.20]$: a spread of a factor 1,000 has become a factor of about 2.5. The cubic gets the large values exactly to 1, but leaves the small ones almost where they were: $10^{-3}$ becomes $0.008$, still more than 100 times smaller than the large ones. So the quintic trades exactness for speed. It doesn't give $UV^{\top}$ exactly, but it lifts all directions in 5 steps, which is the point. At the very smallest values its band is a little wider than the post's target $[0.7, 1.3]$ ($10^{-3}$ ends at 0.471). Jordan reports that this imprecision doesn't hurt the loss; that's a measured claim from his runs, not a theorem.
 
 ### ✍️ Exercise 7 ⭐⭐ — one Muon step
 
-Implement the Muon update of Section 8 for one matrix, with your `newton_schulz` for $\mathrm{orth}$. `buf` is $M$, `momentum` is $\mu$, and `wd` is $\lambda$. If `nesterov` is false, the update uses $M_t$ in place of $U_t$. The order of the operations is the same as in `torch.optim.Muon`.
+Implement the Muon update of Section 8 for one matrix, with your `newton_schulz` for $\mathrm{orth}$: the boxes of the data-flow figure, in order. `buf` is $M$, `momentum` is $\mu$, and `wd` is $\lambda$. If `nesterov` is false, the update uses $M_t$ in place of $U_t$. The order of the operations is the same as in `torch.optim.Muon`.
 
 %% code
 @torch.no_grad()
@@ -1090,13 +1323,13 @@ def muon_step(p, grad, buf, lr, momentum=0.95, wd=0.0, nesterov=True):
     # <<<
 
 %% hint
-Muon is momentum SGD with one change: the update is orthogonalized before the step. Thus the step has three parts in this order: update the buffer, make the matrix to orthogonalize (with or without Nesterov), and apply it. Newton–Schulz normalizes its input, so the size of `update` does not matter. Only its direction does, and the scale $0.2\sqrt{\max(A,B)}$ sets the size.
+Muon is momentum SGD with one change: the update is orthogonalized before the step. So the step has three parts, in the order of the data-flow figure: update the buffer, form the matrix to orthogonalize (with or without Nesterov), and apply it. Newton–Schulz normalizes its input, so the size of that matrix doesn't matter, only its direction; the factor $0.2\sqrt{\max(A,B)}$ sets the size.
 
 %% hint
-Both moving averages have the form $(1-w)\,a + w\,b$, and `torch.lerp` computes exactly this form: `a.lerp(b, w)` is $a + w(b - a)$. The buffer update needs the in-place version `lerp_`, because the caller keeps `buf`. The Nesterov matrix is temporary, so it uses the version that makes a new tensor.
+Both moving averages have the form $(1-w)\,a + w\,b$, and `torch.lerp` computes exactly that: `a.lerp(b, w)` is $a + w(b - a)$. The buffer update needs the in-place `lerp_`, because the caller keeps `buf`. The Nesterov matrix is only needed for this step, so it can use the version that makes a new tensor.
 
 %% hint
-The weight decay is decoupled, as in AdamW: first shrink `p`, then add the scaled orthogonal update. If you decay after the update, then the decay also shrinks the new step, and the check against `llmlab.train.Muon` fails after a few steps.
+The weight decay is decoupled, as in AdamW: first shrink `p`, then add the scaled orthogonal update. If you decay after the update, the decay also shrinks the new step, and the check against `llmlab.train.Muon` drifts apart after a few steps.
 
 %% code
 # ✅ Check Exercise 7: compare 10 steps with llmlab.train.Muon (float32) and with torch.optim.Muon (bfloat16 inside)
@@ -1135,7 +1368,9 @@ passed(7)
 %% md
 ### 🔬 Test the claim: Adam and momentum updates are almost low-rank, and Newton–Schulz spreads them
 
-The cell trains the GPT for 60 steps with Muon. Then it takes the momentum buffer of three matrices and measures the **stable rank** $\sum_i s_i^2 / s_1^2$. The stable rank is 1 for a rank-1 matrix and $r$ when all $r$ singular values are equal. It also measures the RMS of one update for AdamW and for Muon, relative to $\eta$.
+Muon's premise is that real updates look like the thin ellipse, not the circle. This cell checks that on our own model. It trains the GPT for 60 steps with Muon, takes the momentum buffer of three matrices, and measures how many directions really carry the update, with the **stable rank** $\sum_i s_i^2 / s_1^2$. It's 1 for a rank-1 matrix and $r$ when all $r$ singular values are equal; think of it as "the number of directions that matter". For the 2×2 example $G = \mathrm{diag}(3, 0.1)$, it's $(9 + 0.01)/9 = 1.001$: one direction holds almost the whole step. For $O = I$ it's $(1 + 1)/1 = 2$, the maximum.
+
+The cell also checks the step size: the RMS of one update, divided by $\eta$, for Muon and for AdamW.
 
 %% code
 torch.manual_seed(0)
@@ -1216,13 +1451,17 @@ print(
 )
 
 %% md
-**Result.** The momentum buffers have a stable rank of less than 6, out of a maximum of 128: a few directions dominate. After Newton–Schulz, the stable rank is more than 60: the step is spread over many directions. This agrees with the observation of Jordan.
+**Result.** The momentum buffers have a stable rank between 1.4 and 5.2, out of a possible 128: a handful of directions carry almost the whole update. After Newton–Schulz, the stable rank is 63 to 75, so the same step is spread over many directions:
 
-The RMS of the Muon update is close to $0.2\,\eta$, a little less, because the singular values after 5 steps are in a band around 1 and not exactly 1. The AdamW update starts at $1\cdot\eta$ (the first step is $\eta\,\mathrm{sign}(g)$) and falls to about $0.28\,\eta$. This agrees with the "0.2 to 0.4" that Moonlight reports. Thus the scale $0.2\sqrt{\max(A,B)}$ gives the two optimizers steps of about the same size.
+![The stable rank of three momentum buffers before and after Newton–Schulz](figures/03/stable_rank_measured.png)
+
+This is Jordan's observation, measured on our own GPT. It doesn't reach 128 because 5 quintic steps leave the singular values in a band around 1, not exactly at 1, and the stable rank is sensitive to the largest one.
+
+The step sizes line up as designed. The Muon update has an RMS of $0.178\,\eta$, a little under the $0.2\,\eta$ of an exact $UV^{\top}$, for the same reason (the band). The AdamW update starts at exactly $1.00\,\eta$ (the first step is $\eta\,\mathrm{sign}(g)$, from the bias correction) and settles to about $0.27\,\eta$ over steps 51 to 100, inside the "0.2 to 0.4" that Moonlight reports. So the scale $0.2\sqrt{\max(A,B)}$ does what it promises: the two optimizers take steps of about the same size, and they differ only in the *shape* of the step.
 
 ### 🔬 Test the claim: Muon against AdamW on the same tiny GPT
 
-A fair comparison tunes the learning rate of each optimizer. The cell trains for 150 steps with three learning rates for the hidden matrices for each optimizer. All other parameters (embeddings, LayerNorm) use AdamW at $10^{-2}$ in all runs. Then it repeats the best setting of each optimizer with two more seeds.
+Comparing optimizers is easy to do unfairly: give one of them a good learning rate and the other a bad one, and you can prove anything. So the cell tunes both. It trains for 150 steps with three learning rates for the hidden matrices for each optimizer. All other parameters (embeddings, LayerNorm) use AdamW at $10^{-2}$ in every run, so only the matrix optimizer differs. Then it repeats the best setting of each optimizer with two more seeds, to see whether the gap is bigger than the noise.
 
 %% code
 def moving_average(values, window=10):
@@ -1280,16 +1519,20 @@ plt.tight_layout()
 plt.show()
 
 %% md
-**Result.** At its best learning rate, Muon reaches a lower validation loss than AdamW at its best learning rate, and the gap is larger than the spread over the seeds. Muon is also less sensitive to its learning rate in this sweep: over a factor of 10, its loss changes by less than 0.05, and the loss of AdamW changes by about 0.15. The step times in the output are not reliable, because other programs share the CPU. Jordan estimates the FLOP overhead of Muon at "below 1%" for real model sizes.
+**Result.** At its best learning rate, Muon (mean 4.808 over 3 seeds) reaches a lower validation loss than AdamW at its best (mean 4.984), and the gap of about 0.18 is much larger than the spread over the seeds (0.03 for AdamW, 0.02 for Muon):
 
-The size of the gain here (150 steps, 0.9M parameters) does not predict the gain at scale. Moonlight reports that Muon "achieves ∼2× computational efficiency compared to AdamW" in its scaling-law experiments (Liu et al., 2025, abstract and Figure 1).
+![Final validation loss against the matrix learning rate for AdamW and Muon, with the three seeds of each best setting](figures/03/muon_sweep.png)
+
+Look at the shape of the two curves too. Over a factor of 10 in learning rate, Muon's loss changes by less than 0.05, while AdamW's changes by about 0.15. A flatter curve means you lose less when your learning rate is a bit off, which matters when you can't afford to sweep it at full scale. The step times in the output aren't reliable, because other programs share the CPU; Jordan estimates the FLOP overhead of Muon at "below 1%" for real model sizes, since 5 small matrix products per matrix are cheap next to a forward and backward pass.
+
+The size of the gain here (150 steps, 0.9M parameters) doesn't predict the gain at scale. Moonlight reports that Muon "achieves ∼2× computational efficiency compared to AdamW" in its scaling-law experiments (Liu et al., 2025, abstract and Figure 1); that's their measurement, at sizes this notebook can't reach.
 
 ---
 ## 9. A full run: loss curves, perplexity, and checkpoints
 
 ### Checkpoints
 
-A long run stops: a node fails, or the job reaches its time limit. A checkpoint must contain everything that changes during the training. Then the run after the restart is **bit for bit** the same as a run without a stop:
+A long run *will* stop: a node fails, or the job hits its time limit. The goal of a checkpoint is that the run after the restart is **bit for bit** the same as a run that never stopped. That's a stricter goal than "the loss looks about right", and it's the only one you can test. To meet it, the checkpoint has to hold everything that changes during training, not just the weights:
 
 | State | Why |
 |---|---|
@@ -1299,7 +1542,14 @@ A long run stops: a node fails, or the job reaches its time limit. A checkpoint 
 | the loader position (shard, `pos`, epoch) | without it, the run sees the first batches again |
 | the RNG states (torch, numpy, Python, CUDA) | dropout and random sampling depend on them |
 
-Write the file to a temporary name, then rename it. A rename is atomic on POSIX file systems, so a crash during the write does not destroy the last good checkpoint.
+One more trap: the job can crash *while* it writes the checkpoint. If you write straight to `ckpt.pt`, a crash halfway leaves you with a half-written file and no good checkpoint at all. So write to a temporary name first, then rename:
+
+```
+torch.save ──► ckpt.pt.tmp  (a crash here: ckpt.pt is still the old, good file)
+replace    ──► ckpt.pt      (atomic: ckpt.pt is the old file or the new file, never half)
+```
+
+A rename is atomic on POSIX file systems, so at every moment `ckpt.pt` is either the complete old checkpoint or the complete new one.
 
 ### ✍️ Exercise 8 ⭐⭐ — save and load a checkpoint
 
@@ -1310,6 +1560,12 @@ The API that you need:
 * `Path.replace(target)` renames a file and replaces `target` if it exists.
 
 The temporary file is `path` with `.tmp` added at the end of the name (the check looks for this name).
+
+The check runs the experiment that defines "exact": three runs, compared weight by weight.
+
+![Runs A, B, C of the check, and the weight difference when the resume leaves out one part](figures/03/checkpoint_resume.png)
+
+Run A trains 30 steps without a stop. Run B trains the same first 15 steps and saves. Run C starts from a *different* initialization (seed 7) and a disturbed RNG, loads B's checkpoint, and trains 15 more. It can only end at $w_A$ if the checkpoint restored every part. (The right panel is the 🔬 cell after the check.)
 
 %% code
 def save_checkpoint(path, model, optimizers, step, loader):
@@ -1350,13 +1606,13 @@ def load_checkpoint(path, model, optimizers, loader):
     # <<<
 
 %% hint
-A checkpoint is a dict of state dicts, not of the objects. A state dict holds only the values (tensors, numbers), so it can be loaded into a new object of the same type. Thus `load_checkpoint` fills the objects that the caller gives, and does not return new ones. The check gives it a model with a different initialization, so it finds a model that you did not restore.
+A checkpoint is a dict of *state dicts*, not of the objects themselves. A state dict holds only values (tensors and numbers), so it can be loaded into any new object of the same type. That's why `load_checkpoint` fills the objects the caller passes in instead of returning new ones. The check passes a model with a different initialization, so it catches any part you forgot to restore.
 
 %% hint
-Save the optimizer states as a list, in the order of `optimizers`. Then the load can match each saved state with its optimizer by position, for example with `zip`. The trainer of this notebook has two optimizers when it uses Muon.
+Save the optimizer states as a list, in the order of `optimizers`. Then the load can pair each saved state with its optimizer by position, for example with `zip`. It matters here because the trainer has two optimizers when it uses Muon (Muon for the matrices, AdamW for the rest).
 
 %% hint
-Restore the RNG states **last**. If an operation after the restore uses the random number generator, then the resumed run gets different random numbers from the original run. `weights_only=False` is necessary, because the file contains Python objects (the numpy and Python RNG states), not only tensors. Load only files that you made yourself.
+Restore the RNG states **last**. If anything after the restore draws a random number, the resumed run gets different random numbers from the original one, and the check fails. `weights_only=False` is needed because the file holds Python objects (the numpy and Python RNG states), not only tensors; for the same reason, only load checkpoint files that you made yourself.
 
 %% code
 # ✅ Check Exercise 8: train 30 steps without a stop, and 15 + 15 steps with a save and a load in a NEW model
@@ -1416,7 +1672,7 @@ passed(8)
 %% md
 ### 🔬 Test the claim: each part of the checkpoint is necessary
 
-The cell repeats the resume of the check, but each time it leaves out one part of the state. It gives the largest weight difference from the run without a stop.
+Is every row of the table really necessary? The cell repeats the resume of the check, but each time it replaces one part of the restored state with a fresh one, and prints the largest weight difference from run A.
 
 %% code
 def resume_test(drop):
@@ -1455,11 +1711,13 @@ for drop in ("nothing", "optimizer state", "loader position", "RNG state"):
     print(f"without {drop:16s} max |w - w_A| = {resume_test(drop):.2e}")
 
 %% md
-**Result.** The full checkpoint gives a difference of exactly 0. Without any one of the three parts, the weights differ: the run is a different run. A loss curve does not show such a difference. Thus an exact resume test, like the check of Exercise 8, is the only way to know that a resume is correct. Here the RNG matters because the model uses dropout. Most modern pretraining runs use no dropout, but data shuffling and sampling also use the RNG.
+**Result.** The full checkpoint gives a difference of exactly 0, the right panel of the figure above. Leave out any one of the three parts and the weights differ by 0.04 to 0.07 after only 15 steps: it's a different run. Each failure has its own cause. Without the optimizer state, Muon's momentum buffers and AdamW's $m$ and $v$ restart at 0, and AdamW's step counter at 1, so the bias correction treats step 16 as step 1. Without the loader position, the run trains on the first batches again. Without the RNG state, dropout draws different masks.
+
+None of these shows up in a loss curve: a different run of the same model has about the same loss. That's why an exact resume test, like the check of Exercise 8, is the only way to *know* a resume is correct. Here the RNG matters because the model uses dropout; most modern pretraining runs use no dropout, but data shuffling and sampling use the RNG too.
 
 ### The full run
 
-The last CPU run uses the best setting of Section 8: Muon at its best matrix learning rate, with the WSD schedule, for 400 steps. It saves a checkpoint every 100 steps and evaluates every 100 steps.
+Now put everything together. The last CPU run uses the best setting of Section 8, Muon at its best matrix learning rate, with the WSD schedule, for 400 steps. It saves a checkpoint every 100 steps and evaluates every 100 steps. Watch the right panel of the plot (the schedule) and the validation points of the left panel together.
 
 %% code
 start_time = time.time()
@@ -1511,13 +1769,23 @@ plt.show()
 %% md
 ### 📐 Perplexity and bits per byte
 
+A loss in nats per token is hard to interpret on its own. Is 4.3 good? It also depends on the tokenizer: a tokenizer with longer tokens has fewer tokens to predict, and each one is harder. Two other numbers fix these problems. Perplexity turns the loss into something you can picture, and bits per byte takes the tokenizer out:
+
+```
+total NLL (nats) ──÷ N tokens──► loss (nats/token) ──exp──► perplexity (choices per token)
+        │
+        └──÷ ln 2──► bits ──÷ n_bytes──► bits per byte     (the same text, any tokenizer)
+```
+
+A fair die makes these concrete. A model that gives probability $1/6$ to each of 6 tokens has the loss $\ln 6 = 1.79$ nats per token, and perplexity $e^{1.79} = 6$: it's as unsure as a choice among 6 equal options. In bits that's $\log_2 6 = 2.58$ bits per token, and if each token is 2 bytes of text, $2.58/2 = 1.29$ bits per byte.
+
 | Quantity | Formula | Meaning |
 |---|---|---|
 | loss $\mathcal{L}$ | $-\frac1N\sum_t \ln q_\theta(y_t \mid y_{<t})$ | mean NLL in nats per token |
 | perplexity | $e^{\mathcal{L}}$ | the number of equally likely choices that give the same loss. A uniform model over $V$ tokens has the perplexity $V$. |
 | bits per byte | $\frac{N\mathcal{L}}{n_{\text{bytes}}\ln 2}$ | the same total NLL, divided by the number of UTF-8 bytes of the text. It does not depend on the tokenizer (notebook 04). |
 
-The cell evaluates the final model on the full validation split, and compares it with two baselines: a uniform model, and a unigram model that knows only the frequency of each token.
+The cell evaluates the final model on the full validation split, and compares it with two baselines that bracket "knows nothing": a uniform model, and a unigram model that knows only how often each token occurs.
 
 %% code
 val_tokens = torch.tensor(val_ids)
@@ -1550,18 +1818,26 @@ sample_ids = final_model.generate(prompt, 60, temperature=0.8, top_k=50)[0]
 print("\nsample:", repr(tokenizer.decode(sample_ids.tolist())))
 
 %% md
-**Result.** The loss curve shows the WSD effect. During the stable phase (steps 20 to 320), the validation loss decreases slowly. Between step 300 and step 400, which contain the decay phase, it drops by more than 0.5. After 400 steps (about 0.4M tokens, a little more than one epoch), the GPT has a much lower perplexity than both baselines. It has learned more than the token frequencies. The sample has the form of a play (speaker names, line breaks, common words), but little meaning. This is the expected quality for a 0.9M-parameter model after one epoch. Notebook 04 evaluates models with tasks, and notebook 24 looks inside this kind of model.
+**Result.** The loss curve shows the WSD effect clearly. During the stable phase (steps 20 to 320), the validation loss comes down slowly, from 5.083 at step 100 to 4.805 at step 300. Then, between step 300 and step 400, which contain the whole decay phase, it drops by more than 0.5, to 4.231. That's the "decay lowers the noise, and the loss drops" of Section 3, in one picture.
 
-The checkpoint file also lets you continue: `ref.load_checkpoint(ckpt_path, model, optimizers, loader)` returns step 400. With WSD, you can also load the checkpoint at step 300 (before the decay), train longer at the constant rate, and decay later.
+After 400 steps (about 0.4M tokens, a little more than one epoch), the GPT is far ahead of both baselines:
+
+![Loss, perplexity, and bits per byte of the uniform model, the unigram model, and the trained GPT](figures/03/perplexity_bpb.png)
+
+The three panels are the same total NLL seen three ways. The uniform model's perplexity is exactly $V = 1024$, as it should be. The unigram model, which knows token frequencies, gets it down to 402. The GPT gets to 72.6: on average it's as unsure as a choice among about 73 tokens instead of 1,024, so it has learned far more than frequencies. You can check the conversions by hand: $e^{4.285} = 72.6$, and $4.285/\ln 2 = 6.18$ bits per token; dividing by 2.531 bits per byte says each predicted token covers $6.18 / 2.531 = 2.44$ bytes of validation text.
+
+The sample has the form of a play (speaker names, line breaks, common words), but little meaning. That's the expected quality for a 0.9M-parameter model after one epoch. Notebook 04 evaluates models with tasks, and notebook 24 looks inside this kind of model.
+
+The checkpoint file also lets you continue: `ref.load_checkpoint(ckpt_path, model, optimizers, loader)` returns step 400. And with WSD you have a second option that cosine doesn't give you: load the checkpoint at step 300, before the decay, train longer at the constant rate, and decay later.
 
 ---
 ## 10. 🖥️ The same code on a GPU
 
-The cells in this section need an NVIDIA GPU (written for an L40, 48 GB, sm_89) and network access. They are not tested on the CPU. They use the same `llmlab.train` code at the size of GPT-2 small.
+Everything so far ran on a CPU with a toy model. The cells in this section run the same `llmlab.train` code at the size of GPT-2 small, which is where the speed tricks of Section 7 start to matter. They need an NVIDIA GPU (written for an L40, 48 GB, sm_89) and network access, and they are not tested on the CPU.
 
 ### FineWeb-Edu shards
 
-The cell streams documents from the `sample-10BT` config of FineWeb-Edu (the dataset of the GPT-2 reproduction `build-nanogpt`), tokenizes 20M tokens with the GPT-2 tokenizer, and writes shards of 1M tokens in the same `uint16` format. Each document starts with the `<|endoftext|>` token. The first shard is the validation split.
+The cell streams documents from the `sample-10BT` config of FineWeb-Edu (the dataset of the GPT-2 reproduction `build-nanogpt`), tokenizes 20M tokens with the GPT-2 tokenizer, and writes shards of 1M tokens in the same `uint16` format as Section 1, so `ShardedLoader` reads them unchanged. Each document starts with the `<|endoftext|>` token, which marks the document boundaries that the loader itself ignores. The first shard is the validation split.
 
 %% code gpu
 # Needs: network access and about 100 MB of downloads. No GPU is necessary for this cell.
@@ -1597,7 +1873,7 @@ print(f"{len(fw_train)} training shards, {len(fw_val)} validation shard in {fw_d
 %% md
 ### Speed: float32, TF32, bf16 autocast, and `torch.compile`
 
-The cell measures the time of one training step of a 124M-parameter GPT ($L = 12$, $d = 768$, $T = 1024$) in four modes. The vocabulary is 50,304: the GPT-2 vocabulary of 50,257, rounded up to a multiple of 64, as in nanoGPT. GPU matrix multiplications are usually faster when the dimensions are multiples of a power of 2.
+The cell measures the time of one training step of a 124M-parameter GPT ($L = 12$, $d = 768$, $T = 1024$) in four modes, each adding one trick to the last: plain float32, TF32 matrix multiplications, bf16 autocast, and `torch.compile`. The vocabulary is 50,304: the GPT-2 vocabulary of 50,257, rounded up to a multiple of 64, as in nanoGPT. GPU matrix multiplications are usually faster when the dimensions are multiples of a power of 2, so 47 unused token slots buy a faster output layer.
 
 %% code gpu
 # Needs: 1 NVIDIA GPU with bfloat16 Tensor Cores (L40, 48 GB). About 3 minutes (torch.compile takes about 1 minute).
@@ -1647,7 +1923,7 @@ torch.backends.cuda.matmul.allow_tf32 = False
 %% md
 ### A short pretraining run on FineWeb-Edu: AdamW against Muon
 
-The cell trains a 124M-parameter GPT for 600 steps of 64 × 1,024 tokens (39M tokens, two passes over the 20M tokens of the shards) with bf16 autocast and `torch.compile`, once with AdamW and once with Muon. The learning rates are common values for this size, not tuned: AdamW $6\cdot10^{-4}$ (GPT-3 Small, Brown et al., 2020, Table 2.1), and Muon $0.02$ with the scale of the original implementation. If the FineWeb-Edu cell did not run, the cell uses the Shakespeare shards.
+The cell trains a 124M-parameter GPT for 600 steps of 64 × 1,024 tokens (39M tokens, two passes over the 20M tokens of the shards) with bf16 autocast and `torch.compile`, once with AdamW and once with Muon. It uses the gradient accumulation of Section 5: each step is 4 micro-batches of 16 sequences, so only 16 sequences' activations are in memory at a time. The learning rates are common values for this size, not tuned: AdamW $6\cdot10^{-4}$ (GPT-3 Small, Brown et al., 2020, Table 2.1), and Muon $0.02$ with the scale of the original implementation. So unlike the CPU sweep of Section 8, this isn't a tuned comparison; read it as a sanity check at scale. If the FineWeb-Edu cell did not run, the cell uses the Shakespeare shards.
 
 %% code gpu
 # Needs: 1 NVIDIA GPU (L40, 48 GB), the shards of the FineWeb-Edu cell. About 15 minutes for the two runs.
