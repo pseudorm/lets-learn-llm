@@ -223,7 +223,8 @@ def run(k: Kube, kind: str, notebooks: list[str], jobs: int) -> int:
         f"""set -o pipefail
 mkdir -p {rdir} && tar -xzf /work/repo-{run_id}.tar.gz -C {rdir} && rm /work/repo-{run_id}.tar.gz && cd {rdir}
 . /work/venv/bin/activate
-export PYTHONPATH={rdir} OMP_NUM_THREADS={threads} MKL_NUM_THREADS={threads} {gpu}
+unset PYTHONPATH  # the first cell of each notebook finds llmlab, as on a learner's computer
+export OMP_NUM_THREADS={threads} MKL_NUM_THREADS={threads} {gpu}
 export LLMLAB_KERNEL_DIR=/tmp/llmlab-kernels-{run_id}
 export HF_HOME=/work/hf TIKTOKEN_CACHE_DIR=/work/tiktoken TORCH_HOME=/work/torch
 mkdir -p data && for d in hf tiktoken torch; do mkdir -p /work/$d; done

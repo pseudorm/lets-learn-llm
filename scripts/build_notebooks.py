@@ -11,6 +11,9 @@ A file is a list of cells. A line that starts with ``%%`` starts a new cell:
                    simulator). Skipped on macOS. Runs in scripts/docker_test.sh.
     %% hint        a hint for the exercise cell before it (one hint per cell)
 
+The build puts PATH_CELL at the top of the first code cell. It adds the
+repository root to sys.path, so ``import llmlab`` works without an install.
+
 Inside a code cell, an exercise region looks like this:
 
     # >>> EXERCISE 3: short title
@@ -42,6 +45,23 @@ import nbformat
 
 ROOT = Path(__file__).resolve().parent.parent
 SRC, SOL, EXE = ROOT / "src", ROOT / "solutions", ROOT / "notebooks"
+
+# The first code cell of each notebook. It makes `import llmlab` work without
+# `pip install -e .`, from any kernel: Jupyter starts the kernel in the folder of
+# the notebook (notebooks/ or solutions/), and llmlab/ is in the folder above it.
+# PYTHONPATH carries the path to the processes that the notebooks start.
+PATH_CELL = """\
+# Make the llmlab package of this repository importable (no `pip install` needed).
+import os
+import sys
+from pathlib import Path
+
+REPO_ROOT = next(p for p in [Path.cwd(), *Path.cwd().parents] if (p / "llmlab").is_dir())
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+os.environ["PYTHONPATH"] = os.pathsep.join(
+    [str(REPO_ROOT), *filter(None, [os.environ.get("PYTHONPATH")])]
+)"""
 
 GPU_BANNER = "# 🖥️ Needs GPU / Trainium — not tested on CPU\n"
 LINUX_BANNER = "# 🐧 Needs Linux — on macOS, run scripts/docker_test.sh\n"
@@ -139,6 +159,7 @@ def build(path: Path) -> None:
     sol_nb.metadata = dict(meta)
     exe_nb.metadata = dict(meta)
 
+    first_code_cell = True
     i = 0
     while i < len(cells):
         c = cells[i]
@@ -153,6 +174,13 @@ def build(path: Path) -> None:
             continue
 
         sol_code, exe_code, ids = split_exercise(c.text)
+        if first_code_cell:
+            if c.tags or ids:
+                raise ValueError(
+                    f"{path.name}: the first code cell must be a plain setup cell"
+                )
+            sol_code = exe_code = PATH_CELL + "\n\n" + sol_code
+            first_code_cell = False
         if "gpu" in c.tags:
             sol_code, exe_code = GPU_BANNER + sol_code, GPU_BANNER + exe_code
         elif "linux" in c.tags:

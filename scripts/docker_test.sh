@@ -17,6 +17,5 @@ docker run --rm --platform "$PLATFORM" \
   -e HOME=/repo/.cache/docker/home \
   -e TRITON_INTERPRET=1 \
   -e PYTHON=/usr/local/bin/python \
-  -e PYTHONPATH=/repo \
   -e LLMLAB_KERNEL_DIR=/tmp/llmlab-kernels \
   "$TAG" scripts/run_all.sh "$@"

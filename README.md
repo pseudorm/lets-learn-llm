@@ -83,15 +83,17 @@ All caches and downloads stay inside this folder.
 ```bash
 export UV_CACHE_DIR=$PWD/.uv-cache UV_PYTHON_INSTALL_DIR=$PWD/.uv-python
 uv venv .venv --python 3.12
-VIRTUAL_ENV=$PWD/.venv uv pip install -r requirements.txt -e .
+VIRTUAL_ENV=$PWD/.venv uv pip install -r requirements.txt
 ```
+
+You do not need to install `llmlab`. The setup cell of each notebook finds the `llmlab/` folder of this repository and adds it to the import path. If you want to use `llmlab` in your own scripts outside the notebooks, install it with `VIRTUAL_ENV=$PWD/.venv uv pip install -e .`.
 
 For notebook 13 on a Trainium host, also install `requirements-neuron.txt` with the Neuron pip index (the file shows the command).
 
 ## Use
 
 1. Start Jupyter with the `.venv` Python, then open a notebook in `notebooks/`.
-2. Run the setup cell first. It sets the cache folders and selects the device: CUDA, then Neuron, then CPU.
+2. Run the setup cell first. It makes `llmlab` importable, sets the cache folders, and selects the device: CUDA, then Neuron, then CPU.
 3. Replace each `raise NotImplementedError(...)` line with your code. Then run the check cell after it.
 
 ## Build and test

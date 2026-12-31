@@ -38,7 +38,6 @@ The notebook builds on notebook 24 (hooks, the residual stream, and steering vec
 
 %% code
 import math
-import os
 import time
 import warnings
 

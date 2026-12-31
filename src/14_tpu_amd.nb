@@ -35,7 +35,6 @@ JAX makes its devices when you import it. The flag `--xla_force_host_platform_de
 
 %% code
 import math
-import os
 import time
 
 os.environ["XLA_FLAGS"] = (

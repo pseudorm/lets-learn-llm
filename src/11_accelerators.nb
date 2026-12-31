@@ -29,7 +29,6 @@ A GPU or a Trainium chip can do hundreds of trillions of operations each second.
 
 %% code
 import math
-import os
 import shutil
 import warnings
 
