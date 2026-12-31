@@ -76,6 +76,35 @@ def repeat_kv(x, n_rep: int):
     return copies.reshape(B, h_kv * n_rep, S, d)
 
 
+def grouped_query_attention(q, k, v):
+    """GQA without copies of the keys and values (notebook 06, Exercise 4c).
+
+    q: (B, h, T, d_k), k and v: (B, h_kv, S, d_k), with no mask. Query head j uses
+    key/value head j // g. The g query heads of a group become g * T rows of one
+    matrix product, so each key/value head is read once for all of them.
+    """
+    B, h, T, d_k = q.shape
+    h_kv = k.size(1)
+    group_size = h // h_kv
+    rows = q.reshape(B, h_kv, group_size * T, d_k)  # the queries of one group as rows
+    scores = rows @ k.transpose(-2, -1) / math.sqrt(d_k)  # (B, h_kv, g * T, S)
+    heads = scores.softmax(dim=-1) @ v  # (B, h_kv, g * T, d_k)
+    return heads.reshape(B, h, T, d_k)
+
+
+def mean_pool_kv_heads(weight, n_head: int, n_kv_head: int):
+    """Convert the K or V projection of MHA to GQA (Ainslie et al., 2023, §2.2).
+
+    weight: (n_head * d_k, d), the rows of head j are j * d_k ... (j + 1) * d_k - 1.
+    Returns (n_kv_head * d_k, d): each new head is the mean of the g heads of its group.
+    """
+    out_features, d = weight.shape
+    d_k = out_features // n_head
+    group_size = n_head // n_kv_head
+    by_group = weight.reshape(n_kv_head, group_size, d_k, d)
+    return by_group.mean(dim=1).reshape(n_kv_head * d_k, d)
+
+
 def kv_cache_bytes(n_layer, n_kv_head, head_dim, seq_len, batch=1, bytes_per_elem=2):
     """Bytes of the K and V cache: 2 (K and V) x layers x kv heads x head_dim x tokens x batch x bytes."""
     return 2 * n_layer * n_kv_head * head_dim * seq_len * batch * bytes_per_elem

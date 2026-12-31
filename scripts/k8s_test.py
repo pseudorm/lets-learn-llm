@@ -229,11 +229,35 @@ export LLMLAB_KERNEL_DIR=/tmp/llmlab-kernels-{run_id}
 export HF_HOME=/work/hf TIKTOKEN_CACHE_DIR=/work/tiktoken TORCH_HOME=/work/torch
 mkdir -p data && for d in hf tiktoken torch; do mkdir -p /work/$d; done
 cp -rn /work/shared-data/. data/ 2>/dev/null || true
+cat > {rdir}/run.sh << 'RUN_EOF'
 printf '%s\n' {" ".join(shlex.quote(n) for n in nbs)} | xargs -P {jobs} -I NB bash scripts/run_all.sh NB > {rdir}/run.log 2>&1
-cat {rdir}/run.log | grep -E '^(✅|❌|built )' || true
+touch {rdir}/done
+RUN_EOF
+nohup bash {rdir}/run.sh > /dev/null 2>&1 &
 """,
         check=False,
     )
+    # Poll with short exec calls until the run writes its "done" file.
+    reported: set[str] = set()
+    while True:
+        time.sleep(30)
+        probe = k(
+            "exec",
+            pod,
+            "--",
+            "bash",
+            "-c",
+            f"test -f {rdir}/done && echo DONE; grep -E '^(✅|❌)' {rdir}/run.log || true",
+            capture=True,
+            check=False,
+        )
+        lines = (probe.stdout or "").splitlines()
+        for line in lines:
+            if line != "DONE" and line not in reported:
+                reported.add(line)
+                print(line, flush=True)
+        if "DONE" in lines:
+            break
     log = (
         k("exec", pod, "--", "cat", f"{rdir}/run.log", capture=True, check=False).stdout
         or ""
