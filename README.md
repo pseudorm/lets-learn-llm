@@ -120,7 +120,7 @@ The options of the script:
 | Option | What it does |
 |---|---|
 | `--name NAME` | Use another name for the environment and the kernel (default: `llmlab`). |
-| `--prefix PATH` | Create the environment in `PATH`. Use it if the server erases your home folder when it restarts. |
+| `--prefix PATH` | Create the environment in `PATH`, a folder for this environment only. The default is `~/work/.conda/envs/NAME` if `~/work` exists, else the `envs/` folder of conda. Use it if the server keeps a different folder when it restarts. |
 | `--torch cpu`, `--torch cuda` | Select the build of `torch`. The default, `auto`, selects `cuda` if `nvidia-smi` finds a GPU. |
 | `--python VERSION` | Use Python 3.10, 3.11, or 3.12 (default: 3.12). Python 3.13 and later do not work (see the next list). |
 | `--kernel-prefix PATH` | Install the kernel into `PATH/share/jupyter/kernels`. |

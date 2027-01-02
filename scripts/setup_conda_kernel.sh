@@ -13,7 +13,9 @@
 #
 # Options:
 #   --name NAME          The environment name and the kernel name (default: llmlab).
-#   --prefix PATH        Create the environment in PATH, not in the envs/ folder of conda.
+#   --prefix PATH        Create the environment in PATH. PATH must be a folder for this environment
+#                        only. The default is ~/work/.conda/envs/NAME if ~/work exists (the folder
+#                        that persists on the Jupyter server), else the envs/ folder of conda.
 #   --python VERSION     The Python version: 3.10, 3.11, or 3.12 (default: 3.12). Python 3.13 and
 #                        later do not work: fasttext-wheel (notebook 05) has no wheel for them, and
 #                        its source does not compile with a new GCC.
@@ -110,6 +112,29 @@ fi
 echo "conda: $CONDA"
 
 # The environment is named (-n NAME) or in a folder (-p PREFIX).
+if [[ -z "$PREFIX" && -d "$HOME/work" ]]; then
+    PREFIX="$HOME/work/.conda/envs/$NAME"
+fi
+# The shell does not expand a "~" in quotes.
+if [[ "$PREFIX" == "~" || "$PREFIX" == "~/"* ]]; then
+    PREFIX="$HOME${PREFIX#"~"}"
+fi
+# conda deletes the full folder when it removes an environment. Stop if the folder has other files.
+if [[ -d "$PREFIX" ]]; then
+    PREFIX="$(cd "$PREFIX" && pwd -P)"
+    case "$(cd "$ROOT" && pwd -P)/" in
+        "${PREFIX%/}/"*)
+            echo "error: --prefix $PREFIX contains this repository." >&2
+            echo "Use a folder for the environment only, for example $PREFIX/.conda/envs/$NAME." >&2
+            exit 1
+            ;;
+    esac
+    if [[ ! -d "$PREFIX/conda-meta" && -n "$(ls -A "$PREFIX")" ]]; then
+        echo "error: --prefix $PREFIX has files in it, but it is not a conda environment." >&2
+        echo "Use a new or empty folder, for example $PREFIX/.conda/envs/$NAME." >&2
+        exit 1
+    fi
+fi
 if [[ -n "$PREFIX" ]]; then
     ENV_ARGS=(-p "$PREFIX")
     ENV_PATH="$PREFIX"
